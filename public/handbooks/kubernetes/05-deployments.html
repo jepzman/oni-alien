@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Deployments and rollouts · Kubernetes in Practice</title>
+<meta name="description" content="Rolling out a new version without dropping a request, and rolling it back when it goes wrong.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=ca41a78db7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 4</a> · <a href="index.html">Kubernetes in Practice</a></span><span>Part II · Chapter 5</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Running workloads</p>
+  <p class="chno">5</p>
+  <h1>Deployments and rollouts</h1>
+  <p class="promise">A Deployment keeps a number of identical pods running and replaces them, a few at a time, when you change what they should be. This chapter shows how that replacement works, which two numbers decide whether a bad release costs you capacity, how to notice a rollout that's stuck instead of trusting a command that said “applied”, and how to go back.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain how a Deployment uses ReplicaSets to keep and replace pods, and what triggers a rollout.</li>
+      <li>Choose <code>maxSurge</code> and <code>maxUnavailable</code> so that a broken release costs no capacity.</li>
+      <li>Use <code>minReadySeconds</code> and <code>progressDeadlineSeconds</code>, and make a pipeline fail when a rollout does.</li>
+      <li>Read rollout history and roll back.</li>
+      <li>Say when a rolling update isn't enough, and what to use instead.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="04-pods.html">Chapter 4</a>: probes, <code>preStop</code>, and its lab image <code>probelab:1</code>.</li>
+      <li>The lab cluster (<a href="appendix-c-lab-setup.html">Appendix C</a>).</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes on kind, free; EKS variant in sitting 1</dd>
+      <dt>Provider</dt><dd>any</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>Stagedoor's production EKS cluster went live in April 2028, and on Thursday 13 April posters became its first production service, as the decision record planned. At 14:05 the same day, Inês's team deployed posters <code>2028.04.2</code>. The pipeline ran <code>kubectl apply</code>, which printed <code>deployment.apps/posters configured</code>, and the pipeline went green.</p>
+  <p>At 14:14 the venue tools team noticed thumbnails loading slowly. Of posters' four pods, two were gone and two new ones were crash-looping: the new release read the name of its storage bucket from a setting that hadn't been added to production. The deployment's <code>maxUnavailable: 50%</code>, copied from an example, had removed half the old pods the moment the rollout began. Nobody had asked whether the rollout finished.</p>
+</aside>
+
+<!-- ======================================================== 5.1 -->
+<h2 class="sec" id="s5-1"><span class="n">5.1</span>Deployments, ReplicaSets and revisions</h2>
+
+<p class="lead">A <span class="term">Deployment</span> doesn't manage pods directly. It manages <span class="term">ReplicaSets</span>, one per version of its pod template, and each ReplicaSet keeps a number of identical pods running (<a href="03-the-cluster.html">Chapter 3</a>'s controllers, chained). Change anything in the template (the image, an environment variable, a label, a probe) and the Deployment creates a new ReplicaSet for the new template, then moves pods from the old one to the new one. That's a <span class="term">rollout</span>.</p>
+
+<figure class="wide" id="fig5-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 230" role="img" aria-labelledby="fig5-1-t fig5-1-d">
+      <title id="fig5-1-t">A Deployment, its ReplicaSets and their pods during a rollout</title>
+      <desc id="fig5-1-d">At the top, the Deployment posters, with replicas four and a pod template. Below it, three ReplicaSets, each named after a hash of its pod template. Revision 1, the oldest, is scaled to zero and kept for rollback. Revision 2, the current version, has scaled down to two pods. Revision 3, the new version, has scaled up to two pods. The Deployment controller changes the two ReplicaSets' replica counts step by step, within the limits set by maxSurge and maxUnavailable, until revision 3 has four pods and revision 2 has none. Scaling the Deployment only changes counts; only a template change creates a new ReplicaSet.</desc>
+      <defs><marker id="c5ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="node-accent" x="250" y="10" width="260" height="50" rx="5"/><text class="t-label on-accent" x="380" y="32" text-anchor="middle">Deployment posters</text><text class="t-small on-accent" x="380" y="50" text-anchor="middle">replicas: 4 · template: 2028.04.2</text>
+      <path class="wire" d="M300 60 L130 92" marker-end="url(#c5ah)"/><path class="wire" d="M380 60 V92" marker-end="url(#c5ah)"/><path class="wire" d="M460 60 L630 92" marker-end="url(#c5ah)"/>
+      <rect class="ext" x="20" y="96" width="220" height="50" rx="5"/><text class="t-label" x="32" y="118">ReplicaSet posters-6d9f…</text><text class="t-small" x="32" y="136">revision 1 · 0 pods (kept)</text>
+      <rect class="node" x="270" y="96" width="220" height="50" rx="5"/><text class="t-label" x="282" y="118">ReplicaSet posters-7c4b…</text><text class="t-small" x="282" y="136">revision 2 · scaling 4 → 0</text>
+      <rect class="pub" x="520" y="96" width="220" height="50" rx="5"/><text class="t-label" x="532" y="118">ReplicaSet posters-85f2…</text><text class="t-small" x="532" y="136">revision 3 · scaling 0 → 4</text>
+      <rect class="node" x="282" y="160" width="94" height="30" rx="4"/><text class="t-small" x="329" y="180" text-anchor="middle">old pod</text>
+      <rect class="node" x="384" y="160" width="94" height="30" rx="4"/><text class="t-small" x="431" y="180" text-anchor="middle">old pod</text>
+      <rect class="pub" x="532" y="160" width="94" height="30" rx="4"/><text class="t-small" x="579" y="180" text-anchor="middle">new pod</text>
+      <rect class="pub" x="634" y="160" width="94" height="30" rx="4"/><text class="t-small" x="681" y="180" text-anchor="middle">new pod</text>
+      <text class="t-small" x="20" y="214">Scaling changes counts only. A template change makes a new ReplicaSet; the old ones are kept (10 by default) for rollback.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 5.1</b> A rollout is two ReplicaSets changing their counts in opposite directions. Rolling back is the same thing, towards an older ReplicaSet.</figcaption>
+</figure>
+
+<p>Two consequences. <strong>Scaling isn't a rollout</strong>: <code>kubectl scale</code> changes the count of the current ReplicaSet and creates nothing new. And <strong>a rollout only happens when the template changes</strong>: pushing a new image under the same tag changes nothing Kubernetes can see (one more reason for the unique tags and digests of <a href="02-images.html">Chapter 2</a>). To restart all pods without changing anything, <code>kubectl rollout restart</code> adds a timestamp annotation to the template, which is a change.</p>
+
+<!-- ======================================================== 5.2 -->
+<h2 class="sec" id="s5-2"><span class="n">5.2</span>The rolling update and its two numbers</h2>
+
+<p>The default strategy, <code>RollingUpdate</code>, replaces pods gradually, limited by two settings, each a number or a percentage of <code>replicas</code>:</p>
+
+<ul>
+  <li><span class="term">maxSurge</span>: how many pods <em>above</em> <code>replicas</code> may exist during the rollout (rounded up; default 25%). Extra pods cost capacity, so surge needs room in the cluster.</li>
+  <li><span class="term">maxUnavailable</span>: how many pods <em>below</em> <code>replicas</code> may be not-ready during the rollout (rounded down; default 25%). This is capacity you give up for the whole rollout, <strong>whether or not the new version works</strong>.</li>
+</ul>
+
+<figure class="wide" id="fig5-2">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 250" role="img" aria-labelledby="fig5-2-t fig5-2-d">
+      <title id="fig5-2-t">A broken release with two different rollout settings</title>
+      <desc id="fig5-2-d">Two rows, each a rollout of four replicas to a version that crashes on start. Top row, maxUnavailable fifty percent and maxSurge twenty-five percent: at the first step, two old pods are removed at once and three new pods are created; the new pods crash, so ready capacity falls from four to two and stays there until someone rolls back. Bottom row, maxUnavailable zero and maxSurge one: one new pod is created alongside the four old ones; it crashes and never becomes ready, so no old pod is removed; ready capacity stays at four; the rollout makes no progress and, after progressDeadlineSeconds, is marked as failed.</desc>
+      <text class="t-title" x="10" y="22">maxUnavailable: 50%, maxSurge: 25% (posters on 13 April)</text>
+      <g>
+        <rect class="pub" x="10" y="34" width="44" height="30" rx="4"/><rect class="pub" x="58" y="34" width="44" height="30" rx="4"/><rect class="pub" x="106" y="34" width="44" height="30" rx="4"/><rect class="pub" x="154" y="34" width="44" height="30" rx="4"/>
+        <text class="t-small" x="10" y="82">before: 4 ready</text>
+        <text class="t-label" x="214" y="54">→</text>
+        <rect class="pub" x="240" y="34" width="44" height="30" rx="4"/><rect class="pub" x="288" y="34" width="44" height="30" rx="4"/>
+        <rect class="priv" x="336" y="34" width="44" height="30" rx="4"/><rect class="priv" x="384" y="34" width="44" height="30" rx="4"/><rect class="priv" x="432" y="34" width="44" height="30" rx="4"/>
+        <text class="t-small t-warn" x="240" y="82">2 old removed at once; 3 new crash-looping</text>
+        <rect class="node-accent" x="560" y="34" width="190" height="30" rx="4"/><text class="t-small on-accent" x="572" y="54">capacity 4 → 2, until undo</text>
+      </g>
+      <text class="t-title" x="10" y="132">maxUnavailable: 0, maxSurge: 1</text>
+      <g>
+        <rect class="pub" x="10" y="144" width="44" height="30" rx="4"/><rect class="pub" x="58" y="144" width="44" height="30" rx="4"/><rect class="pub" x="106" y="144" width="44" height="30" rx="4"/><rect class="pub" x="154" y="144" width="44" height="30" rx="4"/>
+        <text class="t-small" x="10" y="192">before: 4 ready</text>
+        <text class="t-label" x="214" y="164">→</text>
+        <rect class="pub" x="240" y="144" width="44" height="30" rx="4"/><rect class="pub" x="288" y="144" width="44" height="30" rx="4"/><rect class="pub" x="336" y="144" width="44" height="30" rx="4"/><rect class="pub" x="384" y="144" width="44" height="30" rx="4"/>
+        <rect class="priv" x="432" y="144" width="44" height="30" rx="4"/>
+        <text class="t-small" x="240" y="192">1 new, crash-looping; nobody removed</text>
+        <rect class="node-accent" x="560" y="144" width="190" height="30" rx="4"/><text class="t-small on-accent" x="572" y="164">capacity stays 4; rollout fails</text>
+      </g>
+      <rect class="pub" x="10" y="214" width="20" height="16" rx="3"/><text class="t-small" x="36" y="227">ready pod</text>
+      <rect class="priv" x="130" y="214" width="20" height="16" rx="3"/><text class="t-small" x="156" y="227">new pod that never becomes ready</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 5.2</b> With <code>maxUnavailable: 0</code>, a release that never becomes ready costs nothing but one extra pod; old pods leave only when new ones are ready to take over.</figcaption>
+</figure>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">For services that take traffic, <code>maxUnavailable: 0</code> and a small <code>maxSurge</code>: a bad release then fails without removing a single working pod, provided readiness tells the truth.</p>
+</div>
+
+<p>That proviso is why <a href="04-pods.html">Chapter 4</a> came first. The Deployment counts a new pod as available when it's <strong>ready</strong>; a readiness probe that passes before the program can really serve lets a broken version replace a working one. Add <code>minReadySeconds</code> (a pod must stay ready this long before it counts: 10 seconds catches versions that crash a few seconds after starting), and the rollout waits for evidence, not a first good impression.</p>
+
+<p>The other strategy, <code>Recreate</code>, removes every old pod before creating any new one: a gap in service, but never two versions at once. Use it only when two versions can't run side by side, such as a program that takes an exclusive lock on a file.</p>
+
+<!-- ======================================================== 5.3 -->
+<h2 class="sec" id="s5-3"><span class="n">5.3</span>“Applied” is not “done”</h2>
+
+<p><code>kubectl apply</code> returns as soon as the API server has stored the new template (<a href="03-the-cluster.html">Chapter 3</a>). The rollout happens afterwards, and may never finish. A Deployment reports its progress in its status, and two tools read it:</p>
+
+<ul>
+  <li><code>kubectl rollout status deployment/posters --timeout=5m</code> waits until the rollout completes and exits 0, or exits non-zero if it fails or times out. <strong>Every pipeline that deploys should run it</strong>, and fail (and roll back) when it fails.</li>
+  <li><span class="term">progressDeadlineSeconds</span> (default 600) is how long a rollout may go without progress (no new pod becoming available) before the Deployment's <code>Progressing</code> condition turns false with reason <code>ProgressDeadlineExceeded</code>. Kubernetes doesn't roll back by itself; it marks the failure, and <code>rollout status</code> reports it. Set it a little above your slowest normal start, multiplied by your batch size: two minutes, for most services.</li>
+</ul>
+
+<!-- ======================================================== 5.4 -->
+<h2 class="sec" id="s5-4"><span class="n">5.4</span>History and rollback</h2>
+
+<p>Each kept ReplicaSet is a <strong>revision</strong>. <code>kubectl rollout history deployment/posters</code> lists them, with the <code>kubernetes.io/change-cause</code> annotation of each if you set one (do: put the version and the pipeline run in it). <code>kubectl rollout undo deployment/posters</code> rolls back to the previous revision, and <code>--to-revision=N</code> to a specific one; both are ordinary rollouts towards an old template, with the same surge and unavailability rules. <code>revisionHistoryLimit</code> (default 10) is how many old ReplicaSets are kept.</p>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: rollback in the cluster, not in Git</p>
+  <p><code>kubectl rollout undo</code> changes the cluster, not your manifests. The next pipeline run applies the broken version again. Roll back the change in Git as well, or, better, let the cluster follow Git and roll back by reverting the commit (GitOps, <a href="index.html#ch20">Chapter 20</a>). Rollback also only reverses the template: a release that changed a database schema or sent messages can't be undone by Kubernetes (expand and contract, Handbook 6).</p>
+</div>
+
+<!-- ======================================================== 5.5 -->
+<h2 class="sec" id="s5-5"><span class="n">5.5</span>Beyond the rolling update</h2>
+
+<p>A rolling update moves every user to the new version as fast as pods become ready. It checks that pods start and pass readiness; it doesn't check that the new version gives correct answers. For services where a subtle bug costs money, two strategies go further:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 5.1 · Release strategies</caption>
+    <thead><tr><th>Strategy</th><th>How</th><th>Catches</th><th>Needs</th></tr></thead>
+    <tbody>
+      <tr><td>Rolling update</td><td>replace pods a few at a time</td><td>versions that don't start or don't become ready</td><td>truthful readiness</td></tr>
+      <tr><td>Canary</td><td>send a small share of traffic (5%) to the new version, compare its errors and latency with the old, then widen</td><td>versions that start but behave badly</td><td>weighted routing (<a href="index.html#ch10">Chapter 10</a>) and metrics; tools such as Argo Rollouts or Flagger automate it</td></tr>
+      <tr><td>Blue-green</td><td>run the whole new version beside the old, switch traffic at once, keep the old one for instant switch-back</td><td>problems right after the switch, with the fastest way back</td><td>twice the capacity during the switch</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Handbook 8 builds canaries into a pipeline; the Cloud &amp; DevOps notebook compares the patterns. For this book, a rolling update with honest readiness, no unavailability and a pipeline that waits for the result is the baseline every service should meet.</p>
+
+<!-- ======================================================== 5.6 -->
+<h2 class="sec" id="s5-6"><span class="n">5.6</span>On EKS, and across providers</h2>
+
+<p>Deployments behave identically everywhere. Behind an AWS load balancer that sends traffic straight to pods (<a href="index.html#ch10">Chapter 10</a>), a rollout must also wait for the load balancer: the AWS Load Balancer Controller's pod readiness gate keeps a new pod out of the Deployment's “available” count until the load balancer's own health check passes, and the old pod's <code>preStop</code> pause must cover the target group's deregistration delay. <a href="index.html#ch10">Chapter 10</a>'s lab shows both on EKS. GKE (network endpoint groups) and AKS (Application Gateway for Containers) have the same concerns and similar readiness gates.</p>
+
+<!-- ======================================================== 5.7 -->
+<h2 class="sec" id="s5-7"><span class="n">5.7</span>Lab: a release that fails safely</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 5 · Rollouts, a broken release, rollback</p>
+  <p><strong>You'll</strong> roll out a new version while a load generator counts failures, reproduce Stagedoor's 13 April with a release that crashes and <code>maxUnavailable: 50%</code>, roll back, and then watch the same broken release fail without costing a pod. <strong>You need</strong> the lab cluster with <code>probelab:1</code> loaded (<a href="04-pods.html">Lab 4</a>, step 2). <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>Written, not yet run for this book</strong> (kind couldn't run in the writing environment). The broken release's behaviour on its own was run with Docker: it prints <code>checkout v3: PAYMENT_URL is not set, exiting</code> and exits 1. Other outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>Version 1, four replicas, a Service, and safe rollout settings</strong> (the database from Lab 4 too):
+<p class="code-title"><span>checkout-deploy.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># checkout-deploy.yaml · checkout with rollout settings that can't lose capacity</span>
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  annotations: {kubernetes.io/change-cause: "v1"}
+spec:
+  replicas: 4
+  minReadySeconds: 10                 <span class="c"># ready for 10 s before a pod counts as available</span>
+  progressDeadlineSeconds: 90         <span class="c"># no progress for 90 s: the rollout has failed</span>
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector: {matchLabels: {app: checkout}}
+  template:
+    metadata: {labels: {app: checkout}}
+    spec:
+      containers:
+        - name: checkout
+          image: probelab:1
+          env:
+            - {name: VERSION, value: "1"}
+            - {name: STARTUP_SECONDS, value: "5"}
+          ports: [{containerPort: 8080}]
+          resources: {requests: {cpu: 50m, memory: 32Mi}, limits: {memory: 64Mi}}
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8080}
+            periodSeconds: 2
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet: {path: /livez, port: 8080}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          lifecycle:
+            preStop: {sleep: {seconds: 5}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: checkout}
+spec:
+  selector: {app: checkout}
+  ports: [{port: 8080}]</code></pre>
+<pre><code>kubectl apply -f db.yaml -f checkout-deploy.yaml
+kubectl rollout status deployment/checkout</code></pre></li>
+  <li><strong>A load generator</strong> that asks checkout five times a second and prints <code>ok</code> or <code>FAIL</code>; <code>uniq -c</code> squeezes repeats into counts:
+<pre><code>kubectl run load --image=busybox:1.37 --restart=Never -- sh -c \
+  'while true; do if wget -q -T 2 -O /dev/null http://checkout:8080/; then echo ok; else echo FAIL; fi; sleep 0.2; done'
+kubectl logs -f load | uniq -c          <span class="c"># in a second terminal; leave it running</span></code></pre></li>
+  <li><strong>A good rollout.</strong> Version 2, recorded in the history, watched to the end:
+<pre><code>kubectl set env deployment/checkout VERSION=2
+kubectl annotate deployment/checkout kubernetes.io/change-cause="v2" --overwrite
+kubectl rollout status deployment/checkout
+kubectl get replicasets -l app=checkout</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>Waiting for deployment "checkout" rollout to finish: 1 out of 4 new replicas have been updated...
+Waiting for deployment "checkout" rollout to finish: 2 out of 4 new replicas have been updated...
+Waiting for deployment "checkout" rollout to finish: 3 out of 4 new replicas have been updated...
+Waiting for deployment "checkout" rollout to finish: 1 old replicas are pending termination...
+deployment "checkout" successfully rolled out
+NAME                  DESIRED   CURRENT   READY   AGE
+checkout-6b8d7f9c5    4         4         4       40s
+checkout-7f5c4d8b9    0         0         0       3m</code></pre>
+  One pod at a time, each new one ready for 10 seconds before an old one goes: about a minute in all. The load generator's terminal should show only <code>ok</code> lines (one long run of them): readiness kept new pods out until they were warm, and the <code>preStop</code> pause kept old ones in until routing had moved on.</li>
+  <li><strong>The 13 April rollout.</strong> Loosen the strategy as posters had it, and release a version that needs a setting nobody added:
+<pre><code>kubectl patch deployment checkout -p '{"spec":{"strategy":{"rollingUpdate":{"maxUnavailable":"50%","maxSurge":"25%"}}}}'
+kubectl set env deployment/checkout VERSION=3 REQUIRE_PAYMENT_URL=1
+kubectl annotate deployment/checkout kubernetes.io/change-cause="v3, needs PAYMENT_URL" --overwrite
+kubectl get pods -l app=checkout</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME                       READY   STATUS             RESTARTS     AGE
+checkout-6b8d7f9c5-4v8kq   1/1     Running            0            3m
+checkout-6b8d7f9c5-pz2dn   1/1     Running            0            3m
+checkout-9c7f6b5d4-h2xkw   0/1     CrashLoopBackOff   2 (15s ago)  40s
+checkout-9c7f6b5d4-m8q7r   0/1     CrashLoopBackOff   2 (14s ago)  40s
+checkout-9c7f6b5d4-x5tbn   0/1     CrashLoopBackOff   2 (15s ago)  40s</code></pre>
+  Two of the four working pods were removed at once (50% may be unavailable), three new pods were created (four plus 25% surge, rounded up, is five pods at most), and the new ones crash: <code>kubectl logs &lt;new pod&gt;</code> shows <code>checkout v3: PAYMENT_URL is not set, exiting</code>. Checkout now runs on half its capacity, and the load generator still says <code>ok</code>: a service at half capacity looks healthy until the traffic arrives. Now ask whether the rollout finished, as the pipeline should have:
+<pre><code>kubectl rollout status deployment/checkout --timeout=3m; echo "exit $?"</code></pre>
+  Expect it to wait, then print <code>error: deployment "checkout" exceeded its progress deadline</code> and exit 1, about 90 seconds after the last progress. That non-zero exit is what should have turned Stagedoor's pipeline red.</li>
+  <li><strong>Roll back.</strong>
+<pre><code>kubectl rollout history deployment/checkout
+kubectl rollout undo deployment/checkout
+kubectl rollout status deployment/checkout</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>deployment.apps/checkout
+REVISION  CHANGE-CAUSE
+1         v1
+2         v2
+3         v3, needs PAYMENT_URL
+deployment.apps/checkout rolled back
+deployment "checkout" successfully rolled out</code></pre>
+  Revision 2's ReplicaSet scales back up to four; the crashing pods go. The history now shows revision 4, a copy of 2. (The strategy is still the loose one: the strategy isn't part of the pod template, so <code>undo</code> doesn't change it.)</li>
+  <li><strong>The same mistake, with safe settings.</strong> Put the strategy back and release the broken version again:
+<pre><code>kubectl patch deployment checkout -p '{"spec":{"strategy":{"rollingUpdate":{"maxUnavailable":0,"maxSurge":1}}}}'
+kubectl set env deployment/checkout VERSION=3 REQUIRE_PAYMENT_URL=1
+kubectl get pods -l app=checkout
+kubectl rollout status deployment/checkout --timeout=3m; echo "exit $?"</code></pre>
+  Expect four working pods plus one crash-looping new pod, and no old pod removed. <code>rollout status</code> fails the same way, but this time nothing was lost while you waited. Roll back with <code>kubectl rollout undo deployment/checkout</code>.</li>
+  <li><strong>Break it on purpose: drop the pause.</strong> Remove the <code>preStop</code> hook and roll out a harmless change, watching the load generator:
+<pre><code>kubectl patch deployment checkout --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/lifecycle"}]'
+kubectl rollout status deployment/checkout</code></pre>
+  You may see a few <code>FAIL</code> lines as old pods stop while routing still points at them (<a href="04-pods.html">Chapter 4</a>, Figure 4.3); on kind, kube-proxy updates quickly, so you may need several rollouts to catch one. Behind a cloud load balancer the window is much wider.</li>
+  <li><strong>Clean up</strong> (keep the cluster and the image for <a href="06-configuration.html">Chapter 6</a>):
+<pre><code>kubectl delete pod load
+kubectl delete -f checkout-deploy.yaml -f db.yaml</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS (written, not yet run)</p>
+  <p>Repeat steps 1–6 on the sitting's cluster with the ECR image from <a href="04-pods.html">Lab 4</a>'s EKS box; the results should match kind's. The part EKS adds, a rollout behind an Application Load Balancer with its health checks and deregistration delay, needs the AWS Load Balancer Controller, which arrives in <a href="index.html#ch10">Chapter 10</a>: its lab repeats step 7 behind a real load balancer, where the missing pause shows up reliably.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) <code>kubectl rollout pause deployment/checkout</code>, make three changes, then <code>resume</code>: one rollout, not three. (2) Set <code>replicas: 10</code>, <code>maxSurge: 50%</code>, <code>maxUnavailable: 0</code> and time a rollout: faster, at the cost of five extra pods' worth of capacity. (3) Write a ten-line shell script for a pipeline step: apply, <code>rollout status --timeout</code>, and on failure <code>rollout undo</code> and exit 1.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: the pipeline waits for the truth</p>
+  <p>Inês's team rolled posters back at 14:17 with <code>kubectl rollout undo</code>, added the missing setting, and released <code>2028.04.2</code> again at 15:00 without trouble. Twelve minutes at half capacity, on a quiet Thursday afternoon, cost slow thumbnails; on an on-sale evening the same mistake in checkout would have cost sales.</p>
+  <p>Three changes go into the platform's defaults for every service: <code>maxUnavailable: 0</code>, <code>maxSurge: 25%</code> and <code>minReadySeconds: 10</code>; <code>progressDeadlineSeconds: 120</code>; and a pipeline step that runs <code>kubectl rollout status --timeout=5m</code> after every apply, rolls back and fails the run if it fails, and pages the owning team. Rafaela notes in the platform backlog that the rollback should really be a revert in Git; <a href="index.html#ch20">Chapter 20</a> gets there.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s5-8"><span class="n">5.8</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 5.2 · Rollout symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Rollout never finishes</td><td><code>kubectl rollout status</code>, then <code>kubectl get pods -l …</code></td><td>new pods crash or never become ready; read their logs and events (<a href="04-pods.html">Chapter 4</a>)</td></tr>
+      <tr><td>New pods <code>Pending</code> during a rollout</td><td><code>kubectl describe pod</code></td><td>no room for the surge pods (<a href="index.html#ch13">Chapters 13</a> and <a href="index.html#ch15">15</a>)</td></tr>
+      <tr><td>A new image was pushed but nothing changed</td><td><code>kubectl get deploy -o jsonpath='{..image}'</code></td><td>same tag, so no template change; use unique tags (<a href="02-images.html">Chapter 2</a>)</td></tr>
+      <tr><td>Capacity dropped during a release</td><td><code>kubectl get deploy -o yaml | grep -A3 rollingUpdate</code></td><td><code>maxUnavailable</code> above 0</td></tr>
+      <tr><td>The rolled-back version comes back</td><td>the pipeline's last run</td><td>rollback in the cluster only; revert in Git too</td></tr>
+      <tr><td>Errors for a second or two at each release</td><td>count failures during a rollout</td><td>no <code>preStop</code> pause, or readiness that passes too early (<a href="04-pods.html">Chapter 4</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum5">
+  <h2 class="sec" id="sum5"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A <strong>Deployment</strong> manages <strong>ReplicaSets</strong>, one per pod template; a template change starts a <strong>rollout</strong> from the old ReplicaSet to a new one.</li>
+    <li><strong>maxSurge</strong> is extra pods allowed; <strong>maxUnavailable</strong> is capacity given up for the whole rollout. For services, use 0 unavailable and a small surge.</li>
+    <li>Rollouts trust readiness; <strong>minReadySeconds</strong> makes them wait for evidence.</li>
+    <li><code>kubectl apply</code> doesn't mean done: run <code>kubectl rollout status --timeout</code> in every pipeline; <strong>progressDeadlineSeconds</strong> marks a stuck rollout as failed.</li>
+    <li><code>kubectl rollout undo</code> rolls back the cluster; revert in Git too.</li>
+    <li>Rolling updates check that pods start; canaries and blue-green check behaviour.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Deployment</dt><dd>A controller that keeps a number of identical pods running and replaces them through ReplicaSets when their template changes.</dd>
+    <dt>ReplicaSet</dt><dd>A controller that keeps a set number of pods from one pod template running; Deployments create one per template version.</dd>
+    <dt>Rollout</dt><dd>The replacement of a Deployment's pods with pods from a new template, step by step.</dd>
+    <dt>maxSurge</dt><dd>How many pods above the desired count a rolling update may create.</dd>
+    <dt>maxUnavailable</dt><dd>How many pods below the desired count may be unavailable during a rolling update.</dd>
+    <dt>minReadySeconds</dt><dd>How long a new pod must stay ready before a Deployment counts it as available.</dd>
+    <dt>progressDeadlineSeconds</dt><dd>How long a rollout may make no progress before the Deployment reports it as failed.</dd>
+    <dt>Canary release</dt><dd>Releasing a new version to a small share of traffic first and widening only while its metrics stay healthy.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Which changes to a Deployment start a rollout, and which don't? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Any change to the pod template starts one: image, environment variables, labels in the template, probes, resources, annotations in the template (which is how <code>kubectl rollout restart</code> works). Changes outside the template don't: <code>replicas</code> (scaling), the strategy, <code>minReadySeconds</code>, labels on the Deployment itself. Pushing a new image under the same tag doesn't either, because the template text is unchanged.</p></details>
+    </li>
+    <li>
+      <p>A Deployment has <code>replicas: 8</code>, <code>maxSurge: 25%</code>, <code>maxUnavailable: 25%</code>. What's the most pods that can exist, and the fewest that must be available, during a rollout? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Surge rounds up: 25% of 8 is 2, so at most 10 pods. Unavailable rounds down: 25% of 8 is 2, so at least 6 must be available. If the new version is broken, the Deployment can still take two working pods away.</p></details>
+    </li>
+    <li>
+      <p>Explain why <code>maxUnavailable: 0</code> alone doesn't protect you from a release that starts, passes readiness, and crashes ten seconds later. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>As soon as a new pod is ready, the Deployment counts it as available and removes an old one. If the new pods crash after passing readiness, old pods have already gone. <code>minReadySeconds</code> (for example 10–30) makes a new pod stay ready that long before counting, so a crash shortly after start stops the rollout before any old pod is removed. Honest readiness matters too.</p></details>
+    </li>
+    <li>
+      <p>The pipeline deployed version 42, everything went green, but users see version 41. <code>kubectl get pods</code> shows one version-42 pod in <code>CrashLoopBackOff</code>. What happened, and what should change in the pipeline? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The rollout is stuck: the new pod crashes, and (with <code>maxUnavailable: 0</code>) the old pods keep serving, which is the safe outcome. The pipeline reported success because it only ran <code>kubectl apply</code>. It should run <code>kubectl rollout status --timeout=…</code>, fail on a non-zero exit, roll back (or revert the commit), and alert the team. Then read the crashing pod's logs with <code>--previous</code>.</p></details>
+    </li>
+    <li>
+      <p>Design rollout settings and a pipeline step for a checkout service with 12 replicas that takes 40 seconds to warm up and must never lose capacity during a release. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p><code>maxUnavailable: 0</code>; <code>maxSurge: 3</code> (25%, if the cluster has room: four batches); <code>minReadySeconds: 20</code>; readiness that fails until warm-up completes; a startup probe allowing at least 60 s; <code>progressDeadlineSeconds</code> about 180 (warm-up plus minReady plus margin); a <code>preStop</code> pause and enough grace. Pipeline: apply with a change-cause, <code>kubectl rollout status --timeout=10m</code>, on failure undo (or revert in Git) and fail. For a service this important, consider a canary on top.</p></details>
+    </li>
+    <li>
+      <p>Compare a rolling update and a canary release for a change to how checkout calculates booking fees. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>A rolling update only checks that new pods start and pass readiness; a wrong fee calculation passes both and reaches all users within minutes. A canary sends a small share of traffic to the new version and compares its metrics (errors, latency, and ideally a business signal such as average fee per order) with the old version's before widening, so a wrong calculation affects a few orders and is caught by the comparison. The canary needs weighted routing and good metrics; for logic that affects money, it's worth it.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/concepts/workloads/controllers/deployment/">Deployments</a> (rolling update, progress deadline, rollback) and <a href="https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/">ReplicaSet</a>.</li>
+    <li><a href="https://argoproj.github.io/rollouts/">Argo Rollouts</a> and <a href="https://flagger.app/">Flagger</a>, for canaries and blue-green on Kubernetes.</li>
+    <li>On this shelf: the Cloud &amp; DevOps notebook (canary releases, blue-green, build once deploy many).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="06-configuration.html">6 · Configuration and secrets</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 4 · Kubernetes in Practice</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

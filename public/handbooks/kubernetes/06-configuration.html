@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Configuration and secrets · Kubernetes in Practice</title>
+<meta name="description" content="Getting settings and secrets into pods, changing them safely, and keeping secrets out of Git.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=ca41a78db7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 4</a> · <a href="index.html">Kubernetes in Practice</a></span><span>Part II · Chapter 6</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Running workloads</p>
+  <p class="chno">6</p>
+  <h1>Configuration and secrets</h1>
+  <p class="promise">The same image should run in staging and production; what differs is configuration. This chapter shows the two ways Kubernetes hands settings to a pod, why a changed setting often isn't noticed, why a Kubernetes Secret is only as secret as the access to it, and how to keep real secrets out of Git altogether by fetching them from a secrets manager.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Give a pod settings from a ConfigMap as environment variables or as files, and predict when a change reaches it.</li>
+      <li>Roll pods automatically when their configuration changes.</li>
+      <li>Explain what a Secret protects and what it doesn't, and handle secrets as files.</li>
+      <li>Sync secrets from AWS Secrets Manager with External Secrets, so none are stored in Git.</li>
+      <li>Choose between the main ways of managing secrets on Kubernetes.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="05-deployments.html">Chapter 5</a> (rollouts happen when the pod template changes).</li>
+      <li>The lab cluster (<a href="appendix-c-lab-setup.html">Appendix C</a>).</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>35 minutes on kind, free; EKS variant in sitting 1, Secrets Manager about $0.01</dd>
+      <dt>Provider</dt><dd>AWS Secrets Manager; Azure Key Vault and Google Secret Manager compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Wednesday 19 April 2028, reviewing a pull request from Diogo Ramos's Fans team, Javier Ortega stops at a file called <code>notifications-secret.yaml</code>. It's a Kubernetes Secret for the notifications service, with a field <code>smtp-password: c2Ftb2EtcGVpeGUtMjAyNw==</code>. “It's encoded,” says the author. Javier runs <code>base64 -d</code> and pastes the password back into the review. The file has been in the repository since March, so the password has been readable by everyone with access to it, which includes two contractors.</p>
+  <p>The same week, posters' fix from <a href="05-deployments.html">Chapter 5</a> has a sequel. The bucket name was added to a ConfigMap and the ConfigMap was applied, but the running pods kept the old value until someone restarted them two days later.</p>
+</aside>
+
+<!-- ======================================================== 6.1 -->
+<h2 class="sec" id="s6-1"><span class="n">6.1</span>Configuration belongs outside the image</h2>
+
+<p class="lead">Build one image and run it everywhere (<a href="02-images.html">Chapter 2</a>): the bucket name, the log level and the database's address differ between staging and production; the code doesn't. Kubernetes has two objects for the difference, both simple key–value stores attached to a namespace: a <span class="term">ConfigMap</span> for ordinary settings, a <span class="term">Secret</span> for sensitive ones. A pod can use either as <strong>environment variables</strong> or as <strong>files</strong> in a mounted volume.</p>
+
+<figure class="wide" id="fig6-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 240" role="img" aria-labelledby="fig6-1-t fig6-1-d">
+      <title id="fig6-1-t">How configuration reaches a container, and when changes arrive</title>
+      <desc id="fig6-1-d">On the left, a ConfigMap posters-config with keys BUCKET and LOG_LEVEL, and a Secret smtp with key password. Three paths lead to a container on the right. First, environment variables, through env or envFrom: read once, when the container starts; a later change to the ConfigMap never reaches the running process. Second, a volume mount: each key becomes a file, for example /etc/posters/BUCKET; when the ConfigMap changes, the kubelet updates the files in place, usually within a minute; the program must re-read them. Third, a volume mount with subPath, one file placed into an existing directory: never updated. In all three cases, a new pod gets the current values.</desc>
+      <defs><marker id="c6ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="pub" x="10" y="20" width="200" height="90" rx="5"/><text class="t-label" x="22" y="42">ConfigMap posters-config</text><text class="t-mono" x="22" y="64">BUCKET: posters-prod</text><text class="t-mono" x="22" y="84">LOG_LEVEL: info</text>
+      <rect class="priv" x="10" y="130" width="200" height="70" rx="5"/><text class="t-label" x="22" y="152">Secret smtp</text><text class="t-mono" x="22" y="174">password: (base64)</text>
+      <path class="wire" d="M210 70 H290" marker-end="url(#c6ah)"/><path class="wire" d="M210 110 C250 110 260 140 290 140" marker-end="url(#c6ah)"/><path class="wire" d="M210 165 C250 165 260 205 290 205" marker-end="url(#c6ah)"/>
+      <rect class="node" x="294" y="48" width="230" height="44" rx="4"/><text class="t-label" x="306" y="68">environment variables</text><text class="t-small" x="306" y="84">read once, at container start</text>
+      <rect class="node-accent" x="294" y="118" width="230" height="44" rx="4"/><text class="t-label on-accent" x="306" y="138">files in a volume</text><text class="t-small on-accent" x="306" y="154">updated in place, within about a minute</text>
+      <rect class="node" x="294" y="184" width="230" height="44" rx="4"/><text class="t-label" x="306" y="204">one file with subPath</text><text class="t-small" x="306" y="220">never updated</text>
+      <rect class="ext" x="560" y="48" width="190" height="180" rx="6"/><text class="t-label" x="574" y="72">container</text><text class="t-small" x="574" y="96">$BUCKET</text><text class="t-small" x="574" y="140">/etc/posters/BUCKET</text><text class="t-small" x="574" y="160">/etc/smtp/password</text><text class="t-small" x="574" y="206">/app/config.json</text>
+      <path class="wire" d="M524 70 H556" marker-end="url(#c6ah)"/><path class="wire" d="M524 140 H556" marker-end="url(#c6ah)"/><path class="wire" d="M524 206 H556" marker-end="url(#c6ah)"/>
+    </svg>
+  </div>
+  <figcaption><b>Figure 6.1</b> Same data, three behaviours. Only mounted files change under a running container, and only if the program reads them again.</figcaption>
+</figure>
+
+<!-- ======================================================== 6.2 -->
+<h2 class="sec" id="s6-2"><span class="n">6.2</span>Why a change isn't noticed</h2>
+
+<p>Environment variables are copied into a process when it starts; nothing can change them afterwards, in Kubernetes or anywhere else. Mounted files are updated by the kubelet, but most programs read their configuration once, at start, too. And a ConfigMap is a separate object from the Deployment: changing it doesn't change the pod template, so <strong>it doesn't start a rollout</strong> (<a href="05-deployments.html">Chapter 5</a>). That's what happened to posters: the new value was in the cluster, and no pod had read it.</p>
+
+<p>Three fixes, from simplest to best:</p>
+<ol class="steps">
+  <li><code>kubectl rollout restart deployment/posters</code> after changing the ConfigMap. It works, and it's a step people forget.</li>
+  <li>Put a <strong>hash of the configuration</strong> in the pod template, as an annotation. When the configuration changes, the hash changes, so the template changes, so a normal, safe rollout happens. Helm charts commonly do this with a <code>checksum/config</code> annotation (<a href="index.html#ch20">Chapter 20</a>).</li>
+  <li>Generate the ConfigMap with a <strong>name that contains a hash of its content</strong>, as Kustomize's <code>configMapGenerator</code> does: <code>posters-config-7h2m9kft4d</code>. A change produces a new name, the Deployment's reference to it changes, and the rollout follows. The old ConfigMap stays until cleaned up, so a rollback still finds it. This book's lab uses it.</li>
+</ol>
+
+<p>Programs that can reload their configuration without restarting (watching the mounted files, or on <code>SIGHUP</code>) avoid restarts altogether, but they also skip the rollout's safety: a bad value reaches every pod at once. For most services, “configuration change means rollout” is the better rule. For values that must never change under a running pod, mark the ConfigMap <code>immutable: true</code>: the API server then refuses edits, and the kubelet stops watching it, which also saves load in big clusters.</p>
+
+<!-- ======================================================== 6.3 -->
+<h2 class="sec" id="s6-3"><span class="n">6.3</span>What a Secret is, and isn't</h2>
+
+<p>A Secret looks like a ConfigMap whose values are base64-encoded. <strong>Base64 is an encoding, not encryption</strong>: it exists so binary values (certificates, keys) can be stored as text, and anyone can decode it, as Javier did. What makes a Secret more protected than a ConfigMap is everything around it:</p>
+
+<ul>
+  <li><strong>Access control.</strong> Secrets are a separate kind, so permissions can allow reading ConfigMaps but not Secrets (<a href="index.html#ch17">Chapter 17</a>). Anyone who can create a pod in a namespace can mount its Secrets, so namespace boundaries matter.</li>
+  <li><strong>Encryption at rest.</strong> The API server can encrypt Secrets before writing them to etcd. On EKS, Kubernetes API data, Secrets included, is encrypted with KMS envelope encryption by default on current versions; you can use your own KMS key instead of the AWS-owned one.</li>
+  <li><strong>Handling on nodes.</strong> The kubelet keeps mounted Secrets in memory (<code>tmpfs</code>), not on the node's disk, and only on nodes that run a pod using them.</li>
+</ul>
+
+<p>None of that helps a Secret that's in Git, in a chat message or in a CI log. So the rules are: <strong>never commit a Secret manifest with real values</strong>; prefer <strong>files to environment variables</strong> for secrets (environment variables are copied into child processes, crash reports and <code>/proc/&lt;pid&gt;/environ</code>, and are often printed by debugging tools); mount them read-only with restrictive permissions (<code>defaultMode: 0400</code>); and get them into the cluster from a system built to hold secrets.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">A Kubernetes Secret is a delivery mechanism with access control, not a vault. Keep the secret's source of truth in a secrets manager, and let the cluster fetch it.</p>
+</div>
+
+<!-- ======================================================== 6.4 -->
+<h2 class="sec" id="s6-4"><span class="n">6.4</span>Secrets from a secrets manager: External Secrets</h2>
+
+<p>The <span class="term">External Secrets Operator</span> (ESO) is a controller (<a href="03-the-cluster.html">Chapter 3</a>'s pattern again) that reads secrets from an external store and writes them into ordinary Kubernetes Secrets, keeping them in step. You commit only a description of <em>which</em> secret to fetch; the value never touches Git.</p>
+
+<figure class="wide" id="fig6-2">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 190" role="img" aria-labelledby="fig6-2-t fig6-2-d">
+      <title id="fig6-2-t">External Secrets: from AWS Secrets Manager to a pod</title>
+      <desc id="fig6-2-d">Left, AWS Secrets Manager holds the secret stagedoor/notifications/smtp, the source of truth, with its own access policies, audit log and rotation. In the middle, the External Secrets Operator running in the cluster, with an AWS identity allowed to read only that secret, through EKS Pod Identity. It reads an ExternalSecret object from Git, which names the remote secret and the Kubernetes Secret to create, but contains no value. Every refresh interval it fetches the value and creates or updates the Kubernetes Secret smtp. On the right, the notifications pod mounts that Secret as a read-only file.</desc>
+      <defs><marker id="c6ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="priv" x="10" y="30" width="180" height="110" rx="5"/><text class="t-label" x="22" y="52">AWS Secrets Manager</text><text class="t-mono" x="22" y="74">stagedoor/</text><text class="t-mono" x="22" y="92">notifications/smtp</text><text class="t-small" x="22" y="116">source of truth, audit,</text><text class="t-small" x="22" y="132">rotation</text>
+      <path class="wire" d="M190 85 H252" marker-end="url(#c6ah2)"/><text class="t-small" x="194" y="76">fetch</text>
+      <rect class="node-accent" x="256" y="30" width="220" height="110" rx="5"/><text class="t-label on-accent" x="268" y="52">External Secrets Operator</text><text class="t-small on-accent" x="268" y="74">reads ExternalSecret objects</text><text class="t-small on-accent" x="268" y="92">(from Git: names, no values)</text><text class="t-small on-accent" x="268" y="116">may read only this secret</text><text class="t-small on-accent" x="268" y="132">(EKS Pod Identity, Ch. 18)</text>
+      <path class="wire" d="M476 85 H528" marker-end="url(#c6ah2)"/><text class="t-small" x="480" y="76">writes</text>
+      <rect class="pub" x="532" y="30" width="100" height="110" rx="5"/><text class="t-label" x="544" y="52">Secret</text><text class="t-mono" x="544" y="74">smtp</text><text class="t-small" x="544" y="96">refreshed</text><text class="t-small" x="544" y="112">every few</text><text class="t-small" x="544" y="128">minutes</text>
+      <path class="wire" d="M632 85 H664" marker-end="url(#c6ah2)"/>
+      <rect class="ext" x="668" y="30" width="82" height="110" rx="5"/><text class="t-label" x="678" y="52">pod</text><text class="t-small" x="678" y="74">file,</text><text class="t-small" x="678" y="90">read-only</text>
+      <text class="t-small" x="10" y="172">Git holds what to fetch. The secrets manager holds the value. The cluster holds a copy, for as long as a pod needs it.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 6.2</b> Rotating the secret means changing it in Secrets Manager; ESO updates the Kubernetes Secret at its next refresh, and pods that read the file see the new value.</figcaption>
+</figure>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 6.1 · Ways to manage secrets on Kubernetes</caption>
+    <thead><tr><th>Approach</th><th>Value lives in</th><th>Good for</th><th>Watch for</th></tr></thead>
+    <tbody>
+      <tr><td>Secret manifests in Git</td><td>Git, readable by anyone with the repository</td><td>nothing real</td><td>it's the problem this chapter solves</td></tr>
+      <tr><td>Encrypted in Git (Sealed Secrets, SOPS)</td><td>Git, encrypted; decrypted in the cluster or the pipeline</td><td>GitOps without an external store</td><td>key management; rotation is a commit</td></tr>
+      <tr><td><strong>External Secrets Operator</strong></td><td>a secrets manager; copied into Kubernetes Secrets</td><td>most teams on a cloud: one source of truth, rotation, audit</td><td>the copy in etcd: protect it with RBAC and encryption at rest</td></tr>
+      <tr><td>Secrets Store CSI Driver</td><td>a secrets manager; mounted straight into the pod as files</td><td>secrets that should never be stored in etcd</td><td>pods can't use them as environment variables without syncing them to a Secret anyway</td></tr>
+      <tr><td>The app calls the secrets manager itself</td><td>a secrets manager only</td><td>apps that need dynamic or short-lived credentials</td><td>code in every app; needs workload identity (<a href="index.html#ch18">Chapter 18</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== 6.5 -->
+<h2 class="sec" id="s6-5"><span class="n">6.5</span>Across providers</h2>
+
+<div class="box box-provider">
+  <p class="label">On Azure and Google Cloud</p>
+  <p>External Secrets has providers for <strong>Azure Key Vault</strong> and <strong>Google Secret Manager</strong>, authenticating with each cloud's workload identity; the ExternalSecret objects look the same apart from the store. Both clouds also offer the Secrets Store CSI Driver with their own provider, and AKS and GKE encrypt etcd at rest, with an option to use your own key (Key Vault, Cloud KMS).</p>
+</div>
+
+<!-- ======================================================== 6.6 -->
+<h2 class="sec" id="s6-6"><span class="n">6.6</span>Lab: settings that arrive, and secrets that stay out of Git</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 6 · ConfigMaps, rollouts on change, Secrets</p>
+  <p><strong>You'll</strong> watch a ConfigMap change reach files but not environment variables, make a change roll pods automatically with Kustomize, lock a ConfigMap, and decode a Secret to see what base64 protects. <strong>You need</strong> the lab cluster and <code>kubectl</code> (Kustomize is built in). <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>Written, not yet run for this book</strong>; outputs are marked <em>Expected output</em>. The <code>base64</code> commands in step 5 were run.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>A ConfigMap, used both ways.</strong> A small pod prints the bucket name from its environment and from its mounted file every five seconds:
+<p class="code-title"><span>posters-config.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># posters-config.yaml · one setting, delivered as an environment variable and as a file</span>
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: posters-config}
+data:
+  BUCKET: posters-staging
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: config-demo}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: config-demo}}
+  template:
+    metadata: {labels: {app: config-demo}}
+    spec:
+      containers:
+        - name: demo
+          image: busybox:1.37
+          command: ["sh", "-c", "while true; do echo \"env=$BUCKET file=$(cat /etc/posters/BUCKET)\"; sleep 5; done"]
+          envFrom: [{configMapRef: {name: posters-config}}]
+          volumeMounts: [{name: config, mountPath: /etc/posters, readOnly: true}]
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 32Mi}}
+      volumes:
+        - name: config
+          configMap: {name: posters-config}</code></pre>
+<pre><code>kubectl apply -f posters-config.yaml
+kubectl logs -f deploy/config-demo        <span class="c"># in a second terminal; leave it running</span></code></pre></li>
+  <li><strong>Change it.</strong>
+<pre><code>kubectl create configmap posters-config --from-literal=BUCKET=posters-prod --dry-run=client -o yaml | kubectl apply -f -</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>env=posters-staging file=posters-staging
+env=posters-staging file=posters-staging
+…
+env=posters-staging file=posters-prod</code></pre>
+  Within about a minute the file changes; the environment variable never does. That's posters' sequel: a program that reads its setting from the environment, or reads the file only at start, keeps the old value until it's restarted. <code>kubectl rollout restart deployment/config-demo</code> gives you <code>env=posters-prod</code> in a new pod.</li>
+  <li><strong>Make changes roll out by themselves.</strong> Let Kustomize generate the ConfigMap with a content hash in its name. In a new folder, save:
+<p class="code-title"><span>kustomization.yaml</span><span>Kustomize</span></p>
+<pre><code><span class="c"># kustomization.yaml · the ConfigMap's name carries a hash of its content</span>
+resources: [deployment.yaml]
+configMapGenerator:
+  - name: posters-config
+    literals: [BUCKET=posters-staging]</code></pre>
+  …and save the Deployment part of <code>posters-config.yaml</code> (from <code>apiVersion: apps/v1</code> to the end) as <code>deployment.yaml</code>. Then:
+<pre><code>kubectl delete -f ../posters-config.yaml
+kubectl apply -k .
+kubectl get configmaps
+sed -i.bak 's/posters-staging/posters-prod/' kustomization.yaml
+kubectl apply -k .
+kubectl rollout status deployment/config-demo
+kubectl get configmaps</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME                        DATA   AGE
+kube-root-ca.crt            1      2h
+posters-config-6k4t2h8b9c   1      2s
+…
+deployment "config-demo" successfully rolled out
+NAME                        DATA   AGE
+kube-root-ca.crt            1      2h
+posters-config-6k4t2h8b9c   1      40s
+posters-config-g5m7d2f4tk   1      5s</code></pre>
+  Kustomize rewrote the Deployment's reference to the new name, so the template changed and a normal rollout ran: the change arrived through the same safe path as a new image. The old ConfigMap is still there for a rollback. (<code>kube-root-ca.crt</code> is in every namespace: the cluster's certificate, for pods that call the API.)</li>
+  <li><strong>Lock a ConfigMap.</strong>
+<p class="code-title"><span>fees.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># fees.yaml · a value that must never change under a running pod</span>
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: fees}
+immutable: true
+data: {BOOKING_FEE_PERCENT: "4"}</code></pre>
+<pre><code>kubectl apply -f fees.yaml
+sed -i.bak 's/"4"/"40"/' fees.yaml
+kubectl apply -f fees.yaml</code></pre>
+  Expect the second apply to be refused with an error saying the field is immutable when <code>immutable</code> is set. To change an immutable ConfigMap, create a new one with a new name, which is exactly what the generator in step 3 does.</li>
+  <li><strong>A Secret, decoded.</strong>
+<pre><code>kubectl create secret generic smtp --from-literal=password='samoa-peixe-2027'
+kubectl get secret smtp -o jsonpath='{.data.password}'; echo
+kubectl get secret smtp -o jsonpath='{.data.password}' | base64 -d; echo</code></pre>
+  Expect <code>c2Ftb2EtcGVpeGUtMjAyNw==</code> and then <code>samoa-peixe-2027</code>. (Those two values were checked with <code>base64</code> for this book: <code>printf %s samoa-peixe-2027 | base64</code> gives <code>c2Ftb2EtcGVpeGUtMjAyNw==</code>.) Anyone who can read the Secret, or the YAML it came from, has the password; base64 only made it look unreadable. Mount it as a read-only file rather than an environment variable:
+<pre><code>          volumeMounts: [{name: smtp, mountPath: /etc/smtp, readOnly: true}]
+      volumes:
+        - name: smtp
+          secret: {secretName: smtp, defaultMode: 0400}</code></pre></li>
+  <li><strong>Clean up</strong> (keep the cluster):
+<pre><code>kubectl delete -k .
+kubectl delete configmap fees posters-config-6k4t2h8b9c --ignore-not-found
+kubectl delete secret smtp</code></pre>
+  (Your generated ConfigMap's name will differ; <code>kubectl get configmaps</code> lists what's left.)</li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS: External Secrets from Secrets Manager (written, not yet run)</p>
+  <p>A secret costs $0.40 a month, charged per hour it exists, so a few minutes cost well under a cent; the clean-up deletes it with no recovery window. This step installs ESO with Helm and gives it an AWS identity with EKS Pod Identity, which <a href="index.html#ch18">Chapter 18</a> explains properly; here, follow the commands.</p>
+<pre><code>aws secretsmanager create-secret --name hb4-lab/smtp --secret-string '{"password":"samoa-peixe-2027"}' \
+  --tags Key=project,Value=hb4-lab
+helm repo add external-secrets https://charts.external-secrets.io
+helm install external-secrets external-secrets/external-secrets -n external-secrets --create-namespace
+<span class="c"># an IAM role ESO may assume, allowed to read only hb4-lab/* secrets, linked to its service account</span>
+eksctl create podidentityassociation --cluster hb4-lab --namespace external-secrets \
+  --service-account-name external-secrets --role-name hb4-lab-eso \
+  --permission-policy-arns arn:aws:iam::aws:policy/SecretsManagerReadWrite   <span class="c"># lab only; Chapter 18 narrows it</span>
+kubectl rollout restart -n external-secrets deployment/external-secrets</code></pre>
+<p class="code-title"><span>external-secret.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># external-secret.yaml · which secret to fetch, and where to put it; no value anywhere</span>
+apiVersion: external-secrets.io/v1
+kind: ClusterSecretStore
+metadata: {name: aws-secrets-manager}
+spec:
+  provider:
+    aws: {service: SecretsManager, region: eu-west-1}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: smtp}
+spec:
+  refreshInterval: 1m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: smtp}
+  data:
+    - secretKey: password
+      remoteRef: {key: hb4-lab/smtp, property: password}</code></pre>
+<pre><code>kubectl apply -f external-secret.yaml
+kubectl get externalsecret smtp          <span class="c"># expect STATUS SecretSynced, READY True</span>
+kubectl get secret smtp -o jsonpath='{.data.password}' | base64 -d; echo
+aws secretsmanager put-secret-value --secret-id hb4-lab/smtp --secret-string '{"password":"rotated-2028"}'
+sleep 70; kubectl get secret smtp -o jsonpath='{.data.password}' | base64 -d; echo
+kubectl delete -f external-secret.yaml
+aws secretsmanager delete-secret --secret-id hb4-lab/smtp --force-delete-without-recovery</code></pre>
+  <p>Expect the Secret to appear with the first password, then, after the refresh, the rotated one. (Older ESO releases use <code>apiVersion: external-secrets.io/v1beta1</code>; use the one your installed version serves: <code>kubectl api-resources | grep externalsecrets</code>.) <code>lab-down.sh</code> also deletes any <code>hb4-lab/</code> secret it finds.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Mount <code>posters-config</code> with <code>subPath: BUCKET</code> into an existing directory and confirm the file never updates. (2) Add a <code>checksum/config</code> annotation to <code>config-demo</code>'s template by hand (<code>sha256sum</code> of the ConfigMap) and see that changing it rolls the pods. (3) <code>kubectl auth can-i get secrets</code> and <code>kubectl auth can-i create pods</code>: why is the second just as important as the first? (<a href="index.html#ch17">Chapter 17</a>.)</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: no values in Git</p>
+  <p>The SMTP password is changed with the mail provider within the hour, and the old file is removed from the repository's history as well as its latest version. Javier adds a secret scanner to every repository's checks; it fails any pull request containing a Secret manifest with data. Secrets move to AWS Secrets Manager under <code>stagedoor/&lt;service&gt;/&lt;name&gt;</code>, and the platform group installs External Secrets on both clusters, each service able to read only its own path (<a href="index.html#ch18">Chapter 18</a> sets that up properly). Services read secrets from files.</p>
+  <p>For configuration, the platform's template (<a href="index.html#ch21">Chapter 21</a>) generates each service's ConfigMap with Kustomize, so a configuration change is a rollout, with the same <code>maxUnavailable: 0</code> safety as a new image. Posters' bucket name never again waits two days for a restart.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s6-7"><span class="n">6.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 6.2 · Configuration symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Changed a setting; pods still use the old one</td><td><code>kubectl exec &lt;pod&gt; -- env</code>, or <code>cat</code> the file</td><td>environment variables never change; files do, but the app read them once; no rollout happened</td></tr>
+      <tr><td>Pod stuck in <code>CreateContainerConfigError</code></td><td><code>kubectl describe pod</code></td><td>a referenced ConfigMap, Secret or key doesn't exist (often a typo, or the wrong namespace)</td></tr>
+      <tr><td>Pod stuck in <code>ContainerCreating</code> with a mount error</td><td><code>kubectl describe pod</code></td><td>a ConfigMap or Secret used as a volume doesn't exist</td></tr>
+      <tr><td><code>ExternalSecret</code> not <code>SecretSynced</code></td><td><code>kubectl describe externalsecret &lt;name&gt;</code></td><td>wrong remote key or property, or the operator's identity can't read it (access denied)</td></tr>
+      <tr><td>A secret appears in logs</td><td>search the logs, then rotate</td><td>printed from an environment variable or a debug dump; use files and redact</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum6">
+  <h2 class="sec" id="sum6"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>One image, different configuration: <strong>ConfigMaps</strong> for settings, <strong>Secrets</strong> for sensitive values, as environment variables or files.</li>
+    <li>Environment variables never change in a running container; mounted files do, eventually; <code>subPath</code> files don't. A ConfigMap change doesn't start a rollout.</li>
+    <li>Make configuration changes roll out: a hashed name (Kustomize's generator) or a checksum annotation. Lock values that must not change with <code>immutable: true</code>.</li>
+    <li>Base64 isn't encryption. A Secret is protected by access control, encryption at rest and in-memory handling, not by its encoding. Never commit real values.</li>
+    <li>Keep secrets in a secrets manager and sync them in with the <strong>External Secrets Operator</strong>; prefer read-only files to environment variables.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>ConfigMap</dt><dd>A namespaced object holding non-sensitive key–value configuration for pods.</dd>
+    <dt>Secret</dt><dd>A namespaced object holding sensitive data, base64-encoded, with separate access control and in-memory handling on nodes.</dd>
+    <dt>Base64</dt><dd>An encoding of binary data as text; reversible by anyone, so it provides no secrecy.</dd>
+    <dt>Immutable ConfigMap</dt><dd>A ConfigMap or Secret with <code>immutable: true</code>, whose data the API server refuses to change.</dd>
+    <dt>Encryption at rest</dt><dd>Encrypting data before it's written to storage; for Kubernetes, encrypting Secrets before they're stored in etcd.</dd>
+    <dt>External Secrets Operator</dt><dd>A controller that copies secrets from an external store such as AWS Secrets Manager into Kubernetes Secrets and keeps them updated.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Which of these reaches a running container when its ConfigMap changes: an environment variable, a mounted file, a file mounted with <code>subPath</code>? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Only the mounted file (without <code>subPath</code>), updated by the kubelet within about a minute, and only if the program reads it again. Environment variables are fixed at container start; <code>subPath</code> mounts are never updated.</p></details>
+    </li>
+    <li>
+      <p>Explain why base64-encoding a password in a Secret manifest doesn't protect it, and what does protect a Kubernetes Secret. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Base64 is a reversible encoding meant for carrying binary data as text; <code>base64 -d</code> recovers the value. A Secret is protected by RBAC (who may read Secrets or create pods that mount them), encryption at rest in etcd, and the kubelet keeping it in memory on nodes that need it. None of these protects a copy in Git, so real values shouldn't be in manifests.</p></details>
+    </li>
+    <li>
+      <p>Your team changes <code>LOG_LEVEL</code> in a ConfigMap used through <code>envFrom</code>, and wants the change to reach pods safely and automatically. Describe two ways. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>(1) Generate the ConfigMap with Kustomize's <code>configMapGenerator</code>, so its name includes a content hash; a change creates a new name, which changes the Deployment's template and starts a normal rollout. (2) Add an annotation with a checksum of the ConfigMap to the pod template (as Helm charts do), so a change to the data changes the template. Either way the change goes through the rollout's safety rules. (A manual <code>kubectl rollout restart</code> also works but depends on someone remembering.)</p></details>
+    </li>
+    <li>
+      <p>A new pod is stuck in <code>CreateContainerConfigError</code> after a release. What do you check, in order? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p><code>kubectl describe pod</code>: the event names the missing reference, usually a ConfigMap, Secret or key that doesn't exist. Then check that object exists in the pod's namespace (<code>kubectl get configmap,secret -n …</code>), that the key name matches exactly, and, if it comes from External Secrets, that the ExternalSecret is synced. Mark references as <code>optional: true</code> only if the app really works without them.</p></details>
+    </li>
+    <li>
+      <p>Design how Stagedoor's services should get their database passwords on EKS, from creation to rotation. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Passwords live in AWS Secrets Manager under a per-service path, created by the platform (or RDS's managed secret) with rotation enabled. Each cluster runs the External Secrets Operator, with an identity (Pod Identity) allowed to read only those paths, or one store per namespace with per-team permissions. Each service's repository contains an ExternalSecret naming its secret, no values. Pods mount the synced Secret as a read-only file and re-read it on connection failure, so rotation (in Secrets Manager) reaches them within the refresh interval without a redeploy. RBAC stops people from reading Secrets in other teams' namespaces; a scanner rejects Secret manifests with data in Git.</p></details>
+    </li>
+    <li>
+      <p>Compare the External Secrets Operator and the Secrets Store CSI Driver. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>ESO copies the secret into a Kubernetes Secret, so pods use it in the ordinary way (files or environment variables) and the value is stored in etcd (protected by RBAC and encryption at rest). The CSI driver mounts the secret straight from the secrets manager into the pod as files, so it isn't stored in etcd, but it's tied to pod start (fetched at mount), environment variables need an extra sync to a Secret, and every pod start depends on the secrets manager being reachable. ESO is simpler for most teams; the CSI driver suits secrets that must never sit in etcd.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/concepts/configuration/configmap/">ConfigMaps</a>, <a href="https://kubernetes.io/docs/concepts/configuration/secret/">Secrets</a> and <a href="https://kubernetes.io/docs/concepts/security/secrets-good-practices/">Good practices for Kubernetes Secrets</a>.</li>
+    <li><a href="https://external-secrets.io/">External Secrets Operator</a>, its AWS Secrets Manager provider, and the <a href="https://secrets-store-csi-driver.sigs.k8s.io/">Secrets Store CSI Driver</a>.</li>
+    <li>Amazon EKS: <a href="https://docs.aws.amazon.com/eks/latest/userguide/envelope-encryption.html">Envelope encryption of Kubernetes API data</a>.</li>
+    <li>On this shelf: Handbook 2, Chapter 18 (secrets and encryption keys) and the Security Patterns notebook.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="07-jobs.html">7 · Jobs, CronJobs and batch</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 4 · Kubernetes in Practice</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

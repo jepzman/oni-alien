@@ -1,0 +1,485 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 4. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part II · Running workloads</p>
+  <p class="chno">4</p>
+  <h1>Pods</h1>
+  <p class="promise">A pod is the smallest thing Kubernetes runs: one or more containers that share an address and live and die together. This chapter follows a pod from birth to death, and spends most of its time on the three questions Kubernetes keeps asking every container (has it started, is it alive, should it get traffic?), because answering them wrongly is the most common way a healthy cluster takes a whole service down.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain what containers in one pod share, and when a second container belongs in the same pod.</li>
+      <li>Read a pod's phase, its containers' states and its restart count, and explain <code>CrashLoopBackOff</code>.</li>
+      <li>Choose what startup, liveness and readiness probes should check, and set their timings with arithmetic, not guesses.</li>
+      <li>Use init containers and sidecar containers.</li>
+      <li>Describe what happens when a pod is stopped, and make a program stop without dropping requests.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch2">Chapter 2</a> (images, <code>SIGTERM</code>) and <a href="#ch3">Chapter 3</a> (objects, controllers, kind).</li>
+      <li>The lab cluster from <a href="#appC">Appendix C</a>, Docker, <code>kubectl</code>.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Lab</dt><dd>45 minutes on kind, free; EKS variant in sitting 1</dd>
+      <dt>Provider</dt><dd>any; EKS and its load balancers noted</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 14 March 2028, Sasha's Checkout team runs its first load test on the staging EKS cluster: a simulated on-sale against six checkout pods. At 11:20, to see what happens when the database struggles, Rafaela throttles the staging database. Checkout should get slower. Instead, within twenty seconds, all six checkout pods are restarted, then again, and then they sit in <code>CrashLoopBackOff</code> while the load generator reports nothing but errors. The database recovers at 11:24; checkout takes another four minutes to come back.</p>
+  <p>Tiago reads the deployment. Each pod's liveness probe calls <code>/health</code>, and <code>/health</code> runs a query against the database with a one-second timeout. A slow database had made every pod look dead, and Kubernetes did exactly what it was told.</p>
+</aside>
+
+<!-- ======================================================== 4.1 -->
+<h2 class="sec" id="s4-1"><span class="n">4.1</span>What a pod is</h2>
+
+<p class="lead">Kubernetes doesn't run containers directly; it runs <span class="term">pods</span>. A pod is a group of one or more containers that are always placed on the same node and share a few things (Handbook 3, Chapter 19 explains the namespaces underneath):</p>
+
+<figure class="wide" id="fig4-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 250" role="img" aria-labelledby="fig4-1-t fig4-1-d">
+      <title id="fig4-1-t">Inside a pod</title>
+      <desc id="fig4-1-d">A pod, drawn as a box with one IP address, 10.244.1.7. Inside it, from left to right: an init container that runs to completion before anything else starts, for example waiting for the database; the main container, checkout, listening on port 8080; and a sidecar container, a log shipper, that starts before the main container and keeps running beside it. All three share the pod's network namespace, so they reach each other on localhost, and they can share volumes mounted into each of them, such as an emptyDir scratch directory. Each container has its own image, its own filesystem, its own process tree by default and its own resource limits. The pod is scheduled to one node as a whole and replaced as a whole.</desc>
+      <defs><marker id="c4ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="priv" x="10" y="10" width="740" height="230" rx="8"/>
+      <text class="t-title" x="26" y="36">pod checkout-7c9d… · IP 10.244.1.7 · on one node</text>
+      <rect class="node" x="26" y="52" width="170" height="104" rx="5"/><text class="t-label" x="38" y="74">init container</text><text class="t-small" x="38" y="94">wait-for-db</text><text class="t-small" x="38" y="114">runs to completion</text><text class="t-small" x="38" y="132">before the others</text>
+      <path class="wire" d="M196 104 H232" marker-end="url(#c4ah)"/>
+      <rect class="node-accent" x="236" y="52" width="250" height="104" rx="5"/><text class="t-label on-accent" x="250" y="74">main container: checkout</text><text class="t-small on-accent" x="250" y="94">its own image, filesystem</text><text class="t-small on-accent" x="250" y="112">and limits; listens on :8080</text><text class="t-small on-accent" x="250" y="132">probes: startup, liveness, readiness</text>
+      <rect class="node" x="502" y="52" width="232" height="104" rx="5"/><text class="t-label" x="514" y="74">sidecar container</text><text class="t-small" x="514" y="94">log shipper; starts first,</text><text class="t-small" x="514" y="112">runs beside the main one,</text><text class="t-small" x="514" y="132">stops after it</text>
+      <rect class="pub" x="236" y="170" width="498" height="28" rx="4"/><text class="t-small" x="250" y="189">shared network: one IP, one port space; containers talk on localhost</text>
+      <rect class="pub" x="236" y="204" width="498" height="28" rx="4"/><text class="t-small" x="250" y="223">shared volumes: e.g. an emptyDir both containers mount</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 4.1</b> One address, shared volumes, one fate. Containers in a pod are separate processes with separate filesystems, but they're scheduled, started and replaced together.</figcaption>
+</figure>
+
+<p>Most pods have <strong>one</strong> main container. Put a second container in the same pod only when the two must share an address or files and can't be scaled separately: a proxy in front of the app, a log or metrics shipper, a helper that refreshes a certificate. Two services that talk over the network belong in two pods (two deployments), so each can be scaled, deployed and restarted on its own.</p>
+
+<p>You'll rarely create a pod by hand. A bare pod is never replaced: if its node dies, it's gone. Pods are almost always made by a controller (a Deployment, a Job, a StatefulSet) from a <strong>pod template</strong>, the <code>template:</code> part you saw in <a href="#ch3">Chapter 3</a>'s <code>posters.yaml</code>. Everything in this chapter is written inside that template.</p>
+
+<!-- ======================================================== 4.2 -->
+<h2 class="sec" id="s4-2"><span class="n">4.2</span>A pod's life</h2>
+
+<p>A pod has a <span class="term">phase</span>, a one-word summary, and each of its containers has a <strong>state</strong>. <code>kubectl get pods</code> mixes the two into its <code>STATUS</code> column, which is why it can say things that aren't phases, like <code>CrashLoopBackOff</code>:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 4.1 · What <code>kubectl get pods</code> says, and what it means</caption>
+    <thead><tr><th>STATUS</th><th>Meaning</th><th>Look at</th></tr></thead>
+    <tbody>
+      <tr><td><code>Pending</code></td><td>accepted, but not running yet: not scheduled, or images still downloading</td><td>events: the scheduler's or kubelet's reason (<a href="#ch14">Chapter 14</a>)</td></tr>
+      <tr><td><code>Init:0/1</code></td><td>an init container hasn't finished</td><td><code>kubectl logs &lt;pod&gt; -c &lt;init-container&gt;</code></td></tr>
+      <tr><td><code>ContainerCreating</code></td><td>scheduled; the kubelet is setting up the network, volumes and containers</td><td>events: a volume or address problem if it lasts (<a href="#ch11">Chapter 11</a>)</td></tr>
+      <tr><td><code>Running</code></td><td>at least one container is running. Not the same as ready, or healthy</td><td>the <code>READY</code> column</td></tr>
+      <tr><td><code>CrashLoopBackOff</code></td><td>a container keeps exiting (or being killed by its liveness probe), and the kubelet waits longer before each restart: 10 s, 20 s, 40 s… up to five minutes</td><td><code>kubectl logs --previous</code>, events, exit code</td></tr>
+      <tr><td><code>ImagePullBackOff</code></td><td>the image can't be pulled: a wrong name or tag, or no permission</td><td>events</td></tr>
+      <tr><td><code>Completed</code>, <code>Error</code></td><td>all containers ended, with exit 0, or not (normal for Jobs, <a href="#ch7">Chapter 7</a>)</td><td>logs</td></tr>
+      <tr><td><code>Terminating</code></td><td>being stopped (<a href="#s4-7">Section 4.7</a>)</td><td>if it lasts: a finalizer, or an unreachable node</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>When a container exits, the pod's <code>restartPolicy</code> decides what happens: <code>Always</code> (the only choice for Deployments) restarts it in place, on the same node, in the same pod, and increments the <code>RESTARTS</code> count; <code>OnFailure</code> and <code>Never</code> are for Jobs. A restart isn't a new pod: same name, same address, same volumes, a fresh container.</p>
+
+<!-- ======================================================== 4.3 -->
+<h2 class="sec" id="s4-3"><span class="n">4.3</span>Three questions: probes</h2>
+
+<p>The kubelet can't see inside your program, so it asks. A <span class="term">probe</span> is a check the kubelet runs against a container on a schedule: an HTTP <code>GET</code> (success is a status from 200 to 399), a TCP connection, a gRPC health check, or a command run inside the container (success is exit 0). There are three kinds, and each answers a different question with a different consequence:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 4.2 · The three probes</caption>
+    <thead><tr><th>Probe</th><th>The question</th><th>When it fails</th><th>Check</th></tr></thead>
+    <tbody>
+      <tr><td><span class="term">Startup probe</span></td><td>Has the program finished starting?</td><td>keeps waiting, up to its limit; then the container is killed and restarted. Liveness and readiness don't run until it succeeds</td><td>the same as liveness, with a generous limit</td></tr>
+      <tr><td><span class="term">Liveness probe</span></td><td>Is this process broken beyond repair, so that only a restart will help?</td><td><strong>the container is killed and restarted</strong></td><td>only the process itself: can it answer at all?</td></tr>
+      <tr><td><span class="term">Readiness probe</span></td><td>Should this pod receive traffic right now?</td><td>the pod is taken out of its Services' endpoints until it passes again; nothing is restarted</td><td>warmed up, not shutting down, not overloaded</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<figure class="wide" id="fig4-2">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 200" role="img" aria-labelledby="fig4-2-t fig4-2-d">
+      <title id="fig4-2-t">When each probe runs in a container's life</title>
+      <desc id="fig4-2-d">A timeline from the container starting on the left to the right. First, the startup probe runs alone until it succeeds; during this time the pod is not ready and liveness is not checked. Once startup succeeds, liveness and readiness both run for the rest of the container's life, in parallel. Readiness turns the pod's Ready condition on and off, adding it to and removing it from Services. Liveness, if it fails failureThreshold times in a row, makes the kubelet kill and restart the container, which starts the timeline again from the left.</desc>
+      <defs><marker id="c4ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <path class="wire" d="M10 30 H746" marker-end="url(#c4ah2)"/><text class="t-small" x="10" y="20">container starts</text><text class="t-small" x="746" y="20" text-anchor="end">time</text>
+      <rect class="node" x="10" y="46" width="220" height="40" rx="5"/><text class="t-label" x="22" y="71">startup probe, alone</text>
+      <rect class="node-accent" x="240" y="46" width="506" height="40" rx="5"/><text class="t-label on-accent" x="252" y="71">liveness: fails N times in a row → kill and restart</text>
+      <rect class="pub" x="240" y="96" width="506" height="40" rx="5"/><text class="t-label" x="252" y="121">readiness: pass → in the Service; fail → out of it</text>
+      <rect class="ext" x="10" y="96" width="220" height="40" rx="5"/><text class="t-small" x="22" y="121">not ready: no traffic</text>
+      <text class="t-small" x="10" y="166">A restart starts the timeline again: startup probe first. A readiness failure never restarts anything;</text>
+      <text class="t-small" x="10" y="184">it only moves traffic to other pods, so it's the safe place for checks that might fail for reasons outside the pod.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 4.2</b> Startup protects a slow start; liveness restarts; readiness steers traffic. Only liveness destroys anything.</figcaption>
+</figure>
+
+<!-- ======================================================== 4.4 -->
+<h2 class="sec" id="s4-4"><span class="n">4.4</span>What each probe should check</h2>
+
+<p>The rule that would have saved Stagedoor's load test: <strong>a liveness probe must only fail when restarting this container would fix the problem.</strong> If the database is slow, restarting checkout doesn't make the database faster; it throws away every request in flight, makes six pods reconnect at once to a database that's already struggling, and replaces “slow” with “down”. Because all pods share the same dependency, a dependency check in liveness fails on all of them at the same moment: it turns a partial problem into a total outage.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Liveness asks “is this process stuck?”, never “is everything I depend on healthy?”. Dependencies belong in readiness, if anywhere, and in your metrics and alerts.</p>
+</div>
+
+<ul>
+  <li><strong>Liveness</strong>: an endpoint served by the same threads that serve requests, doing no I/O. If it can't answer within a few seconds, the process is truly stuck (a deadlock, an exhausted thread pool). Many services need no liveness probe at all: if the process crashes, it exits, and the kubelet restarts it anyway.</li>
+  <li><strong>Readiness</strong>: warmed up (caches loaded, connections opened), not shutting down, not overloaded. Checking a dependency here is safer, since failing only removes traffic, but think about the all-pods-at-once effect: if every pod goes unready together, the Service has no endpoints and callers get connection errors instead of slow answers. For a dependency every pod shares, it's often better to stay ready and return errors or degrade.</li>
+  <li><strong>Startup</strong>: the liveness check, with a limit long enough for the slowest normal start. It exists so liveness can be strict without killing pods that are still starting.</li>
+</ul>
+
+<!-- ======================================================== 4.5 -->
+<h2 class="sec" id="s4-5"><span class="n">4.5</span>Probe timings are arithmetic</h2>
+
+<p>Every probe has the same settings, with defaults that suit almost nobody:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 4.3 · Probe settings</caption>
+    <thead><tr><th>Field</th><th>Default</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>periodSeconds</code></td><td>10</td><td>how often to check</td></tr>
+      <tr><td><code>timeoutSeconds</code></td><td><strong>1</strong></td><td>how long one check may take; slower counts as a failure</td></tr>
+      <tr><td><code>failureThreshold</code></td><td>3</td><td>failures in a row before acting</td></tr>
+      <tr><td><code>successThreshold</code></td><td>1</td><td>successes in a row to count as passing again (must be 1 for liveness and startup)</td></tr>
+      <tr><td><code>initialDelaySeconds</code></td><td>0</td><td>wait before the first check; prefer a startup probe</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Two numbers come out of them. <strong>Time to act</strong> is about <code>periodSeconds × failureThreshold</code>: with the defaults, a stuck pod is restarted (liveness) or taken out of traffic (readiness) after about 30 seconds. <strong>Startup budget</strong> is <code>periodSeconds × failureThreshold</code> of the startup probe: a service that can take 90 seconds to warm up on a cold node needs, for example, <code>periodSeconds: 5</code> and <code>failureThreshold: 24</code> (120 seconds, with a margin). Readiness usually wants to be quicker (period 5, threshold 2: out of traffic within about ten seconds), liveness slower and more forgiving (period 10, threshold 3–6), and the <strong>one-second default timeout</strong> is the setting that bites most often: a garbage-collection pause or a busy moment makes an otherwise healthy pod fail. Give HTTP probes a timeout of a few seconds.</p>
+
+<!-- ======================================================== 4.6 -->
+<h2 class="sec" id="s4-6"><span class="n">4.6</span>Init containers and sidecars</h2>
+
+<p><span class="term">Init containers</span> run one after another, each to completion, before the pod's main containers start. If one fails, the kubelet retries it (with the same back-off as crashes). Use them for preconditions: wait until a dependency answers, fetch a file, fix a volume's permissions. Don't use them for database schema migrations in a deployment with several replicas: every pod would run the migration, at the same time (<a href="#ch7">Chapter 7</a> runs migrations as a Job).</p>
+
+<p>A <span class="term">sidecar container</span> is a helper that runs alongside the main container for the pod's whole life. Kubernetes now has a built-in way to declare one, stable since version 1.33: an init container with <code>restartPolicy: Always</code>. It starts before the main containers (so a proxy or log shipper is ready when the app starts), keeps running beside them, is restarted if it exits, and is stopped <em>after</em> them, so it can ship the app's last log lines. Older clusters ran sidecars as ordinary second containers, which started in no particular order and, in Jobs, kept the pod running forever after the main container finished.</p>
+
+<!-- ======================================================== 4.7 -->
+<h2 class="sec" id="s4-7"><span class="n">4.7</span>Stopping a pod without dropping requests</h2>
+
+<p>Pods are stopped all the time: every rollout, scale-down and node drain. <a href="#ch2">Chapter 2</a> made the program stop on <code>SIGTERM</code>. There's one more trap, and it's in Kubernetes, not in your program: when a pod is deleted, two things start <strong>at the same time</strong>.</p>
+
+<figure class="wide" id="fig4-3">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 230" role="img" aria-labelledby="fig4-3-t fig4-3-d">
+      <title id="fig4-3-t">What happens when a pod is deleted</title>
+      <desc id="fig4-3-d">At time zero the pod is marked for deletion and becomes Terminating. Two things then happen in parallel. Top track: the endpoints controller removes the pod from every Service, and kube-proxy on every node, and any external load balancer, stop sending it new connections; this takes from under a second to several seconds, and for an AWS load balancer can take longer. Bottom track: the kubelet runs the preStop hook if there is one, then sends SIGTERM to each container; the program stops accepting work, finishes requests in flight and exits. If the containers haven't exited when terminationGracePeriodSeconds, 30 by default, has passed since time zero, the kubelet sends SIGKILL. Without a preStop pause, SIGTERM can arrive before the routing changes have reached everyone, so new requests still arrive at a program that has stopped accepting them: those fail.</desc>
+      <defs><marker id="c4ah3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <path class="wire" d="M10 36 H746" marker-end="url(#c4ah3)"/><text class="t-small" x="10" y="24">0 s: pod deleted, Terminating</text><text class="t-small" x="746" y="24" text-anchor="end">grace period ends (30 s): SIGKILL</text>
+      <text class="t-label" x="10" y="66">Routing</text>
+      <rect class="pub" x="100" y="50" width="300" height="32" rx="4"/><text class="t-small" x="112" y="71">removed from Services: endpoints, kube-proxy,</text>
+      <rect class="pub" x="400" y="50" width="200" height="32" rx="4"/><text class="t-small" x="412" y="71">…load balancers (slower)</text>
+      <text class="t-label" x="10" y="114">Pod</text>
+      <rect class="node" x="100" y="98" width="160" height="32" rx="4"/><text class="t-small" x="112" y="119">preStop: sleep 5–15 s</text>
+      <rect class="node-accent" x="260" y="98" width="300" height="32" rx="4"/><text class="t-small on-accent" x="272" y="119">SIGTERM: stop accepting, finish, exit</text>
+      <text class="t-small" x="100" y="166">Without preStop, SIGTERM arrives at 0 s, while traffic is still being routed to the pod: those requests fail.</text>
+      <text class="t-small" x="100" y="186">With a preStop pause, SIGTERM arrives after routing has caught up, so the pod only finishes work it already has.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 4.3</b> Routing changes and the stop signal race. A short <code>preStop</code> pause lets routing win; the grace period must cover the pause plus the slowest request.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><strong>Handle <code>SIGTERM</code></strong>: fail readiness, stop accepting new connections, finish what's in flight, exit (<a href="#ch2">Chapter 2</a>).</li>
+  <li><strong>Add a <code>preStop</code> pause</strong> of a few seconds (5 s in a cluster, longer behind a cloud load balancer, <a href="#ch5">Chapter 5</a>): <code>lifecycle: {preStop: {sleep: {seconds: 5}}}</code>, a built-in action on current Kubernetes versions, or an <code>exec</code> of <code>sleep</code> in images that have one.</li>
+  <li><strong>Set <code>terminationGracePeriodSeconds</code></strong> to the pause plus your slowest normal request plus a margin. Checkout's slowest normal request takes about 8 seconds (Handbook 3, Chapter 5), so 5 + 8 + margin: 30 is fine. A job that needs minutes to stop needs more.</li>
+</ol>
+
+<!-- ======================================================== 4.8 -->
+<h2 class="sec" id="s4-8"><span class="n">4.8</span>Resources, briefly</h2>
+
+<p>Every container in this book's manifests also says how much CPU and memory it needs (<code>requests</code>) and may use (<code>limits</code>). The scheduler places pods by their requests; the kernel enforces the limits. Getting them right is <a href="#ch13">Chapter 13</a>'s subject. Until then, the lab's small values are enough, and one fact matters for probes: a container throttled by a low CPU limit answers probes slowly, which can make liveness fail on a pod that's merely busy.</p>
+
+<!-- ======================================================== 4.9 -->
+<h2 class="sec" id="s4-9"><span class="n">4.9</span>On EKS, and across providers</h2>
+
+<p>Pods, probes and termination work the same on every Kubernetes. Two EKS details matter. When an AWS load balancer sends traffic straight to pod addresses (the AWS Load Balancer Controller's IP mode, <a href="#ch10">Chapter 10</a>), the load balancer runs <strong>its own health checks</strong> and has its own <strong>deregistration delay</strong>; a pod can be ready to Kubernetes before the load balancer agrees, and a stopping pod can keep receiving traffic until the load balancer has drained it. The controller's <em>pod readiness gate</em> makes Kubernetes wait for the load balancer during rollouts, and the <code>preStop</code> pause should be at least as long as the time it takes the load balancer to stop sending. Pods on <strong>Fargate</strong> each get their own small VM, so they start more slowly (tens of seconds): give startup probes room.</p>
+
+<div class="box box-provider">
+  <p class="label">On AKS and GKE</p>
+  <p>Probes and termination are identical. GKE's container-native load balancing uses network endpoint groups, with pod readiness gates of its own; AKS with Application Gateway for Containers sends traffic to pod addresses too. Both have the same race as Figure 4.3, and the same fix: readiness, a <code>preStop</code> pause and enough grace.</p>
+</div>
+
+<!-- ======================================================== 4.10 -->
+<h2 class="sec" id="s4-10"><span class="n">4.10</span>Lab: a probe that takes the service down, and one that doesn't</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 4 · Probes, init containers, a clean stop</p>
+  <p><strong>You'll</strong> run a checkout service and a stand-in database, reproduce Stagedoor's load-test failure with a liveness probe that checks the database, fix it with separate liveness and readiness endpoints, watch readiness hold traffic back during a slow start, block a pod with an init container, and watch a clean stop. <strong>You need</strong> the lab cluster (<a href="#appC">Appendix C</a>), Docker, <code>kubectl</code>, and <code>probelab.py</code> and <code>probelab.Dockerfile</code> from the book's lab folder. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>What was run for this book:</strong> step 1 (the service, with Docker) was run, and its output is as printed. Steps 2–8 on kind are <strong>written, not yet run</strong>; their outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The service, outside Kubernetes first.</strong> <code>probelab.py</code> is two programs in one: with <code>ROLE=db</code> it's a pretend database that answers <code>/query</code> in 10 ms, or in 3 s after you call <code>/slow</code>; otherwise it's checkout, with three health endpoints: <code>/livez</code> (the process answers), <code>/readyz</code> (warmed up and not stopping) and <code>/deepz</code> (asks the database: the trap).
+<p class="code-title"><span>probelab.py</span><span>Python 3.8+</span></p>
+{{FILE:probelab.py}}
+<p class="code-title"><span>probelab.Dockerfile</span><span>Dockerfile</span></p>
+{{FILE:probelab.Dockerfile}}
+  Build it, run both roles on a Docker network, and time the endpoints while the database is fast, then slow:
+<pre><code>docker build -q -t probelab:1 -f probelab.Dockerfile .
+docker network create plab
+docker run -d --name db --network plab -e ROLE=db probelab:1
+docker run -d --name checkout --network plab -p 8090:8080 -e STARTUP_SECONDS=5 probelab:1
+sleep 6; curl -s localhost:8090/
+curl -s -w " %{http_code} in %{time_total}s\n" localhost:8090/deepz
+docker exec checkout python3 -c "import urllib.request; print(urllib.request.urlopen('http://db:8080/slow').read().decode().strip())"
+curl -s -w " %{http_code} in %{time_total}s\n" localhost:8090/deepz
+curl -s -w " %{http_code} in %{time_total}s\n" localhost:8090/livez
+curl -s -m 1 -w " %{http_code}\n" localhost:8090/deepz; echo "curl exit $?"</code></pre>
+<pre><code>checkout v1 on c41b5fd1d8fd: 1 row
+database says 1 row
+ 200 in 0.013307s
+database is now slow (3 s per query)
+database says 1 row
+ 200 in 3.006397s
+alive
+ 200 in 0.001314s
+ 000
+curl exit 28</code></pre>
+  With a slow database, <code>/deepz</code> still succeeds, but takes 3 s; a probe with the default one-second timeout (the last command: <code>curl -m 1</code> gives up, exit 28) counts that as a failure. <code>/livez</code> answers in a millisecond regardless. Clean up with <code>docker rm -f db checkout; docker network rm plab</code>.</li>
+  <li><strong>Into the cluster.</strong> Create the lab cluster if it isn't running (<code>kind create cluster --config kind-lab.yaml</code>), load the image, and start the database with a Service, so checkout can find it by the name <code>db</code> (Services are <a href="#ch9">Chapter 9</a>'s subject; for now, a stable name):
+<p class="code-title"><span>db.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># db.yaml · the stand-in database and a stable name for it</span>
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: db}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: db}}
+  template:
+    metadata: {labels: {app: db}}
+    spec:
+      containers:
+        - name: db
+          image: probelab:1
+          env: [{name: ROLE, value: db}]
+          resources: {requests: {cpu: 50m, memory: 32Mi}, limits: {memory: 64Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: db}
+spec:
+  selector: {app: db}
+  ports: [{port: 8080}]</code></pre>
+<pre><code>kind load docker-image probelab:1 --name lab
+kubectl apply -f db.yaml</code></pre></li>
+  <li><strong>The trap.</strong> Checkout with Stagedoor's original probes: liveness and readiness both on <code>/deepz</code>, with the default one-second timeout.
+<p class="code-title"><span>checkout-trap.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># checkout-trap.yaml · liveness that depends on the database: don't do this</span>
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: checkout}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: checkout}}
+  template:
+    metadata: {labels: {app: checkout}}
+    spec:
+      containers:
+        - name: checkout
+          image: probelab:1
+          ports: [{containerPort: 8080}]
+          resources: {requests: {cpu: 50m, memory: 32Mi}, limits: {memory: 64Mi}}
+          livenessProbe:
+            httpGet: {path: /deepz, port: 8080}
+            periodSeconds: 5
+          readinessProbe:
+            httpGet: {path: /deepz, port: 8080}
+            periodSeconds: 5</code></pre>
+<pre><code>kubectl apply -f checkout-trap.yaml
+kubectl rollout status deployment/checkout
+kubectl get pods -l app=checkout -w            <span class="c"># in a second terminal; leave it running</span>
+kubectl exec deploy/db -- python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8080/slow')"</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME                        READY   STATUS             RESTARTS      AGE
+checkout-5f7b9c6d8-2kq4t    1/1     Running            0             40s
+checkout-5f7b9c6d8-2kq4t    0/1     Running            0             52s
+checkout-5f7b9c6d8-2kq4t    0/1     Running            1 (1s ago)    56s
+checkout-5f7b9c6d8-8hxzp    0/1     Running            1 (1s ago)    57s
+checkout-5f7b9c6d8-vn2lw    0/1     Running            1 (2s ago)    57s
+…
+checkout-5f7b9c6d8-2kq4t    0/1     CrashLoopBackOff   3 (12s ago)   1m50s</code></pre>
+  Within about 15 seconds (period 5 × 3 failures), every pod is unready <em>and</em> restarted, all together; the restarts don't help, because the database is still slow, so the back-off grows. Read the kubelet's own account:
+<pre><code>kubectl describe pod -l app=checkout | grep -A1 -E 'Liveness probe failed|failed liveness' | head -4</code></pre>
+  Expect events like <code>Liveness probe failed: Get "http://10.244.1.5:8080/deepz": context deadline exceeded (Client.Timeout exceeded while awaiting headers)</code> and <code>Container checkout failed liveness probe, will be restarted</code>. Make the database fast again (<code>…urlopen('http://localhost:8080/fast')</code>) and watch the pods recover, slowly, as their back-off timers run out.</li>
+  <li><strong>The fix.</strong> Liveness on <code>/livez</code> with a forgiving timeout; readiness on <code>/readyz</code>; a slow start, so you can see readiness hold traffic back; and a clean stop:
+<p class="code-title"><span>checkout.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># checkout.yaml · liveness checks the process, readiness checks the pod, startup protects a slow start</span>
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: checkout}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: checkout}}
+  template:
+    metadata: {labels: {app: checkout}}
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: checkout
+          image: probelab:1
+          env: [{name: STARTUP_SECONDS, value: "20"}]
+          ports: [{containerPort: 8080}]
+          resources: {requests: {cpu: 50m, memory: 32Mi}, limits: {memory: 64Mi}}
+          startupProbe:                  <span class="c"># up to 5 × 24 = 120 s to start</span>
+            httpGet: {path: /livez, port: 8080}
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:                 <span class="c"># stuck for 3 × 10 s: restart</span>
+            httpGet: {path: /livez, port: 8080}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:                <span class="c"># unready within about 10 s</span>
+            httpGet: {path: /readyz, port: 8080}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          lifecycle:
+            preStop: {sleep: {seconds: 5}}</code></pre>
+<pre><code>kubectl apply -f checkout.yaml
+kubectl get pods -l app=checkout -w</code></pre>
+  Expect three new pods to show <code>0/1 Running</code> for about 20 seconds (warming up: readiness fails with 503, so no traffic, but liveness passes), then <code>1/1</code>, while the old pods are removed only as new ones become ready (<a href="#ch5">Chapter 5</a> explains the order). Now slow the database again, as in step 3. Expect nothing to happen to the pods: <code>RESTARTS</code> stays at 0 and they stay ready. Checkout is slow, which is the truth, and the database's problem is visible where it belongs.</li>
+  <li><strong>An init container that waits.</strong> Make each pod wait for the database before starting. Add this to the pod spec in <code>checkout.yaml</code> (at the same level as <code>containers:</code>), apply, then take the database away:
+<pre><code>      initContainers:
+        - name: wait-for-db
+          image: busybox:1.37
+          command: ["sh", "-c", "until wget -q -T 2 -O- http://db:8080/query; do echo waiting for db; sleep 2; done"]</code></pre>
+<pre><code>kubectl apply -f checkout.yaml
+kubectl scale deployment db --replicas=0
+kubectl delete pod -l app=checkout --wait=false
+kubectl get pods -l app=checkout
+kubectl logs -l app=checkout -c wait-for-db --tail=2</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME                        READY   STATUS     RESTARTS   AGE
+checkout-7d4c8b9f6-6m2xd    0/1     Init:0/1   0          8s
+checkout-7d4c8b9f6-hq7zs    0/1     Init:0/1   0          8s
+checkout-7d4c8b9f6-t8wnc    0/1     Init:0/1   0          8s
+waiting for db
+waiting for db</code></pre>
+  The replacements wait in <code>Init:0/1</code>. Bring the database back (<code>kubectl scale deployment db --replicas=1</code>) and they start. Is waiting better than starting and failing? Often not: an app that retries its connection is simpler, and doesn't block every restart on a dependency. Use init containers for real preconditions.</li>
+  <li><strong>A clean stop.</strong> Follow one pod's logs and delete it:
+<pre><code>pod=$(kubectl get pods -l app=checkout -o name | head -1)
+kubectl logs -f $pod &amp;
+kubectl delete $pod</code></pre>
+  Expect the log to end with <code>SIGTERM: not ready any more; finishing requests in progress, then exiting</code> and <code>stopped cleanly</code> about five seconds after you delete it (the <code>preStop</code> pause, then <code>SIGTERM</code>), and the deletion to finish well inside the 30-second grace period.</li>
+  <li><strong>Break it on purpose.</strong> Set the startup probe's <code>failureThreshold</code> to 2 (a 10-second budget for a 20-second start) and apply. Expect the new pods never to become ready: the kubelet kills them at 10 seconds, every time, and they end in <code>CrashLoopBackOff</code> with events saying <code>Startup probe failed</code>. That's what a too-tight startup budget looks like after a new release makes start-up a little slower. Put it back to 24.</li>
+  <li><strong>Clean up</strong> (keep the cluster for <a href="#ch5">Chapter 5</a>, which uses the same image):
+<pre><code>kubectl delete -f checkout.yaml -f db.yaml</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS (written, not yet run)</p>
+  <p>Sitting 1 continues on the cluster from <a href="#ch3">Lab 3</a>. Push <code>probelab:1</code> to an ECR repository <code>hb4-lab/probelab</code> as in <a href="#ch2">Lab 2</a>'s EKS box, replace <code>image: probelab:1</code> in the three manifests with the ECR image, and repeat steps 2–6. Two differences to look for: the first pod on each node takes a few seconds longer to start (the image is pulled from ECR, not loaded), and <code>kubectl describe node</code> shows the pods spread over two real EC2 instances. Nothing else changes: probes are the kubelet's job, on any cluster.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Turn the trap's liveness probe into a readiness-only check on <code>/deepz</code> and slow the database: what does a caller see when every pod is unready at once? (2) Add a native sidecar: an init container with <code>restartPolicy: Always</code> that runs <code>busybox</code> <code>sh -c 'while true; do date; sleep 5; done'</code>, and check with <code>kubectl get pod -o jsonpath='{.status.initContainerStatuses}'</code> that it's still running while checkout runs. (3) Replace the HTTP liveness probe with an <code>exec</code> probe running <code>python3 -c …</code> and compare the CPU it uses with <code>kubectl top pod</code> (needs metrics-server).</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: slow, not dead</p>
+  <p>Sasha's team splits checkout's health into three endpoints the same week. <code>/livez</code> answers from the request threads with no I/O; <code>/readyz</code> reports warm-up and shutdown; the database check moves to a metric and an alert. The startup probe allows 120 seconds; liveness waits for three failures of a three-second timeout; readiness drops a pod within ten seconds. Every service gets a five-second <code>preStop</code> pause and a grace period sized from its slowest normal request.</p>
+  <p>Thursday 16 March's rerun throttles the database at the same point. Checkout's response times climb to three seconds, the load generator reports slow successes instead of errors, no pod restarts, and when the database recovers so does checkout, within seconds. Rafaela adds a line to the image checklist from <a href="#ch2">Chapter 2</a>: <em>liveness never checks a dependency</em>.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s4-11"><span class="n">4.11</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 4.4 · Pod symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td><code>CrashLoopBackOff</code>, exit code 1 or similar</td><td><code>kubectl logs &lt;pod&gt; --previous</code></td><td>the program exits on start: a missing setting, a bad argument (<a href="#ch6">Chapter 6</a>)</td></tr>
+      <tr><td><code>CrashLoopBackOff</code>, events say “failed liveness probe”</td><td><code>kubectl describe pod &lt;pod&gt;</code></td><td>liveness checks a dependency, or its timeout is too short for a busy pod</td></tr>
+      <tr><td>Restarts with exit code 137 and <code>OOMKilled</code></td><td><code>kubectl get pod &lt;pod&gt; -o jsonpath='{.status.containerStatuses[0].lastState}'</code></td><td>memory limit too low (<a href="#ch13">Chapter 13</a>)</td></tr>
+      <tr><td><code>Running</code> but <code>0/1</code> ready for ever</td><td><code>kubectl describe pod</code>, readiness events</td><td>readiness path or port wrong, or the app never finishes warming up</td></tr>
+      <tr><td>Stuck in <code>Init:0/1</code></td><td><code>kubectl logs &lt;pod&gt; -c &lt;init&gt;</code></td><td>the init container's condition is never met</td></tr>
+      <tr><td>Errors for a few seconds at every deploy</td><td>count failed requests during a rollout</td><td>no <code>preStop</code> pause, or <code>SIGTERM</code> not handled (<a href="#s4-7">Section 4.7</a>)</td></tr>
+      <tr><td>Every stop takes exactly the grace period</td><td><code>kubectl exec &lt;pod&gt; -- cat /proc/1/cmdline</code></td><td>PID 1 is a shell, or ignores <code>SIGTERM</code> (<a href="#ch2">Chapter 2</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum4">
+  <h2 class="sec" id="sum4"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A <strong>pod</strong> is one or more containers sharing an address and volumes, scheduled and replaced together. One main container per pod; a second only if it must share the address or files.</li>
+    <li>Pods are made from a controller's <strong>pod template</strong>; bare pods aren't replaced.</li>
+    <li><code>STATUS</code> mixes the pod's phase with container states; <code>CrashLoopBackOff</code> means repeated exits with growing waits.</li>
+    <li><strong>Startup</strong> protects a slow start, <strong>liveness</strong> restarts, <strong>readiness</strong> steers traffic. Liveness checks only the process, never a dependency.</li>
+    <li>Probe timings are arithmetic: period × threshold. The default one-second timeout is usually too short.</li>
+    <li>Init containers run first, to completion; <strong>native sidecars</strong> (init containers with <code>restartPolicy: Always</code>) run alongside.</li>
+    <li>Deletion starts routing changes and <code>SIGTERM</code> at once: handle <code>SIGTERM</code>, pause in <code>preStop</code>, size the grace period.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Pod</dt><dd>The smallest unit Kubernetes runs: one or more containers that share a network address and volumes and are scheduled together.</dd>
+    <dt>Pod template</dt><dd>The description of pods inside a controller such as a Deployment, from which it creates each pod.</dd>
+    <dt>Pod phase</dt><dd>A pod's one-word lifecycle summary: Pending, Running, Succeeded, Failed or Unknown.</dd>
+    <dt>Probe</dt><dd>A periodic check the kubelet runs against a container: an HTTP request, TCP connection, gRPC call or command.</dd>
+    <dt>Startup probe</dt><dd>A probe that must succeed before liveness and readiness probes start; it protects slow-starting containers.</dd>
+    <dt>Liveness probe</dt><dd>A probe whose repeated failure makes the kubelet kill and restart the container.</dd>
+    <dt>Readiness probe</dt><dd>A probe whose failure removes the pod from its Services' endpoints until it passes again.</dd>
+    <dt>CrashLoopBackOff</dt><dd>The state of a container that keeps exiting or being killed, restarted after waits that grow up to five minutes.</dd>
+    <dt>Init container</dt><dd>A container that runs to completion before a pod's main containers start.</dd>
+    <dt>Sidecar container</dt><dd>A helper container that runs alongside a pod's main container for its whole life; declared as an init container with <code>restartPolicy: Always</code>.</dd>
+    <dt>Termination grace period</dt><dd>The time between a pod's deletion and the kubelet's <code>SIGKILL</code>; 30 seconds by default.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What does each of the three probes do when it fails? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Startup: keeps waiting until its failure threshold, then the container is killed and restarted; liveness and readiness don't run until it succeeds. Liveness: after its failure threshold, the container is killed and restarted. Readiness: the pod is removed from its Services' endpoints (no new traffic) until it passes again; nothing is restarted.</p></details>
+    </li>
+    <li>
+      <p>Explain why a liveness probe that checks the database can turn a slow database into a complete outage. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Every pod shares the database, so when it's slow every pod's liveness check fails at the same moment, and the kubelet restarts all of them. Requests in flight are lost, restarted pods can't help (the database is still slow), they reconnect all at once and add load, and repeated failures put them into CrashLoopBackOff with growing delays, so they stay down even after the database recovers. Without the probe, the service would only have been slow.</p></details>
+    </li>
+    <li>
+      <p>A service takes up to 75 seconds to start on a cold node. Write startup, liveness and readiness probe settings for it, and show the arithmetic. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Startup on the liveness endpoint, <code>periodSeconds: 5</code>, <code>failureThreshold: 20</code>: 100 seconds, a margin over 75. Liveness on a cheap endpoint, <code>periodSeconds: 10</code>, <code>timeoutSeconds: 3</code>, <code>failureThreshold: 3</code>: a stuck process is restarted after about 30 seconds. Readiness on a readiness endpoint, <code>periodSeconds: 5</code>, <code>timeoutSeconds: 3</code>, <code>failureThreshold: 2</code>: out of traffic within about 10 seconds. No <code>initialDelaySeconds</code>: the startup probe replaces it.</p></details>
+    </li>
+    <li>
+      <p>After every deploy, about 0.5% of requests fail for a few seconds, though the app handles <code>SIGTERM</code> correctly. What's the likely cause and fix? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The race of Figure 4.3: <code>SIGTERM</code> arrives while kube-proxy and the load balancers are still routing new requests to the stopping pod; the app has stopped accepting them, so they fail. Add a <code>preStop</code> pause of a few seconds (longer behind a cloud load balancer, at least its deregistration time), and make sure <code>terminationGracePeriodSeconds</code> covers the pause plus the slowest request.</p></details>
+    </li>
+    <li>
+      <p>Design the health endpoints and probes for a service that loads a 2 GB cache on start, serves requests from it, and calls a payment provider for some requests. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A <code>/livez</code> that only checks that the request-serving threads respond (no I/O); a <code>/readyz</code> that fails until the cache is loaded and after <code>SIGTERM</code>. Startup probe on <code>/livez</code> with a budget above the slowest cache load; liveness on <code>/livez</code> with a few seconds' timeout; readiness on <code>/readyz</code>. The payment provider isn't in any probe: failures there are handled per request (timeouts, retries, a clear error) and shown in metrics and alerts. A <code>preStop</code> pause and a grace period covering the longest payment call.</p></details>
+    </li>
+    <li>
+      <p>Compare an init container that waits for the database with an application that retries its database connection on start. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>The init container makes the dependency visible (<code>Init:0/1</code>) and keeps the app simple, but blocks every pod start, including restarts, on the dependency, and only checks once: the database can go away a second later. Retrying in the app handles the dependency disappearing at any time, lets the pod start and report not-ready meanwhile, and doesn't add a container. Prefer app retries for connections; use init containers for one-time preconditions such as fetching a file or preparing a volume.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/">Pod lifecycle</a>, <a href="https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/">Configure liveness, readiness and startup probes</a>, <a href="https://kubernetes.io/docs/concepts/workloads/pods/init-containers/">Init containers</a> and <a href="https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/">Sidecar containers</a>.</li>
+    <li>AWS Load Balancer Controller: <a href="https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/deploy/pod_readiness_gate/">Pod readiness gate</a>.</li>
+    <li>On this shelf: Handbook 3, Chapter 5 (signals and graceful shutdown).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch5">5 · Deployments and rollouts</a></div>
+</nav>

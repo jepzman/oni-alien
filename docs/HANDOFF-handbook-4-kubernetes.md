@@ -1,6 +1,6 @@
 # Handoff: Handbook 4 · Kubernetes in Practice
 
-Status as of **2026-12-01**: **Part I (chapters 1–3) and Appendix C written and checked; `next=4`.** Progress: §7;
+Status as of **2026-12-01**: **Parts I–II (chapters 1–8) and Appendix C written and checked; `next=9`.** Progress: §7;
 this book's own conventions (owner: "make the better judgment on what fits"): §8. The book is
 registered and on the shelf as "coming soon · 25 chapters planned", with a "next up" badge on Chapter 1. Outline,
 story (§3, team leads named), the two-track lab plan (kind and EKS, §4) and the EKS budget guardrails (§4.2) are
@@ -392,3 +392,36 @@ listed, exit 1). **Not verified, check on the first real run**: `aws eks describ
 (the reader can set `KUBERNETES_VERSION` instead); deploying `AWS::Budgets::Budget` and `BudgetsAction` from
 eu-west-1; whether the budget action's execution role needs more than `iam:Attach/DetachRolePolicy`; that deleting
 eksctl's stacks needs no permission beyond the reaper's policy; the tagging API's lag after deletions.
+
+### Part II (chapters 4–8): written 2026-12-01
+
+| Ch. | Story (casebook §5) | Lab | Run here? | EKS variant |
+| --- | --- | --- | --- | --- |
+| 4 | Tue 14 Mar 2028, liveness on the database takes checkout down | `probelab.py` (db + checkout roles), trap vs fixed probes, init container, clean stop | step 1 (Docker) **run**, output as printed; kind steps **written, not run** | same steps with the ECR image: **written, not run** |
+| 5 | Thu 13 Apr 2028, posters `2028.04.2` at half capacity | rollouts with a load pod, the 50 % release, `rollout status`, undo, the safe settings | the broken release's exit **run** with Docker; kind steps **written, not run** | repeat on EKS; the ALB part moved to ch. 10 (needs the load balancer controller): **written, not run** |
+| 6 | Wed 19 Apr 2028, the base64 password in Git | ConfigMap env vs file, Kustomize hashed names, immutable, Secret decoded | `base64` values checked; kind steps **written, not run** | External Secrets + Secrets Manager + Pod Identity: **written, not run** |
+| 7 | Tue 2 May 2028, 212 venues ordered twice | `bank.py` + `payouts.py`: kill and retry, keys; Job and a deleted pod; CronJob Allow vs Forbid | step 1 **run** locally (12 payments without keys, 8 with); the image **run** with Docker (killed + retry: 12); kind steps **written, not run** | Spot node group for the Job: **written, not run** |
+| 8 | Tue 16 May 2028, `search-1` stuck on its zone | emptyDir, WaitForFirstConsumer, StatefulSet identity, a cordoned node and a pinned volume | **written, not run** | EBS CSI add-on + Pod Identity, tagged gp3 class: **written, not run** |
+
+New lab files in `lab/` (downloads, printed via `.tmpl` templates): `probelab.py`, `probelab.Dockerfile`, `bank.py`,
+`payouts.py`, `payouts.Dockerfile`. Chapters 4 and 7 are now generated from `04-pods.tmpl` and `07-jobs.tmpl`
+(edit those, run `python3 scripts/gen_lab_appendix.py`, then build).
+
+Deviations in the runs (the book prints the plain commands):
+- Ch. 7 step 1 was run in a non-interactive shell: `kill %1` was done with `pkill -f bank.py`, and bash printed the
+  killed job as `/bin/bash: line 1:  1031 Killed …`; the book shows `Killed` and says shells differ.
+- Ch. 4 step 1 was re-run exactly as printed for the final output (an earlier run's IDs differ).
+- Docker builds here used `--network host`; the probelab and payouts images need nothing from the network beyond
+  the base image, so no CA injection was needed.
+
+Checks run for Part II: 14 printed lab files byte-identical to `lab/`; 21 YAML documents in chapters parse, with
+selectors matching template labels, containers named with images, Job restart policies valid (no schema validator:
+downloading kubeconform was refused by this session's permission check); unique ids, `aria-labelledby` and markers
+resolve; no stray markup in figure descriptions; all 10 new figures inspected at 1280 px light and dark and 375 px
+(fixed: Figure 4.3's dashed lines through text, Figure 6.2's long path, Figure 7.1's box widths); no page overflow;
+print of `all.html`: 0 clipped blocks.
+
+Facts stated that weren't verifiable here, to check on the first real run: the `preStop.sleep` action (current
+Kubernetes versions); native sidecars stable since 1.33; ESO's `external-secrets.io/v1` API (older releases
+`v1beta1`, the chapter says so); EKS's default KMS envelope encryption on current versions; the EBS CSI
+`tagSpecification_N` parameter and service-account name `ebs-csi-controller-sa`.

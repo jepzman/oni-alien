@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>StatefulSets and storage · Kubernetes in Practice</title>
+<meta name="description" content="Volumes, persistent volumes and StatefulSets, and the reasons Stagedoor&#x27;s database stays on RDS.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=ca41a78db7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 4</a> · <a href="index.html">Kubernetes in Practice</a></span><span>Part II · Chapter 8</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Running workloads</p>
+  <p class="chno">8</p>
+  <h1>StatefulSets and storage</h1>
+  <p class="promise">Pods are replaced all the time, and everything they wrote to their own filesystem goes with them. This chapter shows where data can live instead: scratch space that lasts as long as a pod, volumes that outlive it, and StatefulSets for programs that need a stable name and their own disk. It ends with the decision most teams should make about their main database, and why Stagedoor's stays outside the cluster.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Choose between ephemeral volumes, persistent volumes and storage outside the cluster.</li>
+      <li>Explain how a claim, a storage class and a persistent volume fit together, and what dynamic provisioning does.</li>
+      <li>Run a StatefulSet and explain its stable names, its own volume per pod, and its ordering.</li>
+      <li>Predict how zonal disks such as EBS constrain where a pod can run, and avoid stuck pods.</li>
+      <li>Decide whether a database belongs in the cluster.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="04-pods.html">Chapter 4</a> (pods) and <a href="05-deployments.html">Chapter 5</a> (controllers that replace pods).</li>
+      <li>The lab cluster (<a href="appendix-c-lab-setup.html">Appendix C</a>).</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes on kind, free; EKS variant with EBS volumes, under $0.01</dd>
+      <dt>Provider</dt><dd>EBS and EFS on AWS; Azure Disks and Persistent Disk compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>Event search lets fans find shows by artist, venue or city; it belongs to Diogo Ramos's Fans team and keeps its index on disk. In May 2028 it moved to the staging cluster as a StatefulSet of three pods, each with its own 20 GB EBS volume. On Tuesday 16 May, to save money overnight, staging's node group was scaled down to two nodes. The pods were rescheduled, except <code>search-1</code>, which stayed <code>Pending</code> for forty minutes with a message nobody on the Fans team had seen before: <code>volume node affinity conflict</code>. Its disk was in eu-west-1b; neither remaining node was.</p>
+  <p>The same week, Sasha asks the question every team moving to Kubernetes asks eventually: now that we can run stateful things in the cluster, should the ticketing database move in too?</p>
+</aside>
+
+<!-- ======================================================== 8.1 -->
+<h2 class="sec" id="s8-1"><span class="n">8.1</span>Where a pod's data can live</h2>
+
+<p class="lead">A container's own filesystem is the top, writable layer of its image (<a href="02-images.html">Chapter 2</a>): it's gone when the container is replaced, and with a read-only root filesystem it doesn't exist at all. Anything a program needs to write goes in a <span class="term">volume</span>, a directory mounted into the container from somewhere else. Where that somewhere is decides how long the data lives:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 8.1 · Kinds of storage, by lifetime</caption>
+    <thead><tr><th>Storage</th><th>Lives as long as</th><th>Good for</th></tr></thead>
+    <tbody>
+      <tr><td><code>emptyDir</code></td><td>the pod (survives container restarts, not pod replacement)</td><td>scratch space, caches, files shared by a pod's containers; <code>medium: Memory</code> for a RAM disk</td></tr>
+      <tr><td>ConfigMap, Secret, projected volumes</td><td>the object they come from</td><td>configuration (<a href="06-configuration.html">Chapter 6</a>)</td></tr>
+      <tr><td>Persistent volume (EBS, Azure Disk, Persistent Disk)</td><td>its claim, or longer</td><td>one pod's own durable disk: a search index, a queue's log</td></tr>
+      <tr><td>Shared file system (EFS, Azure Files, Filestore)</td><td>its claim, or longer</td><td>files several pods read and write at once</td></tr>
+      <tr><td>Outside the cluster (S3, RDS, a managed cache)</td><td>independently of the cluster</td><td>anything that matters most: uploads, the main database</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Set a <code>sizeLimit</code> on every <code>emptyDir</code>: it's carved from the node's disk (or memory), and a pod that fills it is evicted rather than filling the node (Handbook 3, Chapter 11, saw what a full disk does to everything else). Posters' thumbnail cache is an <code>emptyDir</code> with a 500 MB limit: if a pod is replaced, the cache refills from S3.</p>
+
+<!-- ======================================================== 8.2 -->
+<h2 class="sec" id="s8-2"><span class="n">8.2</span>Claims, classes and volumes</h2>
+
+<p>Durable storage is described by three objects, which separate what an application <em>needs</em> from how the platform <em>provides</em> it:</p>
+
+<figure class="wide" id="fig8-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 230" role="img" aria-labelledby="fig8-1-t fig8-1-d">
+      <title id="fig8-1-t">Dynamic provisioning: from a claim to a disk</title>
+      <desc id="fig8-1-d">Left, a PersistentVolumeClaim written by the application team: data-search-0, 20 gibibytes, ReadWriteOnce, storage class gp3. It names a StorageClass, gp3, written by the platform team, which says which CSI driver provisions disks, ebs.csi.aws.com, with parameters such as type gp3, and binding mode WaitForFirstConsumer: wait until a pod using the claim is scheduled. When the pod is scheduled to a node in eu-west-1b, the CSI driver creates an EBS volume in eu-west-1b and a PersistentVolume object describing it, with node affinity for that zone. The claim is bound to the volume. The kubelet on the node attaches and mounts the disk into the pod at /data. The PersistentVolume's reclaim policy, Delete or Retain, says what happens to the disk when the claim is deleted.</desc>
+      <defs><marker id="c8ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="pub" x="10" y="20" width="200" height="96" rx="5"/><text class="t-label" x="22" y="42">PersistentVolumeClaim</text><text class="t-mono" x="22" y="62">data-search-0</text><text class="t-small" x="22" y="82">20Gi · ReadWriteOnce</text><text class="t-small" x="22" y="100">class: gp3 · app team</text>
+      <path class="wire" d="M210 68 H262" marker-end="url(#c8ah)"/>
+      <rect class="node" x="266" y="20" width="220" height="96" rx="5"/><text class="t-label" x="278" y="42">StorageClass gp3</text><text class="t-small" x="278" y="62">driver: ebs.csi.aws.com</text><text class="t-small" x="278" y="80">type gp3 · WaitForFirstConsumer</text><text class="t-small" x="278" y="100">reclaim: Delete · platform team</text>
+      <path class="wire" d="M486 68 H538" marker-end="url(#c8ah)"/>
+      <rect class="node-accent" x="542" y="20" width="208" height="96" rx="5"/><text class="t-label on-accent" x="554" y="42">CSI driver creates</text><text class="t-small on-accent" x="554" y="62">an EBS volume in the zone</text><text class="t-small on-accent" x="554" y="80">where the pod was scheduled,</text><text class="t-small on-accent" x="554" y="100">and a PersistentVolume</text>
+      <path class="wire" d="M646 116 V148" marker-end="url(#c8ah)"/>
+      <rect class="priv" x="420" y="152" width="330" height="66" rx="5"/><text class="t-label" x="432" y="174">PersistentVolume pvc-3f1c…</text><text class="t-small" x="432" y="194">bound to data-search-0 · node affinity:</text><text class="t-small" x="432" y="210">zone eu-west-1b only</text>
+      <rect class="ext" x="10" y="152" width="380" height="66" rx="5"/><text class="t-label" x="22" y="174">pod search-0, on a node in eu-west-1b</text><text class="t-small" x="22" y="194">the kubelet attaches the disk to the node</text><text class="t-small" x="22" y="210">and mounts it at /data</text>
+      <path class="wire" d="M420 185 H394" marker-end="url(#c8ah)"/>
+    </svg>
+  </div>
+  <figcaption><b>Figure 8.1</b> The claim says what's needed, the class says how to provide it, the volume is what was provided. The volume's zone becomes a rule about where the pod may run.</figcaption>
+</figure>
+
+<ul>
+  <li>A <span class="term">PersistentVolumeClaim</span> (PVC) is a request for storage: a size, an <strong>access mode</strong> and a class. Pods name claims, never disks.</li>
+  <li>A <span class="term">StorageClass</span> says how to make a volume for a claim: which <strong>CSI driver</strong> (the plug-in that talks to the storage system), with what parameters, when to create it, what to do with it afterwards, and whether it may grow (<code>allowVolumeExpansion</code>).</li>
+  <li>A <span class="term">PersistentVolume</span> (PV) represents one real piece of storage. With <strong>dynamic provisioning</strong>, the driver creates the disk and its PV when a claim needs one; nobody creates PVs by hand.</li>
+</ul>
+
+<p>Access modes describe how many nodes may mount a volume: <code>ReadWriteOnce</code> (one node at a time: block disks such as EBS), <code>ReadWriteOncePod</code> (one pod), <code>ReadWriteMany</code> (many nodes: shared file systems such as EFS) and <code>ReadOnlyMany</code>. The <strong>reclaim policy</strong> decides what happens when the claim is deleted: <code>Delete</code> deletes the disk with it (the default for dynamic provisioning); <code>Retain</code> keeps the disk, for someone to deal with by hand. For data you can't rebuild, <code>Retain</code> plus backups (EBS snapshots, or volume snapshots through Kubernetes) is the safer choice.</p>
+
+<!-- ======================================================== 8.3 -->
+<h2 class="sec" id="s8-3"><span class="n">8.3</span>Zonal disks and stuck pods</h2>
+
+<p>An EBS volume exists in one availability zone and can only be attached to an instance in that zone. So once a claim is bound to a volume in eu-west-1b, its pod can only ever run on a node in eu-west-1b; the PV carries that rule as <em>node affinity</em>, and the scheduler obeys it. If no node in that zone has room, or no node in that zone exists, the pod stays <code>Pending</code> with <code>volume node affinity conflict</code>. That was <code>search-1</code>'s night.</p>
+
+<ol class="steps">
+  <li><strong><code>volumeBindingMode: WaitForFirstConsumer</code></strong> on every class of zonal disks: the volume is created in the zone where the pod was scheduled, rather than in a random zone first (<code>Immediate</code>), which could pin the pod to a zone with no room.</li>
+  <li><strong>Capacity in every zone a volume lives in.</strong> A node group (or a Karpenter pool, <a href="index.html#ch15">Chapter 15</a>) whose minimum covers each zone, and topology spread so a StatefulSet's pods, and therefore its volumes, are spread across zones in the first place (<a href="index.html#ch14">Chapter 14</a>).</li>
+  <li><strong>Replicas that can lose one.</strong> A zone outage takes its volumes with it until the zone returns; a StatefulSet that replicates its data between pods in different zones keeps serving. One that doesn't, doesn't.</li>
+</ol>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">A pod with a zonal disk is tied to that zone for life. Plan node capacity per zone, not per cluster.</p>
+</div>
+
+<!-- ======================================================== 8.4 -->
+<h2 class="sec" id="s8-4"><span class="n">8.4</span>StatefulSets</h2>
+
+<p>A Deployment's pods are interchangeable: random names, shared claims or none, replaced in any order. Some programs need the opposite: each replica has an identity and its own data, like the members of a database cluster or a search index's shards. A <span class="term">StatefulSet</span> gives each pod:</p>
+
+<figure class="wide" id="fig8-2">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 210" role="img" aria-labelledby="fig8-2-t fig8-2-d">
+      <title id="fig8-2-t">A StatefulSet's pods, names and volumes</title>
+      <desc id="fig8-2-d">A StatefulSet named search with three replicas and a headless Service named search. Three pods, search-0, search-1 and search-2, each with a stable DNS name such as search-0.search.default.svc.cluster.local, and each bound to its own claim from the volume claim template: data-search-0, data-search-1 and data-search-2. If search-1 is deleted, a new pod is created with the same name, search-1, and mounts the same claim, data-search-1, so it finds its old data. Pods are created in order 0, 1, 2 and removed in reverse order. Scaling down to one leaves the claims of search-1 and search-2 in place, so scaling up again restores their data.</desc>
+      <rect class="node-accent" x="10" y="10" width="740" height="40" rx="5"/><text class="t-label on-accent" x="24" y="35">StatefulSet search · replicas 3 · headless Service search · volumeClaimTemplates: data, 20Gi</text>
+      <rect class="node" x="10" y="64" width="236" height="62" rx="5"/><text class="t-label" x="22" y="86">pod search-0</text><text class="t-mono" x="22" y="108">search-0.search.default…</text>
+      <rect class="node" x="262" y="64" width="236" height="62" rx="5"/><text class="t-label" x="274" y="86">pod search-1</text><text class="t-mono" x="274" y="108">search-1.search.default…</text>
+      <rect class="node" x="514" y="64" width="236" height="62" rx="5"/><text class="t-label" x="526" y="86">pod search-2</text><text class="t-mono" x="526" y="108">search-2.search.default…</text>
+      <rect class="pub" x="10" y="138" width="236" height="32" rx="4"/><text class="t-mono" x="22" y="159">PVC data-search-0</text>
+      <rect class="pub" x="262" y="138" width="236" height="32" rx="4"/><text class="t-mono" x="274" y="159">PVC data-search-1</text>
+      <rect class="pub" x="514" y="138" width="236" height="32" rx="4"/><text class="t-mono" x="526" y="159">PVC data-search-2</text>
+      <text class="t-small" x="10" y="196">Created 0 → 1 → 2, removed 2 → 1 → 0. A replaced pod keeps its name and its claim; scaling down keeps the claims.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 8.2</b> Identity follows the name: <code>search-1</code> is always <code>search-1</code>, with the same disk and the same DNS name, wherever it runs.</figcaption>
+</figure>
+
+<ul>
+  <li>A <strong>stable name</strong> with an ordinal, <code>search-0</code> to <code>search-2</code>, kept when the pod is replaced.</li>
+  <li>A <strong>stable DNS name</strong> through a <em>headless</em> Service (<code>clusterIP: None</code>, <a href="index.html#ch9">Chapter 9</a>): <code>search-0.search.&lt;namespace&gt;.svc.cluster.local</code>, so members can find each other.</li>
+  <li><strong>Its own claim</strong> from <code>volumeClaimTemplates</code>: <code>data-search-0</code> and so on, reattached to whichever pod has that name.</li>
+  <li><strong>Ordering</strong>: by default pods are created one at a time in order and removed in reverse; updates go from the highest ordinal down. <code>podManagementPolicy: Parallel</code> drops the ordering where the program doesn't need it.</li>
+</ul>
+
+<p>Claims are kept when the StatefulSet is scaled down or deleted, by default; <code>persistentVolumeClaimRetentionPolicy</code> can delete them instead. Keeping them is the safe default, and the reason <code>lab-down.sh</code> deletes claims explicitly (<a href="appendix-c-lab-setup.html">Appendix C</a>): a forgotten claim is a disk you keep paying for.</p>
+
+<p>A StatefulSet gives identity and storage; it doesn't make a program replicate, back up, fail over or upgrade safely. Those are the program's job, or an <strong>operator</strong>'s: a controller written for one piece of software (CloudNativePG for PostgreSQL, operators for Kafka, Redis and others) that runs it on StatefulSets and handles the database administrator's routine.</p>
+
+<!-- ======================================================== 8.5 -->
+<h2 class="sec" id="s8-5"><span class="n">8.5</span>Should the database be in the cluster?</h2>
+
+<p>It can be. Operators are mature, and some teams run databases on Kubernetes very well. The question is whether it's worth it for <em>your</em> team, and the honest comparison is with a managed service, not with a database on a VM:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 8.2 · PostgreSQL on Amazon RDS, or in the cluster with an operator</caption>
+    <thead><tr><th></th><th>Amazon RDS</th><th>In the cluster (operator on StatefulSets)</th></tr></thead>
+    <tbody>
+      <tr><td>Backups and point-in-time recovery</td><td>built in, tested by AWS at scale</td><td>configured by you (often to S3); you test restores</td></tr>
+      <tr><td>Failover across zones</td><td>Multi-AZ, a setting</td><td>the operator's replication and promotion, on your nodes</td></tr>
+      <tr><td>Major upgrades</td><td>managed, with a blue/green option</td><td>the operator's procedure</td></tr>
+      <tr><td>Cluster upgrades and node replacement</td><td>don't affect it</td><td>every node drain is a database event (<a href="index.html#ch16">Chapter 16</a>)</td></tr>
+      <tr><td>Cost</td><td>a premium over EC2</td><td>nodes and disks, plus your team's time</td></tr>
+      <tr><td>Fits when</td><td>the database is critical and the team is small</td><td>many databases, strong in-house skills, or no managed service where you run</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>A good rule: put the data you can't lose where the most people have already practised losing it. For most teams in a cloud, that's the managed service, and the cluster runs the stateless services and the stateful things that can be rebuilt (caches, search indexes rebuilt from the database, queues with replicated logs).</p>
+
+<!-- ======================================================== 8.6 -->
+<h2 class="sec" id="s8-6"><span class="n">8.6</span>On EKS, and across providers</h2>
+
+<p>EKS needs a CSI driver for each kind of storage, installed as add-ons: the <strong>EBS CSI driver</strong> for block disks (it needs an AWS identity to create volumes: Pod Identity, <a href="index.html#ch18">Chapter 18</a>) and the <strong>EFS CSI driver</strong> for shared file systems. Define your own <code>gp3</code> StorageClass with <code>WaitForFirstConsumer</code> and make it the default; gp3 is cheaper than gp2 and its performance doesn't depend on its size. Tag the volumes the driver creates (the class's <code>tagSpecification_N</code> parameters), so you can find and account for them: the book's lab tags them <code>project=hb4-lab</code>, which is how the reaper finds forgotten ones. Pods on Fargate can't use EBS volumes, only EFS.</p>
+
+<div class="box box-provider">
+  <p class="label">On AKS and GKE</p>
+  <p>AKS provides <strong>Azure Disks</strong> (zonal, like EBS, or zone-redundant with ZRS disks) and <strong>Azure Files</strong> for shared storage, with CSI drivers installed by default. GKE provides <strong>Persistent Disk</strong> and <strong>Hyperdisk</strong> (zonal, or <em>regional</em> disks replicated across two zones, which let a pod move zones), and <strong>Filestore</strong> for shared storage. Zone-redundant and regional disks remove the stuck-pod problem of <a href="#s8-3">Section 8.3</a> at a higher price; EBS has no equivalent, so on AWS the answer is replication in the application or a managed service.</p>
+</div>
+
+<!-- ======================================================== 8.7 -->
+<h2 class="sec" id="s8-7"><span class="n">8.7</span>Lab: a StatefulSet that remembers, and a pod that can't move</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 8 · emptyDir, claims, a StatefulSet, a pinned volume</p>
+  <p><strong>You'll</strong> see an <code>emptyDir</code> disappear with its pod, watch a claim wait for its first consumer, run a three-pod StatefulSet whose pods keep their names and data, and reproduce <code>search-1</code>'s night: kind's local volumes are tied to one node, just as EBS volumes are tied to one zone. <strong>You need</strong> the lab cluster. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step, including the claims.</p>
+  <p><strong>Written, not yet run for this book</strong>; outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>Scratch space that lives with the pod.</strong>
+<pre><code>kubectl run scratch --image=busybox:1.37 --overrides='{"spec":{"containers":[{"name":"scratch","image":"busybox:1.37","command":["sleep","3600"],"volumeMounts":[{"name":"cache","mountPath":"/cache"}]}],"volumes":[{"name":"cache","emptyDir":{"sizeLimit":"50Mi"}}]}}'
+kubectl exec scratch -- sh -c 'echo thumbnail &gt; /cache/t1; ls /cache'
+kubectl delete pod scratch</code></pre>
+  Expect <code>t1</code>. Run the same <code>kubectl run</code> again and <code>ls /cache</code>: empty, because a new pod has a new <code>emptyDir</code>. Delete it.</li>
+  <li><strong>A claim that waits.</strong> kind's default StorageClass, <code>standard</code>, uses a provisioner that creates a directory on one node; it binds in <code>WaitForFirstConsumer</code> mode, like a good EBS class.
+<pre><code>kubectl get storageclass
+kubectl create -f - &lt;&lt;'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: lonely}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+EOF
+kubectl get pvc lonely
+kubectl describe pvc lonely | tail -2</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  2h
+persistentvolumeclaim/lonely created
+NAME     STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+lonely   Pending                                      standard       1s
+  Normal  WaitForFirstConsumer  …  waiting for first consumer to be created before binding</code></pre>
+  No pod uses it, so no volume is made yet: that's the point of the mode. Delete it with <code>kubectl delete pvc lonely</code>.</li>
+  <li><strong>A StatefulSet.</strong> Three pods; each writes its identity to its volume once, and prints what it finds there:
+<p class="code-title"><span>search.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># search.yaml · three pods with stable names, stable DNS and a volume each</span>
+apiVersion: v1
+kind: Service
+metadata: {name: search}
+spec:
+  clusterIP: None                    <span class="c"># headless: DNS names for each pod, no load balancing</span>
+  selector: {app: search}
+  ports: [{port: 8080}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: search}
+spec:
+  serviceName: search
+  replicas: 3
+  selector: {matchLabels: {app: search}}
+  template:
+    metadata: {labels: {app: search}}
+    spec:
+      containers:
+        - name: search
+          image: busybox:1.37
+          command: ["sh", "-c", "[ -f /data/id ] || echo \"$(hostname) first started $(date -u +%H:%M:%S)\" &gt; /data/id; cat /data/id; sleep 3600"]
+          volumeMounts: [{name: data, mountPath: /data}]
+          resources: {requests: {cpu: 10m, memory: 8Mi}, limits: {memory: 16Mi}}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 1Gi}}</code></pre>
+<pre><code>kubectl apply -f search.yaml
+kubectl rollout status statefulset/search
+kubectl get pods -l app=search -o wide
+kubectl get pvc
+for i in 0 1 2; do kubectl logs search-$i; done</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME       READY   STATUS    RESTARTS   AGE   IP           NODE
+search-0   1/1     Running   0          30s   10.244.1.9   lab-worker
+search-1   1/1     Running   0          22s   10.244.3.7   lab-worker3
+search-2   1/1     Running   0          14s   10.244.2.8   lab-worker2
+NAME            STATUS   VOLUME          CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+data-search-0   Bound    pvc-1c2f…       1Gi        RWO            standard       30s
+data-search-1   Bound    pvc-7a90…       1Gi        RWO            standard       22s
+data-search-2   Bound    pvc-d4e3…       1Gi        RWO            standard       14s
+search-0 first started 10:02:11
+search-1 first started 10:02:19
+search-2 first started 10:02:27</code></pre>
+  Started in order, eight seconds apart, each with its own claim. Their DNS names work from any pod: <code>kubectl run -it --rm dns --image=busybox:1.37 --restart=Never -- nslookup search-1.search</code> returns one address, <code>search-1</code>'s.</li>
+  <li><strong>Identity survives replacement.</strong>
+<pre><code>kubectl delete pod search-1
+kubectl wait --for=condition=Ready pod/search-1 --timeout=60s
+kubectl logs search-1</code></pre>
+  Expect <code>search-1 first started 10:02:19</code>: the <em>old</em> time. A new pod, with the same name, found the same disk. Now scale down to one and back to three: <code>kubectl scale statefulset search --replicas=1</code>, then <code>--replicas=3</code>. <code>kubectl get pvc</code> still lists all three claims in between, and the logs show the original times again.</li>
+  <li><strong>Break it on purpose: <code>search-1</code>'s night.</strong> Find the node that holds <code>search-1</code>'s volume, make that node unavailable, and replace the pod:
+<pre><code>node=$(kubectl get pod search-1 -o jsonpath='{.spec.nodeName}'); echo $node
+kubectl get pv $(kubectl get pvc data-search-1 -o jsonpath='{.spec.volumeName}') -o jsonpath='{.spec.nodeAffinity}'; echo
+kubectl cordon $node
+kubectl delete pod search-1
+kubectl get pod search-1
+kubectl describe pod search-1 | grep FailedScheduling</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>lab-worker3
+{"required":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["lab-worker3"]}]}]}}
+node/lab-worker3 cordoned
+pod "search-1" deleted
+NAME       READY   STATUS    RESTARTS   AGE
+search-1   0/1     Pending   0          3s
+  Warning  FailedScheduling  …  0/4 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 1 node(s) were unschedulable, 2 node(s) had volume node affinity conflict. …</code></pre>
+  The volume belongs to <code>lab-worker3</code>; that node takes no new pods; every other node is the wrong place for the disk. On EKS the rule says “zone” instead of “host”, and the cause is usually that no node is left in the zone, but the message and the stuck pod are the same. <code>kubectl uncordon $node</code> and the pod starts at once.</li>
+  <li><strong>Clean up.</strong> Deleting the StatefulSet keeps the claims; delete them too:
+<pre><code>kubectl delete -f search.yaml
+kubectl get pvc
+kubectl delete pvc -l app=search
+kubectl get pvc,pv</code></pre>
+  Expect the three claims to be listed after the StatefulSet is gone, and nothing at the end. This is the end of Part II: if you're stopping, <code>kind delete cluster --name lab</code>.</li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS: EBS volumes, and a zone with no room (written, not yet run)</p>
+  <p>Install the EBS CSI driver with an identity allowed to manage volumes, add a tagged gp3 class, and repeat steps 3–5. Three 1 GiB gp3 volumes for half an hour cost a fraction of a cent.</p>
+<pre><code>eksctl create podidentityassociation --cluster hb4-lab --namespace kube-system \
+  --service-account-name ebs-csi-controller-sa --role-name hb4-lab-ebs-csi \
+  --permission-policy-arns arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy
+eksctl create addon --cluster hb4-lab --name aws-ebs-csi-driver --wait</code></pre>
+<p class="code-title"><span>gp3.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># gp3.yaml · the lab's EBS class: created where the pod lands, tagged so the reaper can find it</span>
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: gp3}
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+parameters:
+  type: gp3
+  tagSpecification_1: "project=hb4-lab"</code></pre>
+<pre><code>kubectl apply -f gp3.yaml
+<span class="c"># in search.yaml's volumeClaimTemplates spec, add:   storageClassName: gp3</span>
+kubectl apply -f search.yaml
+kubectl get pv -o custom-columns=NAME:.metadata.name,CLAIM:.spec.claimRef.name,ZONE:.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]</code></pre>
+  <p>Expect each volume to be in its pod's zone (two zones, with two nodes). For step 5, cordon the node in <code>search-1</code>'s zone and delete the pod: <code>volume node affinity conflict</code>, now about a zone. Clean up with step 6; the claims' deletion deletes the EBS volumes (reclaim <code>Delete</code>), and <code>leftovers.sh</code> confirms no <code>project=hb4-lab</code> volume is left. This ends sitting 1: run <code>./lab-down.sh</code>.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Set <code>podManagementPolicy: Parallel</code> and compare the start times. (2) Add <code>persistentVolumeClaimRetentionPolicy: {whenDeleted: Delete, whenScaled: Retain}</code> and check what deleting the StatefulSet now does to the claims. (3) Grow a claim: on EKS, edit <code>data-search-0</code>'s request to 2Gi and watch the volume and the file system grow without a restart (<code>allowVolumeExpansion</code>); on kind, see why it's refused.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: capacity per zone, and a database that stays put</p>
+  <p>Staging's node group now keeps at least one node in each of the three zones, and the search StatefulSet spreads its pods across zones (<a href="index.html#ch14">Chapter 14</a> makes it a rule), so every volume always has a node in its zone. Event search replicates its index between its three pods, so losing a zone loses no data, and the index can be rebuilt from the database in an hour if it must. The platform's default StorageClass is gp3 with <code>WaitForFirstConsumer</code>, tagged with the owning team.</p>
+  <p>Sasha's question gets a decision record of its own: the ticketing database <strong>stays on Amazon RDS</strong> (Handbook 6 tells its story), as do payments' data and the uploads in S3. The cluster runs things that can be rebuilt; the data Stagedoor can't lose lives where backups, failover and upgrades are AWS's daily routine. To be reviewed if the number of databases grows past what the team can manage on RDS.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s8-8"><span class="n">8.8</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 8.3 · Storage symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Pod <code>Pending</code>, “volume node affinity conflict”</td><td><code>kubectl get pv &lt;pv&gt; -o yaml</code> (node affinity)</td><td>no schedulable node in the volume's zone</td></tr>
+      <tr><td>PVC <code>Pending</code> with a pod waiting for it</td><td><code>kubectl describe pvc</code></td><td>no default class, a wrong class name, or the CSI driver can't create volumes (often its identity's permissions)</td></tr>
+      <tr><td>Pod stuck in <code>ContainerCreating</code>, “Multi-Attach error”</td><td><code>kubectl describe pod</code></td><td>a <code>ReadWriteOnce</code> disk is still attached to another node (a pod on a dead node); it's released when that pod is gone</td></tr>
+      <tr><td>Pod evicted, “ephemeral local storage usage exceeds”</td><td><code>kubectl describe pod</code></td><td>an <code>emptyDir</code> or the container's writable layer outgrew its limit</td></tr>
+      <tr><td>Disks still billed after the app was deleted</td><td><code>kubectl get pvc -A</code>; <code>leftovers.sh</code></td><td>claims kept by a StatefulSet, or <code>Retain</code> volumes</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum8">
+  <h2 class="sec" id="sum8"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A container's own filesystem dies with it. <code>emptyDir</code> lives with the pod (set a <code>sizeLimit</code>); persistent volumes outlive pods; the most important data lives outside the cluster.</li>
+    <li>A <strong>PersistentVolumeClaim</strong> asks, a <strong>StorageClass</strong> says how, a <strong>PersistentVolume</strong> is what was provided; CSI drivers provision dynamically.</li>
+    <li>Zonal disks pin their pods to a zone: <code>WaitForFirstConsumer</code>, capacity in every zone, and replication that survives a zone.</li>
+    <li>A <strong>StatefulSet</strong> gives each pod a stable name, DNS name and claim, with ordered start and stop; claims outlive it unless told otherwise.</li>
+    <li>StatefulSets don't replicate, back up or fail over; programs or operators do. For a critical database, compare with a managed service honestly.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Volume</dt><dd>A directory mounted into a pod's containers from outside the container image, with a lifetime set by its type.</dd>
+    <dt>emptyDir</dt><dd>A volume created empty with a pod and deleted with it; shared by the pod's containers.</dd>
+    <dt>PersistentVolumeClaim</dt><dd>A request for durable storage of a size, access mode and class, which pods mount by name.</dd>
+    <dt>StorageClass</dt><dd>A description of how to provision volumes: the CSI driver, its parameters, the binding mode and the reclaim policy.</dd>
+    <dt>PersistentVolume</dt><dd>An object representing one piece of real storage, bound to at most one claim.</dd>
+    <dt>CSI driver</dt><dd>A plug-in implementing the Container Storage Interface, which creates, attaches and mounts a storage system's volumes for Kubernetes.</dd>
+    <dt>WaitForFirstConsumer</dt><dd>A binding mode that delays creating a volume until a pod using its claim has been scheduled, so the volume is made where the pod is.</dd>
+    <dt>StatefulSet</dt><dd>A controller for pods with stable names, stable DNS names and a claim each, created and removed in order.</dd>
+    <dt>Operator</dt><dd>A controller that encodes the operation of one piece of software, such as a database, on Kubernetes.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What happens to the data in an <code>emptyDir</code> when its container restarts, and when its pod is replaced? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>A container restart keeps it: the <code>emptyDir</code> belongs to the pod, which is unchanged. Pod replacement (a new pod, after deletion, eviction or a rollout) loses it: the new pod gets a new, empty <code>emptyDir</code>.</p></details>
+    </li>
+    <li>
+      <p>Explain why a StorageClass for EBS should use <code>WaitForFirstConsumer</code>, with an example of what goes wrong with <code>Immediate</code>. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>EBS volumes are zonal, and a pod can only use a volume in its node's zone. With <code>Immediate</code>, the volume is created as soon as the claim exists, in some zone, before the scheduler has chosen a node; the pod is then forced into that zone, which may have no room or no nodes, leaving it <code>Pending</code>. With <code>WaitForFirstConsumer</code>, the scheduler picks a node first and the volume is created in that node's zone.</p></details>
+    </li>
+    <li>
+      <p>Write the parts of a StatefulSet manifest that give three replicas each a 10 GiB gp3 volume and a stable DNS name. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>A headless Service (<code>clusterIP: None</code>) selecting the pods; in the StatefulSet, <code>serviceName</code> set to that Service, <code>replicas: 3</code>, a pod template mounting a volume named <code>data</code>, and <code>volumeClaimTemplates</code> with a claim named <code>data</code>: <code>accessModes: [ReadWriteOnce]</code>, <code>storageClassName: gp3</code>, <code>resources.requests.storage: 10Gi</code>. Pods are then reachable as <code>&lt;name&gt;-0.&lt;service&gt;.&lt;namespace&gt;.svc.cluster.local</code>.</p></details>
+    </li>
+    <li>
+      <p>After a node failure, a StatefulSet pod has been in <code>ContainerCreating</code> for ten minutes with “Multi-Attach error for volume”. What's happening, and what can you do? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The pod's <code>ReadWriteOnce</code> volume is still recorded as attached to the failed node, because its old pod there hasn't been confirmed gone, so it can't be attached to the new node. Kubernetes waits to avoid two writers. Once the old node is confirmed dead (deleted from the cluster, or the old pod force-deleted after making sure the node really is down), the volume is detached and attached to the new node. Kubernetes' non-graceful node shutdown feature (an <code>out-of-service</code> taint on the dead node) speeds this up safely.</p></details>
+    </li>
+    <li>
+      <p>Design storage for a search service that must survive the loss of one availability zone, on EKS. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A StatefulSet with three replicas spread across three zones (topology spread on zone), each with its own gp3 volume from a <code>WaitForFirstConsumer</code> class, and the search engine configured to replicate each shard to at least one other replica in another zone. Node capacity with a minimum in each zone. Readiness that fails while a replica is rebuilding. Regular snapshots, or the ability to rebuild the index from the source database. A PodDisruptionBudget so maintenance takes one replica at a time (Chapter 16).</p></details>
+    </li>
+    <li>
+      <p>Compare running Stagedoor's ticketing PostgreSQL on Amazon RDS with running it in the cluster using an operator. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>RDS gives managed backups and point-in-time recovery, Multi-AZ failover, managed upgrades and independence from cluster upgrades and node drains, at a price premium and with less control. An operator on StatefulSets gives control, possibly lower infrastructure cost and one platform, but the team must configure and test backups, failover and upgrades, and every node drain and cluster upgrade becomes a database event. For one critical database and a small platform group, RDS; the operator suits many databases and strong in-house database skills.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/concepts/storage/volumes/">Volumes</a>, <a href="https://kubernetes.io/docs/concepts/storage/persistent-volumes/">Persistent volumes</a>, <a href="https://kubernetes.io/docs/concepts/storage/storage-classes/">Storage classes</a> and <a href="https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/">StatefulSets</a>.</li>
+    <li>Amazon EKS: <a href="https://docs.aws.amazon.com/eks/latest/userguide/ebs-csi.html">Amazon EBS CSI driver</a> and <a href="https://docs.aws.amazon.com/eks/latest/userguide/efs-csi.html">Amazon EFS CSI driver</a>.</li>
+    <li><a href="https://cloudnative-pg.io/">CloudNativePG</a>, a PostgreSQL operator, to see what running a database in the cluster involves.</li>
+    <li>On this shelf: Handbook 6 (PostgreSQL in production, including RDS) and the Data &amp; Database Patterns notebook.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="index.html#ch9">9 · Services and cluster DNS</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 4 · Kubernetes in Practice</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

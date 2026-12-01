@@ -1,8 +1,10 @@
-"""Handbook 4, Appendix C: fill the template's {{FILE:name}} markers with the lab files, exactly as they are on disk.
+"""Handbook 4: fill each template's {{FILE:name}} markers with the lab files, exactly as they are on disk.
+
+Every content/handbooks/kubernetes/<page>.tmpl becomes <page>.html (Appendix C, and chapters that print lab files).
 
     python3 scripts/gen_lab_appendix.py      # then python3 scripts/build_notes.py
 
-Edit a lab file in content/handbooks/kubernetes/lab/, or the template, never the generated appendix.
+Edit a lab file in content/handbooks/kubernetes/lab/, or a .tmpl, never the generated .html.
 """
 import html
 import re
@@ -30,7 +32,7 @@ def block(name):
     return "<pre><code>" + "\n".join(line(c) for c in text.split("\n")) + "</code></pre>"
 
 
-template = (BOOK / "appendix-c-lab-setup.tmpl").read_text()
-out = re.sub(r"\{\{FILE:([^}]+)\}\}", lambda m: block(m.group(1)), template)
-(BOOK / "appendix-c-lab-setup.html").write_text(out)
-print(f"appendix-c-lab-setup.html: {len(out):,} characters")
+for template in sorted(BOOK.glob("*.tmpl")):
+    out = re.sub(r"\{\{FILE:([^}]+)\}\}", lambda m: block(m.group(1)), template.read_text())
+    template.with_suffix(".html").write_text(out)
+    print(f"{template.with_suffix('.html').name}: {len(out):,} characters")
