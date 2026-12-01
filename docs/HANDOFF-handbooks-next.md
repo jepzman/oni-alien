@@ -1,8 +1,8 @@
 # Handoff: Series 3, the next handbooks (3–8). Draft for owner review
 
 Status as of **2026-11-27**: **Handbook 3 (Linux) complete: 21 chapters and appendices A–E.** Progress and
-briefs: **`docs/HANDOFF-handbook-3-linux.md`**. **Handbook 4 (Kubernetes): outline drafted 2026-12-01, on the shelf as
-"coming soon", awaiting owner review: `docs/HANDOFF-handbook-4-kubernetes.md`.** Handbooks 5–8 are still outlines. Handbooks 1 (*Networking in the
+briefs: **`docs/HANDOFF-handbook-3-linux.md`**. **Handbook 4 (Kubernetes): plan approved 2026-12-01 (labs written, not run; EKS
+budget guardrails), on the shelf as "coming soon", writing on hold: `docs/HANDOFF-handbook-4-kubernetes.md`.** Handbooks 5–8 are still outlines. Handbooks 1 (*Networking in the
 Cloud*) and 2 (*Identity and Access in the Cloud*) are complete.
 
 ### Owner decisions (2026-11-27)
@@ -64,8 +64,8 @@ Everything below already works; a new book is mostly configuration.
 | --- | --- | --- |
 | Linux shell, coreutils, Python 3 | yes | **Handbook 3's labs mostly run here**; systemd as PID 1 probably not (it's a container): check, and use a disposable VM (Multipass) in the reader's lab setup for the systemd chapters |
 | PostgreSQL 16 server + `psql` | yes (`/usr/lib/postgresql/16/bin`) | **Handbook 6's labs can run for real**: `initdb` a scratch cluster in the scratchpad |
-| Docker CLI | yes (daemon not checked) | `kind` clusters for Handbook 4, if the daemon runs |
-| `kind`, `kubectl`, `helm` | no | Handbook 4: install first (GitHub releases, `dl.k8s.io`); if the network blocks it, request the hosts |
+| Docker CLI | yes; `dockerd` starts and runs containers (checked 2026-12-01) | but the machine uses cgroup v1 and `kind create cluster` fails at `kubeadm init` (kind v0.33.0, node images v1.37.3 and v1.34.11): Handbook 4's labs are written, not run |
+| `kind`, `kubectl`, `helm` | not installed; kind and kubectl download fine (GitHub releases, `dl.k8s.io`) | `get.helm.sh`, `registry.k8s.io` and `quay.io` are blocked by the network policy (2026-12-01) |
 | Terraform (OpenTofu for comparison) | no | Handbook 5: install first; also validate Handbook 1's untested Terraform labs |
 
 Rule carried over from Handbooks 1–2: what couldn't be run is said plainly in the handoff and never presented as tested.

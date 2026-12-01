@@ -1,8 +1,10 @@
 # Handoff: Handbook 4 · Kubernetes in Practice
 
-Status as of **2026-12-01**: **outline drafted; no chapters written.** The book is registered and on the shelf as
-"coming soon · 25 chapters planned", with a "next up" badge on Chapter 1. Outline, story (§3) and a two-track lab
-plan (kind and EKS, §4) approved 2026-12-01; the story moves into `docs/stagedoor-casebook.md` §5 when Part I is written.
+Status as of **2026-12-01**: **plan approved; no chapters written; on hold until the owner says start.** The book is
+registered and on the shelf as "coming soon · 25 chapters planned", with a "next up" badge on Chapter 1. Outline,
+story (§3, team leads named), the two-track lab plan (kind and EKS, §4) and the EKS budget guardrails (§4.2) are
+approved. **Every lab is written, not run** (§4.3) until the owner runs them on their own machine. The story moves into
+`docs/stagedoor-casebook.md` §5 when Part I is written.
 
 Read first: `docs/HANDOFF-handbooks.md` §1–2 (what a handbook is, voice, building blocks, look),
 `docs/HANDOFF-handbooks-next.md` §0 (mechanics) and §4 (where this outline came from),
@@ -10,11 +12,16 @@ Read first: `docs/HANDOFF-handbooks.md` §1–2 (what a handbook is, voice, buil
 
 ## 1. Owner decisions
 
-**2026-12-01: the owner approved the recommendations below** ("your recommendation looks good"): Argo CD, Karpenter,
-25 chapters, Kyverno with ValidatingAdmissionPolicy as a section, the 2028 story in §3 and Part I first. The same day
-the owner asked for an **EKS version of every lab**, with its cost: §4.1. Still open: names (and pronouns) for the
-three new team leads; whether the EKS track's total of about $4 is acceptable (the series' rule so far is labs under
-about $1, which each EKS sitting meets but the whole track doesn't).
+All decided by the owner on 2026-12-01:
+
+- **The recommendations below**: Argo CD, Karpenter, 25 chapters, Kyverno with ValidatingAdmissionPolicy as a
+  section, the 2028 story in §3, Part I first.
+- **An EKS version of every lab** (§4.1). **The cost (about $4–5 for the whole track) is fine**, on condition that the
+  book ships **guardrails that make overspending hard even if the reader forgets** (§4.2).
+- **Labs are written, not run** for now (§4.3). The owner will run them later from a local machine; the book is then
+  updated with real outputs.
+- **Team leads**: two men and one woman, named in §3 (Diogo Ramos, Inês Carvalho, Javier Ortega).
+- **Plan first, writing later**: no chapters until the owner says start.
 
 | # | Question | Decided |
 | --- | --- | --- |
@@ -22,8 +29,8 @@ about $1, which each EKS sitting meets but the whole track doesn't).
 | 2 | Node autoscaling in ch. 15: **Karpenter** or Cluster Autoscaler? | **Karpenter** (EKS's direction; Cluster Autoscaler compared, since it's what AKS and GKE build on) |
 | 3 | Length: **25 chapters** as outlined, or trim to ~21 like Handbook 3 (e.g. merge 8 into 6, 21 into 20, 24 into 23)? | **25** (the platform part, V, is what sets this book apart) |
 | 4 | Policy engine in ch. 19: **Kyverno**, or the built-in **ValidatingAdmissionPolicy** (CEL) as the main tool? | **Kyverno** main, ValidatingAdmissionPolicy as a section (it needs no install, so readers should know it) |
-| 5 | The story in §3 (dates, episodes, the payment service staying on ECS Fargate) | approve or change |
-| 6 | Writing approved? Start with Part I (ch. 1–3) like Handbook 3? | yes, Part I first |
+| 5 | The story in §3 (dates, episodes, the payment service staying on ECS Fargate) | **approved** |
+| 6 | Writing approved? Start with Part I (ch. 1–3) like Handbook 3? | yes, Part I first, **when the owner says start** |
 
 ## 2. Where things are
 
@@ -34,9 +41,9 @@ about $1, which each EKS sitting meets but the whole track doesn't).
 | Build | `kubernetes` added to `BOOKS` in `scripts/build_handbooks.py`; `python3 scripts/build_notes.py` |
 | Cover | `.book--hb4` in `public/assets/bujo.css` (pine `#1F3D2E`, green band `#5CC98A`) |
 | PDFs | none until a chapter exists; then add `handbooks/kubernetes` to `rebuild` in `pdf-build.json` |
-| Story | proposed in §3 below; `docs/stagedoor-casebook.md` §5 once approved |
+| Story | approved in §3 below; copied to `docs/stagedoor-casebook.md` §5 when Part I is written |
 
-## 3. The story (proposal): Stagedoor in 2028
+## 3. The story: Stagedoor in 2028 (approved)
 
 **Where Stagedoor is at the start** (must match Handbook 5 when that's written; whichever is written first sets it):
 since 2027 on AWS in **eu-west-1** (Ireland), three zones, built with Terraform; Spain live since 2027; about
@@ -46,12 +53,21 @@ Four product teams plus a small platform group:
 | Team | Owns | Lead |
 | --- | --- | --- |
 | Checkout | ticketing, seat holds, the waiting room | Sasha Petrova |
-| Fans | web, app API, accounts, notifications | (new character, to name) |
-| Venues | venue tools, posters, payouts, reports | (new character, to name) |
-| Door | `scan.stagedoor.example`, the door app's API | (new character, to name) |
+| Fans | web, app API, accounts, notifications | Diogo Ramos |
+| Venues | venue tools, posters, payouts, reports | Inês Carvalho |
+| Door | `scan.stagedoor.example`, the door app's API | Javier Ortega |
 | Platform | AWS, Terraform, the cluster | Rafaela Costa (lead), Tiago Neves joins in March 2028 |
 
-Pronouns of any new character are decided when they're named and recorded in the casebook, never inferred.
+New characters (owner, 2026-12-01: two men and one woman; names checked against every other story on the shelf, no
+clashes). Pronouns are canon and go into the casebook's people table with them:
+
+| Who | Pronouns | Role and background |
+| --- | --- | --- |
+| **Diogo Ramos** | he/him | Fans team lead; joined in 2025 as a web developer and built the fan app's API. Was given `cluster-admin` during the EKS trial and argues to keep it (ch. 17); ends up the golden path's first happy customer (ch. 21) |
+| **Inês Carvalho** | she/her | Venues team lead; joined in 2027 from a bank's payments team. Owns the payouts job, so the near double payment (ch. 7) is hers to fix; insists on the idempotency key |
+| **Javier Ortega** | he/him | Door team lead; joined in Madrid in 2027 for the Spain launch and took over the door-scanning API Marco built in 2024. His scan API is the one reachable from every pod until ch. 12 |
+
+Spain launch and Javier's arrival (2027) are facts Handbook 5 must keep.
 
 **Pain points in January 2028**: 25 copies of nearly the same task definition and pipeline, each drifting; ECS
 service autoscaling on CPU reacts after a ten-minute on-sale has already peaked; the payouts and reports jobs
@@ -94,8 +110,8 @@ Open: the casebook's arc table says Handbook 6's RDS move is 2027–2028; this b
 
 ## 4. Labs
 
-Every lab has **two tracks**: **kind** on a laptop (free, the default) and **EKS** (§4.1, about $4 for the whole
-book). The kind track teaches every idea; the EKS track adds what only a real cloud shows: real zones, real load
+Every lab has **two tracks**: **kind** on a laptop (free, the default) and **EKS** (§4.1, about $4–5 for the whole
+book, protected by the guardrails in §4.2). All of them are **written, not run** for now (§4.3). The kind track teaches every idea; the EKS track adds what only a real cloud shows: real zones, real load
 balancers, VPC addresses, IAM, EBS volumes, node groups and a real control-plane upgrade. In each chapter's lab box
 the EKS steps are a clearly marked variant ("On EKS"), not a separate lab, so the two never drift apart. Versions
 are pinned when writing starts (Kubernetes, kind, kubectl, helm, eksctl, Argo CD, Kyverno, KEDA, Karpenter, the AWS
@@ -137,7 +153,8 @@ Load Balancer Controller) and stated in Appendix C.
 - **Two t3.medium on-demand nodes**, 20 GB gp3 disks; Spot only where a lab needs it (ch. 7, 15).
 - Control-plane logging off except in ch. 22; no Container Insights; no extended-support Kubernetes version
   (extended support is $0.60/hour instead of $0.10).
-- **A budget alert** (AWS Budgets, free) at $5 before the first sitting, and the `leftovers.sh` check after every one.
+- **The guardrails stack** (§4.2) deployed before the first sitting: budget alerts, a spending lock and an automatic
+  clean-up that deletes a forgotten lab cluster on its own.
 
 Draft cluster file (not yet run; versions pinned when writing starts):
 
@@ -210,13 +227,63 @@ track, but say "check your account" rather than promise it.
 6. Run `leftovers.sh`: lists anything tagged `project=hb4-lab` or named `hb4-lab` (instances, load balancers,
    `available` EBS volumes, ENIs, Elastic IPs, CloudFormation stacks). It must print nothing.
 
-**Before writing the EKS steps**: they need a real AWS account to run. This environment has none, so the EKS
-variants must be run by the owner (or a session with credentials) before they're called tested, exactly as the AWS
-labs of Handbooks 1–2. Until then the handoff lists them as "written, not run".
+In practice the reader runs `lab-down.sh` (§4.2), which does steps 1–6 in this order; the list stays in Appendix C
+so a reader can do it by hand and knows what the script does.
 
-**Before writing**: install kind, kubectl and helm in the session (GitHub releases, `dl.k8s.io`) and check the Docker
-daemon runs here; `docs/HANDOFF-handbooks-next.md` §0 says the daemon wasn't checked. If kind can't run in this
-environment, say so in the handoff and never present an unrun lab as tested (the rule from Handbooks 1–3).
+### 4.2 Budget guardrails: so a forgotten cluster can't run up a bill
+
+The owner's condition for the EKS track: protection that works **even if the reader forgets to clean up**. Five layers,
+from "you're told" to "it's deleted for you". The reader deploys them once, before sitting 1, from Appendix C.
+
+| Layer | What it does | When it acts | Cost |
+| --- | --- | --- | --- |
+| 1 · Budget alerts | an AWS Budget `hb4-lab` of **$5 a month**; email at $2.50 and $4 actual, and at $5 forecast | hours after the spend (billing data lags up to a day), so a backstop, not the main guard | free (first two budgets) |
+| 2 · Spending lock | a **budget action** at $5 actual attaches a deny policy to the `hb4-lab` IAM role used for the labs: no new clusters, instances, volumes, load balancers, NAT gateways or Elastic IPs | at $5; nothing new can start, so the bill stops growing once the reaper runs | free |
+| 3 · **The reaper** | a small Lambda run **every 15 minutes** by EventBridge Scheduler: anything tagged `project=hb4-lab` whose `expires-at` tag has passed (or, with no tag, older than 5 hours) is deleted in the clean-up order of §4.1; it emails what it deleted | at most 15 minutes after the deadline | free tier (a few hundred short runs) |
+| 4 · Cost Anomaly Detection | AWS's own monitor on the account, emailing on unusual spend | daily | free |
+| 5 · The sitting scripts | `lab-up.sh`, `lab-extend.sh`, `lab-down.sh`, `leftovers.sh` (below) | every sitting | free |
+
+**The sitting scripts** (Appendix C; also in the book's lab files):
+
+- `lab-up.sh [hours]` (default 3, maximum 5): **refuses to start** if a cluster `hb4-lab` already exists or the month's
+  spend is past $4; tags everything with `project=hb4-lab` and `expires-at` = now + hours; creates the cluster from
+  `lab-cluster.yaml`; prints the deadline in local time; rings the terminal and prints a reminder 30 minutes before it.
+- `lab-extend.sh [hours]`: moves `expires-at` later, never past 6 hours from creation.
+- `lab-down.sh`: the clean-up order of §4.1, steps 1–5, then `leftovers.sh`.
+- `leftovers.sh`: lists anything still tagged or named `hb4-lab` (instances, load balancers, `available` EBS volumes,
+  ENIs, Elastic IPs, CloudFormation stacks, ECR repositories, secrets, queues, buckets, log groups); **prints nothing
+  and exits 0 when clean**, exits 1 otherwise.
+
+**Worst case with the guardrails**: a reader who creates a cluster and walks away loses one sitting's time plus at
+most 15 minutes, about **$1**, instead of $150 a month. Without the reaper (if it were ever removed), the lock and
+alerts still cap new spend at about $5, but a running cluster keeps costing until someone deletes it; the book says so.
+
+**At the end of the book**: `lab-down.sh`, `leftovers.sh`, then delete the guardrails stack. Keep the budget alerts for
+one more month (late charges arrive after the resources are gone).
+
+How it's built: one CloudFormation template, `guardrails.yaml` (budget, budget action and its execution role, the
+`hb4-lab` lab role, the reaper Lambda in Python with only the delete permissions it needs, the schedule, an SNS topic
+for the emails, the anomaly monitor). The reader's own administrator access is never locked, so they can always clean
+up by hand.
+
+### 4.3 Lab status: written, not run (owner, 2026-12-01)
+
+Every lab in this book, kind and EKS, is **written, not run** until the owner runs them from a local machine. Rules
+while that's so:
+
+- The text never claims a lab was run. Outputs in the lab boxes are labelled **"Expected output"** with a short note
+  ("written from the documentation, not yet captured from a run"), not presented as real. Python simulators (ch. 11,
+  14, 24) *can* run here and are printed from real runs, as before.
+- This handoff keeps a table per part: chapter, lab, kind status, EKS status (`written` → `run` → `outputs updated`).
+- When the owner runs them: replace each "Expected output" with the captured output, fix anything that didn't work,
+  remove the note, and record the versions used in Appendix C. Same for `guardrails.yaml` and the sitting scripts,
+  which must be run (and the reaper seen deleting a cluster) before the book says they work.
+
+Why not here (checked 2026-12-01 in this cloud environment): Docker 29.9.3 starts and runs containers, but the
+machine uses **cgroup v1** and `kind create cluster` (kind v0.33.0, node images v1.37.3 and v1.34.11) fails during
+`kubeadm init`. The network also blocks `registry.k8s.io`, `get.helm.sh` and `quay.io` (`dl.k8s.io`, GitHub release
+downloads and Docker Hub work). There's no AWS account here, and AWS request signing needs the secret key on the
+machine making the calls, so the EKS track has to run on the owner's machine.
 
 ## 5. Links to the rest of the shelf
 
@@ -226,7 +293,11 @@ DevOps notebook (blue-green, canary, autoscaling, GitOps) for ch. 5, 15 and 20.
 
 ## 6. Next steps
 
-1. Owner confirms the EKS track's cost (§4.1) and names the three team leads.
-2. Move the approved story into `docs/stagedoor-casebook.md` §5 (and name the three new team leads).
-3. Install and check the lab tools (§4).
-4. Write Part I (ch. 1–3), run the checks in `docs/HANDOFF-handbooks-next.md` §0, move `next` to 4.
+Plan is complete; **wait for the owner to say start**. Then:
+
+1. Copy the story (§3, with the three new people and their pronouns) into `docs/stagedoor-casebook.md` §5.
+2. Write Part I (ch. 1–3) with labs marked as in §4.3; run the page checks in `docs/HANDOFF-handbooks-next.md` §0
+   (ids, links, figures at 1280 and 375 px, print); move `next` to 4. Continue part by part.
+3. Write Appendix C early (with Part I or II): `lab-cluster.yaml`, `guardrails.yaml`, the four sitting scripts.
+4. Later, on the owner's machine: run the kind labs, then the guardrails and the five EKS sittings; update the book
+   with real outputs (§4.3).

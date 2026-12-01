@@ -24,7 +24,7 @@ BOOK = dict(
              "for many teams, with RBAC, workload identity, admission policies, GitOps and a golden path. Part VI "
              "is running it: debugging, upgrades, cost and a capstone. Every lab runs on kind on your laptop for free, "
              "and every lab also has an EKS variant for when you want real zones, load balancers and IAM: five "
-             "sittings, one per part, about $4 for the whole book if you delete the cluster as shown."),
+             "sittings, one per part, about $4 for the whole book, with guardrails that delete a forgotten cluster for you."),
     example=("The running example is <b>Stagedoor</b>, a ticketing platform for small and mid-sized music venues, "
              "based in Lisbon. In 2028 it runs about twenty-five services as containers on Amazon ECS, four product "
              "teams copy each other's task definitions, and autoscaling wakes up after an on-sale has already peaked. "
@@ -135,7 +135,7 @@ BOOK = dict(
     appendices=[
         ("A", "cheat-sheet", "kubectl and manifest cheat sheet", "The commands and manifest fields from every chapter, grouped by the question they answer."),
         ("B", "providers", "EKS, AKS and GKE compared", "A translation table: networking, identity, node pools, autoscaling, upgrades and add-ons on the three managed services."),
-        ("C", "lab-setup", "Lab setup", "kind, kubectl and helm on your laptop; the EKS track's cluster file, costs, budget alert and clean-up check."),
+        ("C", "lab-setup", "Lab setup", "kind, kubectl and helm on your laptop; the EKS track's cluster file and costs, the budget guardrails that delete a forgotten cluster, and the clean-up scripts."),
         ("D", "glossary", "Glossary", "Every key term from every chapter."),
         ("E", "answers", "Answers to the exercises", "Worked answers to every “check your understanding” question."),
     ],
