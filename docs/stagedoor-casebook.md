@@ -26,6 +26,9 @@ the door-scanning API at `scan.stagedoor.example`). Public IPs use documentation
 | **Tiago Neves** | he/him | junior developer, joins **Mon 2 Feb 2026** straight from university; the reader's stand-in |
 | **Sasha Petrova** | she/her | backend lead since 2025; owns the ticketing service and the database schema |
 | **Marco Antunes** | he/him | contractor in 2024; built the door-scanning API; left in Nov 2024, but his account and key remained (Handbook 3, ch. 4 and 16) |
+| **Diogo Ramos** | he/him | Fans team lead (web, app API, accounts, notifications); joined 2025 as a web developer and built the fan app's API (Handbook 4) |
+| **Inês Carvalho** | she/her | Venues team lead (venue tools, posters, payouts, reports); joined 2027 from a bank's payments team (Handbook 4) |
+| **Javier Ortega** | he/him | Door team lead; joined in Madrid in 2027 for the Spain launch; took over the door-scanning API Marco built (Handbook 4) |
 
 ## 3. Company arc
 
@@ -199,3 +202,85 @@ load balancer (public address `203.0.113.40`).
 - Ch. 14: a certificate that expired on a Sunday.
 - Ch. 16: Marco's key in root's `authorized_keys`; password and root SSH login switched off.
 - Ch. 21: servers rebuilt from a checklist and a script, ready for the move to AWS (Handbook 5).
+
+## 5. Handbook 4 · Kubernetes in Practice (2028)
+
+Plan and the full episode list: `docs/HANDOFF-handbook-4-kubernetes.md` §3 (approved 2026-12-01). Facts below are
+canon once a chapter is written.
+
+### Where Stagedoor is in January 2028
+
+On AWS since 2027 in eu-west-1, built with Terraform (Handbook 5 must match); Spain live since 2027. About **25
+services** on **ECS** (Fargate for most; payouts and reports on a few EC2 instances). Four product teams and a
+platform group:
+
+| Team | Owns | Lead |
+| --- | --- | --- |
+| Checkout | ticketing, seat holds, the waiting room | Sasha Petrova |
+| Fans | web, app API, accounts, notifications | Diogo Ramos |
+| Venues | venue tools, posters, payouts, reports | Inês Carvalho |
+| Door | `scan.stagedoor.example`, the door app's API | Javier Ortega |
+| Platform | AWS, Terraform, the clusters | Rafaela Costa (lead); two people in Jan 2028; Tiago Neves joins Mon 6 Mar 2028 |
+
+### Part I (ch. 1–3), written 2026-12-01
+
+- **Ch. 1 (Fri 10 Dec 2027 → Tue 11 Jan 2028):** on-sale of a sold-out tour at 10:00 on Fri 10 Dec 2027: queue full
+  in 90 s; ECS added checkout tasks after 3 minutes of high CPU, plus ~1 minute to start; six minutes of slow or
+  failed checkouts; sold out at 10:19. Review also found 25 near-identical task definitions and pipelines, payouts
+  fighting an on-sale for capacity in November 2027, no shared way to give services permissions, secrets or
+  dashboards. Decision record (Tue 11 Jan 2028): **move to EKS**, staging first, then posters (Venues), ticketing
+  last; platform group grows to three (Tiago in March); ECS kept until each service has run on EKS through an
+  on-sale; **payment service stays on ECS Fargate** (own kernel, Handbook 3 ch. 19). Review after Maré Festival's
+  on-sale: checkout scaled before the queue filled, no team waited more than a day on the platform group, cluster on
+  a version in standard support. Sasha signed the options section. Cost model (`platformcost.py`): ECS 49.5
+  engineer-days a year, EKS 49.5 (42 platform + 7.5 service) plus $1,752 in fees for two clusters.
+- **Ch. 2 (February 2028):** Tiago, still on the Venues team, fixes the **posters** image (thumbnails of venue
+  posters): was 731 MB to download / 2.3 GB on disk, full `python:3.12`, `COPY . .` with 300 MB of test posters,
+  root, shell-form `CMD` (10 s stops, exit 137), tag `latest`. Now 55 MB / 225 MB: multi-stage, `python:3.12-slim`,
+  `.dockerignore`, user **10001**, read-only root, exec form, `/healthz`, stops in under half a second. Tags
+  `YYYY.MM.n` (first: `2028.02.1`), ECR repositories with immutable tags, deployments by digest. Rafaela's image
+  checklist for every service that moves (base from an approved list, `.dockerignore`, multi-stage, numeric non-root
+  user, read-only root, exec form + `SIGTERM` + `tini` if children, `/healthz`, unique immutable tag and digest, no
+  critical findings with a fix).
+- **Ch. 3 (Mon 6 – Wed 8 Mar 2028):** the **staging EKS cluster** was built by Rafaela in February 2028 with
+  Terraform; posters already runs there. Tiago joins the platform group Mon 6 Mar. Wed 8 Mar: practising, he deletes
+  the posters pods with `kubectl` pointed at **staging** (current context since the morning); they're replaced in
+  seconds; Inês asks why posters on staging restarted. Fixes: context and namespace in everyone's prompt; contexts
+  named `staging`, `laptop`; scripts always pass `--context`; production (when it exists) not in everyday
+  kubeconfigs, reached by assuming a separate role (ch. 17).
+
+### Part II (ch. 4–8), written 2026-12-01
+
+- **Ch. 4 (Tue 14 Mar 2028, 11:20; rerun Thu 16 Mar):** Checkout's first load test on staging EKS (six pods).
+  Rafaela throttles the staging database; checkout's liveness probe called `/health`, which queried the database with
+  a 1 s timeout: all six pods restarted, then CrashLoopBackOff; database back at 11:24, checkout four minutes later.
+  Fix: `/livez` (no I/O), `/readyz` (warm-up, shutdown), database health as a metric and alert; startup budget
+  120 s, liveness 3 × 10 s with a 3 s timeout, readiness out within ~10 s; every service a 5 s `preStop` pause and a
+  grace period sized from its slowest request. Image checklist gains: *liveness never checks a dependency*.
+- **Ch. 5 (Thu 13 Apr 2028):** the **production EKS cluster** went live in April 2028; posters is its first
+  production service (that day). 14:05 posters `2028.04.2` deployed; pipeline only ran `kubectl apply` (green);
+  `maxUnavailable: 50%` (copied from an example) removed two of four pods; new pods crash-looped on a missing
+  storage-bucket setting; noticed 14:14 (slow thumbnails), `rollout undo` 14:17, re-released 15:00 with the setting.
+  Platform defaults since: `maxUnavailable: 0`, `maxSurge: 25%`, `minReadySeconds: 10`, `progressDeadlineSeconds:
+  120`, pipeline runs `kubectl rollout status --timeout=5m`, rolls back, fails and pages the team.
+- **Ch. 6 (Wed 19 Apr 2028):** in a pull request from Diogo's Fans team, Javier finds `notifications-secret.yaml`
+  (SMTP password, base64) in the repository since March, readable by everyone incl. two contractors. Password
+  changed within the hour, file removed from history; secret scanner on every repository. Secrets in AWS Secrets
+  Manager under `stagedoor/<service>/<name>`, synced by the External Secrets Operator on both clusters; services read
+  secrets from files. Same week: posters' bucket-name ConfigMap change wasn't picked up for two days (env var, no
+  rollout); since then ConfigMaps are generated by Kustomize (hashed names), so config changes are rollouts.
+- **Ch. 7 (Wed 26 Apr – Fri 5 May 2028):** payouts moved to production EKS as a CronJob (Venues team) on Wed
+  26 Apr; it creates transfer orders through the payment provider's API, which executes them at **09:00**. About
+  **a thousand venues in two countries** in May 2028. April month-end run Tue 2 May 03:00 Lisbon; at 03:41 its node
+  failed a health check and EKS replaced it; the Job's retry started from the first venue: **212 venues** had two
+  orders. Found 08:15 by Inês's daily reconciliation report, duplicates cancelled 08:40. By Fri 5 May: idempotency
+  key `payout-<period>-<venue>` on every order, paid-marker in the same DB transaction; CronJob with `timeZone:
+  Europe/Lisbon`, `concurrencyPolicy: Forbid`, `startingDeadlineSeconds: 3600`, `activeDeadlineSeconds` 3 h, a
+  `podFailurePolicy` failing fast on the config-error exit code, alerts on failed or missed runs. Plan: batch on Spot.
+- **Ch. 8 (May 2028; Tue 16 May):** event search (Fans team; index on disk) on staging as a StatefulSet, three pods,
+  20 GB EBS each. Tue 16 May, staging's node group scaled down to two nodes overnight: `search-1` Pending 40 minutes,
+  `volume node affinity conflict` (its volume in eu-west-1b, no node there). Fix: at least one node per zone,
+  topology spread (ch. 14), search replicates its index across pods, rebuildable from the database in an hour; default
+  StorageClass gp3 + `WaitForFirstConsumer`, tagged with the owning team. Decision record: the **ticketing database
+  stays on Amazon RDS** (Handbook 6), as do payments' data and the uploads in S3; review if the number of databases
+  outgrows RDS management.
