@@ -1,6 +1,7 @@
 # Handoff: Handbook 4 · Kubernetes in Practice
 
-Status as of **2026-12-01**: **Part I (chapters 1–3) written and checked; `next=4`.** Progress: §7. The book is
+Status as of **2026-12-01**: **Part I (chapters 1–3) and Appendix C written and checked; `next=4`.** Progress: §7;
+this book's own conventions (owner: "make the better judgment on what fits"): §8. The book is
 registered and on the shelf as "coming soon · 25 chapters planned", with a "next up" badge on Chapter 1. Outline,
 story (§3, team leads named), the two-track lab plan (kind and EKS, §4) and the EKS budget guardrails (§4.2) are
 approved. **Every lab is written, not run** (§4.3) until the owner runs them on their own machine. The story moves into
@@ -336,5 +337,58 @@ Appendix C fall back to the contents page); all 7 figures inspected at 1280 px l
 Figure 1.2's label wider than its box, Figure 2.1's missing arrow to the configuration); no page-level horizontal
 overflow; print (A4) of `all.html`: 0 clipped blocks.
 
-**Appendix C is not written yet**, but chapters 2–3 already point to it for the guardrails and the sitting scripts.
-Write it with Part II at the latest (§6 step 3).
+**Appendix C written 2026-12-01** (after Part I): see §8.
+
+## 8. This book's own conventions (decided 2026-12-01)
+
+The owner asked for judgment over copying Handbooks 1–3's pattern exactly. What Handbook 4 does differently, and why:
+
+1. **One lab cluster file for the whole book**: `lab/kind-lab.yaml`, one control plane and three workers labelled
+   `topology.kubernetes.io/zone` = `lab-a/b/c` (for ch. 14), control plane labelled `ingress-ready` with ports
+   8080/8443 mapped (for ch. 10). Chapter 3 now uses it (four nodes; expected outputs updated). If ch. 12's network
+   policies need Calico (kindnet may or may not enforce them in the pinned kind version: check when writing),
+   Part III creates its own cluster with `disableDefaultCNI`.
+2. **One cluster per part**, on both tracks: created at the part's first lab, deleted at its end. The kind track
+   mirrors the EKS sittings, so the two tracks read the same.
+3. **Lab files are downloads.** `content/handbooks/kubernetes/lab/` is copied to `public/handbooks/kubernetes/lab/`
+   by `scripts/build_handbooks.py` (new: any book with a `lab/` folder) and printed byte-identical in Appendix C.
+   Appendix C is generated: `content/handbooks/kubernetes/appendix-c-lab-setup.tmpl` (the prose, with
+   `{{FILE:name}}` markers) + `scripts/gen_lab_appendix.py` (escapes each lab file, marks comments). To change a lab
+   file or the appendix, edit the file or the template, run `python3 scripts/gen_lab_appendix.py`, then build.
+   Later chapters may add their manifests to `lab/` too when a file is reused across chapters.
+4. **"When it goes wrong" tables from Part II on**, where workloads fail in visible ways (ch. 4, 5, 6, 7, 9, 13, 22
+   at least): symptom → first command → likely cause → where it's explained. Chapters whose errors are design
+   errors keep "Common mistakes"; a chapter has one or the other, or both if short. Kubernetes is learnt by
+   debugging, so this earns its space.
+5. **EKS variants as an "On EKS" box after the numbered steps**, not interleaved, so the kind track reads cleanly.
+
+### Appendix C and the guardrails, as built
+
+Files (all in `lab/`): `kind-lab.yaml`, `lab-cluster.yaml` (eksctl; placeholders `EXPIRES_AT`, `YOUR_IP`,
+`KUBERNETES_VERSION` filled by `lab-up.sh`), `guardrails.yaml` (CloudFormation), `reaper.py` (embedded in the
+template, identical), `lab-up.sh`, `lab-extend.sh`, `lab-down.sh`, `leftovers.sh`.
+
+Differences from the plan in §4.2:
+- Labs run as an IAM role **`hb4-lab-operator`** (profile `hb4-lab` in `~/.aws/config`), so the budget action has
+  a role to attach the deny policy to. The reader's own admin access is never locked.
+- The reaper is **stepwise** (a controller, in ch. 3's sense): each 15-minute run deletes what it can (controllers'
+  load balancers, Karpenter instances, node-group/add-on stacks, then the cluster stack, spare ENIs, the load balancer
+  controller's security groups, unattached volumes tagged `project=hb4-lab`) and retries failures next time. A
+  forgotten cluster is gone within about an hour of its deadline. Hard ceiling **6 h** from creation
+  (`MAX_HOURS`), whatever `expires-at` says. Unattached volumes are only deleted after the deadline (they're briefly
+  unattached when a pod moves during ch. 8). It emails every run that did something, so a stuck clean-up shows up as
+  repeated emails.
+- `lab-up.sh` refuses past **80 %** of the budget (from `aws budgets describe-budget`, free), not a fixed $4.
+- **Cost Anomaly Detection is a console step**, not in the template (a second default-type monitor is refused in
+  accounts that have one).
+- The spending lock stops the *reader*; controllers already running (Karpenter's own role) aren't affected; the
+  reaper handles those. Appendix C says so.
+
+Tested here: `reaper.py` against moto 5.2.6 (before deadline: nothing; after: only the lab's LB, Karpenter
+instance, node-group stack then cluster stack, tagged volume; unrelated stack, LB, instance and volume untouched;
+the 6 h ceiling beats a far-future tag); `guardrails.yaml` with cfn-lint 1.61.0 (clean); all four scripts with
+ShellCheck 0.11.0 (clean) and `bash -n`; `leftovers.sh` with a fake `aws` (clean → no output, exit 0; leftovers →
+listed, exit 1). **Not verified, check on the first real run**: `aws eks describe-cluster-versions --default-only`
+(the reader can set `KUBERNETES_VERSION` instead); deploying `AWS::Budgets::Budget` and `BudgetsAction` from
+eu-west-1; whether the budget action's execution role needs more than `iam:Attach/DetachRolePolicy`; that deleting
+eksctl's stacks needs no permission beyond the reaper's policy; the tagging API's lag after deletions.

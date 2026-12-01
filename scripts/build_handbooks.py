@@ -333,6 +333,12 @@ def build(out_root=None, css_href=None, home="../../index.html"):
         apps = [a for a in appendices(book) if a["available"]]
         for a in apps:
             (out / a["page"]).write_text(render_appendix(book, a, css, home), encoding="utf-8")
+        lab = CONTENT / key / "lab"  # lab files readers download (Handbook 4's appendix C prints the same files)
+        if lab.is_dir():
+            (out / "lab").mkdir(exist_ok=True)
+            for f in sorted(lab.iterdir()):
+                if f.is_file():
+                    (out / "lab" / f.name).write_bytes(f.read_bytes())
         print(f"[handbooks/{key}] index + {len(done)} chapter(s) + {len(apps)} appendices")
         books.append(dict(book, written=done, n_chapters=sum(1 for _ in chapters(book))))
         if not done:
