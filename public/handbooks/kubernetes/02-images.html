@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Container images that behave · Kubernetes in Practice</title>
+<meta name="description" content="Small, reproducible images that run as non-root, stop cleanly and tell the truth about their health. The posters service goes from 1.2 GB to under 150 MB.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=ca41a78db7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 4</a> · <a href="index.html">Kubernetes in Practice</a></span><span>Part I · Chapter 2</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part I · Containers, properly</p>
+  <p class="chno">2</p>
+  <h1>Container images that behave</h1>
+  <p class="promise">Kubernetes runs whatever image you give it, and many problems blamed on Kubernetes start in the image: slow deploys because every node downloads a gigabyte, pods killed after thirty seconds because the program never heard <code>SIGTERM</code>, containers running as root because nobody said otherwise. This chapter builds an image that is small, rebuilds in a second, runs as a non-root user on a read-only filesystem, stops cleanly and is referred to by a name that can't change underneath you.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain an image as a manifest, a configuration and layers, and a tag as a pointer to a digest.</li>
+      <li>Order a Dockerfile so the build cache works for you, and keep files out of the build with <code>.dockerignore</code>.</li>
+      <li>Write a multi-stage build that ships only what runs.</li>
+      <li>Run a container as a numeric non-root user with a read-only root filesystem.</li>
+      <li>Make a program stop cleanly on <code>SIGTERM</code>, and refer to images by digest.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="01-why-kubernetes.html">Chapter 1</a>. Handbook 3, Chapter 19 explains layers, overlayfs and PID 1 from the Linux side; this chapter builds on it.</li>
+      <li>Docker (Docker Desktop, or Docker Engine on Linux) and <code>curl</code> (<a href="index.html#appC">Appendix C</a>).</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes, Docker, free; optional ECR step, under $0.01</dd>
+      <dt>Provider</dt><dd>any; ECR on AWS, with ACR and Artifact Registry compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>The decision record of <a href="01-why-kubernetes.html">Chapter 1</a> picked the posters service to move to EKS first: it makes the thumbnails of venue posters, belongs to Inês Carvalho's Venues team, and nobody loses a ticket if it's slow for a minute. In February 2028, before anything touches a cluster, Rafaela asks Tiago, then a developer on the Venues team, to look at its image.</p>
+  <p>The image is 731 MB to download and 2.3 GB on disk. It's built from the full Python image, copies the whole repository in, including 300 MB of sample posters kept for tests, and runs as root. Stopping it always takes exactly ten seconds and ends with exit code 137; on Kubernetes, Rafaela points out, that will be thirty seconds, the default grace period. Changing one line of code reinstalls every Python package. And every environment pulls <code>posters:latest</code>, so nobody can say which build is running where.</p>
+</aside>
+
+<!-- ======================================================== 2.1 -->
+<h2 class="sec" id="s2-1"><span class="n">2.1</span>What an image is</h2>
+
+<p class="lead">A container image is not one file. It's a small tree of content-addressed pieces, each named by the SHA-256 hash of its bytes, so a name can only ever mean one exact content:</p>
+
+<figure class="wide" id="fig2-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 260" role="img" aria-labelledby="fig2-1-t fig2-1-d">
+      <title id="fig2-1-t">Tags, digests and what an image is made of</title>
+      <desc id="fig2-1-d">On the left, a tag, posters colon 2028.02.1, is a movable pointer kept by the registry. It points to a digest, sha256 colon 8cf1 and so on, the hash of an image index. The index lists one manifest per platform, such as linux/amd64 and linux/arm64. Each manifest points to one configuration, which holds the command, user, environment and working directory, and to an ordered list of layers, each a compressed archive of files, also named by their hashes. Changing any byte anywhere changes the hashes all the way up, so a digest always means exactly the same image, while a tag can be moved to a different digest at any time.</desc>
+      <defs><marker id="c2ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="priv" x="10" y="40" width="150" height="56" rx="5"/><text class="t-label" x="22" y="62">tag (movable)</text><text class="t-mono" x="22" y="84">posters:2028.02.1</text>
+      <path class="wire" d="M160 68 H190" marker-end="url(#c2ah)"/>
+      <rect class="node-accent" x="194" y="40" width="160" height="56" rx="5"/><text class="t-label on-accent" x="206" y="62">digest (fixed)</text><text class="t-mono on-accent" x="206" y="84">sha256:8cf1af…</text>
+      <path class="wire" d="M354 68 H384" marker-end="url(#c2ah)"/>
+      <rect class="node" x="388" y="40" width="150" height="56" rx="5"/><text class="t-label" x="400" y="62">image index</text><text class="t-small" x="400" y="84">one entry per platform</text>
+      <path class="wire" d="M538 68 H568" marker-end="url(#c2ah)"/>
+      <rect class="node" x="572" y="22" width="178" height="40" rx="5"/><text class="t-small" x="584" y="47">manifest · linux/amd64</text>
+      <rect class="node" x="572" y="74" width="178" height="40" rx="5"/><text class="t-small" x="584" y="99">manifest · linux/arm64</text>
+      <path class="wire" d="M640 114 V140" marker-end="url(#c2ah)"/>
+      <path class="wire" d="M640 128 H500 V142" marker-end="url(#c2ah)"/>
+      <rect class="pub" x="420" y="146" width="160" height="100" rx="5"/><text class="t-label" x="432" y="168">configuration</text><text class="t-small" x="432" y="188">command, user,</text><text class="t-small" x="432" y="204">environment, ports,</text><text class="t-small" x="432" y="220">working directory</text>
+      <rect class="ext" x="596" y="146" width="154" height="28" rx="4"/><text class="t-small" x="608" y="165">layer: base OS files</text>
+      <rect class="ext" x="596" y="182" width="154" height="28" rx="4"/><text class="t-small" x="608" y="201">layer: Python</text>
+      <rect class="ext" x="596" y="218" width="154" height="28" rx="4"/><text class="t-small" x="608" y="237">layer: your app</text>
+      <text class="t-small" x="10" y="140">A tag is a name the registry keeps; anyone</text>
+      <text class="t-small" x="10" y="158">who can push can move it to another digest.</text>
+      <text class="t-small" x="10" y="194">A digest is a hash of the content: change any</text>
+      <text class="t-small" x="10" y="212">byte, in any layer, and every hash above it</text>
+      <text class="t-small" x="10" y="230">changes too.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 2.1</b> A tag is a label on a box; a digest is a fingerprint of what's inside. Kubernetes pulls whatever the label points to at the moment it pulls, unless you give it the fingerprint.</figcaption>
+</figure>
+
+<p>Each <span class="term">layer</span> is the files one build step added or changed, stacked by overlayfs when a container starts (Handbook 3, Chapter 19). The <strong>configuration</strong> holds what to run and as whom. A node pulls only the layers it doesn't already have, so images that share a base image share those layers on disk and over the network. That's why the base you choose and the order of your steps matter so much.</p>
+
+<!-- ======================================================== 2.2 -->
+<h2 class="sec" id="s2-2"><span class="n">2.2</span>The build context and the build cache</h2>
+
+<p>When you run <code>docker build .</code>, the directory <code>.</code> is the <span class="term">build context</span>: everything in it is sent to the builder, and <code>COPY . .</code> puts all of it in the image, including a <code>.git</code> directory, test data and any secrets lying around. A <code>.dockerignore</code> file lists what to leave out, with the same patterns as <code>.gitignore</code>. Start it with <code>.git</code> and your test fixtures, and add to it whenever an image is bigger than you expect.</p>
+
+<p>The <span class="term">build cache</span> reuses a step's result if the step and everything it depends on are unchanged. For a <code>COPY</code>, “unchanged” means the copied files' contents; and once one step misses the cache, every step after it runs again. So the rule is: <strong>things that change rarely go first, things that change often go last.</strong> Copy the dependency list and install dependencies before you copy the code:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 2.1 · Step order and the cache, when one line of code changes</caption>
+    <thead><tr><th>Dockerfile order</th><th>What reruns</th><th>Rebuild in Lab 2</th></tr></thead>
+    <tbody>
+      <tr><td><code>COPY . .</code> then <code>RUN pip install</code></td><td>the copy and every package install</td><td>4.7 s, and it grows with every dependency</td></tr>
+      <tr><td><code>COPY requirements.txt</code>, <code>RUN pip install</code>, then <code>COPY posters.py</code></td><td>only the last copy</td><td>0.5 s</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== 2.3 -->
+<h2 class="sec" id="s2-3"><span class="n">2.3</span>Multi-stage builds</h2>
+
+<p>Building software needs things that running it doesn't: compilers, header files, package caches, test tools. A <span class="term">multi-stage build</span> uses one <code>FROM</code> to build and another to run, and copies only the results from the first into the second. The build stage is thrown away; none of its layers reach the final image.</p>
+
+<figure class="wide" id="fig2-2">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 200" role="img" aria-labelledby="fig2-2-t fig2-2-d">
+      <title id="fig2-2-t">A multi-stage build</title>
+      <desc id="fig2-2-d">Left, the build stage, from python:3.12-slim: it creates a virtual environment in /venv and runs pip install, which downloads packages, may compile them and leaves caches. Only the /venv directory is copied across to the final stage. Right, the final stage, also from python:3.12-slim: it adds a user with ID 10001, the copied /venv, the single file posters.py, sets USER 10001 and an exec-form CMD. The final image contains the slim base, the installed packages and the code, and nothing from the build stage's tools or caches. In Lab 2 the final image is 55 MB to download, against 731 MB for the original single-stage image.</desc>
+      <defs><marker id="c2ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="node" x="10" y="20" width="300" height="164" rx="6"/>
+      <text class="t-label" x="24" y="44">build stage (thrown away)</text>
+      <text class="t-mono" x="24" y="68">FROM python:3.12-slim AS build</text>
+      <text class="t-mono" x="24" y="90">RUN python -m venv /venv</text>
+      <text class="t-mono" x="24" y="112">COPY requirements.txt …</text>
+      <text class="t-mono" x="24" y="134">RUN /venv/bin/pip install …</text>
+      <text class="t-small" x="24" y="162">downloads, compilers, caches</text>
+      <path class="wire-accent" d="M310 102 H420" marker-end="url(#c2ah2)"/>
+      <text class="t-small t-accent" x="322" y="94">only /venv</text>
+      <rect class="node-accent" x="424" y="20" width="326" height="164" rx="6"/>
+      <text class="t-label on-accent" x="438" y="44">final stage (shipped)</text>
+      <text class="t-mono on-accent" x="438" y="68">FROM python:3.12-slim</text>
+      <text class="t-mono on-accent" x="438" y="90">RUN useradd … --uid 10001 posters</text>
+      <text class="t-mono on-accent" x="438" y="112">COPY --from=build /venv /venv</text>
+      <text class="t-mono on-accent" x="438" y="134">COPY posters.py /app/</text>
+      <text class="t-mono on-accent" x="438" y="156">USER 10001 · CMD ["…"]</text>
+      <text class="t-small on-accent" x="438" y="176">slim base + packages + code</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 2.2</b> The build stage can be as messy as it needs to be; only what you copy out of it ships.</figcaption>
+</figure>
+
+<!-- ======================================================== 2.4 -->
+<h2 class="sec" id="s2-4"><span class="n">2.4</span>Choosing a base image</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 2.2 · Base images for a Python service (download sizes measured for this book, December 2026)</caption>
+    <thead><tr><th>Base</th><th>What's in it</th><th>Good for</th><th>Watch for</th></tr></thead>
+    <tbody>
+      <tr><td><code>python:3.12</code></td><td>Debian, compilers, headers, many libraries; 430 MB</td><td>a build stage</td><td>shipping it: size, and hundreds of packages to patch</td></tr>
+      <tr><td><code>python:3.12-slim</code></td><td>Debian with only what Python needs; 45 MB</td><td>most final images</td><td>packages that need compiling must be built in another stage</td></tr>
+      <tr><td><code>python:3.12-alpine</code></td><td>Alpine Linux, smaller still</td><td>small images where you test well</td><td>musl instead of glibc: some packages have no ready-built wheels, and behaviour can differ subtly</td></tr>
+      <tr><td>Distroless or hardened minimal images</td><td>the language runtime and little else: no shell, no package manager</td><td>services where attack surface matters most</td><td>no shell to debug with: use <code>kubectl debug</code> (<a href="index.html#ch22">Chapter 22</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Smaller isn't only faster. Every package in an image is something a scanner will report and someone must patch, so the fewest packages that work is also the most secure choice. Pick one base per language for the whole company, so nodes share its layers and one team keeps it current.</p>
+
+<!-- ======================================================== 2.5 -->
+<h2 class="sec" id="s2-5"><span class="n">2.5</span>Non-root and a read-only root filesystem</h2>
+
+<p>A container runs as root unless its image or its runtime says otherwise. Root in a container is still limited by namespaces and dropped capabilities, but it's root on the host's kernel, and one bug or misconfiguration away from more (Handbook 3, Chapter 19). Two lines in the Dockerfile fix it:</p>
+
+<pre><code>RUN useradd --system --uid 10001 --no-create-home posters
+USER 10001</code></pre>
+
+<p>Use a <strong>numeric</strong> user ID in <code>USER</code>. Kubernetes can enforce “this pod must not run as root” (<code>runAsNonRoot</code>, <a href="index.html#ch19">Chapter 19</a>), but it can only check a number: with <code>USER posters</code>, the kubelet can't prove the name isn't root and refuses to start the pod. A high ID like 10001 also can't clash with a user on the host.</p>
+
+<p>A <span class="term">read-only root filesystem</span> goes further: the container can't change its own files at all, so an attacker can't drop a tool into it and a bug can't fill its writable layer. Programs that need a scratch directory get one mounted (<code>--tmpfs /tmp</code> in Docker, an <code>emptyDir</code> volume in Kubernetes, <a href="index.html#ch8">Chapter 8</a>). Try it early: programs that write into their own directory are easier to fix before they're in production.</p>
+
+<!-- ======================================================== 2.6 -->
+<h2 class="sec" id="s2-6"><span class="n">2.6</span>Signals, stopping and health</h2>
+
+<p>When Kubernetes stops a pod (a rollout, a scale-down, a node drain), it sends <code>SIGTERM</code> to PID 1 in each container, waits up to <strong>30 seconds</strong> (the pod's <code>terminationGracePeriodSeconds</code>), then sends <code>SIGKILL</code>. A program that ignores <code>SIGTERM</code> is killed mid-request at second 30, every time. Handbook 3 explained the two traps; they matter more on Kubernetes, where pods are stopped all the time:</p>
+
+<ul>
+  <li><strong>Shell form.</strong> <code>CMD python3 posters.py</code> runs <code>/bin/sh -c "python3 posters.py"</code>; the shell is PID 1 and doesn't pass <code>SIGTERM</code> on. Use the exec form, <code>CMD ["/venv/bin/python", "/app/posters.py"]</code>, so your program is PID 1.</li>
+  <li><strong>No handler.</strong> As PID 1, a program has no default action for <code>SIGTERM</code>: it must handle it, stop accepting work, finish what's in flight and exit. If it starts child processes, add a small init such as <code>tini</code>.</li>
+</ul>
+
+<p>A well-behaved image also <strong>tells the truth about its health</strong>: an endpoint such as <code>/healthz</code> that answers quickly when the process can serve. Kubernetes' probes call it (<a href="index.html#ch4">Chapter 4</a>); an image without one leaves Kubernetes guessing.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">A good image is small, runs as a numeric non-root user, can run read-only, stops on <code>SIGTERM</code> and says whether it's healthy. Kubernetes can't add any of these from outside.</p>
+</div>
+
+<!-- ======================================================== 2.7 -->
+<h2 class="sec" id="s2-7"><span class="n">2.7</span>Tags and digests</h2>
+
+<p><code>latest</code> is just a tag like any other, the one Docker uses when you don't give one. It doesn't mean “newest”; it means “whatever was last pushed with that name”. Two nodes that pull <code>posters:latest</code> an hour apart can run different code, and rolling back to “the previous <code>latest</code>” is impossible because nobody wrote down what it was.</p>
+
+<ol class="steps">
+  <li><strong>Tag every build uniquely</strong>, with a version or the Git commit (<code>posters:2028.02.1</code>, <code>posters:3f9c2e1</code>), never only <code>latest</code>.</li>
+  <li><strong>Make tags immutable</strong> in the registry, so a tag, once pushed, can't be moved. ECR has a per-repository setting for it.</li>
+  <li><strong>Deploy by digest</strong> where it matters: <code>…/posters@sha256:8cf1af…</code> means exactly one image, forever. GitOps tools and admission policies can resolve and pin digests for you (<a href="index.html#ch19">Chapters 19</a> and <a href="index.html#ch20">20</a>).</li>
+</ol>
+
+<aside class="side"><b>Pull policy</b>Kubernetes pulls an image tagged <code>latest</code> every time a pod starts (<code>imagePullPolicy: Always</code>) and other tags only if the node doesn't have them. One more reason not to use <code>latest</code>: different nodes, different code.</aside>
+
+<!-- ======================================================== 2.8 -->
+<h2 class="sec" id="s2-8"><span class="n">2.8</span>Scanning</h2>
+
+<p>An image scanner lists the packages in each layer and compares their versions with databases of known vulnerabilities. Run one in the pipeline on every build (Trivy and Grype are free and common), and turn on scanning in the registry, which also rescans old images as new vulnerabilities are published: ECR's basic scanning on push, or enhanced scanning with Amazon Inspector, which keeps rescanning. Then decide in advance what blocks a deploy (a critical finding with a fix available is a common rule), or every report becomes noise. Signing images and verifying signatures before they run is <a href="index.html#ch19">Chapter 19</a>'s subject; software bills of materials and build provenance are Handbook 8's.</p>
+
+<!-- ======================================================== 2.9 -->
+<h2 class="sec" id="s2-9"><span class="n">2.9</span>Across providers</h2>
+
+<div class="box box-provider">
+  <p class="label">On Azure and Google Cloud</p>
+  <p>Azure's registry is <strong>Azure Container Registry</strong> (ACR), with scanning through Microsoft Defender for Containers and tag locking for immutability; AKS pulls from it with a managed identity. Google's is <strong>Artifact Registry</strong>, with vulnerability scanning and immutable tags per repository; GKE pulls from it with the node's service account. Image format, tags and digests are the same everywhere: they're defined by the OCI standards, not by any provider.</p>
+</div>
+
+<!-- ======================================================== 2.10 -->
+<h2 class="sec" id="s2-10"><span class="n">2.10</span>Lab: from 731 MB to 55 MB</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 2 · An image that behaves</p>
+  <p><strong>You'll</strong> build the posters service the way it was, measure it and watch it stop badly, then rebuild it with a <code>.dockerignore</code>, a multi-stage build, a non-root user and the exec form; check the cache, run it read-only, and pin it by digest in a local registry. <strong>You need</strong> Docker and <code>curl</code>. <strong>Cost:</strong> nothing; about 2.5 GB of disk while it runs. <strong>Clean-up:</strong> the last step. <strong>Run for this book</strong> with Docker 29 on Linux; outputs are from that run. Image IDs, digests and times will differ. Steps 7 (scanning) and the EKS variant are written, not yet run.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The service.</strong> In a new directory <code>posters</code>, save the program and its one dependency:
+<p class="code-title"><span>posters.py</span><span>Python 3.8+</span></p>
+<pre><code><span class="c"># posters.py · Stagedoor's poster thumbnails: GET /thumb?w=320 returns a resized poster as JPEG</span>
+<span class="k">import</span> io, os, signal, threading
+<span class="k">from</span> http.server <span class="k">import</span> ThreadingHTTPServer, BaseHTTPRequestHandler
+<span class="k">from</span> PIL <span class="k">import</span> Image
+
+POSTER = Image.new(<span class="s">"RGB"</span>, (1200, 1800), (31, 61, 46))   <span class="c"># stands in for a venue's uploaded poster</span>
+
+<span class="k">class</span> Handler(BaseHTTPRequestHandler):
+    <span class="k">def</span> do_GET(self):
+        <span class="k">if</span> self.path == <span class="s">"/healthz"</span>:
+            <span class="k">return</span> self.reply(200, b<span class="s">"ok\n"</span>, <span class="s">"text/plain"</span>)
+        <span class="k">if</span> self.path.startswith(<span class="s">"/thumb"</span>):
+            width = int(self.path.partition(<span class="s">"w="</span>)[2] <span class="k">or</span> 320)
+            img = POSTER.copy()
+            img.thumbnail((width, width * 2))
+            buf = io.BytesIO()
+            img.save(buf, <span class="s">"JPEG"</span>, quality=80)
+            <span class="k">return</span> self.reply(200, buf.getvalue(), <span class="s">"image/jpeg"</span>)
+        self.reply(404, b<span class="s">"not found\n"</span>, <span class="s">"text/plain"</span>)
+
+    <span class="k">def</span> reply(self, code, body, ctype):
+        self.send_response(code)
+        self.send_header(<span class="s">"Content-Type"</span>, ctype)
+        self.send_header(<span class="s">"Content-Length"</span>, str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    <span class="k">def</span> log_message(self, *args):   <span class="c"># keep the lab's output short</span>
+        <span class="k">pass</span>
+
+server = ThreadingHTTPServer((<span class="s">"0.0.0.0"</span>, 8080), Handler)
+
+<span class="k">def</span> on_sigterm(signum, frame):
+    print(<span class="s">"got SIGTERM: finishing requests in progress, then exiting"</span>, flush=<span class="k">True</span>)
+    threading.Thread(target=server.shutdown).start()   <span class="c"># shutdown() waits for serve_forever() to return</span>
+
+signal.signal(signal.SIGTERM, on_sigterm)
+print(f<span class="s">"posters listening on :8080 as uid {os.getuid()}"</span>, flush=<span class="k">True</span>)
+server.serve_forever()
+print(<span class="s">"stopped cleanly"</span>, flush=<span class="k">True</span>)</code></pre>
+<p class="code-title"><span>requirements.txt</span><span>pip</span></p>
+<pre><code>Pillow==13.0.0</code></pre>
+  Then the things a real repository has lying around: a <code>.git</code> directory and 300 MB of sample posters for the tests.
+<pre><code>mkdir -p .git test-data &amp;&amp; echo ref &gt; .git/HEAD
+head -c 300000000 /dev/urandom &gt; test-data/sample-posters.bin</code></pre></li>
+  <li><strong>The image as it was.</strong> Save and build:
+<p class="code-title"><span>Dockerfile.before</span><span>Dockerfile</span></p>
+<pre><code>FROM python:3.12
+WORKDIR /app
+COPY . .
+RUN pip install -r requirements.txt
+CMD python3 posters.py</code></pre>
+<pre><code>docker build -q -t posters:before -f Dockerfile.before .
+docker images posters
+docker history --format '{{.Size}}\t{{.CreatedBy}}' posters:before | cut -c1-70 | head -4</code></pre>
+<pre><code>IMAGE            ID             DISK USAGE   CONTENT SIZE   EXTRA
+posters:before   3817c3b8ee8b       2.26GB          731MB
+0B	CMD ["/bin/sh" "-c" "python3 posters.py"]
+39.7MB	RUN /bin/sh -c pip install -r requirements.t…
+300MB	COPY . . # buildkit
+8.19kB	WORKDIR /app</code></pre>
+  <strong>Content size</strong> is what a node downloads, compressed: 731 MB. <strong>Disk usage</strong> is what it takes once unpacked: 2.26 GB. (Older Docker versions show a single <code>SIZE</code> column, the unpacked size.) The history shows where it went: 300 MB of test data copied in by <code>COPY . .</code>, on top of the 430 MB full Python image.</li>
+  <li><strong>How it runs and stops.</strong>
+<pre><code>docker run -d --name before posters:before
+docker exec before cat /proc/1/cmdline | tr '\0' ' '; echo
+docker exec before id
+time -p docker stop before; docker inspect -f 'exit code {{.State.ExitCode}}' before; docker logs before</code></pre>
+<pre><code>/bin/sh -c python3 posters.py
+uid=0(root) gid=0(root) groups=0(root)
+before
+real 10.14
+user 0.01
+sys 0.00
+exit code 137
+posters listening on :8080 as uid 0</code></pre>
+  The log has one line, and that's the point: the program has a <code>SIGTERM</code> handler, but its message never appears. PID 1 is <code>/bin/sh</code>, which never passed <code>SIGTERM</code> on to Python; after ten seconds Docker sent <code>SIGKILL</code>: exit 137. It also ran as root.</li>
+  <li><strong>The image as it should be.</strong> Save both files, then build and compare:
+<p class="code-title"><span>.dockerignore</span><span>patterns</span></p>
+<pre><code>.git
+test-data/
+Dockerfile*
+.dockerignore
+__pycache__/</code></pre>
+<p class="code-title"><span>Dockerfile</span><span>Dockerfile</span></p>
+<pre><code><span class="c"># Build stage: everything needed to install the dependencies, thrown away afterwards</span>
+FROM python:3.12-slim AS build
+RUN python -m venv /venv
+COPY requirements.txt /tmp/
+RUN /venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+
+<span class="c"># Final stage: the slim runtime, the installed packages and the code; nothing else</span>
+FROM python:3.12-slim
+RUN useradd --system --uid 10001 --no-create-home posters
+COPY --from=build /venv /venv
+COPY posters.py /app/
+USER 10001
+EXPOSE 8080
+CMD ["/venv/bin/python", "/app/posters.py"]</code></pre>
+<pre><code>docker build -q -t posters:after .
+docker images posters
+docker history --format '{{.Size}}\t{{.CreatedBy}}' posters:after | cut -c1-70 | head -6</code></pre>
+<pre><code>IMAGE            ID             DISK USAGE   CONTENT SIZE   EXTRA
+posters:after    31fda149407a        225MB         55.2MB
+posters:before   3817c3b8ee8b       2.26GB          731MB
+0B	CMD ["/venv/bin/python" "/app/posters.py"]
+0B	EXPOSE [8080/tcp]
+0B	USER 10001
+12.3kB	COPY posters.py /app/ # buildkit
+35.8MB	COPY /venv /venv # buildkit
+41kB	RUN /bin/sh -c useradd --system --uid 10001 …</code></pre>
+  From 731 MB to 55 MB to download, a thirteenth. Our own layers are the user, the 35.8 MB of installed packages and a 12 kB program; everything else is the shared slim base.</li>
+  <li><strong>Run it read-only, as a user, and stop it.</strong>
+<pre><code>docker run -d --name after --read-only -p 8080:8080 posters:after
+docker exec after cat /proc/1/cmdline | tr '\0' ' '; echo
+docker exec after id
+curl -s -o thumb.jpg -w "%{http_code} %{content_type} %{size_download} bytes\n" "http://127.0.0.1:8080/thumb?w=320"
+docker exec after touch /app/hello
+time -p docker stop after; docker inspect -f 'exit code {{.State.ExitCode}}' after; docker logs after</code></pre>
+<pre><code>/venv/bin/python /app/posters.py
+uid=10001(posters) gid=999(posters) groups=999(posters)
+200 image/jpeg 3028 bytes
+touch: cannot touch '/app/hello': Read-only file system
+after
+real 0.42
+user 0.00
+sys 0.02
+exit code 0
+posters listening on :8080 as uid 10001
+got SIGTERM: finishing requests in progress, then exiting
+stopped cleanly</code></pre>
+  Python is PID 1, runs as user 10001, serves a 320-pixel thumbnail, can't write to its own filesystem, and stops in under half a second with exit 0, after finishing its work. This program needs no scratch space; one that did would get <code>--tmpfs /tmp</code> here and an <code>emptyDir</code> in Kubernetes.</li>
+  <li><strong>The cache.</strong> Change one line of code and time a rebuild of each:
+<pre><code>echo "# thumbnails for the venue tools" &gt;&gt; posters.py
+time -p docker build -q -t posters:before -f Dockerfile.before .
+time -p docker build -q -t posters:after .</code></pre>
+  In the run for this book the first took <strong>4.66 s</strong> and the second <strong>0.51 s</strong>. In <code>Dockerfile.before</code>, <code>COPY . .</code> comes before <code>pip install</code>, so any change reinstalls every package; in the new one, only the last <code>COPY</code> reruns. (Without the <code>.dockerignore</code>, the first rebuild took 12 s: the 300 MB of test data was sent and copied again too.) Add <code>--progress=plain</code> to see each step marked <code>CACHED</code> or not.</li>
+  <li><strong>Scan it</strong> (written, not yet run for this book). With Trivy's container image:
+<pre><code>docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy image --severity HIGH,CRITICAL posters:before
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy image --severity HIGH,CRITICAL posters:after</code></pre>
+  Expect a table per layer type (the OS packages, then Python packages) with counts by severity. Expect far fewer findings for <code>posters:after</code>, because the slim base has far fewer packages; the exact numbers change every week as new vulnerabilities are published, which is why registries rescan. (Mounting the Docker socket gives Trivy full control of Docker: fine on a laptop for a lab, never in a shared pipeline.)</li>
+  <li><strong>Tags move; digests don't.</strong> Start a local registry, push a version, then push a different build under the same tag:
+<pre><code>docker run -d --name registry -p 5000:5000 registry:2
+docker tag posters:after localhost:5000/posters:2028.02.1
+docker push -q localhost:5000/posters:2028.02.1
+docker buildx imagetools inspect localhost:5000/posters:2028.02.1 | grep -m1 Digest</code></pre>
+<pre><code>localhost:5000/posters:2028.02.1
+Digest:    sha256:8cf1afef8891828bf9073f92085a772580f167467eac04cdd4a535b9e755c1e3</code></pre>
+<pre><code>echo "# a different build" &gt;&gt; posters.py
+docker build -q -t localhost:5000/posters:2028.02.1 . &amp;&amp; docker push -q localhost:5000/posters:2028.02.1
+docker buildx imagetools inspect localhost:5000/posters:2028.02.1 | grep -m1 Digest
+docker buildx imagetools inspect localhost:5000/posters@sha256:8cf1afef8891828bf9073f92085a772580f167467eac04cdd4a535b9e755c1e3 | grep -m1 Digest</code></pre>
+<pre><code>Digest:    sha256:86ed5f767827fbef2a7d53a1a0eaa6e8ecebd3b2950f850360327c0bd10e3168
+Digest:    sha256:8cf1afef8891828bf9073f92085a772580f167467eac04cdd4a535b9e755c1e3</code></pre>
+  (A warning that “current commit information was not captured” may appear: the <code>.git</code> directory from step 1 isn't a real repository. Ignore it.) The tag now points to a new digest; anything that pulled “2028.02.1” after the second push got different code. The old digest still names the old image exactly. That's why production refers to digests, and why the registry should refuse to move a tag (the EKS variant below).</li>
+  <li><strong>Clean up.</strong>
+<pre><code>docker rm -f before after registry
+docker rmi posters:before posters:after localhost:5000/posters:2028.02.1
+cd .. &amp;&amp; rm -r posters</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS: push to ECR (written, not yet run)</p>
+  <p>Before any EKS step in this book, set up the budget guardrails in <a href="index.html#appC">Appendix C</a> once. This step needs no cluster: only an ECR repository, which costs $0.10 per GB-month of storage (a fraction of a cent for this image) and is deleted at the end. Run it before step 9's clean-up, with the AWS CLI signed in and region <code>eu-west-1</code>.</p>
+<pre><code>aws ecr create-repository --repository-name hb4-lab/posters \
+  --image-tag-mutability IMMUTABLE --image-scanning-configuration scanOnPush=true \
+  --tags Key=project,Value=hb4-lab
+REG=$(aws sts get-caller-identity --query Account --output text).dkr.ecr.eu-west-1.amazonaws.com
+aws ecr get-login-password | docker login --username AWS --password-stdin $REG
+docker tag posters:after $REG/hb4-lab/posters:2028.02.1
+docker push $REG/hb4-lab/posters:2028.02.1
+aws ecr describe-image-scan-findings --repository-name hb4-lab/posters --image-tag 2028.02.1 \
+  --query 'imageScanFindings.findingSeverityCounts'
+docker push $REG/hb4-lab/posters:2028.02.1      <span class="c"># again, after a rebuild: refused, the tag is immutable</span>
+aws ecr delete-repository --repository-name hb4-lab/posters --force</code></pre>
+  <p>Expect the second push of a changed image to fail with a “tag already exists” error: the registry won't let the tag move, which is exactly what step 8 showed you need. The scan results appear a minute or so after the push.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Build for both <code>linux/amd64</code> and <code>linux/arm64</code> with <code>docker buildx build --platform …</code> and inspect the index: Graviton nodes (<a href="index.html#ch24">Chapter 24</a>) need the arm64 manifest. (2) Replace the final stage's base with a distroless Python image and find out what breaks (hint: <code>useradd</code>). (3) Add a <code>HEALTHCHECK</code> that calls <code>/healthz</code> and watch <code>docker ps</code> report it; Kubernetes ignores <code>HEALTHCHECK</code> and uses probes instead (<a href="index.html#ch4">Chapter 4</a>).</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: 55 MB, user 10001, stops in half a second</p>
+  <p>Tiago's new image for posters is 55 MB to download, runs as user 10001 with a read-only root filesystem, and stops in under half a second with nothing lost. A one-line change rebuilds in half a second instead of reinstalling every package. Builds are tagged with the date and a counter (<code>2028.02.1</code>), the ECR repository refuses to move a tag, and the deployment files name the digest. Rafaela turns the review into a checklist for every service that moves: slim base from the company's list, <code>.dockerignore</code>, multi-stage, numeric non-root user, read-only root, exec form, <code>SIGTERM</code> handled, <code>/healthz</code>, unique tag and digest, scan clean of critical findings with a fix. It goes into the golden path's template later (<a href="index.html#ch21">Chapter 21</a>). The next step is a cluster to run it on.</p>
+</aside>
+
+<!-- ======================================================== mistakes -->
+<h2 class="sec" id="s2-11"><span class="n">2.11</span>Common mistakes</h2>
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+    <tbody>
+      <tr><td><code>COPY . .</code> with no <code>.dockerignore</code></td><td><code>.git</code>, test data and stray secrets ship in the image.</td><td>A <code>.dockerignore</code>; copy only what runs.</td></tr>
+      <tr><td>Code copied before dependencies are installed</td><td>Every code change reinstalls every package.</td><td>Copy the dependency list, install, then copy the code.</td></tr>
+      <tr><td>Shipping the build tools</td><td>Large images, many packages to patch.</td><td>A multi-stage build.</td></tr>
+      <tr><td>Running as root, or <code>USER name</code></td><td>Root on the host's kernel; <code>runAsNonRoot</code> can't verify a name.</td><td><code>USER 10001</code> (numeric).</td></tr>
+      <tr><td>Shell-form <code>CMD</code>, or no <code>SIGTERM</code> handler</td><td>Every pod stop is a 30-second <code>SIGKILL</code>.</td><td>Exec form; handle <code>SIGTERM</code>; <code>tini</code> if there are children.</td></tr>
+      <tr><td>Deploying <code>:latest</code> or a mutable tag</td><td>Different nodes run different code; no way back.</td><td>Unique, immutable tags; digests in deployments.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum2">
+  <h2 class="sec" id="sum2"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>An image is an index or manifest, a configuration and layers, all named by content hashes. A <strong>tag</strong> is a movable pointer; a <strong>digest</strong> names one exact image.</li>
+    <li>The build context is everything you send; <code>.dockerignore</code> keeps the rest out. The cache reruns everything after the first changed step, so order steps from rarely to often changed.</li>
+    <li><strong>Multi-stage builds</strong> ship only what runs; slim or minimal bases mean fewer bytes and fewer packages to patch.</li>
+    <li>Run as a <strong>numeric non-root user</strong> with a <strong>read-only root filesystem</strong>.</li>
+    <li>Kubernetes stops pods with <code>SIGTERM</code> and a 30-second grace period: exec form, a handler, an init if there are children, and a health endpoint.</li>
+    <li>Scan on build and in the registry; decide in advance what blocks a deploy.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Layer</dt><dd>One compressed set of file changes in an image, produced by a build step and named by its content hash.</dd>
+    <dt>Image digest</dt><dd>The SHA-256 hash of an image's index or manifest; it identifies exactly one image and can't be moved.</dd>
+    <dt>Image tag</dt><dd>A human-readable name for an image in a registry, such as <code>2028.02.1</code>, which can be moved to another digest unless the registry makes it immutable.</dd>
+    <dt>Build context</dt><dd>The files sent to the image builder, from which <code>COPY</code> takes its sources; limited by <code>.dockerignore</code>.</dd>
+    <dt>Build cache</dt><dd>Stored results of earlier build steps, reused while a step and everything before it are unchanged.</dd>
+    <dt>Multi-stage build</dt><dd>A Dockerfile with several <code>FROM</code> stages, where the final image copies only selected results from earlier stages.</dd>
+    <dt>Read-only root filesystem</dt><dd>A container setting that prevents writes to the image's files; scratch space is mounted separately.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What's the difference between an image tag and an image digest? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>A tag is a name the registry stores, pointing to an image; it can be moved to a different image by anyone who can push (unless tags are immutable). A digest is the hash of the image's content, so it always identifies exactly the same image and can't be changed.</p></details>
+    </li>
+    <li>
+      <p>Reorder this Dockerfile so a code change doesn't reinstall dependencies: <code>FROM node:22-slim</code>, <code>COPY . /app</code>, <code>RUN cd /app &amp;&amp; npm ci</code>, <code>CMD ["node", "/app/server.js"]</code>. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>FROM node:22-slim</code>, <code>WORKDIR /app</code>, <code>COPY package.json package-lock.json ./</code>, <code>RUN npm ci --omit=dev</code>, <code>COPY . .</code> (with a <code>.dockerignore</code> excluding <code>node_modules</code>, <code>.git</code> and tests), <code>USER 10001</code> (after creating the user, or the image's built-in <code>node</code> user's numeric ID), <code>CMD ["node", "server.js"]</code>. Only the last <code>COPY</code> reruns when code changes.</p></details>
+    </li>
+    <li>
+      <p>Explain why a container with <code>CMD python3 app.py</code> takes exactly 30 seconds to stop on Kubernetes, even though <code>app.py</code> handles <code>SIGTERM</code>. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The shell form runs <code>/bin/sh -c "python3 app.py"</code>, so PID 1 is the shell. Kubernetes sends <code>SIGTERM</code> to PID 1; the shell doesn't forward it and, as PID 1, ignores it. Python never hears it. After the 30-second grace period, Kubernetes sends <code>SIGKILL</code>. Use the exec form so Python is PID 1.</p></details>
+    </li>
+    <li>
+      <p>A pod won't start, and its events say the container “has non-numeric user (appuser), cannot verify user is non-root”. What's wrong and how do you fix it? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The pod (or a policy) sets <code>runAsNonRoot: true</code>, and the image's <code>USER</code> is a name. The kubelet can only check a number, so it refuses. Change the Dockerfile to <code>USER 10001</code> (the user's numeric ID), or set <code>runAsUser: 10001</code> in the pod's security context.</p></details>
+    </li>
+    <li>
+      <p>Design the image rules every Stagedoor service must follow before moving to EKS, with a reason for each. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A base from the approved list (shared layers, one team patches it); <code>.dockerignore</code> (nothing but runtime files); multi-stage (no build tools shipped); numeric non-root <code>USER</code> (enforceable with <code>runAsNonRoot</code>); runs with a read-only root filesystem, scratch space mounted (nothing written into the image); exec-form entrypoint, <code>SIGTERM</code> handled, <code>tini</code> if it has children (clean stops inside the grace period); a <code>/healthz</code> endpoint (probes); a unique immutable tag and deploy by digest (reproducible, reversible); scanned, with no critical findings that have a fix (a clear blocking rule).</p></details>
+    </li>
+    <li>
+      <p>Compare <code>python:3.12-slim</code> and <code>python:3.12-alpine</code> as the base for a service that uses packages with compiled extensions. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Slim is Debian with glibc: most packages publish ready-built wheels for it, so installs are fast and behave as in development. Alpine is smaller but uses musl: some packages have no musl wheels and must be compiled (slow builds, a compiler needed in the build stage), and subtle differences (DNS resolution, locale, performance) can appear. For compiled extensions, slim is usually the safer choice; Alpine pays off when you test it well and size matters a lot.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Docker: <a href="https://docs.docker.com/build/building/best-practices/">Building best practices</a>, <a href="https://docs.docker.com/build/building/multi-stage/">Multi-stage builds</a> and <a href="https://docs.docker.com/build/concepts/context/">Build context and .dockerignore</a>.</li>
+    <li>The <a href="https://github.com/opencontainers/image-spec">OCI image specification</a>: manifests, indexes, configurations and layers.</li>
+    <li>Amazon ECR: <a href="https://docs.aws.amazon.com/AmazonECR/latest/userguide/image-tag-mutability.html">Image tag mutability</a> and <a href="https://docs.aws.amazon.com/AmazonECR/latest/userguide/image-scanning.html">Image scanning</a>.</li>
+    <li><a href="https://trivy.dev/">Trivy</a>, an open-source scanner.</li>
+    <li>On this shelf: Handbook 3, Chapter 19 (layers, overlayfs, PID 1).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="03-the-cluster.html">3 · The cluster at a glance</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 4 · Kubernetes in Practice</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

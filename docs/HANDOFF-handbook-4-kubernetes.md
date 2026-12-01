@@ -1,6 +1,6 @@
 # Handoff: Handbook 4 · Kubernetes in Practice
 
-Status as of **2026-12-01**: **plan approved; no chapters written; on hold until the owner says start.** The book is
+Status as of **2026-12-01**: **Part I (chapters 1–3) written and checked; `next=4`.** Progress: §7. The book is
 registered and on the shelf as "coming soon · 25 chapters planned", with a "next up" badge on Chapter 1. Outline,
 story (§3, team leads named), the two-track lab plan (kind and EKS, §4) and the EKS budget guardrails (§4.2) are
 approved. **Every lab is written, not run** (§4.3) until the owner runs them on their own machine. The story moves into
@@ -36,12 +36,12 @@ All decided by the owner on 2026-12-01:
 
 | What | Where |
 | --- | --- |
-| Outline | `content/handbooks/kubernetes/book.py` (key `kubernetes`, no. 4, `next=1`) |
-| Chapters | `content/handbooks/kubernetes/<nn>-<slug>.html` (none yet); appendices A–C `appendix-a-cheat-sheet.html`, `appendix-b-providers.html`, `appendix-c-lab-setup.html`; D and E generated |
+| Outline | `content/handbooks/kubernetes/book.py` (key `kubernetes`, no. 4, `next=4`) |
+| Chapters | `content/handbooks/kubernetes/<nn>-<slug>.html`; written: 01–03; appendices A–C `appendix-a-cheat-sheet.html`, `appendix-b-providers.html`, `appendix-c-lab-setup.html`; D and E generated |
 | Build | `kubernetes` added to `BOOKS` in `scripts/build_handbooks.py`; `python3 scripts/build_notes.py` |
 | Cover | `.book--hb4` in `public/assets/bujo.css` (pine `#1F3D2E`, green band `#5CC98A`) |
-| PDFs | none until a chapter exists; then add `handbooks/kubernetes` to `rebuild` in `pdf-build.json` |
-| Story | approved in §3 below; copied to `docs/stagedoor-casebook.md` §5 when Part I is written |
+| PDFs | `handbooks/kubernetes` added to `rebuild` in `pdf-build.json` (first PDFs: Part I) |
+| Story | approved in §3 below; Part I's facts and the three new people are in `docs/stagedoor-casebook.md` §2 and §5 |
 
 ## 3. The story: Stagedoor in 2028 (approved)
 
@@ -293,11 +293,48 @@ DevOps notebook (blue-green, canary, autoscaling, GitOps) for ch. 5, 15 and 20.
 
 ## 6. Next steps
 
-Plan is complete; **wait for the owner to say start**. Then:
+Owner said start (2026-12-01); Part I done (§7). Remaining:
 
-1. Copy the story (§3, with the three new people and their pronouns) into `docs/stagedoor-casebook.md` §5.
-2. Write Part I (ch. 1–3) with labs marked as in §4.3; run the page checks in `docs/HANDOFF-handbooks-next.md` §0
+1. ~~Copy the story into the casebook~~ (done with Part I).
+2. ~~Write Part I (ch. 1–3)~~ done. Then Part II (ch. 4–8) with labs marked as in §4.3; run the page checks in `docs/HANDOFF-handbooks-next.md` §0
    (ids, links, figures at 1280 and 375 px, print); move `next` to 4. Continue part by part.
 3. Write Appendix C early (with Part I or II): `lab-cluster.yaml`, `guardrails.yaml`, the four sitting scripts.
 4. Later, on the owner's machine: run the kind labs, then the guardrails and the five EKS sittings; update the book
    with real outputs (§4.3).
+
+## 7. Progress
+
+### Part I (chapters 1–3): written 2026-12-01
+
+| Ch. | Story (casebook §5) | Lab | kind / local | EKS variant |
+| --- | --- | --- | --- | --- |
+| 1 | 10 Dec 2027 on-sale; decision record Tue 11 Jan 2028 | Exercise: `platformcost.py` + a decision record | **run** (Python; output printed as captured) | none (no cluster) |
+| 2 | Feb 2028, the posters image: 731 MB → 55 MB | Docker: before/after builds, stop times, read-only, cache, local registry and digests | **run** (Docker 29.9.3 here), except step 7 (Trivy scan): **written, not run** | ECR push, immutable tag, scan on push: **written, not run** |
+| 3 | Mon 6 – Wed 8 Mar 2028, the context trap on staging | kind three-node cluster, control plane as pods, posters deployment, reconciliation, lost node, context trap | **written, not run**: outputs marked "Expected output · not from a recorded run" | `lab-up.sh`, nodes and add-ons, terminate a node: **written, not run** |
+
+How Lab 2 was run here (record of deviations; the book prints the plain commands):
+
+- Builds ran with `--network host`, and each Dockerfile was copied with two extra lines after every `FROM`
+  (`COPY sandbox-ca.crt …`, `ENV PIP_CERT=…`) so pip could reach PyPI through this environment's TLS-intercepting
+  proxy. The printed Dockerfiles are byte-identical to the originals (checked). Effect on the printed outputs: none
+  visible (the `docker history … | head -4/-6` lines shown don't include the extra layers; they add ~190 kB).
+- The first `Dockerfile.before` had `apt-get install build-essential libjpeg-dev`; apt can't reach Debian's mirrors
+  here (the proxy refuses plain HTTP), and the full `python:3.12` image already contains both, so the line was
+  dropped from the book's version rather than worked around.
+- Trivy's image pull was refused by this session's permission check, so step 7 has no output.
+- Measured: before 731 MB content / 2.26 GB disk; after 55.2 MB / 225 MB; stop 10.14 s (137) vs 0.42 s (0);
+  rebuild after a one-line change 4.66 s vs 0.51 s (12 s for the old one without `.dockerignore`).
+
+Lab 3 couldn't run: kind v0.33.0 fails at `kubeadm init` here (cgroup v1), see §4.3. Its expected outputs were
+written from the documentation and kept generic (`v1.xx.x`, `…` for random suffixes); replace them with real ones on
+the owner's machine.
+
+Checks run for Part I: lab files byte-identical (`platformcost.py`, `posters.py`, `requirements.txt`,
+`Dockerfile.before`, `Dockerfile`, `.dockerignore`); the two YAML files in ch. 3 parse; unique ids across
+`all.html`, `aria-labelledby` and SVG markers resolve, every `#ch`/`#app` link in range (unwritten chapters and
+Appendix C fall back to the contents page); all 7 figures inspected at 1280 px light and dark and 375 px dark (fixed:
+Figure 1.2's label wider than its box, Figure 2.1's missing arrow to the configuration); no page-level horizontal
+overflow; print (A4) of `all.html`: 0 clipped blocks.
+
+**Appendix C is not written yet**, but chapters 2–3 already point to it for the guardrails and the sitting scripts.
+Write it with Part II at the latest (§6 step 3).
