@@ -1,0 +1,412 @@
+<!-- Handbook 5 · Terraform for Teams · Chapter 23. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part VI · Running it</p>
+  <p class="chno">23</p>
+  <h1>Self-service</h1>
+  <p class="promise">A platform team that has to be asked for everything becomes the slowest part of the company; one that lets everyone build anything becomes the most expensive. Self-service is the middle: a team gets a new environment, a new service or a whole new country by filling in a few lines and opening a pull request, inside guardrails that the module enforces and the pipeline checks. This chapter shows how to design that module's inputs, build the request path, and measure whether it works, using Stagedoor's launch in Spain as the worked example.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Design a platform module whose inputs are decisions a requesting team can make, with sizes and defaults that keep it safe and cheap.</li>
+      <li>Build a request path: scaffold, pull request, plan, approval, apply, with checks for address space, cost and ownership.</li>
+      <li>Put guardrails in the module (tags, budgets, protections), not in a wiki.</li>
+      <li>Say what to measure about self-service, and what failure looks like (sprawl, forks, a bottleneck in review).</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch9">Chapters 9</a> and <a href="#ch10">10</a>: modules and versions. <a href="#ch12">Chapter 12</a>: a directory per environment. <a href="#ch15">Chapter 15</a> and <a href="#ch16">16</a>: tests and policy. <a href="#ch17">Chapter 17</a>: the network module.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes, Python only, no account; run</dd>
+      <dt>Provider</dt><dd>AWS; account and project vending compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 2 November 2027 Javier Ortega, who leads the door team and moved to Madrid for it, needs Stagedoor's Spanish environment: its own network, a load balancer on <code>es.stagedoor.example</code> and the four services that need a copy for Spain (tax rules, payment methods, venue pages, notifications). In January the same request would have gone to Rafaela, who would have copied staging by hand over a week. Today Javier does it himself, in an afternoon, by calling one module.</p>
+  <p>His first attempt fails, usefully. The scaffolding script he runs refuses the address he picked, because the Madrid test environment from June already has it. He picks the next free range, opens a pull request, reads the plan (forty-nine to add), and Rafaela and the budget owner approve it. About twenty minutes after the merge, the pipeline has built a country. Nobody at Platform typed a line of Terraform.</p>
+</aside>
+
+<!-- ======================================================== 23.1 -->
+<h2 class="sec" id="s23-1"><span class="n">23.1</span>What self-service means</h2>
+
+<p class="lead"><span class="term">Self-service</span>, in infrastructure, is the ability of a team to get a defined kind of thing (an environment, a service, a database, a queue) without a ticket, by following a path the platform team has built and made safe. It is not “give everyone the admin role”. The platform team's work moves from <em>doing each request</em> to <em>designing the path</em>, once.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 23.1 · Three ways to give teams infrastructure</caption>
+    <thead><tr><th></th><th>Tickets to the platform team</th><th>Everyone gets admin and writes their own</th><th>Self-service on a paved road</th></tr></thead>
+    <tbody>
+      <tr><td>Speed</td><td>days to weeks; the queue is the bottleneck</td><td>fast</td><td>minutes to hours</td></tr>
+      <tr><td>Consistency</td><td>high, if the team is consistent</td><td>none: every environment is different</td><td>high: same module, same defaults</td></tr>
+      <tr><td>Safety and cost control</td><td>reviewed by experts, one at a time</td><td>whatever each team knows</td><td>built into the module and the pipeline</td></tr>
+      <tr><td>What the platform team does</td><td>the work</td><td>cleans up</td><td>designs, supports and improves the path</td></tr>
+      <tr><td>Breaks when</td><td>the company grows</td><td>an incident or an invoice arrives</td><td>the path is too narrow (teams fork) or too wide (sprawl)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>The path is a product. Like any product it has users (the teams), a documented interface (the module's inputs), a version (<a href="#ch10">Chapter 10</a>), a support route and a measure of success. Handbook 4's golden path for services in Kubernetes is the same idea, one level up.</p>
+
+<!-- ======================================================== 23.2 -->
+<h2 class="sec" id="s23-2"><span class="n">23.2</span>The module: a country in a call</h2>
+
+<p>The <code>country</code> module composes what a country needs from modules Stagedoor already has: the network (<a href="#ch17">Chapter 17</a>), the wrapped load balancer (<a href="#ch11">Chapter 11</a>), and one <code>ecs-service</code> per service (<a href="#ch9">Chapter 9</a>). Its interface is deliberately small:</p>
+
+<p class="code-title"><span>modules/country/variables.tf</span><span>HCL</span></p>
+<pre><code>variable "country_code" {
+  type        = string
+  description = "Two-letter country code, lower case: es, pt, fr."
+  validation {
+    condition     = can(regex("^[a-z]{2}$", var.country_code))
+    error_message = "country_code must be two lower-case letters."
+  }
+}
+
+variable "vpc_cidr" {
+  type        = string
+  description = "The country's VPC range: a /16 inside 10.0.0.0/8, taken from address-register.txt."
+  validation {
+    condition     = can(cidrnetmask(var.vpc_cidr)) &amp;&amp; endswith(var.vpc_cidr, "/16") &amp;&amp; startswith(var.vpc_cidr, "10.")
+    error_message = "vpc_cidr must be a /16 inside 10.0.0.0/8."
+  }
+}
+
+variable "services" {
+  type = map(object({
+    image = string
+    size  = optional(string, "small")          <span class="c"># small | medium | large, not raw CPU and memory</span>
+    count = optional(number, 2)
+  }))
+  description = "The services this country needs its own copy of, by name."
+
+  validation {
+    condition     = alltrue([for s in values(var.services) : contains(["small", "medium", "large"], s.size)])
+    error_message = "Each service's size must be small, medium or large."
+  }
+  validation {
+    condition     = alltrue([for s in values(var.services) : s.count &gt;= 2 &amp;&amp; s.count &lt;= 20])
+    error_message = "Each service must run 2 to 20 tasks (at least two for zone resilience)."
+  }
+}
+
+variable "monthly_budget_usd" {
+  type        = number
+  description = "Alert when this country's monthly cost passes this amount."
+  default     = 3000
+}</code></pre>
+
+<p>Look at what the interface leaves out: no CPU and memory (they're a <em>size</em>, mapped inside), no subnets, no zones (decided by the module), no security group rules, no IAM. A team gets to choose the things it knows (what runs, how big, how many) and nothing that would let it build something the platform wouldn't support. The module turns the choices into resources:</p>
+
+<p class="code-title"><span>modules/country/main.tf</span><span>HCL (abridged)</span></p>
+<pre><code>locals {
+  sizes = {
+    small  = { cpu = 256,  memory = 512 }
+    medium = { cpu = 512,  memory = 1024 }
+    large  = { cpu = 1024, memory = 2048 }
+  }
+  tags = { country = var.country_code }
+}
+
+module "network" {
+  source      = "../network"
+  environment = "prod-${var.country_code}"
+  vpc_cidr    = var.vpc_cidr
+  zones       = { "eu-west-1a" = 0, "eu-west-1b" = 1, "eu-west-1c" = 2 }
+  nat_mode    = "per_zone"
+}
+
+module "alb" {
+  source     = "../alb"                                   <span class="c"># the wrapper of Chapter 11</span>
+  name       = "stagedoor-${var.country_code}"
+  subnet_ids = module.network.public_subnet_ids
+  vpc_id     = module.network.vpc_id
+}
+
+module "service" {
+  for_each = var.services
+  source   = "../ecs-service"
+
+  name        = "${each.key}-${var.country_code}"
+  environment = "prod"
+  image       = each.value.image
+  cpu         = local.sizes[each.value.size].cpu
+  memory      = local.sizes[each.value.size].memory
+  desired_count = each.value.count
+  subnet_ids  = module.network.app_subnet_ids
+  cluster_arn = aws_ecs_cluster.this.arn
+}
+
+resource "aws_ecs_cluster" "this" {
+  name = "stagedoor-${var.country_code}"
+}
+
+resource "aws_budgets_budget" "country" {
+  name         = "stagedoor-${var.country_code}"
+  budget_type  = "COST"
+  limit_amount = tostring(var.monthly_budget_usd)
+  limit_unit   = "USD"
+  time_unit    = "MONTHLY"
+
+  cost_filter {
+    name   = "TagKeyValue"
+    values = [format("user:country%s%s", "$", var.country_code)]      <span class="c"># the tag filter format is user:Key$Value</span>
+  }
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 80
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "ACTUAL"
+    subscriber_email_addresses = ["platform@stagedoor.example"]
+  }
+}</code></pre>
+
+<p>A number of guardrails are in that code, quietly: every service gets at least two tasks; sizes can only be three values; the budget and its alert exist whether anyone remembers them or not; tags carry the <code>country</code>, so Chapter <a href="#ch13">13</a>'s standard and the cost report both work. Each is a decision the platform made once so that no requester can forget it.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Self-service works when the module asks only for decisions the requester is qualified to make, and makes the rest safely by itself.</p>
+</div>
+
+<!-- ======================================================== 23.3 -->
+<h2 class="sec" id="s23-3"><span class="n">23.3</span>The request path</h2>
+
+<figure class="wide" id="fig23-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 250" role="img" aria-labelledby="fig23-1-t fig23-1-d">
+      <title id="fig23-1-t">From a request to a running country</title>
+      <desc id="fig23-1-d">Six steps left to right. One: the team runs a scaffold script that checks the address register and creates the environment directory with one module call. Two: they open a pull request. Three: the pipeline runs the repository checks, tests and a plan, and posts the summary. Four: reviewers approve: Platform and the budget owner. Five: merge triggers the apply through the protected environment. Six: the environment exists, with its tags, budget alert and monitoring. A note says Platform designs the path and reviews each request, but writes no Terraform for it.</desc>
+      <defs><marker id="c23ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="ext" x="10" y="40" width="108" height="86" rx="5"/><text class="t-label" x="22" y="64">1 · Scaffold</text><text class="t-small" x="22" y="84">script checks the</text><text class="t-small" x="22" y="100">address register</text>
+      <path class="wire" d="M118 83 H128" marker-end="url(#c23ah)"/>
+      <rect class="ext" x="130" y="40" width="108" height="86" rx="5"/><text class="t-label" x="142" y="64">2 · Pull request</text><text class="t-small" x="142" y="84">one module call,</text><text class="t-small" x="142" y="100">a few values</text>
+      <path class="wire" d="M238 83 H248" marker-end="url(#c23ah)"/>
+      <rect class="node" x="250" y="40" width="108" height="86" rx="5"/><text class="t-label" x="262" y="64">3 · Checks</text><text class="t-small" x="262" y="84">rules, tests,</text><text class="t-small" x="262" y="100">plan summary</text>
+      <path class="wire" d="M358 83 H368" marker-end="url(#c23ah)"/>
+      <rect class="node" x="370" y="40" width="108" height="86" rx="5"/><text class="t-label" x="382" y="64">4 · Approve</text><text class="t-small" x="382" y="84">Platform and the</text><text class="t-small" x="382" y="100">budget owner</text>
+      <path class="wire" d="M478 83 H488" marker-end="url(#c23ah)"/>
+      <rect class="node-accent" x="490" y="40" width="108" height="86" rx="5"/><text class="t-label on-accent" x="502" y="64">5 · Apply</text><text class="t-small on-accent" x="502" y="84">merge, protected</text><text class="t-small on-accent" x="502" y="100">environment</text>
+      <path class="wire" d="M598 83 H608" marker-end="url(#c23ah)"/>
+      <rect class="pub" x="610" y="40" width="140" height="86" rx="5"/><text class="t-label" x="622" y="64">6 · A country</text><text class="t-small" x="622" y="84">tags, budget alert,</text><text class="t-small" x="622" y="100">dashboards, in minutes</text>
+      <text class="t-small" x="10" y="164">Platform designed the path and reviews each request; it wrote no Terraform for this country.</text>
+      <text class="t-small" x="10" y="186">Every check in step 3 is automatic and says no in words: address overlap, a missing size, no budget owner.</text>
+      <text class="t-small t-accent" x="10" y="214">Measure: time from request to a running environment, and the share of requests that needed no help.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 23.1</b> The request is a pull request. The path does the checking, and people do the judging.</figcaption>
+</figure>
+
+<p>Two pieces make the path feel like self-service rather than a form to fill in. The first is a <strong>scaffold</strong>: a command that creates the directory and the module call from a few answers, and refuses early what would fail later. It's the same idea as the repository checker of Chapter <a href="#ch13">13</a> aimed at the starting point, not the end. The lab builds one. The second is <strong>an address register the scaffold consults</strong>, so the collision that took a week to notice in Chapter <a href="#ch15">15</a> is found in the first second.</p>
+
+<p>The people in the path matter as much as the checks. Platform reviews each request as a <em>first-time</em> check (the first few countries, the first service of each team) and moves to sampling once the module and its tests have proved themselves. The budget owner approves the monthly figure, because the budget alarm that the module creates is only as good as the number in it.</p>
+
+<!-- ======================================================== 23.4 -->
+<h2 class="sec" id="s23-4"><span class="n">23.4</span>When self-service goes wrong</h2>
+
+<ul>
+  <li><strong>The path is too narrow, so teams fork.</strong> A team needs something the module can't do, copies it, and the copy drifts from the original for ever (<a href="#ch9">Chapter 9</a>'s warning). The fix is a request process for new inputs that is <em>faster than forking</em>: an issue answered in days, an optional input released in a minor version (<a href="#ch10">Chapter 10</a>). Count forks; each one is a missing feature.</li>
+  <li><strong>The path is too wide, so cost sprawls.</strong> Every team makes “just one more” environment. Budgets per environment, a tag on every resource, a monthly report by team, and an expiry on non-production environments (a <code>delete_after</code> input that a nightly job honours) keep it visible.</li>
+  <li><strong>The review is the bottleneck.</strong> If every request waits on one person, self-service has moved the queue, not removed it. Shift from reviewing each plan to reviewing the module, with automated checks standing in for most of the review and people looking at the summary and the first of each kind.</li>
+  <li><strong>Nobody owns what was created.</strong> A tag for the owning team and a name in <code>CODEOWNERS</code> (Chapter 13) for each environment directory answer “whose is this?” before it's asked.</li>
+  <li><strong>The module's blast radius grows with its use.</strong> A change to the <code>country</code> module affects every country at its next plan. That's why it is versioned, why every release has an upgrade test (Chapter 10), and why production countries upgrade one at a time.</li>
+</ul>
+
+<!-- ======================================================== 23.5 -->
+<h2 class="sec" id="s23-5"><span class="n">23.5</span>Across providers</h2>
+
+<p>All three clouds have a notion of vending a whole account or project, which is the next step up from vending an environment inside one: AWS offers <strong>Account Factory for Terraform</strong> (for Control Tower), Azure's landing-zone guidance uses <strong>subscription vending</strong>, and Google publishes a <strong>project factory</strong> module. They all do what the <code>country</code> module does, at the level of the account boundary: create it with its baseline (logging, networking hooks, budgets, access groups) from a few inputs. Start with environments inside accounts, as in this chapter, and add account vending when the number of requests, or the need for stronger separation between teams, justifies the extra machinery.</p>
+
+<!-- ======================================================== 23.6 -->
+<h2 class="sec" id="s23-6"><span class="n">23.6</span>Lab: a scaffold that says no early</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 23 · Scaffold an environment, with the address register</p>
+  <p><strong>You'll</strong> save a script that creates <code>environments/&lt;country&gt;/main.tf</code> with one module call after checking the address register, run it for Javier's first attempt and his second, and try three more mistakes. <strong>You need</strong> Python 3. No Terraform, no account. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> delete the directory.</p>
+  <p><strong>Run for this book</strong> on Python 3. The script writes the module call but doesn't run Terraform; the <code>country</code> module of section 23.2 is abridged and has not been applied.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The script.</strong> In a new directory <code>lab23</code> save <code>new-env.py</code>:
+<p class="code-title"><span>new-env.py</span><span>Python 3</span></p>
+<pre><code>#!/usr/bin/env python3
+"""new-env.py: scaffolds environments/&lt;name&gt;/main.tf for a new country from one module call.
+Usage: python3 new-env.py &lt;name&gt; &lt;vpc-cidr&gt; [--root DIR]
+Refuses a CIDR that is not a /16 inside 10.0.0.0/8 or that overlaps ranges in address-register.txt."""
+import ipaddress
+import re
+import sys
+from pathlib import Path
+
+args = [a for a in sys.argv[1:] if not a.startswith("--")]
+root = Path(sys.argv[sys.argv.index("--root") + 1]) if "--root" in sys.argv else Path(".")
+name, cidr = args[0], args[1]
+
+if not re.fullmatch(r"[a-z]{2}", name):
+    sys.exit(f"ERROR: name must be a two-letter country code, got '{name}'")
+net = ipaddress.ip_network(cidr)
+if net.prefixlen != 16 or not net.subnet_of(ipaddress.ip_network("10.0.0.0/8")):
+    sys.exit(f"ERROR: {cidr} must be a /16 inside 10.0.0.0/8")
+register = [ipaddress.ip_network(l.split()[0]) for l in (root / "address-register.txt").read_text().splitlines() if l.strip()]
+for used in register:
+    if net.overlaps(used):
+        sys.exit(f"ERROR: {cidr} overlaps {used}, which is already in address-register.txt")
+
+target = root / "environments" / name
+if target.exists():
+    sys.exit(f"ERROR: {target} already exists")
+target.mkdir(parents=True)
+(target / "main.tf").write_text(f'''module "country" {{
+  source = "git::https://git.example/stagedoor/terraform-modules.git//country?ref=country/v1.0.0"
+
+  country_code = "{name}"
+  vpc_cidr     = "{cidr}"
+}}
+''')
+with open(root / "address-register.txt", "a") as f:
+    f.write(f"{cidr}  country {name}\n")
+print(f"created {target}/main.tf and registered {cidr}")</code></pre></li>
+  <li><strong>The address register.</strong> Make a directory <code>t</code> to stand for the repository, with <code>address-register.txt</code> in it, the list from Chapters 15 and 17 plus the Madrid test environment:
+<pre><code>mkdir t
+printf '10.40.0.0/24  Atlantica private network (until the last server is switched off)\n10.60.0.0/16  production\n10.61.0.0/16  staging\n10.62.0.0/16  Madrid test\n' &gt; t/address-register.txt</code></pre></li>
+  <li><strong>Javier's two attempts, and three more mistakes.</strong>
+<pre><code>python3 new-env.py es 10.62.0.0/16 --root t
+python3 new-env.py es 10.63.0.0/16 --root t
+cat t/environments/es/main.tf
+python3 new-env.py es 10.64.0.0/16 --root t
+python3 new-env.py pt 192.168.0.0/16 --root t
+tail -3 t/address-register.txt</code></pre>
+<p class="code-title"><span>Output</span><span>from a recorded run</span></p>
+<pre><code>$ python3 new-env.py es 10.62.0.0/16 --root t
+ERROR: 10.62.0.0/16 overlaps 10.62.0.0/16, which is already in address-register.txt
+exit 1
+
+$ python3 new-env.py es 10.63.0.0/16 --root t
+created t/environments/es/main.tf and registered 10.63.0.0/16
+exit 0
+
+$ cat t/environments/es/main.tf
+module "country" {
+  source = "git::https://git.example/stagedoor/terraform-modules.git//country?ref=country/v1.0.0"
+
+  country_code = "es"
+  vpc_cidr     = "10.63.0.0/16"
+}
+
+$ python3 new-env.py es 10.64.0.0/16 --root t
+ERROR: t/environments/es already exists
+exit 1
+
+$ python3 new-env.py pt 192.168.0.0/16 --root t
+ERROR: 192.168.0.0/16 must be a /16 inside 10.0.0.0/8
+exit 1
+
+$ tail -3 t/address-register.txt
+10.61.0.0/16  staging
+10.62.0.0/16  Madrid test
+10.63.0.0/16  country es</code></pre>
+  The first attempt fails at the first second, saying <em>what</em> it overlaps. The second creates the directory, writes the module call and <strong>registers the range</strong>, so the next request can't take it. The other failures are the guardrails of the scaffold: a country can't be created twice, and a range outside <code>10.0.0.0/8</code> is refused.</li>
+  <li><strong>Make the scaffold ask for more.</strong> Add arguments for <code>--services</code> (a comma-separated list of service names) and <code>--owner</code> (a team), and make the script write the <code>services</code> map and a <code>CODEOWNERS</code> line. Refuse an owner that isn't in a list of known teams.</li>
+  <li><strong>Add the expiry.</strong> For non-production environments, add a <code>--delete-after</code> date that the script writes as a tag in the module call, and write the nightly job's logic (list environments past their date) as a second script.</li>
+  <li><strong>Wire it in.</strong> The pull-request checks of Chapters 13 to 16 already apply to the directory it creates; add a check that every directory under <code>environments/</code> has an entry in the address register and in <code>CODEOWNERS</code>.</li>
+  <li><strong>Clean up.</strong> <code>cd .. &amp;&amp; rm -rf lab23</code>.</li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Write a <code>terraform test</code> for the <code>country</code> module (mocked provider, as in Chapter 15) that asserts each service gets at least two tasks and that a <code>size</code> of <code>"huge"</code> is rejected. (2) Write the Conftest rule that denies a plan creating more than, say, 80 resources in a country directory without a label (an unexpected size). (3) List the questions the module's README must answer for a team that has never seen it, and write the answers.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: Spain, in a pull request</p>
+  <p>Javier's pull request adds <code>environments/es/main.tf</code>: one module call with the range <code>10.63.0.0/16</code> and four services at the sizes his team chose. The plan summary says <code>49 to add, 0 to change, 0 to destroy</code>. Rafaela reads it for ten minutes, because it's the first country and she wants to know what a country is; the budget owner sets the monthly limit; they approve, and the pipeline builds it. Twenty minutes of apply, most of it AWS creating three NAT gateways and a load balancer. Spain goes live on 16 November.</p>
+  <p>The measure Rafaela writes in the platform's quarterly notes is <em>time from request to running environment</em>: eleven working days for the Madrid test in June, under half a working day for Spain in November, most of it Javier reading the module's README. She adds the other half: <em>Portugal's second environment, requested in December, needs no Platform review beyond a glance at the summary.</em> That's self-service working: the path carries the review, and people carry the judgement.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s23-7"><span class="n">23.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 23.2 · Self-service problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Teams copy the module instead of calling it</td><td>why they couldn't use an input</td><td>the interface lacks a feature; add an optional input quickly</td></tr>
+      <tr><td>Costs rise with no one answering for them</td><td>tags on the resources and the budget alerts</td><td>environments without an owner or expiry; add both to the module and scaffold</td></tr>
+      <tr><td>Every request waits for the platform team</td><td>what reviewers actually check</td><td>manual review of what a machine could check; automate and sample</td></tr>
+      <tr><td>A module release breaks several countries at once</td><td>whether each country pins a tag</td><td>callers on a branch or a range; upgrade one at a time with an upgrade test (<a href="#ch10">Chapter 10</a>)</td></tr>
+      <tr><td>The scaffold and the register disagree</td><td>who writes to the register</td><td>a manual edit bypassed the script; put the register under <code>CODEOWNERS</code> and check it in CI</td></tr>
+      <tr><td>A plan for a new environment takes an hour</td><td>the number of resources and the dependency chain</td><td>a module that does too much; split it, or accept and run it asynchronously</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum23">
+  <h2 class="sec" id="sum23"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Self-service</strong> lets a team get a defined kind of thing through a path the platform built and made safe; the platform team designs the path instead of doing each request.</li>
+    <li>Design the module's <strong>inputs as decisions the requester can make</strong> (what, how big, how many); decide the rest inside; use <strong>sizes</strong> rather than raw numbers, and validate.</li>
+    <li>Put <strong>guardrails in the module</strong>: tags, minimum replicas, a budget and its alert, protections.</li>
+    <li>The request is a <strong>pull request</strong>: a scaffold that checks the address register, automatic checks and a plan summary, approval by Platform and the budget owner, an apply from the pipeline.</li>
+    <li>Watch for <strong>forks</strong> (too narrow), <strong>sprawl</strong> (too wide), a <strong>review bottleneck</strong>, unowned environments and a module whose changes reach everyone.</li>
+    <li>Measure <strong>time from request to a running environment</strong> and the share of requests needing no help.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Self-service</dt><dd>The ability of teams to obtain a defined kind of infrastructure through a platform-built, guarded path without raising a ticket.</dd>
+    <dt>Paved road (golden path)</dt><dd>The supported, easiest way to do a common task, which teams follow because it is faster and safer than the alternatives.</dd>
+    <dt>Platform module</dt><dd>A module that bundles many resources and decisions behind a small interface for other teams to call.</dd>
+    <dt>Scaffold</dt><dd>A command that creates the files for a new environment or service from a few answers, refusing invalid ones early.</dd>
+    <dt>Address register</dt><dd>The list of address ranges in use, consulted and updated when a network is created.</dd>
+    <dt>Account vending</dt><dd>Creating a new cloud account or subscription with its baseline from a few inputs.</dd>
+    <dt>Fork (of a module)</dt><dd>A copy of a shared module that a team edits for itself and that then drifts from the original.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the <code>country</code> module accept <code>size = "small"</code> and not <code>cpu</code> and <code>memory</code>? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Teams decide how big a service is, not which CPU and memory pairs the platform supports. A size maps to supported values inside the module, so a requester can't choose an invalid or wasteful combination, and the platform can change the mapping later without changing callers.</p></details>
+    </li>
+    <li>
+      <p>What problem does an address register in the scaffold solve, and when? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It prevents two networks using overlapping address ranges, which can't be fixed once connected. Checking in the scaffold finds the clash in the first second of the request, rather than in review (a week later) or after the network exists.</p></details>
+    </li>
+    <li>
+      <p>Write a validation that rejects a service count outside 2 to 20. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>validation { condition = var.count_per_service &gt;= 2 &amp;&amp; var.count_per_service &lt;= 20  error_message = "Each service must run 2 to 20 tasks." }</code> (for a map of services, check each value with <code>alltrue([for s in values(var.services) : …])</code>).</p></details>
+    </li>
+    <li>
+      <p>Three teams have each copied the <code>country</code> module and edited it. What does that tell you and what do you do? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The path is too narrow: each team needed something the module doesn't offer. Find out what they changed, add those as optional inputs (a minor release), move each team back to the shared module, and make requesting a new input faster than forking.</p></details>
+    </li>
+    <li>
+      <p>Compare tickets to the platform team with self-service on a paved road. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Tickets are consistent while the team keeps up but become a queue as the company grows, and the platform team does repetitive work. A paved road is fast and consistent because the module and pipeline carry the rules, and the platform team designs and supports the path; it needs a good module, automatic checks and a way to request what's missing, or teams fork or sprawl.</p></details>
+    </li>
+    <li>
+      <p>Design the request path for “a new non-production environment for a team”, with guardrails. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A scaffold with team, purpose, expiry date and size; an address from the register; one module call generating the directory, <code>CODEOWNERS</code> and tags; a pull request with checks, tests and plan summary; approval by Platform for the first and then sampling, and by the team's budget owner; a budget alarm and an expiry tag the module sets; a nightly job that deletes expired environments after warning the owner.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://docs.aws.amazon.com/controltower/latest/userguide/aft-overview.html">Account Factory for Terraform</a> (AWS), Azure's <a href="https://learn.microsoft.com/azure/cloud-adoption-framework/ready/landing-zone/design-area/subscription-vending">subscription vending</a> and Google's <a href="https://github.com/terraform-google-modules/terraform-google-project-factory">project factory</a>.</li>
+    <li>On this shelf: Handbook 4, Chapter 21 (a golden path for services) and the Solution Architect's notebooks on platform teams and team autonomy.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Terraform for Teams</a></div>
+  <div><span>Next</span><a href="#ch24">24 · Blast radius and speed</a></div>
+</nav>

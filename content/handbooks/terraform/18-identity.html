@@ -1,0 +1,430 @@
+<!-- Handbook 5 · Terraform for Teams · Chapter 18. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part V · Real infrastructure</p>
+  <p class="chno">18</p>
+  <h1>Identity as code</h1>
+  <p class="promise">Who and what may do what in the cloud is the most powerful thing you can write in Terraform and the easiest to get dangerously wrong: one broad policy is invisible until the day it is used. Written as code, though, permissions become something you can review, diff, test and roll back. This chapter covers roles and policies for services, limiting what the pipeline itself can do, people's access through single sign-on, and the guardrails an organisation sets above every account.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Write least-privilege roles and policy documents for services in Terraform, and review an IAM change in a plan.</li>
+      <li>Lint policies for the usual dangers (wildcards, <code>PassRole</code> on everything, trust with no condition).</li>
+      <li>Use permission boundaries and per-layer apply roles so the pipeline can't grant itself more than it needs.</li>
+      <li>Define people's access with Identity Center permission sets and assignments, and organisation limits with service control policies.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li>Handbook 2 for IAM concepts (roles, policies, evaluation, boundaries, SSO, organisations); this chapter is the Terraform for them.</li>
+      <li><a href="#ch9">Chapter 9</a>: the task role the <code>ecs-service</code> module creates empty. <a href="#ch14">Chapter 14</a>: the pipeline's roles.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes, Python only, no account; run</dd>
+      <dt>Provider</dt><dd>AWS; Azure and Google Cloud compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 13 July 2027 Rafaela opens the IAM page of the AWS console to answer an auditor's question, and finds what she expected and had hoped not to: the pipeline's apply role, created in June as <code>AdministratorAccess</code> because that was quickest, can do anything in the account. So can the identity that every service's task role was copied from, in two places. The module from Chapter 9 gave each service an empty role; three teams have since attached whatever made their error go away.</p>
+  <p>The week's work is to turn that into something she'd be comfortable explaining: each service's permissions written beside the service, the pipeline's roles split by layer so that the network pipeline can't create IAM roles, people's access moved to groups in single sign-on, and a few limits at the organisation that nobody, including her, can lift by accident.</p>
+</aside>
+
+<!-- ======================================================== 18.1 -->
+<h2 class="sec" id="s18-1"><span class="n">18.1</span>Three kinds of identity in code</h2>
+
+<p class="lead">It helps to keep three things apart, because they have different owners, different risks and different reviewers.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 18.1 · What identity code covers</caption>
+    <thead><tr><th>Kind</th><th>Who it's for</th><th>Examples in Terraform</th><th>Lives in</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Workloads</strong></td><td>services, jobs, pipelines</td><td>task roles, the CI roles of <a href="#ch14">Chapter 14</a>, instance roles</td><td>each service's directory, with the service</td></tr>
+      <tr><td><strong>People</strong></td><td>engineers, support, auditors</td><td>Identity Center permission sets and account assignments</td><td><code>identity/</code> layer, owned by Platform</td></tr>
+      <tr><td><strong>Guardrails</strong></td><td>everyone, whatever they're allowed</td><td>service control policies, permission boundaries</td><td><code>identity/</code> layer and the organisation's management account, owned by Platform with a second reviewer</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>The principle behind all three is <span class="term">least privilege</span>: every identity gets what it needs and nothing else, written so that a reviewer can check the claim. Terraform's contribution is not security by itself; it's that permissions become text in a pull request, with a diff, an author and a reviewer, instead of clicks.</p>
+
+<!-- ======================================================== 18.2 -->
+<h2 class="sec" id="s18-2"><span class="n">18.2</span>Roles and policies for services</h2>
+
+<p>A service's permissions belong next to the service, so changing what a service may do is reviewed by the people who know what it does. The <code>ecs-service</code> module exposes the task role's name (<a href="#ch9">Chapter 9</a>); the caller attaches a policy to it. Write policies as <code>aws_iam_policy_document</code> data sources, which Terraform checks and formats for you, instead of hand-written JSON strings:</p>
+
+<pre><code>data "aws_iam_policy_document" "posters" {
+  statement {
+    sid       = "ReadWriteUploads"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${module.uploads.bucket_arn}/*"]          <span class="c"># a reference, not "*"</span>
+  }
+
+  statement {
+    sid       = "ListUploads"
+    actions   = ["s3:ListBucket"]
+    resources = [module.uploads.bucket_arn]
+  }
+}
+
+resource "aws_iam_role_policy" "posters" {
+  name   = "posters"
+  role   = module.posters.task_role_name
+  policy = data.aws_iam_policy_document.posters.json
+}</code></pre>
+
+<p>Five habits keep such policies least-privilege:</p>
+
+<ol class="steps">
+  <li><strong>Name the resources.</strong> Use references to the bucket or table the service needs (so the policy follows renames), not <code>"*"</code>. A write action on <code>"*"</code> is a policy for every resource in the account that exists now or ever will.</li>
+  <li><strong>Name the actions.</strong> <code>s3:GetObject</code>, not <code>s3:*</code>. When you can't tell which a service needs, start from the error messages in staging (which name the denied action) or generate a policy from real activity with <strong>IAM Access Analyzer</strong>, which can draft one from CloudTrail history, then trim it.</li>
+  <li><strong>One policy per service</strong>, attached to that service's role, so permissions never travel by copy-and-paste.</li>
+  <li><strong>Treat <code>iam:PassRole</code> and <code>sts:AssumeRole</code> as powerful.</strong> <code>PassRole</code> on <code>"*"</code> lets a service run things as any role it names, including an administrator's; always restrict it to specific role ARNs, and with a condition on the service that may receive it.</li>
+  <li><strong>Add conditions where they fit</strong>: source VPC endpoint, required tags, TLS only. A condition narrows without a new policy.</li>
+</ol>
+
+<h3>The trust side</h3>
+
+<p>Every role also has a <span class="term">trust policy</span>: <em>who may assume it</em> (Chapter <a href="#ch14">14</a> built two for the pipeline). Most serious IAM incidents are a trust policy that was too wide (<code>Principal: "*"</code>, or an OIDC provider with no condition on the subject), not a permission policy that was. Review the trust policy of every new role as carefully as its permissions.</p>
+
+<!-- ======================================================== 18.3 -->
+<h2 class="sec" id="s18-3"><span class="n">18.3</span>Reviewing an IAM change</h2>
+
+<p>An IAM diff in a pull request is easy to approve and hard to judge. Three practices make it reviewable:</p>
+
+<ul>
+  <li><strong>Machine checks first.</strong> A linter catches the patterns nobody should approve by eye: <code>Action: *</code>, <code>iam:PassRole</code> on everything, write actions on <code>Resource: *</code>, a trust policy with no principal limit. AWS's <strong>IAM Access Analyzer</strong> can also validate a policy document (<code>aws accessanalyzer validate-policy</code>) and flag errors, warnings and “suggestions” such as overly permissive statements. The lab runs a small linter of this kind.</li>
+  <li><strong>Plan-level rules.</strong> The Conftest policy of <a href="#ch16">Chapter 16</a> can refuse plans that create <code>aws_iam_user</code> or <code>aws_iam_access_key</code>, or attach <code>AdministratorAccess</code>.</li>
+  <li><strong>A named second reviewer for the <code>identity/</code> layer</strong> (<code>CODEOWNERS</code>, Chapter 13). Permissions are where one person's mistake or compromise has the longest reach.</li>
+</ul>
+
+<!-- ======================================================== 18.4 -->
+<h2 class="sec" id="s18-4"><span class="n">18.4</span>Limiting what the pipeline can do</h2>
+
+<p>The pipeline's apply role is the most powerful workload identity you have, because it can change the infrastructure everything else rests on. Chapter 14 made it assumable only from a protected environment. This chapter narrows what it can do, in two ways.</p>
+
+<p><strong>One apply role per layer.</strong> The <code>network/</code> pipeline needs to create VPCs and subnets, not IAM roles, and the <code>services/fans/</code> pipeline needs to manage ECS services and its own policies, not the network. Splitting the roles means a mistake or a compromise in one layer can't reach the others, which is the blast-radius idea of Chapter <a href="#ch24">24</a> applied to permissions. Writing each role's policy is tedious, and the failures when it's too narrow (an <code>AccessDenied</code> in a plan or an apply) are the good kind: they tell you exactly which action to add.</p>
+
+<p><strong>A permission boundary for roles the pipeline creates.</strong> A <span class="term">permissions boundary</span> is a policy that caps what a role can ever do, whatever policies are attached to it. Give the <code>identity/</code> pipeline permission to create roles <em>only if</em> they carry the boundary, and nobody who can write Terraform can create a role more powerful than the boundary allows:</p>
+
+<pre><code>data "aws_iam_policy_document" "identity_pipeline" {
+  statement {
+    sid       = "CreateRolesOnlyWithTheBoundary"
+    actions   = ["iam:CreateRole", "iam:PutRolePermissionsBoundary"]
+    resources = ["arn:aws:iam::111122223333:role/stagedoor-*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PermissionsBoundary"
+      values   = [aws_iam_policy.service_boundary.arn]
+    }
+  }
+}
+
+resource "aws_iam_role" "task" {
+  name                 = "${var.environment}-${var.name}-task"
+  permissions_boundary = var.permissions_boundary_arn      <span class="c"># the module takes it as an input</span>
+  assume_role_policy   = data.aws_iam_policy_document.trust.json
+}</code></pre>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">The pipeline that changes permissions must not be able to give itself, or anything it creates, more than it was meant to have.</p>
+</div>
+
+<!-- ======================================================== 18.5 -->
+<h2 class="sec" id="s18-5"><span class="n">18.5</span>People: Identity Center as code</h2>
+
+<p>People shouldn't have IAM users (long-lived keys again, <a href="#ch14">Chapter 14</a>). They sign in through <strong>IAM Identity Center</strong> (Handbook 2, Chapter 12), which gives them short-lived credentials for the accounts and <em>permission sets</em> they're assigned. Both the permission sets and the assignments can be written in Terraform. The people and groups themselves normally come from the company's identity provider; Terraform refers to them by name:</p>
+
+<pre><code>data "aws_ssoadmin_instances" "this" {}
+
+data "aws_identitystore_group" "platform" {
+  identity_store_id = tolist(data.aws_ssoadmin_instances.this.identity_store_ids)[0]
+  alternate_identifier {
+    unique_attribute {
+      attribute_path  = "DisplayName"
+      attribute_value = "platform"
+    }
+  }
+}
+
+resource "aws_ssoadmin_permission_set" "read_only" {
+  name             = "ReadOnly"
+  instance_arn     = tolist(data.aws_ssoadmin_instances.this.arns)[0]
+  session_duration = "PT4H"                                   <span class="c"># four-hour sessions</span>
+}
+
+resource "aws_ssoadmin_managed_policy_attachment" "read_only" {
+  instance_arn       = tolist(data.aws_ssoadmin_instances.this.arns)[0]
+  managed_policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+  permission_set_arn = aws_ssoadmin_permission_set.read_only.arn
+}
+
+resource "aws_ssoadmin_account_assignment" "platform_read_prod" {
+  instance_arn       = tolist(data.aws_ssoadmin_instances.this.arns)[0]
+  permission_set_arn = aws_ssoadmin_permission_set.read_only.arn
+  principal_id       = data.aws_identitystore_group.platform.group_id
+  principal_type     = "GROUP"
+  target_id          = "444455556666"                         <span class="c"># the production account</span>
+  target_type        = "AWS_ACCOUNT"
+}</code></pre>
+
+<p>Assign <strong>groups, never individuals</strong>: when someone joins or leaves, you change a group in the identity provider and nothing in Terraform. Keep the matrix small and explicit: who gets which permission set in which account, readable as a table in the pull request. Stagedoor's has three permission sets (<code>ReadOnly</code>, <code>Developer</code> for staging only, <code>Administrator</code> for Platform, used rarely and always as the break-glass of Chapter <a href="#ch1">1</a>).</p>
+
+<!-- ======================================================== 18.6 -->
+<h2 class="sec" id="s18-6"><span class="n">18.6</span>Guardrails: service control policies</h2>
+
+<p>An <span class="term">AWS Organizations service control policy</span> (SCP) limits what the accounts in an organisational unit <em>can ever do</em>, whatever their own permissions say. It grants nothing; it only removes. That makes it the right tool for coarse rules that should hold even if an account's administrator is careless or compromised, such as “only these regions” or “nobody switches off audit logging”:</p>
+
+<pre><code>data "aws_iam_policy_document" "region_lock" {
+  statement {
+    sid         = "DenyOutsideEuropeanRegions"
+    effect      = "Deny"
+    not_actions = ["iam:*", "organizations:*", "route53:*", "cloudfront:*", "sts:*", "support:*", "budgets:*"]   <span class="c"># global services</span>
+    resources   = ["*"]
+
+    condition {
+      test     = "StringNotEquals"
+      variable = "aws:RequestedRegion"
+      values   = ["eu-west-1", "eu-central-1"]
+    }
+  }
+}
+
+resource "aws_organizations_policy" "region_lock" {
+  name    = "region-lock"
+  type    = "SERVICE_CONTROL_POLICY"
+  content = data.aws_iam_policy_document.region_lock.json
+}
+
+resource "aws_organizations_policy_attachment" "prod" {
+  policy_id = aws_organizations_policy.region_lock.id
+  target_id = var.production_ou_id
+}</code></pre>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: an SCP can lock you out</p>
+  <p>A wrong control policy denies actions to every principal in the organisational unit, including the administrators who would fix it, and Terraform's pipeline roles. Never test one on production first. Attach it to a sandbox unit, check the actions you rely on (including the pipeline's), then promote it. The list of global services above is illustrative: start from AWS's own documented example for a region restriction and adjust. Also know the limits: a control policy can only use the condition keys a request exposes, so it can say “no other regions” but not “no security group rule open to the world”, which is why Chapter <a href="#ch16">16</a> keeps that rule in the pipeline and adds a detective rule beside it.</p>
+</div>
+
+<!-- ======================================================== 18.7 -->
+<h2 class="sec" id="s18-7"><span class="n">18.7</span>Across providers</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 18.2 · Identity as code on the three clouds</caption>
+    <thead><tr><th>Idea</th><th>AWS</th><th>Azure</th><th>Google Cloud</th></tr></thead>
+    <tbody>
+      <tr><td>Workload identity</td><td>IAM role + trust policy</td><td>managed identity + role assignment</td><td>service account + IAM binding</td></tr>
+      <tr><td>Granting a role to something</td><td><code>aws_iam_role_policy</code>, attachments</td><td><code>azurerm_role_assignment</code></td><td><code>google_project_iam_member</code> (additive)</td></tr>
+      <tr><td>People</td><td>Identity Center permission sets and assignments</td><td>Entra ID groups (the <code>azuread</code> provider) + role assignments</td><td>Google Cloud Identity groups + IAM bindings</td></tr>
+      <tr><td>Org-wide limits</td><td>service control policies</td><td>Azure Policy, management-group scope</td><td>organisation policy constraints</td></tr>
+      <tr><td>Cap on a role</td><td>permissions boundary</td><td>(deny assignments, custom role scope)</td><td>IAM deny policies</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>One Google Cloud trap deserves a sentence: its IAM resources come in additive forms (<code>…_iam_member</code>), authoritative-for-one-role forms (<code>…_iam_binding</code>) and authoritative-for-everything forms (<code>…_iam_policy</code>). The last two <em>remove</em> any grant Terraform doesn't list, including ones other teams made, and locking everyone out of a project is one apply away. Use <code>_member</code> unless you mean to own the whole list.</p>
+
+<!-- ======================================================== 18.8 -->
+<h2 class="sec" id="s18-8"><span class="n">18.8</span>Lab: a policy linter</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 18 · Lint five policies</p>
+  <p><strong>You'll</strong> save a short Python script that flags the risky patterns of section 18.2, write five policy documents (two good, three bad), run the script, then extend it. <strong>You need</strong> Python 3. No Terraform, no account. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> delete the directory.</p>
+  <p><strong>Run for this book.</strong> The script and policies below are the files that were run (Python 3), and the output is pasted from that run. The linter is a teaching tool: it finds the common patterns, not everything IAM Access Analyzer would.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The linter.</strong> In a new directory <code>lab18</code>, save <code>iam-lint.py</code>:
+<p class="code-title"><span>iam-lint.py</span><span>Python 3</span></p>
+<pre><code>#!/usr/bin/env python3
+"""iam-lint.py: flags risky patterns in IAM policy documents (JSON).
+Usage: python3 iam-lint.py file.json [file.json ...]    Exit status 1 if any FAIL is found."""
+import json
+import sys
+
+
+def as_list(value):
+    return value if isinstance(value, list) else [value]
+
+
+def lint(doc):
+    findings = []
+    for st in as_list(doc.get("Statement", [])):
+        effect = st.get("Effect")
+        actions = as_list(st.get("Action", []))
+        resources = as_list(st.get("Resource", []))
+        principal = st.get("Principal")
+        condition = st.get("Condition", {})
+        if effect == "Allow":
+            if "*" in actions or "*:*" in actions:
+                findings.append(("FAIL", "allows every action (Action: *)"))
+            for a in actions:
+                if a.endswith(":*") and a != "*:*":
+                    findings.append(("WARN", f"allows every action of a service ({a})"))
+            if "*" in resources:
+                risky = [a for a in actions if a in ("iam:PassRole", "sts:AssumeRole")]
+                if risky:
+                    findings.append(("FAIL", f"{', '.join(risky)} on every resource"))
+                elif any(not a.split(":")[-1].startswith(("Get", "List", "Describe")) for a in actions):
+                    findings.append(("WARN", "write actions on Resource: * (name the resources)"))
+        if principal is not None:
+            flat = json.dumps(principal)
+            if principal == "*" or '"AWS": "*"' in flat:
+                findings.append(("FAIL", "trusts every principal (Principal: *)"))
+            if "Federated" in flat and "sub" not in json.dumps(condition):
+                findings.append(("FAIL", "federated trust with no condition on the subject (sub)"))
+    return findings
+
+
+failed = False
+for path in sys.argv[1:]:
+    findings = lint(json.load(open(path)))
+    if not findings:
+        print(f"OK    {path}")
+    for level, text in findings:
+        print(f"{level:&lt;5} {path}: {text}")
+        failed = failed or level == "FAIL"
+sys.exit(1 if failed else 0)</code></pre></li>
+  <li><strong>Five policies.</strong> Save these files. The first two are what you'd want to see:
+<p class="code-title"><span>good-task-policy.json</span><span>JSON</span></p>
+<pre><code>{"Version":"2012-10-17","Statement":[
+ {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::stagedoor-prod-posters-uploads/*"},
+ {"Effect":"Allow","Action":["s3:ListBucket"],"Resource":"arn:aws:s3:::stagedoor-prod-posters-uploads"}]}</code></pre>
+<p class="code-title"><span>good-trust.json</span><span>JSON</span></p>
+<pre><code>{"Version":"2012-10-17","Statement":[
+ {"Effect":"Allow","Principal":{"Federated":"arn:aws:iam::444455556666:oidc-provider/token.actions.githubusercontent.com"},
+  "Action":"sts:AssumeRoleWithWebIdentity",
+  "Condition":{"StringEquals":{"token.actions.githubusercontent.com:aud":"sts.amazonaws.com",
+   "token.actions.githubusercontent.com:sub":"repo:stagedoor/infrastructure:environment:production"}}}]}</code></pre>
+  and these three are what shouldn't pass review:
+<p class="code-title"><span>bad-admin.json</span><span>JSON</span></p>
+<pre><code>{"Version":"2012-10-17","Statement":[
+ {"Effect":"Allow","Action":"*","Resource":"*"}]}</code></pre>
+<p class="code-title"><span>bad-passrole.json</span><span>JSON</span></p>
+<pre><code>{"Version":"2012-10-17","Statement":[
+ {"Effect":"Allow","Action":["iam:PassRole","ecs:RunTask"],"Resource":"*"},
+ {"Effect":"Allow","Action":["s3:*"],"Resource":"arn:aws:s3:::stagedoor-prod-reports/*"}]}</code></pre>
+<p class="code-title"><span>bad-trust.json</span><span>JSON</span></p>
+<pre><code>{"Version":"2012-10-17","Statement":[
+ {"Effect":"Allow","Principal":{"Federated":"arn:aws:iam::444455556666:oidc-provider/token.actions.githubusercontent.com"},
+  "Action":"sts:AssumeRoleWithWebIdentity",
+  "Condition":{"StringEquals":{"token.actions.githubusercontent.com:aud":"sts.amazonaws.com"}}}]}</code></pre></li>
+  <li><strong>Run it.</strong>
+<pre><code>python3 iam-lint.py good-task-policy.json good-trust.json bad-admin.json bad-passrole.json bad-trust.json; echo "exit $?"</code></pre>
+<p class="code-title"><span>Output</span><span>from a recorded run</span></p>
+<pre><code>$ python3 iam-lint.py good-task-policy.json good-trust.json bad-admin.json bad-passrole.json bad-trust.json
+OK    good-task-policy.json
+OK    good-trust.json
+FAIL  bad-admin.json: allows every action (Action: *)
+WARN  bad-admin.json: write actions on Resource: * (name the resources)
+FAIL  bad-passrole.json: iam:PassRole on every resource
+WARN  bad-passrole.json: allows every action of a service (s3:*)
+FAIL  bad-trust.json: federated trust with no condition on the subject (sub)
+exit 1</code></pre>
+  Read each finding as a reviewer. <code>bad-trust.json</code> is the Chapter 14 mistake: a federated trust with only an audience condition, assumable by any repository. The two good files pass quietly.</li>
+  <li><strong>Make it fail the pipeline.</strong> Policies written with <code>aws_iam_policy_document</code> only become JSON at plan time, so the simplest place to lint them is the plan: export each policy's rendered JSON (an <code>output</code> per policy, or the <code>policy</code> attribute in <code>terraform show -json</code>) and run the linter over it in the pull-request job of Chapter 14. Alternatively run Access Analyzer's validation on the same JSON with <code>aws accessanalyzer validate-policy</code>. Decide which findings block and which only warn.</li>
+  <li><strong>Extend it.</strong> Add a rule that flags <code>Allow</code> statements with <code>NotAction</code> (they allow everything <em>except</em> the list, a classic accident), and a rule that flags a trust policy trusting another AWS account's root without an <code>ExternalId</code> or <code>sts:SourceIdentity</code> condition. Write a bad and a good file for each.</li>
+  <li><strong>Clean up.</strong> <code>cd .. &amp;&amp; rm -rf lab18</code>.</li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Write the permission-boundary policy for service roles (allow what services may ever need, deny <code>iam:*</code> and <code>organizations:*</code>) and a Conftest rule that every <code>aws_iam_role</code> in a plan carries <code>permissions_boundary</code>. (2) In a sandbox organisation, attach the region-lock policy to a test OU and check what stops working. (3) List every principal that can assume your production apply role, from its trust policy, and ask whether you'd be comfortable explaining each to an auditor.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: the permissions page Rafaela can explain</p>
+  <p>By Friday each service's policy is in its own directory, and the three that had grown too wide are rewritten after reading their staging error messages: the reports service lost its <code>s3:*</code>, and the fans service's access to every bucket became access to two. The first plan under the narrowed network role fails with <code>AccessDenied</code> on <code>iam:CreateRole</code>: nobody asked the network pipeline to create roles, and now it can't. She leaves the failure in the pull request description as the evidence that the boundary works.</p>
+  <p>People move to groups: Leonor and the engineers get <code>ReadOnly</code> in production; Platform gets <code>Administrator</code> in both accounts with a four-hour session; Tiago gets <code>Developer</code> in staging only. A region lock goes onto the production unit after a week on the sandbox unit, where it blocks nothing the team uses. The auditor's question takes eleven minutes to answer, with a link.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s18-9"><span class="n">18.9</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 18.3 · Identity problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td><code>AccessDenied</code> during a plan or apply</td><td>the error's action and resource, and the role in use (<code>aws sts get-caller-identity</code>)</td><td>the pipeline role is too narrow: add that one action (the intended behaviour of narrowing)</td></tr>
+      <tr><td>A service gets <code>AccessDenied</code> after a policy change</td><td>the denied action in CloudTrail or the error</td><td>the new policy dropped something needed; add it, with a named resource</td></tr>
+      <tr><td><code>MalformedPolicyDocument</code></td><td>the JSON the data source produced (<code>terraform console</code>)</td><td>invalid principal, empty actions, or a wrong ARN format</td></tr>
+      <tr><td><code>Not authorized to perform sts:AssumeRoleWithWebIdentity</code></td><td>the token's <code>sub</code> against the trust policy</td><td>trust condition mismatch (<a href="#ch14">Chapter 14</a>)</td></tr>
+      <tr><td>Actions denied that the account's own policy allows</td><td>service control policies on the OU; permissions boundaries on the role</td><td>an upper limit, not the role's own policy</td></tr>
+      <tr><td>Everyone locked out of a Google Cloud project</td><td>the IAM resource type used</td><td>an authoritative <code>_iam_policy</code> or <code>_binding</code> replaced other grants</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum18">
+  <h2 class="sec" id="sum18"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Identity as code covers <strong>workloads</strong>, <strong>people</strong> and <strong>guardrails</strong>, each with its own owner and reviewer. Terraform makes permissions reviewable text.</li>
+    <li>Write service policies with <strong><code>aws_iam_policy_document</code></strong>, beside the service: named resources, named actions, one policy per service; restrict <code>iam:PassRole</code>; review <strong>trust policies</strong> as hard as permissions.</li>
+    <li><strong>Lint</strong> policies for wildcards, <code>PassRole</code> on everything and open trust; use Access Analyzer; require a second reviewer for the <code>identity/</code> layer.</li>
+    <li>Limit the pipeline with <strong>one apply role per layer</strong> and a <strong>permissions boundary</strong> on roles it creates.</li>
+    <li>Give people <strong>Identity Center permission sets assigned to groups</strong>, never IAM users or individual assignments.</li>
+    <li><strong>Service control policies</strong> set coarse organisation limits (regions, logging); test them on a sandbox unit first; they can't express fine-grained rules.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Least privilege</dt><dd>Giving each identity only the permissions it needs, and no more.</dd>
+    <dt>Policy document</dt><dd>The JSON statement of what actions on which resources are allowed or denied, which Terraform can build from <code>aws_iam_policy_document</code>.</dd>
+    <dt>Trust policy</dt><dd>The part of a role that says who may assume it.</dd>
+    <dt>Permissions boundary</dt><dd>A policy that sets the maximum permissions a role can ever have, whatever else is attached.</dd>
+    <dt>Permission set</dt><dd>An Identity Center definition of access (policies and session length) that can be assigned to groups for accounts.</dd>
+    <dt>Service control policy (SCP)</dt><dd>An organisation-level policy that limits what the accounts in a unit can do, without granting anything.</dd>
+    <dt>IAM Access Analyzer</dt><dd>An AWS service that validates policies, finds access that reaches outside an account and can draft policies from activity.</dd>
+    <dt>Authoritative resource</dt><dd>A Terraform IAM resource (common on Google Cloud) that replaces everything for its scope, removing grants it doesn't list.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why attach a policy to a service's role in the service's own directory? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>So changes to what a service may do are reviewed together with the service by the people who know what it does, and permissions don't spread by copy and paste between services.</p></details>
+    </li>
+    <li>
+      <p>Why is <code>iam:PassRole</code> on <code>Resource: "*"</code> dangerous? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It lets the holder hand any role in the account to a service it controls (start a task or function as that role), including an administrator role, so a narrow-looking permission becomes a route to full access. Restrict it to specific role ARNs and the service allowed to receive them.</p></details>
+    </li>
+    <li>
+      <p>Write the part of a policy that lets a service read objects only from the <code>stagedoor-prod-reports</code> bucket. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>actions = ["s3:GetObject"]</code> with <code>resources = ["arn:aws:s3:::stagedoor-prod-reports/*"]</code>, and <code>s3:ListBucket</code> on <code>arn:aws:s3:::stagedoor-prod-reports</code> if it must list; preferably with the bucket ARN from a module output rather than typed.</p></details>
+    </li>
+    <li>
+      <p>The network pipeline now fails with <code>AccessDenied</code> on <code>ec2:CreateVpcEndpoint</code>. What do you do and what do you not do? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Add that action, on the narrowest resources that work, to the network layer's apply role, in a reviewed pull request. Don't switch the role back to administrator or add <code>ec2:*</code>: the error is the narrowing doing its job, naming exactly what is missing.</p></details>
+    </li>
+    <li>
+      <p>Compare a permissions boundary with a service control policy. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Both cap permissions without granting any. A boundary attaches to one role (or user) and limits what that identity can ever have, which is how you restrain what roles the pipeline can create. An SCP attaches to an account or organisational unit and limits everything in it, including administrators, which suits coarse organisation-wide rules. Use both: boundaries for what delegated tooling may create, SCPs for what no account may do.</p></details>
+    </li>
+    <li>
+      <p>Design access for 30 engineers across staging and production accounts using Identity Center. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Groups in the identity provider (platform, checkout, fans, venues, door, auditors); permission sets <code>ReadOnly</code>, <code>Developer</code> (staging write, no production) and <code>Administrator</code> (short sessions, Platform only, treated as break-glass); assignments of groups to accounts in Terraform, one table in the pull request; no IAM users; the <code>identity/</code> layer needs Platform plus a second reviewer; SCP region lock on production after sandbox testing.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>AWS documentation: <a href="https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html">IAM best practices</a>, <a href="https://docs.aws.amazon.com/IAM/latest/UserGuide/access-analyzer-policy-validation.html">Access Analyzer policy validation</a> and <a href="https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_scps.html">service control policies</a>.</li>
+    <li>On this shelf: Handbook 2, Chapters 8 to 14 (roles, policies, evaluation, SSO, privileged access) and Chapter 24 (identity as code), and the Security Patterns notebook (least privilege).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Terraform for Teams</a></div>
+  <div><span>Next</span><a href="#ch19">19 · Databases and other things you must not destroy</a></div>
+</nav>

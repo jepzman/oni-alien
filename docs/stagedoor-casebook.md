@@ -413,7 +413,7 @@ platform group:
   (two IAM-permission requests in September waited two days: Pod Identity permissions go on the golden path next).
   Fri 20 Oct: the 24 services' ECS definitions deleted; payments stays on ECS Fargate.
 
-## 6. Handbook 5 · Infrastructure as Code with Terraform (2027)
+## 6. Handbook 5 · Terraform for Teams (2027)
 
 Plan and the full episode list: `docs/HANDOFF-handbook-5-terraform.md` §3 (approved 2026-12-02). Facts below are canon
 once a chapter is written.
@@ -499,3 +499,38 @@ the platform group only on Mon 6 Mar 2028, Handbook 4).
   Tue 22 Jun (about 3,000 failed logins, none successful), approved in a 300-line plan. Conftest rules (open
   ports, tags, protected deletes with expiring exceptions, no access keys, reserved ranges); warn for two weeks
   (11 findings), then enforce open ports; a service control policy asked of Leonor (Chapter 18 returns to it).
+
+### Parts V–VI (ch. 17–25), written 2026-12-02
+
+- **Ch. 17 (Tue 6 Jul 2027):** production network built from the `network` module, `10.60.0.0/16`: tiers app
+  (netnum 0–2), public (100–102), data (200–202), so staging is `10.61.0.0/24`… app, `10.61.100.0/24`… public,
+  `10.61.200.0/24`… data; production **NAT per zone** (`nat_mode = "per_zone"`), staging one; S3 gateway endpoint;
+  NAT EIPs `198.51.100.11`–`.13` (the payment provider allow-lists them) with `prevent_destroy`; `Plan: 38 to add`.
+- **Ch. 18 (Tue 13 Jul):** the pipeline's apply role was `AdministratorAccess`; split per layer, a permissions
+  boundary for roles it creates, per-service policies beside the services; Identity Center: `ReadOnly`, `Developer`
+  (staging only), `Administrator` (Platform, four-hour sessions, break-glass); region-lock SCP (after a week on a
+  sandbox unit).
+- **Ch. 19 (Tue 7 Sep):** a provider bump plans to replace `module.data.aws_db_instance.tickets` (the story's
+  attribute: `db_name`, read differently); fixed by setting `db_name = "tickets"`; the apply role gets an explicit
+  deny on `rds:DeleteDBInstance`, `rds:DeleteDBCluster` and `kms:ScheduleKeyDeletion`, deletes only via break-glass.
+- **Ch. 20 (Thu 16 Sep):** a venue chain's security questionnaire (Q31: who can read the production database
+  password?): eleven people through the state bucket. Fixed: RDS `manage_master_user_password`, services read by
+  reference, state bucket moved to a KMS key limited to the pipeline roles, nightly state scan (first night finds an
+  old staging access key and a Redis password). The venue chain signs in October.
+- **Ch. 21 (Fri 15 – Mon 18 Oct):** during an on-sale the on-call engineer opens port 8443 to `0.0.0.0/0` with
+  break-glass; the nightly drift job reports Saturday 03:00, read Monday. Adopted properly: 8443 from the provider's
+  range `203.0.113.64/28`. The drift job now posts to the layer owner's channel; break-glass announces itself.
+- **Ch. 22 (Tue 26 Oct):** AWS provider 5 → 6 by layer, eleven deprecation warnings cleared first; a clean
+  `tofu plan` on a copy of staging; decision: stay on Terraform (ephemeral values, vendor support), re-test every six
+  months, never both tools on one state.
+- **Ch. 23 (Tue 2 Nov):** Spain: `environments/es`, `country` module, **`10.63.0.0/16`** (the Madrid test
+  environment of June has `10.62.0.0/16`); `49 to add`; live **Tue 16 Nov 2027**; time from request to environment
+  eleven working days (Madrid test) → under half a day.
+- **Ch. 24 (Tue 9 Nov):** production's one state (250 resources) takes 11 minutes to plan; a stuck service blocks
+  everything; one `-target` apply (checkout) with conditions; then split into five states (network, identity, data,
+  one per team's services) plus `es`; values shared through SSM parameters.
+- **Ch. 25 (Mon 22 Nov – Fri 10 Dec):** readiness review: estate page (Friday 3 Dec), change (checkout minimum
+  tasks 6 → 12, staging Thu 25 Nov, production Thu 2 Dec), drift review (a cost-tool tag excluded, an unmanaged test
+  bucket deleted), recovery drill (Mon 6 Dec, 22 minutes), change freeze Mon 6 – Mon 13 Dec enforced by the apply
+  job; the on-sale on **Fri 10 Dec 2027** (Handbook 4, chapter 1): the infrastructure held; the six slow minutes
+  were scaling, which Handbook 4 tells.
