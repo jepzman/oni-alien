@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Databases and other things you must not destroy · Terraform for Teams</title>
+<meta name="description" content="Protecting data from your own tooling, and the provider upgrade whose plan wanted to replace the production database.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 5</a> · <a href="index.html">Terraform for Teams</a></span><span>Part V · Chapter 19</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part V · Real infrastructure</p>
+  <p class="chno">19</p>
+  <h1>Databases and other things you must not destroy</h1>
+  <p class="promise">Almost everything Terraform manages can be recreated from code. A few things can't: the data in a database, the keys that decrypt it, the DNS zone a domain is delegated to. For those, “destroy and create” isn't a slower update, it's a loss. This chapter lists what can't come back, builds the layers of protection that make it hard to lose, shows how to read a plan that suddenly wants to replace a production database, and covers the safer ways to change something that really must be replaced.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>List what is lost when a resource is destroyed and can't be rebuilt from code.</li>
+      <li>Layer protections: <code>prevent_destroy</code>, platform deletion protection, final snapshots, backups, permissions and policy.</li>
+      <li>Find which attribute forces a replacement, and decide whether the cause is your code, reality or the provider.</li>
+      <li>Treat a provider upgrade as a change with its own plan, and choose a safe way to replace a database when you must.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="04-how-terraform-decides.html">Chapter 4</a>: replace vs update and <code>prevent_destroy</code>. <a href="14-terraform-in-ci.html">Chapter 14</a>: the plan JSON. <a href="16-policy-as-code.html">Chapter 16</a>: policy on the plan. <a href="18-identity.html">Chapter 18</a>: roles per layer.</li>
+      <li>Handbook 6 covers PostgreSQL itself: backups, restores, upgrades and RDS. This chapter is about protecting the <em>resource</em> in Terraform.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes, Python only, no account; run</dd>
+      <dt>Provider</dt><dd>AWS (RDS); Azure and Google Cloud compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 7 September 2027 Tiago opens the weekly “keep up to date” pull request, the one that moves the AWS provider forward by a minor version and nothing else. The checks pass. The plan summary (<a href="14-terraform-in-ci.html">Chapter 14</a>) turns red: <em>BLOCKED: protected resources would be deleted: <code>module.data.aws_db_instance.tickets</code></em>. The production database, with every ticket Stagedoor has ever sold, is to be replaced. He has changed nothing in the code.</p>
+  <p>It's an unusual place to be: the code is the same, the provider is slightly newer, and the plan has changed. Nothing is wrong with the database. The new version reads one argument differently from the old, and a no-change plan has become a destroy and create. Three things stand between that plan and an outage, and the story is about how each one held, and one that nearly didn't.</p>
+</aside>
+
+<!-- ======================================================== 19.1 -->
+<h2 class="sec" id="s19-1"><span class="n">19.1</span>What can't be rebuilt from code</h2>
+
+<p class="lead">Code describes <em>configuration</em>. It can't describe the <em>state of the world that grew inside it</em>. Rebuilding a database from its Terraform gives you an empty database with the right name. Rebuilding a hosted zone gives you a zone with different name servers. Everything Terraform manages falls into one of two groups, and you should know which group each resource is in before the first apply.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 19.1 · What destroying loses</caption>
+    <thead><tr><th>Resource</th><th>What a destroy loses</th><th>Protection to add</th></tr></thead>
+    <tbody>
+      <tr><td>Database instance or cluster</td><td>all the data (unless a final snapshot is taken)</td><td>deletion protection, final snapshot, backups, <code>prevent_destroy</code></td></tr>
+      <tr><td>Disk volumes and file systems</td><td>their contents</td><td><code>prevent_destroy</code>, snapshots, backup plans</td></tr>
+      <tr><td>Object storage buckets with data</td><td>objects (and with versioning, their history)</td><td><code>force_destroy = false</code>, versioning, object lock, <code>prevent_destroy</code></td></tr>
+      <tr><td>Encryption keys (KMS)</td><td>the ability to read anything encrypted with them; deletion is scheduled, then irreversible</td><td><code>prevent_destroy</code>, a deletion window, a policy that denies key deletion</td></tr>
+      <tr><td>DNS hosted zones</td><td>their name servers: the domain's delegation points at the old ones</td><td><code>prevent_destroy</code>; changing delegation is a separate, careful step</td></tr>
+      <tr><td>Elastic IP addresses</td><td>the address partners have allow-listed (<a href="17-networks.html">Chapter 17</a>)</td><td><code>prevent_destroy</code></td></tr>
+      <tr><td>Certificates and domain registrations</td><td>validation state, and sometimes a waiting period to get them back</td><td><code>prevent_destroy</code>, <code>create_before_destroy</code></td></tr>
+      <tr><td>Secrets (Secrets Manager)</td><td>the value, after a short recovery window</td><td>recovery window, <code>prevent_destroy</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Everything else (a service, a security group, a load balancer, a log group whose logs you don't need) is cattle: if Terraform replaces it, you've lost minutes.</p>
+
+<!-- ======================================================== 19.2 -->
+<h2 class="sec" id="s19-2"><span class="n">19.2</span>Layers of protection</h2>
+
+<p>No single protection is enough, because each fails in a different way. <code>prevent_destroy</code> protects against a plan, but vanishes if the block is deleted (<a href="04-how-terraform-decides.html">Chapter 4</a>); the platform's deletion protection protects against any caller, but a person can switch it off; a snapshot protects the data after a mistake but not the availability during one. Stack them, so that losing the database takes several independent mistakes:</p>
+
+<figure class="wide" id="fig19-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 290" role="img" aria-labelledby="fig19-1-t fig19-1-d">
+      <title id="fig19-1-t">Seven layers of protection around a production database</title>
+      <desc id="fig19-1-d">Concentric bands around a database. From the outside: a pull request review with CODEOWNERS, a policy on the plan that blocks deletion, the apply role which has an explicit deny on deleting databases, the prevent_destroy lifecycle setting, the platform's deletion protection, a final snapshot taken on delete, and automated backups with point-in-time recovery. A note says a mistake must pass through every band to lose data, and each band fails in a different way.</desc>
+      <rect class="ext" x="10" y="10" width="740" height="270" rx="10"/><text class="t-small" x="26" y="30">1 · review: CODEOWNERS needs Platform and the data owner</text>
+      <rect class="node" x="40" y="42" width="680" height="226" rx="10"/><text class="t-small" x="56" y="62">2 · policy on the plan: protected types can't be deleted without an expiring exception (Chapter 16)</text>
+      <rect class="node" x="70" y="74" width="620" height="182" rx="10"/><text class="t-small" x="86" y="94">3 · the apply role: an explicit deny on deleting databases (Chapter 18)</text>
+      <rect class="pub" x="100" y="106" width="560" height="138" rx="10"/><text class="t-small" x="116" y="126">4 · prevent_destroy in the code (Chapter 4)</text>
+      <rect class="pub" x="130" y="138" width="500" height="98" rx="10"/><text class="t-small" x="146" y="158">5 · deletion_protection on the instance (the platform refuses)</text>
+      <rect class="priv" x="160" y="170" width="440" height="58" rx="10"/><text class="t-small" x="176" y="190">6 · final snapshot taken on delete · 7 · backups with point-in-time recovery</text>
+      <rect class="node-accent" x="270" y="198" width="220" height="22" rx="5"/><text class="t-small on-accent" x="282" y="214">the database and its data</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 19.1</b> To lose the data, a mistake must pass every band. Each band fails differently, which is why you want all of them.</figcaption>
+</figure>
+
+<p>This is the data layer's database, abridged to the settings that carry protection. Handbook 6 is the book for choosing the rest (instance class, parameters, replicas, upgrades):</p>
+
+<p class="code-title"><span>modules/data/main.tf</span><span>HCL, AWS (abridged)</span></p>
+<pre><code>resource "aws_db_instance" "tickets" {
+  identifier        = "stagedoor-${var.environment}-tickets"
+  engine            = "postgres"
+  engine_version    = var.engine_version
+  instance_class    = var.instance_class
+  allocated_storage = var.storage_gb
+
+  db_name                     = "tickets"
+  username                    = "stagedoor"
+  manage_master_user_password = true             <span class="c"># RDS creates and stores the password (Chapter 20)</span>
+
+  storage_encrypted      = true
+  kms_key_id             = aws_kms_key.db.arn
+  db_subnet_group_name   = aws_db_subnet_group.this.name
+  vpc_security_group_ids = [var.db_security_group_id]
+  multi_az               = var.multi_az
+
+  backup_retention_period   = 14                 <span class="c"># days of point-in-time recovery</span>
+  copy_tags_to_snapshot     = true
+  deletion_protection       = true               <span class="c"># the platform refuses a delete</span>
+  skip_final_snapshot       = false              <span class="c"># take a snapshot if it is deleted anyway</span>
+  final_snapshot_identifier = "stagedoor-${var.environment}-tickets-final"
+  apply_immediately         = false              <span class="c"># risky changes wait for the maintenance window</span>
+
+  lifecycle {
+    prevent_destroy = true                       <span class="c"># Terraform refuses to plan a delete</span>
+  }
+}
+
+resource "aws_kms_key" "db" {
+  description             = "stagedoor ${var.environment} database"
+  deletion_window_in_days = 30                   <span class="c"># the longest: a long way back from a mistake</span>
+  enable_key_rotation     = true
+
+  lifecycle { prevent_destroy = true }
+}</code></pre>
+
+<p>Read the <em>interactions</em>. With <code>deletion_protection = true</code>, even an apply that gets past <code>prevent_destroy</code> is refused by AWS; deleting the database on purpose needs <em>two</em> deliberate steps (turn protection off in one apply, destroy in another), each visible in a pull request. <code>skip_final_snapshot = false</code> is what turns an accidental destroy from data loss into a restore. And an explicit deny of the delete action in the pipeline's apply role (<a href="18-identity.html">Chapter 18</a>) means that even a mistaken approval can't delete a production database: the role isn't allowed to, and the rare deliberate deletion uses the break-glass role.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">For anything you can't recreate, make deletion take several independent decisions: in the code, in the platform, in the permissions, and in review.</p>
+</div>
+
+<!-- ======================================================== 19.3 -->
+<h2 class="sec" id="s19-3"><span class="n">19.3</span>Replace or update: what forces a new database</h2>
+
+<p>Chapter 4 said that the <em>provider</em> decides which arguments can change in place. For databases the list matters, and it differs by resource and by provider version, so read the documentation of the version you use. For <code>aws_db_instance</code> the arguments that, at the time of writing, require a new instance include the database's initial name (<code>db_name</code>), the master <code>username</code>, the KMS key (<code>kms_key_id</code>) and the choice to encrypt an existing unencrypted instance (<code>storage_encrypted</code>), and the snapshot an instance is restored from. Others (instance class, allocated storage, engine minor version) change in place, with a brief outage or a reboot depending on the setting. Don't memorise the list: <strong>make reading the plan the habit</strong>, because the list changes when the provider does.</p>
+
+<p>The plan tells you which argument is responsible. In the text form it's the line marked <code># forces replacement</code>. In the JSON form, every changed resource has a <code>change.replace_paths</code> list naming the attributes that force it, which a script can read (Lab 19):</p>
+
+<ol class="steps">
+  <li><strong>Find the replacements.</strong> Any resource with actions <code>["delete","create"]</code> (or <code>["create","delete"]</code> if <code>create_before_destroy</code>).</li>
+  <li><strong>Find the attribute.</strong> <code>replace_paths</code> names it; compare <code>change.before</code> and <code>change.after</code> for that attribute.</li>
+  <li><strong>Find the cause.</strong> Did your pull request touch that argument? If yes, you changed an immutable argument: undo it, or plan a migration. If no, the cause is <em>reality</em> (someone changed the real database; <a href="21-drift.html">Chapter 21</a>) or the <em>provider</em> (a new version reads or defaults the argument differently).</li>
+  <li><strong>Decide, without applying.</strong> The choices are in section 19.5.</li>
+</ol>
+
+<!-- ======================================================== 19.4 -->
+<h2 class="sec" id="s19-4"><span class="n">19.4</span>Provider upgrades are changes</h2>
+
+<p>It's tempting to treat “bump the provider version” as housekeeping, because no code changed. It is a change of the program that interprets your code, and it can change plans in four ways: a default changes, an argument is read differently from the real object, a resource is renamed or split into several (as AWS's bucket settings and security group rules were), or a behaviour is fixed in a way that exposes an old difference. Each of them produces a plan you didn't write. So:</p>
+
+<ul>
+  <li><strong>Upgrade on its own.</strong> A provider bump never shares a pull request with a code change, so the plan's every line is attributable to the upgrade.</li>
+  <li><strong>Read the upgrade guide and the changelog</strong> for the versions between yours and the new one, before the plan. Major versions have guides; minor versions have notes.</li>
+  <li><strong>Plan every state that uses the provider</strong> (staging first), and read the plans for replacements. A clean staging plan is evidence, not proof: production differs.</li>
+  <li><strong>The plan summary and the policy of Chapters 14 and 16 are the backstop</strong>: a blocked plan is the system working.</li>
+</ul>
+
+<aside class="side"><b>A note on this chapter's example</b>The specific argument and provider version in Stagedoor's story are chosen to illustrate the pattern, and aren't a claim about a particular release. The pattern is real: upgrades can change how an argument is read or defaulted, and a plan that was empty yesterday can be a replacement today. Always read the notes for the versions you use.</aside>
+
+<!-- ======================================================== 19.5 -->
+<h2 class="sec" id="s19-5"><span class="n">19.5</span>Faced with the scary plan</h2>
+
+<p>You've found that a plan wants to replace a database and the cause isn't your code. Don't apply to see what happens. The options, in the order you should consider them:</p>
+
+<ol class="steps">
+  <li><strong>Make the code match reality.</strong> If the plan changes <code>db_name</code> from <code>"tickets"</code> to nothing because your code doesn't set it and the real instance has it, the right fix is to set what reality has (the loop of Chapter <a href="07-import.html">7</a>). Most such plans turn quiet this way.</li>
+  <li><strong>Pin the provider back</strong> to the last version that gave a clean plan (<code>version = "~&gt; 6.1.0"</code> and <code>init -upgrade</code>), and open an issue with the provider. You lose nothing by waiting.</li>
+  <li><strong>Tell Terraform to ignore the attribute</strong> (<code>lifecycle { ignore_changes = [db_name] }</code>) when reality is right and the attribute genuinely isn't Terraform's to manage. Comment why, and revisit when the provider is fixed (<a href="04-how-terraform-decides.html">Chapter 4</a>).</li>
+  <li><strong>Plan a real migration</strong> when the replacement is wanted (a new encryption key, a new engine): create the new database from a snapshot or with a blue/green deployment, switch the application, and only then retire the old. The AWS provider supports RDS blue/green updates for some changes (<code>blue_green_update { enabled = true }</code>), and Handbook 6's chapter on major-version upgrades walks through logical replication. In Terraform terms, the new database is a <em>new resource</em> with its own address, created beside the old, and the old one is removed by a separate, protected, later change.</li>
+</ol>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: “replace” of a database is rarely “update, but slower”</p>
+  <p>Terraform destroys the old instance and creates a new empty one from your code; the data doesn't move. A final snapshot exists, but restoring from it is a recovery, with downtime and a gap in the data written since. If a plan wants to replace a stateful resource, the question isn't “can we survive the apply” but “why is this being replaced at all”. Treat the plan as a bug report until you have the answer.</p>
+</div>
+
+<!-- ======================================================== 19.6 -->
+<h2 class="sec" id="s19-6"><span class="n">19.6</span>Across providers</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 19.2 · Protecting stateful resources on three clouds</caption>
+    <thead><tr><th>Protection</th><th>AWS (RDS)</th><th>Azure</th><th>Google Cloud (Cloud SQL)</th></tr></thead>
+    <tbody>
+      <tr><td>Platform refuses delete</td><td><code>deletion_protection = true</code></td><td>a management lock: <code>azurerm_management_lock</code> with level <code>CanNotDelete</code></td><td><code>deletion_protection = true</code> (and <code>deletion_protection_enabled</code> for the API-level flag)</td></tr>
+      <tr><td>Snapshot on delete</td><td><code>skip_final_snapshot = false</code> + identifier</td><td>backups and long-term retention</td><td>on-demand and automated backups</td></tr>
+      <tr><td>Point-in-time recovery</td><td><code>backup_retention_period</code></td><td>backup retention setting on the server</td><td><code>point_in_time_recovery_enabled</code></td></tr>
+      <tr><td>Protect the keys</td><td>KMS deletion window, <code>prevent_destroy</code></td><td>Key Vault soft delete and purge protection</td><td>Cloud KMS key destroy-scheduled duration</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>The Azure management lock is notable because it stops a <em>delete</em> from any tool or from the portal, not only from Terraform, and Terraform must remove the lock before it can destroy anything it protects: a nicely deliberate extra step. (A <code>ReadOnly</code> lock goes further and blocks changes too.) In all three, the idea is the same: make the platform say no even when the code says yes.</p>
+
+<!-- ======================================================== 19.7 -->
+<h2 class="sec" id="s19-7"><span class="n">19.7</span>Lab: why does this plan replace my database?</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 19 · Find the attribute that forces replacement</p>
+  <p><strong>You'll</strong> save a script that reads a plan's JSON and reports, for every replacement, the attribute that forces it and its before and after values, run it on a plan for the 7 September upgrade and on a clean plan, and extend it. <strong>You need</strong> Python 3. No Terraform, no account. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> delete the directory.</p>
+  <p><strong>Run for this book</strong> on Python 3, with two hand-written plan files in the documented JSON format (<code>change.replace_paths</code>, <code>before</code> and <code>after</code>), not on a real plan. Check the field names against your Terraform version's output.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The script.</strong> In a new directory <code>lab19</code>, save <code>why-replace.py</code>:
+<p class="code-title"><span>why-replace.py</span><span>Python 3</span></p>
+<pre><code>#!/usr/bin/env python3
+"""why-replace.py: for every resource a plan would replace, shows which attributes force it.
+Usage: terraform show -json tfplan | python3 why-replace.py"""
+import json
+import sys
+
+plan = json.load(sys.stdin)
+found = 0
+for rc in plan.get("resource_changes", []):
+    actions = rc["change"]["actions"]
+    if set(actions) != {"delete", "create"}:
+        continue
+    found += 1
+    print(f"REPLACE {rc['address']}")
+    before = rc["change"].get("before") or {}
+    after = rc["change"].get("after") or {}
+    for path in rc["change"].get("replace_paths", []):
+        key = path[0]
+        print(f"  because {'.'.join(str(p) for p in path)} changes: {before.get(key)!r} -&gt; {after.get(key)!r}")
+    if not rc["change"].get("replace_paths"):
+        print("  (the plan lists no attribute: read the provider's documentation for this resource)")
+if not found:
+    print("No replacements in this plan.")
+sys.exit(1 if found else 0)</code></pre></li>
+  <li><strong>Two plans.</strong> Save <code>plan-upgrade.json</code> (the scary one) and <code>plan-clean.json</code>:
+<p class="code-title"><span>plan-upgrade.json</span><span>JSON, hand-written, abridged</span></p>
+<pre><code>{"format_version":"1.2","resource_changes":[
+ {"address":"module.data.aws_db_instance.tickets","type":"aws_db_instance",
+  "change":{"actions":["delete","create"],
+   "before":{"identifier":"stagedoor-prod-tickets","db_name":"tickets","engine":"postgres","deletion_protection":true},
+   "after":{"identifier":"stagedoor-prod-tickets","db_name":null,"engine":"postgres","deletion_protection":true},
+   "replace_paths":[["db_name"]]}},
+ {"address":"module.data.aws_db_parameter_group.tickets","type":"aws_db_parameter_group",
+  "change":{"actions":["update"],"before":{"family":"postgres16"},"after":{"family":"postgres16"}}}
+]}</code></pre>
+<p class="code-title"><span>plan-clean.json</span><span>JSON</span></p>
+<pre><code>{"format_version":"1.2","resource_changes":[
+ {"address":"module.data.aws_db_instance.tickets","type":"aws_db_instance","change":{"actions":["no-op"]}}]}</code></pre></li>
+  <li><strong>Run it.</strong>
+<pre><code>python3 why-replace.py &lt; plan-upgrade.json; echo "exit $?"
+python3 why-replace.py &lt; plan-clean.json; echo "exit $?"</code></pre>
+<p class="code-title"><span>Output</span><span>from a recorded run</span></p>
+<pre><code>$ python3 why-replace.py &lt; plan-upgrade.json
+REPLACE module.data.aws_db_instance.tickets
+  because db_name changes: 'tickets' -&gt; None
+exit 1
+
+$ python3 why-replace.py &lt; plan-clean.json
+No replacements in this plan.
+exit 0</code></pre>
+  One attribute, <code>db_name</code>, goes from <code>'tickets'</code> to nothing, and everything else about the instance is identical. That is the signature of a provider (or reality) disagreement, not of a code change: the <em>cause</em> step of section 19.3. The fix, in this story, is step 1 of section 19.5: set <code>db_name = "tickets"</code> in the module, which the real instance already has.</li>
+  <li><strong>Chain it to Chapter 14.</strong> In the pipeline, run <code>why-replace.py</code> after <code>plan-summary.py</code> and append its output to the comment: a reviewer who sees “BLOCKED” also sees “because db_name changes”.</li>
+  <li><strong>Extend it.</strong> Make the script also print each replacement's <code>change.after_unknown</code> keys, and add a flag <code>--protected</code> that exits 1 only when a protected type (as in Chapter 14's script) is replaced. Test it on a plan where a security group, not a database, is replaced.</li>
+  <li><strong>Write the Conftest rule.</strong> Add to Chapter 16's policy a rule that denies any plan in which an <code>aws_db_instance</code> has <code>deletion_protection</code> changing from <code>true</code> to <code>false</code> unless an exception is active. (The relevant fields are <code>change.before.deletion_protection</code> and <code>change.after.deletion_protection</code>.)</li>
+  <li><strong>Clean up.</strong> <code>cd .. &amp;&amp; rm -rf lab19</code>.</li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Write the IAM statement for the production apply role that denies <code>rds:DeleteDBInstance</code> and <code>rds:DeleteDBCluster</code> and <code>kms:ScheduleKeyDeletion</code>, and decide who may assume the break-glass role that can. (2) Draft the pull request that deletes a database on purpose, step by step, listing every protection it must turn off. (3) With real Terraform, create a throwaway <code>terraform_data</code> with <code>triggers_replace</code> and read its <code>replace_paths</code> in <code>terraform show -json</code>.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: three things held, one nearly didn't</p>
+  <p>The summariser blocked the plan before anyone read it. Tiago ran <code>why-replace.py</code> on it, found <code>db_name</code>, and Rafaela confirmed from the provider's changelog that the new version read an unset <code>db_name</code> as a change. The fix was one line in the module (<code>db_name = "tickets"</code>, matching reality), and the next plan was quiet. The provider bump merged that afternoon, alone, as it should be.</p>
+  <p>The part that nearly didn't hold was the second line of defence. Rafaela, checking, realised that the apply role (written in <a href="18-identity.html">Chapter 18</a>) still allowed <code>rds:DeleteDBInstance</code>: it had never been denied, and <code>deletion_protection</code> was the only thing between a mistaken approval and the data. She added the explicit deny that evening, together with <code>kms:ScheduleKeyDeletion</code>, and moved the one legitimate delete path to the break-glass role. “Four layers held,” she wrote in the incident-free report. “The fifth wasn't there. Now it is.”</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s19-8"><span class="n">19.8</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 19.3 · Protection problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>A plan wants to replace a database after a provider bump</td><td><code>replace_paths</code> and <code>before</code>/<code>after</code> of that attribute</td><td>the provider reads the argument differently: set it to match reality, pin back, or <code>ignore_changes</code></td></tr>
+      <tr><td><code>Cannot delete protected DB instance</code> (AWS)</td><td>the instance's <code>deletion_protection</code></td><td>the platform protection working; turning it off is a separate change</td></tr>
+      <tr><td><code>Instance cannot be destroyed</code> (Terraform)</td><td>the <code>lifecycle</code> block</td><td><code>prevent_destroy</code> doing its job</td></tr>
+      <tr><td>Destroy succeeded and the data is gone</td><td>the final snapshot and automated backups</td><td>no protection layer; restore from the final snapshot (Handbook 6) and add the layers</td></tr>
+      <tr><td>A key can't be used after a destroy</td><td>the KMS key's state</td><td>pending deletion: cancel it within the window (<code>aws kms cancel-key-deletion</code>)</td></tr>
+      <tr><td>Final snapshot name already exists</td><td>existing snapshots</td><td>the identifier is fixed and a previous snapshot used it; add a timestamp or delete the old one deliberately</td></tr>
+      <tr><td>A change plans to restart the database in business hours</td><td><code>apply_immediately</code></td><td>set to <code>true</code>; use <code>false</code> so risky changes wait for the maintenance window</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum19">
+  <h2 class="sec" id="sum19"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Know which resources <strong>can't be rebuilt from code</strong>: data stores, encryption keys, DNS zones, addresses others have copied. For them “replace” is loss.</li>
+    <li><strong>Stack protections</strong>: review, policy on the plan, an explicit deny in the apply role, <code>prevent_destroy</code>, the platform's <strong>deletion protection</strong>, a <strong>final snapshot</strong>, and <strong>backups with point-in-time recovery</strong>. Each fails differently.</li>
+    <li>Read the plan for <strong>which attribute forces replacement</strong> (<code>replace_paths</code>), then ask whether the cause is your code, reality or the provider.</li>
+    <li><strong>Provider upgrades are changes</strong>: do them alone, read the notes, plan every state, and let the summary and policy be the backstop.</li>
+    <li>For a scary plan: match the code to reality, pin back, or <code>ignore_changes</code>; if a replacement is wanted, <strong>migrate to a new resource</strong> (snapshot, blue/green, replication) and retire the old one separately.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Stateful resource</dt><dd>A resource that holds data or an identity that can't be recreated from configuration, such as a database or a DNS zone.</dd>
+    <dt>Deletion protection</dt><dd>A platform setting that makes the provider refuse to delete a resource until it is switched off.</dd>
+    <dt>Final snapshot</dt><dd>A backup taken automatically when a database is deleted.</dd>
+    <dt>Point-in-time recovery</dt><dd>The ability to restore a database to any moment within its backup retention period.</dd>
+    <dt>replace_paths</dt><dd>The list in a plan's JSON of the attributes whose change forces a resource to be replaced.</dd>
+    <dt>Blue/green deployment</dt><dd>Creating a copy of a system with the change applied, switching traffic to it, and keeping the original for a quick return.</dd>
+    <dt>Break-glass role</dt><dd>A rarely used, closely logged role that may do what routine automation is forbidden to, such as deleting a protected database.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Name four resources that can't be rebuilt from their Terraform. <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Databases and disks (their data), buckets holding objects, encryption keys (what they decrypt), DNS hosted zones (their name servers), Elastic IPs that partners allow-list, secrets.</p></details>
+    </li>
+    <li>
+      <p>Why isn't <code>prevent_destroy</code> enough on its own for a production database? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It's part of the code and disappears if the resource block is deleted, and it only affects plans made by Terraform. The platform's deletion protection, permissions that forbid the delete, a snapshot on delete, backups and a policy that blocks the plan each fail differently, so together they require several independent mistakes.</p></details>
+    </li>
+    <li>
+      <p>A plan after a provider upgrade shows a database replaced with <code>replace_paths: [["storage_encrypted"]]</code> and your code hasn't changed. What are your first two steps? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Compare <code>before</code> and <code>after</code> for <code>storage_encrypted</code>: if the real instance is encrypted and the plan reads it as false, set <code>storage_encrypted = true</code> in the code to match reality and re-plan; and don't apply while the plan shows a replacement. If that doesn't quiet it, pin the provider back and read the changelog.</p></details>
+    </li>
+    <li>
+      <p>Tiago upgraded the provider and a Lambda function and its role changed in the same pull request; the plan replaced the role. Why was that a mistake? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Two changes in one plan make it impossible to say which caused the replacement. A provider upgrade should be its own pull request so every line of the plan is attributable to it; the function and role change should come separately.</p></details>
+    </li>
+    <li>
+      <p>Compare pinning the provider back, <code>ignore_changes</code> and a blue/green migration as responses to a plan that replaces a database. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Pinning back is safest and cheapest: it removes the cause and costs only waiting. <code>ignore_changes</code> is appropriate when reality is right and the attribute isn't Terraform's to manage, but hides future drift in it. A blue/green or snapshot migration is for when the replacement is genuinely wanted (new key, new engine): it takes planning, time and money, and keeps the old database until the new one is proven.</p></details>
+    </li>
+    <li>
+      <p>Design the pull request that deletes a production database on purpose. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Several steps, each its own reviewed change: confirm a recent backup and take a manual snapshot; remove consumers; switch off <code>deletion_protection</code> and <code>prevent_destroy</code> (apply 1); request an exception for the policy with an expiry (Chapter 16); have the break-glass role run the delete or the pipeline with a temporarily allowed role (apply 2); keep the final snapshot; restore the protections on whatever replaces it; record everything in the change ticket.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp registry: <a href="https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/db_instance">aws_db_instance</a> (each argument says whether changing it forces a new resource) and the AWS provider's <a href="https://registry.terraform.io/providers/hashicorp/aws/latest/docs/guides/version-6-upgrade">version upgrade guides</a>.</li>
+    <li>AWS: <a href="https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/blue-green-deployments.html">RDS blue/green deployments</a>.</li>
+    <li>On this shelf: Handbook 6 (running PostgreSQL in production: backups, restores, upgrades) and the Cloud &amp; DevOps notebook (blue-green, expand and contract).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Terraform for Teams</a></div>
+  <div><span>Next</span><a href="20-secrets.html">20 · Secrets and Terraform</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 5 · Terraform for Teams</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

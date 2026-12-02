@@ -2,7 +2,7 @@
 
 Status as of **2026-11-27**: **Handbook 3 (Linux) complete: 21 chapters and appendices A–E.** Progress and
 briefs: **`docs/HANDOFF-handbook-3-linux.md`**. **Handbook 4 (Kubernetes): complete 2026-12-02 (25 chapters; cluster labs written, not run; EKS
-budget guardrails): `docs/HANDOFF-handbook-4-kubernetes.md`.** **Handbook 5 (Terraform): Parts I–IV written 2026-12-02 (chapters 1–16, Appendix C); labs written, not run: `docs/HANDOFF-handbook-5-terraform.md`.** Handbooks 6–8 are still outlines. Handbooks 1 (*Networking in the
+budget guardrails): `docs/HANDOFF-handbook-4-kubernetes.md`.** **Handbook 5 (Terraform for Teams): complete 2026-12-02** (25 chapters, Appendices A–E; labs written, not run, except the Python and Bash script labs: `docs/HANDOFF-handbook-5-terraform.md`). Handbooks 6–8 are still outlines. Handbooks 1 (*Networking in the
 Cloud*) and 2 (*Identity and Access in the Cloud*) are complete.
 
 ### Owner decisions (2026-11-27)
@@ -19,7 +19,7 @@ Cloud*) and 2 (*Identity and Access in the Cloud*) are complete.
 | --- | --- | --- | --- |
 | 3 | Linux for Cloud Engineers | `linux` | full (§3) |
 | 4 | Kubernetes in Practice | `kubernetes` | full; `book.py` + `docs/HANDOFF-handbook-4-kubernetes.md` |
-| 5 | Infrastructure as Code with Terraform | `terraform` | full; `book.py` + `docs/HANDOFF-handbook-5-terraform.md` |
+| 5 | Terraform for Teams | `terraform` | full; `book.py` + `docs/HANDOFF-handbook-5-terraform.md` |
 | 6 | Running PostgreSQL in Production | `postgres` | full (§6) |
 | 7 | Observability from Scratch | `observability` | sketch (§7) |
 | 8 | CI/CD Pipelines End to End | `ci-cd` | sketch (§7) |
@@ -185,7 +185,7 @@ an IP-address budget for VPC CNI (11).
 
 **Questions for the owner**: (a) Argo CD (proposed) or Flux? (b) Karpenter (proposed) or Cluster Autoscaler?
 
-## 5. Handbook 5 · Infrastructure as Code with Terraform
+## 5. Handbook 5 · Terraform for Teams
 
 **Subtitle**: *State, modules and pipelines you can trust.* **Audience**: engineers who've written some Terraform by
 copying, and been scared of `terraform apply` since. **Outcome**: structure, test and run Terraform for a real
