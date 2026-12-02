@@ -2,7 +2,7 @@
 
 Status as of **2026-11-27**: **Handbook 3 (Linux) complete: 21 chapters and appendices A–E.** Progress and
 briefs: **`docs/HANDOFF-handbook-3-linux.md`**. **Handbook 4 (Kubernetes): complete 2026-12-02 (25 chapters; cluster labs written, not run; EKS
-budget guardrails): `docs/HANDOFF-handbook-4-kubernetes.md`.** **Handbook 5 (Terraform): Parts I–II written 2026-12-02 (chapters 1–8, Appendix C); labs written, not run: `docs/HANDOFF-handbook-5-terraform.md`.** Handbooks 6–8 are still outlines. Handbooks 1 (*Networking in the
+budget guardrails): `docs/HANDOFF-handbook-4-kubernetes.md`.** **Handbook 5 (Terraform): Parts I–IV written 2026-12-02 (chapters 1–16, Appendix C); labs written, not run: `docs/HANDOFF-handbook-5-terraform.md`.** Handbooks 6–8 are still outlines. Handbooks 1 (*Networking in the
 Cloud*) and 2 (*Identity and Access in the Cloud*) are complete.
 
 ### Owner decisions (2026-11-27)

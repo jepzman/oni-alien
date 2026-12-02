@@ -1,9 +1,9 @@
 # Handoff: Handbook 5 · Infrastructure as Code with Terraform
 
-Status as of **2026-12-02**: **Parts I and II written: chapters 1–8 and Appendix C (lab setup); D and E are generated.**
-`next=9` in `book.py`. The book is on the shelf with eight chapters. The owner's decisions (§1) are in. **Every lab is
-written, not run** until an AWS account is available (to-do). Remaining: Parts III–VI (chapters 9–25) and Appendices
-A and B.
+Status as of **2026-12-02**: **Parts I–IV written: chapters 1–16 and Appendix C (lab setup); D and E are generated.**
+`next=17` in `book.py`. Every lab is **written, not run** (to-do when an AWS account exists), with these exceptions: the
+**Chapter 13 checker** (`repo-check.py`) and the **Chapter 14 plan summariser** (`plan-summary.py`) were run on Python 3 here,
+and the pages print the exact files and the pasted outputs. Remaining: Parts V–VI (chapters 17–25) and Appendices A and B.
 
 Read first: `docs/HANDOFF-handbooks.md` §1–2 (what a handbook is, voice, building blocks, look),
 `docs/HANDOFF-handbooks-next.md` §0 (mechanics) and §5 (where this outline came from),
@@ -154,8 +154,35 @@ Checks done: unique ids, aria-labelledby and marker references, no unresolved li
 not kept); all pages at 375 and 1280 px in light and dark with no horizontal overflow; `all.html` printed with no
 clipped code; figures looked at (Figures 1.2, 3.1, 4.2, 5.1, 6.1, 8.1). Not done: no PDF render (done by the deploy).
 
+## 5c. Parts III and IV as written (2026-12-02)
+
+Episodes as built are in `docs/stagedoor-casebook.md` §6. Differences from the plan in §3: ch. 12's date is Tue 25 May
+(ch. 10 took 18 May), and its near miss is a **load-test twin** workspace inside the staging account (so the "bucket
+per account" rule of ch. 6 still holds); ch. 11 reviews a public **load balancer** module, not the VPC (ch. 8 had
+already moved a hand-written `network` module); ch. 16's episode is an open SSH port, not a public bucket.
+
+| Ch. | Lab | Run? |
+| --- | --- | --- |
+| 9 | the `notice` module with validation and a precondition (local files) | written, not run |
+| 10 | a module in a local Git repo, tags v1.0.0, v2.0.0 (unmoved rename), v2.0.1 (moved block) | written, not run; **check `git::file://` sources** |
+| 11 | review a public module (`terraform-aws-modules/s3-bucket`) with grep, no apply | written, not run; the module's contents will have changed |
+| 12 | workspaces, the wrong-workspace near miss, a guard; a directory per environment | written, not run |
+| 13 | `repo-check.py` (six rules), a broken repo and a fixed one | **run** (Python 3); the files and output printed are the ones run |
+| 14 | `plan-summary.py` on two hand-written plan JSONs; optional OIDC roles and workflow | part A **run** (on hand-written JSON, not a real plan); part B written, not run |
+| 15 | a `terraform test` suite for the `notice` module (apply, plan, expect_failures) | written, not run |
+| 16 | five Rego rules for Conftest against hand-written plans; an expiring exception | written, not run (no OPA or Conftest here): **check the Rego first** |
+
+Things to check on the first real run, beyond Parts I–II: the `ecs-service` module's arguments (ch. 9, abridged, uses the
+AWS provider 6.x `data.aws_region.current.region`); `git::file://` module sources (ch. 10); that Terraform 1.9+ lets a
+validation read `var.reserved_cidrs` (ch. 15); `terraform test` wording, `mock_provider` with the `aws_vpc` resource and
+`expect_failures` on a resource precondition (ch. 15); the OIDC subject formats and that `thumbprint_list` is optional in the
+provider version used (ch. 14); every Rego rule, `object.keys`, `net.cidr_intersects`, `time.parse_rfc3339_ns` and the
+`--data` file layout (ch. 16); whether a plan that only moves addresses exits 0 or 2 with `-detailed-exitcode` (ch. 8).
+
+Figure fixes made after looking at renders: arrow removed in Figure 12.1, a label moved in 14.2, text shortened in 15.1.
+
 ## 6. Next steps
 
-1. Part III (ch. 9–12), when the owner says start, with the same checks; then Parts IV–VI in order.
+1. Part V (ch. 17–21), when the owner says start, with the same checks; then Part VI.
 2. Appendices A (cheat sheet) and B (tools compared) after the chapters they summarise.
 3. When an AWS account exists: run the labs, replace expected outputs with real ones, and validate Handbook 1's Terraform labs.

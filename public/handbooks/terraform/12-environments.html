@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Environments · Infrastructure as Code with Terraform</title>
+<meta name="description" content="Production, staging and the others: workspaces, directories and separate states compared, and the day a destroy ran in the wrong workspace.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 5</a> · <a href="index.html">Infrastructure as Code with Terraform</a></span><span>Part III · Chapter 12</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · Modules</p>
+  <p class="chno">12</p>
+  <h1>Environments</h1>
+  <p class="promise">Staging should look like production, and a mistake in one should never reach the other. Terraform gives you three ways to keep environments apart: workspaces, a directory per environment, and separate accounts. They differ in one thing that matters more than any feature: how obvious it is, when you type a command, which environment you're about to change. This chapter compares them, shows how to promote a change from one to the next, and ends with the guard that stops the wrong command in the wrong place.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Describe what a Terraform workspace is, and what it is not (it isn't an environment boundary).</li>
+      <li>Lay out a repository with one root per environment and shared modules, with the backend and provider set per environment.</li>
+      <li>Promote a change from staging to production, and keep the differences between them as values, not logic.</li>
+      <li>Add guards (account checks, <code>prevent_destroy</code>, preconditions) that stop a command running in the wrong environment.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="04-how-terraform-decides.html">Chapter 4</a>: <code>prevent_destroy</code>. <a href="06-remote-state.html">Chapter 6</a>: backends and state keys. <a href="10-composing-modules.html">Chapter 10</a>: pinned module versions.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Lab</dt><dd>35 minutes, free, no account</dd>
+      <dt>Provider</dt><dd>any; local in the lab</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>Staging is Stagedoor's test bed, and from May 2027 it has a twin: a <em>load test</em> copy, built from the same code, that exists for an afternoon whenever Sasha's team wants to throw fake fans at the checkout. The twin is made with a Terraform workspace called <code>loadtest</code>: same code, a second state in the same bucket. It's quick, and it works for a month.</p>
+  <p>On Tuesday 25 May at 17:40 Tiago finishes a load test and types <code>terraform destroy</code> to tear the twin down. The prompt shows thirty-eight resources to destroy, including a database, and he starts to type <code>yes</code>, then stops. He had selected the <code>staging</code> workspace that morning to fix something and never switched back. The destroy would have been of <em>staging</em>. It would have failed anyway, because staging's database has <code>prevent_destroy</code>, but only because someone had added that in April. Nothing in the command, the prompt or the code said which environment he was in.</p>
+</aside>
+
+<!-- ======================================================== 12.1 -->
+<h2 class="sec" id="s12-1"><span class="n">12.1</span>What an environment needs to be</h2>
+
+<p class="lead">An <span class="term">environment</span> is a copy of a system that exists for a purpose: staging to test changes, production to serve customers, a load-test copy to find limits. To be useful the copies must be <em>similar in shape</em> (a test that passes on a different shape proves little) and <em>separate in effect</em> (a mistake in one must not reach the others). Terraform makes the first easy: the same module can be called with different values. The second is the hard part, and it depends on four things being separate, not on how many <code>.tf</code> files you have.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 12.1 · What must be separate</caption>
+    <thead><tr><th>Thing</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td><strong>State</strong></td><td>a mistake or lock in one environment's state mustn't block or corrupt another's</td></tr>
+      <tr><td><strong>Credentials</strong></td><td>the access used to change staging shouldn't be able to change production, so a leak or a wrong command can't cross over</td></tr>
+      <tr><td><strong>Code version</strong></td><td>staging runs the new module version first; production stays on the old until you promote it</td></tr>
+      <tr><td><strong>The command itself</strong></td><td>it must be obvious which environment a command will change before you press Enter</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== 12.2 -->
+<h2 class="sec" id="s12-2"><span class="n">12.2</span>Workspaces</h2>
+
+<p>A <span class="term">workspace</span> (in the Terraform CLI) is a named state that lives beside others under the same backend configuration. Every directory starts with a workspace called <code>default</code>; <code>terraform workspace new loadtest</code> creates another and switches to it, and the same code now keeps its resources in a separate state. With the S3 backend the states are stored in the same bucket under <code>env:/loadtest/&lt;key&gt;</code>. Code can ask which workspace it's in with <code>terraform.workspace</code>:</p>
+
+<pre><code>locals {
+  name = "stagedoor-${terraform.workspace}"      <span class="c"># stagedoor-default, stagedoor-loadtest</span>
+}</code></pre>
+
+<p>Workspaces suit one job well: <strong>many short-lived copies of the same thing</strong>, such as a preview environment per pull request or a load-test twin, where the copies are identical, disposable and live in the same account. They suit the job of separating <em>staging from production</em> badly, because they fail three of the four tests in Table 12.1:</p>
+
+<ul>
+  <li><strong>Same backend, same credentials.</strong> Both states live in one bucket, readable and writable with the same access, and the provider uses the same account unless you add logic keyed on the workspace name.</li>
+  <li><strong>Same code, same version.</strong> There's one directory, so staging and production can never be on different module versions at the same time: you can't promote.</li>
+  <li><strong>The workspace is invisible.</strong> It's a piece of hidden state in <code>.terraform/environment</code>. Nothing in a plan, in the code or in the pull request tells a reader which workspace it was run in, and nothing stops you running a command in the wrong one (the 25 May story).</li>
+</ul>
+
+<aside class="side"><b>Not the same as HCP workspaces</b>HashiCorp's hosted service (HCP Terraform) also has “workspaces”, but there a workspace is a whole managed environment with its own state, variables, credentials and access rules, closer to a directory in this chapter than to a CLI workspace. The word is shared; the idea is not.</aside>
+
+<!-- ======================================================== 12.3 -->
+<h2 class="sec" id="s12-3"><span class="n">12.3</span>A directory per environment</h2>
+
+<p>The layout most teams settle on has a <span class="term">root module</span> per environment, each a thin directory that calls shared modules with that environment's values:</p>
+
+<figure class="wide" id="fig12-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 270" role="img" aria-labelledby="fig12-1-t fig12-1-d">
+      <title id="fig12-1-t">One root per environment, shared modules</title>
+      <desc id="fig12-1-d">A repository tree. A modules directory holds network, ecs-service and alb. An environments directory holds two subdirectories, staging and prod, each with its own backend settings, provider (pointing at its own AWS account) and a main file that calls the shared modules with its own values. Each environment has its own state in its own bucket. Arrows from both environments point to the shared modules. The staging directory points at module version 1.4.0 while prod still points at 1.3.0, showing that a change is promoted by editing prod's version.</desc>
+      <defs><marker id="c12ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="ext" x="10" y="20" width="220" height="130" rx="5"/><text class="t-label" x="24" y="46">environments/staging/</text><text class="t-small" x="24" y="68">backend: bucket staging</text><text class="t-small" x="24" y="86">provider: account …3333</text><text class="t-small" x="24" y="104">main.tf: module calls</text><text class="t-small" x="24" y="122">ref = …/ecs-service/v1.4.0</text>
+      <rect class="ext" x="260" y="20" width="220" height="130" rx="5"/><text class="t-label" x="274" y="46">environments/prod/</text><text class="t-small" x="274" y="68">backend: bucket prod</text><text class="t-small" x="274" y="86">provider: account …6666</text><text class="t-small" x="274" y="104">main.tf: module calls</text><text class="t-small" x="274" y="122">ref = …/ecs-service/v1.3.0</text>
+      <rect class="node-accent" x="530" y="20" width="220" height="130" rx="5"/><text class="t-label on-accent" x="544" y="46">modules/</text><text class="t-small on-accent" x="544" y="68">network</text><text class="t-small on-accent" x="544" y="86">ecs-service</text><text class="t-small on-accent" x="544" y="104">alb</text><text class="t-small on-accent" x="544" y="122">called by both; versioned</text>
+      <path class="wire" d="M480 85 H528" marker-end="url(#c12ah)"/>
+      <rect class="pub" x="10" y="176" width="220" height="40" rx="5"/><text class="t-small" x="24" y="201">state: its own, in its own account</text>
+      <rect class="pub" x="260" y="176" width="220" height="40" rx="5"/><text class="t-small" x="274" y="201">state: its own, in its own account</text>
+      <text class="t-small t-accent" x="10" y="250">Promote = edit prod's version (and values) to match staging, in a reviewed pull request.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 12.1</b> Each environment is a directory: its own state, account, credentials and module versions. The shared code is versioned, so staging can run ahead.</figcaption>
+</figure>
+
+<p>Each environment's root holds only what differs: the <code>backend</code> block (its own bucket), the <code>provider</code> block (its own account and role), the module calls with their values, and a <code>versions.tf</code>. A change to production is a change under <code>environments/prod/</code>, visible in the path of every file in the pull request. The cost is a little duplication: the module calls are similar in each directory. That duplication is the price of explicitness, and it's the right trade: the places where staging and production differ should be easy to see, and a diff between two directories shows them.</p>
+
+<p class="code-title"><span>environments/prod/main.tf</span><span>HCL, AWS</span></p>
+<pre><code>terraform {
+  backend "s3" {
+    bucket       = "stagedoor-prod-tfstate"
+    key          = "services/terraform.tfstate"
+    region       = "eu-west-1"
+    encrypt      = true
+    use_lockfile = true
+  }
+}
+
+provider "aws" {
+  region              = "eu-west-1"
+  allowed_account_ids = ["444455556666"]          <span class="c"># refuse to run against any other account</span>
+}
+
+module "network" {
+  source      = "git::https://git.example/stagedoor/terraform-modules.git//network?ref=network/v1.2.0"
+  environment = "prod"
+  vpc_cidr    = "10.60.0.0/16"
+}</code></pre>
+
+<p><code>allowed_account_ids</code> makes the AWS provider stop with an error if the credentials in use belong to any other account, so a production directory can't run against staging by mistake, and the reverse. It costs one line and is the single best guard against the “right command, wrong place” accident.</p>
+
+<!-- ======================================================== 12.4 -->
+<h2 class="sec" id="s12-4"><span class="n">12.4</span>Accounts, repositories and the strongest separation</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 12.2 · Three ways to separate environments</caption>
+    <thead><tr><th></th><th>Workspaces</th><th>Directory per environment</th><th>Separate account (and pipeline) per environment</th></tr></thead>
+    <tbody>
+      <tr><td>Separate state</td><td>yes, same bucket</td><td>yes, own key or bucket</td><td>yes, own bucket in own account</td></tr>
+      <tr><td>Separate credentials</td><td>no (by default)</td><td>yes, if each provider assumes its own role</td><td>yes, by construction</td></tr>
+      <tr><td>Different code version</td><td>no</td><td>yes</td><td>yes</td></tr>
+      <tr><td>Obvious which you're changing</td><td>no (hidden state)</td><td>yes (the path, the <code>allowed_account_ids</code>)</td><td>yes (the account)</td></tr>
+      <tr><td>Cost of another copy</td><td>one command</td><td>copy a directory</td><td>an account, a role, a bucket</td></tr>
+      <tr><td>Best for</td><td>disposable twins and previews, same account</td><td>staging, production and other long-lived environments</td><td>production and anything holding customer data or secrets</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>The strongest design combines the second and third: <strong>a directory per long-lived environment, in a separate account, with its own state bucket and its own pipeline role</strong>. Then a staging credential can't touch production even if someone leaks it, and a wrong command fails at the first call. Stagedoor has exactly this: two accounts, two buckets, two directories. Keep workspaces for what they're good at, and name the workspaces in code so a stranger can see what's allowed:</p>
+
+<pre><code>resource "terraform_data" "guard" {
+  lifecycle {
+    precondition {
+      condition     = contains(["loadtest", "preview"], terraform.workspace)
+      error_message = "This configuration is only for the loadtest and preview workspaces, not '${terraform.workspace}'."
+    }
+  }
+}</code></pre>
+
+<!-- ======================================================== 12.5 -->
+<h2 class="sec" id="s12-5"><span class="n">12.5</span>Promoting a change</h2>
+
+<p><span class="term">Promotion</span> is moving a change from one environment to the next after it has proved itself. With directories it's a pull request that edits the next directory to match the one before:</p>
+
+<ol class="steps">
+  <li><strong>Change staging first.</strong> Update a module version (<code>ref=ecs-service/v1.4.0</code>) or a value in <code>environments/staging/</code>. Plan, review, apply.</li>
+  <li><strong>Let it bake.</strong> Long enough to find the problems that matter: a day, or one real on-sale in staging's load test.</li>
+  <li><strong>Make the same edit in <code>environments/prod/</code></strong>, in its own pull request, and read <em>production's</em> plan; it can differ from staging's, because production has different data and bigger sizes.</li>
+  <li><strong>Apply production</strong> through the approval step (Chapter <a href="14-terraform-in-ci.html">14</a>).</li>
+</ol>
+
+<p>Keep the <em>differences between environments</em> in values, not in logic. Production's size, count and CIDR are input variables set in its directory. Do not write <code>count = var.environment == "prod" ? 3 : 1</code> deep inside a module: every such condition is a hidden fork, and staging stops being a faithful test of production. A few real differences are right (production has deletion protection and more replicas), and each should be an <em>input</em> that the production call sets, visible in its own diff.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Make the environment obvious from the path, the account and the credentials, so the wrong command fails before it starts. Never rely on remembering which one you selected.</p>
+</div>
+
+<!-- ======================================================== 12.6 -->
+<h2 class="sec" id="s12-6"><span class="n">12.6</span>Lab: workspaces, then directories</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 12 · The wrong workspace, and the layout that prevents it</p>
+  <p><strong>You'll</strong> use workspaces with local files, run the 25 May near miss on purpose, add a guard, and then rebuild the same thing with a directory per environment. <strong>You need</strong> Terraform 1.10+ and the <code>local</code> provider. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>Written, not yet run for this book.</strong> Outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<h3>Part A · Workspaces</h3>
+
+<ol class="steps">
+  <li><strong>One configuration, several states.</strong> In a new directory <code>lab12</code>, with the <code>versions.tf</code> from Chapter 2:
+<p class="code-title"><span>main.tf</span><span>HCL</span></p>
+<pre><code>resource "local_file" "env" {
+  filename = "${path.module}/out/${terraform.workspace}.txt"
+  content  = "environment: ${terraform.workspace}\n"
+
+  lifecycle { prevent_destroy = false }      <span class="c"># change to true for step 4</span>
+}</code></pre>
+<pre><code>terraform init
+terraform workspace list
+terraform apply -auto-approve                 <span class="c"># in "default"</span>
+terraform workspace new loadtest
+terraform apply -auto-approve
+ls out terraform.tfstate.d</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>out:
+default.txt  loadtest.txt
+terraform.tfstate.d:
+loadtest</code></pre>
+  Two files, two states: <code>default</code>'s is <code>terraform.tfstate</code> and <code>loadtest</code>'s is under <code>terraform.tfstate.d/loadtest/</code>. Look at <code>.terraform/environment</code>: that file is the whole “which workspace am I in” record.</li>
+  <li><strong>The near miss.</strong> Switch to <code>default</code> (pretend it's staging) and run the teardown meant for <code>loadtest</code>:
+<pre><code>terraform workspace select default
+terraform destroy</code></pre>
+<p class="code-title"><span>Expected output (before you answer)</span><span>not from a recorded run</span></p>
+<pre><code>Terraform will perform the following actions:
+
+  # local_file.env will be destroyed
+  - resource "local_file" "env" {
+      - content  = "environment: default\n" -&gt; null
+      - filename = "./out/default.txt" -&gt; null
+      …
+    }
+
+Plan: 0 to add, 0 to change, 1 to destroy.
+
+Do you really want to destroy all resources?</code></pre>
+  The only hint is a value buried in an attribute (<code>environment: default</code>). The command, the prompt and the summary line say nothing about workspaces. Type <code>no</code>.</li>
+  <li><strong>Make it visible.</strong> Print the workspace in your shell prompt, or at least before every destructive command: <code>terraform workspace show</code>. Then add the guard from section 12.4 as a second resource, and run <code>terraform plan</code> in <code>default</code>:
+<pre><code>resource "terraform_data" "guard" {
+  lifecycle {
+    precondition {
+      condition     = contains(["loadtest", "preview"], terraform.workspace)
+      error_message = "Only the loadtest and preview workspaces may use this configuration (current: ${terraform.workspace})."
+    }
+  }
+}</code></pre>
+  Expect <code>Resource precondition failed</code> in <code>default</code> and success in <code>loadtest</code>. The guard turned an invisible fact into an error.</li>
+  <li><strong>The seatbelt.</strong> Set <code>prevent_destroy = true</code> on <code>local_file.env</code>, switch to <code>default</code> and run <code>terraform destroy</code> again: <code>Instance cannot be destroyed</code> (Chapter 4). It's the second line of defence; it only exists on resources you remembered to protect.</li>
+</ol>
+
+<h3>Part B · A directory per environment</h3>
+
+<ol class="steps" start="5">
+  <li><strong>The shared module.</strong> Clean part A up first (delete the <code>guard</code> resource, which would fail in <code>default</code>, set <code>prevent_destroy = false</code>, <code>terraform workspace select loadtest</code>, <code>terraform destroy -auto-approve</code>, <code>terraform workspace select default</code>, <code>terraform destroy -auto-approve</code>, then delete <code>terraform.tfstate.d</code>). Then:
+<pre><code>mkdir -p modules/env-file environments/staging environments/prod
+cat &gt; modules/env-file/main.tf &lt;&lt;'EOF'
+terraform {
+  required_providers {
+    local = { source = "hashicorp/local", version = "~&gt; 2.5" }
+  }
+}
+variable "environment" { type = string }
+variable "seats"       { type = number }
+resource "local_file" "env" {
+  filename = "${path.root}/out/${var.environment}.txt"
+  content  = "environment: ${var.environment}, seats: ${var.seats}\n"
+}
+EOF</code></pre></li>
+  <li><strong>Two roots with only their differences.</strong>
+<pre><code>for env in staging prod; do
+  seats=$([ "$env" = prod ] &amp;&amp; echo 5000 || echo 200)
+  cat &gt; environments/$env/main.tf &lt;&lt;EOF
+module "env_file" {
+  source      = "../../modules/env-file"
+  environment = "$env"
+  seats       = $seats
+}
+EOF
+done
+(cd environments/staging &amp;&amp; terraform init -input=false &amp;&amp; terraform apply -auto-approve)
+(cd environments/prod    &amp;&amp; terraform init -input=false &amp;&amp; terraform apply -auto-approve)
+diff environments/staging/main.tf environments/prod/main.tf</code></pre>
+  The <code>diff</code> is the whole difference between the environments: two lines. Each directory has its own <code>terraform.tfstate</code>. You can't destroy production by being in staging, because the command acts on the directory you're standing in and the path is on your screen.</li>
+  <li><strong>Promote a change.</strong> Edit <code>modules/env-file/main.tf</code> (add a line to <code>content</code>), apply it in <code>environments/staging</code> only, check <code>out/staging.txt</code>, then apply in <code>prod</code>. With a local path they share the module's code, so the change reaches prod as soon as you run it there; with the tagged modules of Chapter 10, prod would also need a version bump, which is the point.</li>
+  <li><strong>Clean up.</strong>
+<pre><code>(cd environments/staging &amp;&amp; terraform destroy -auto-approve)
+(cd environments/prod    &amp;&amp; terraform destroy -auto-approve)
+cd .. &amp;&amp; rm -rf lab12</code></pre></li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Add a <code>-var-file</code> instead of editing <code>main.tf</code> per environment, and decide which you'd rather review. (2) Make the module add a line only for production using a variable (<code>deletion_protection = true</code>) rather than a condition on the environment name. (3) Write the <code>provider "aws"</code> blocks for the two accounts, with <code>allowed_account_ids</code> set.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: two folders, two accounts, one guard</p>
+  <p>They don't blame Tiago; they remove the trap. By Friday the repository has <code>environments/staging/</code> and <code>environments/prod/</code>, each with its own bucket and provider, and each provider carries <code>allowed_account_ids</code>. The load-test twin keeps its workspace, and its configuration has the guard, so it can't be applied from <code>default</code>. Every <code>destroy</code> now needs a plan reviewed on a pull request anyway (<a href="14-terraform-in-ci.html">Chapter 14</a>), and the pipeline's role for staging cannot assume production's.</p>
+  <p>Rafaela writes the lesson in the README, in one line: <em>“If you have to remember which environment you're in, we built it wrong.”</em></p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s12-7"><span class="n">12.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 12.3 · Environment problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>A plan wants to create everything in a workspace you thought existed</td><td><code>terraform workspace show</code> and <code>list</code></td><td>wrong workspace selected, or never created</td></tr>
+      <tr><td><code>The currently selected workspace does not exist</code></td><td><code>.terraform/environment</code></td><td>a teammate deleted the workspace, or the backend changed</td></tr>
+      <tr><td><code>AWS account not allowed</code> (<code>allowed_account_ids</code>)</td><td><code>aws sts get-caller-identity</code></td><td>the guard working: wrong profile or role for this directory</td></tr>
+      <tr><td>Staging and production keep drifting apart</td><td>a diff of the two directories</td><td>conditions on environment names inside modules, or edits made to only one directory</td></tr>
+      <tr><td>Production plan differs from staging for the same change</td><td>the values and the data</td><td>expected for sizes and existing resources; read it as its own plan</td></tr>
+      <tr><td>One bucket's state is writable by both pipelines</td><td>the bucket policy and the roles</td><td>shared bucket; separate buckets and roles per account (<a href="06-remote-state.html">Chapter 6</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum12">
+  <h2 class="sec" id="sum12"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Environments need separate <strong>state, credentials, code version</strong> and an <strong>obvious command</strong>.</li>
+    <li><strong>CLI workspaces</strong> are named states under one backend and one set of credentials. Good for disposable same-account twins; bad for staging versus production, because they're invisible and can't be on different versions.</li>
+    <li>The usual layout is a <strong>root directory per environment</strong> calling shared, versioned modules, each with its own backend and provider. Duplication of thin roots is the price of explicitness.</li>
+    <li>Strongest: a directory per long-lived environment, <strong>in its own account</strong>, with its own bucket and pipeline role.</li>
+    <li><strong>Promote</strong> by editing staging, baking, then editing production in its own reviewed pull request. Keep differences as <strong>values</strong>, not environment-name conditions.</li>
+    <li><strong>Guard</strong> with <code>allowed_account_ids</code>, preconditions on the workspace name and <code>prevent_destroy</code>.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Environment</dt><dd>A copy of a system that exists for a purpose, such as staging or production, similar in shape to the others and separate in effect.</dd>
+    <dt>Workspace (CLI)</dt><dd>A named state kept beside others under the same backend configuration, selected with <code>terraform workspace select</code>.</dd>
+    <dt>Root per environment</dt><dd>A layout with one thin root module directory for each environment, calling shared modules with its own values.</dd>
+    <dt>allowed_account_ids</dt><dd>An AWS provider setting that makes Terraform refuse to run if the credentials belong to an account not on the list.</dd>
+    <dt>Promotion</dt><dd>Moving a change from one environment to the next after it has proved itself, usually by editing the next environment's code.</dd>
+    <dt>Blast radius</dt><dd>How much can be affected by one mistaken change or compromised credential.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Where does Terraform record which workspace you have selected, and why is that a problem? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>In a local file, <code>.terraform/environment</code>. It's invisible in the code, the plan and the pull request, so nothing tells a reader or a teammate which environment a command will change.</p></details>
+    </li>
+    <li>
+      <p>Give two reasons workspaces are a poor way to separate staging from production. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>They share one backend and normally one set of credentials, so a leaked or misused credential reaches both; and they share one code directory, so staging and production can't run different module versions, which makes promotion impossible. They are also invisible, so wrong-environment commands are easy.</p></details>
+    </li>
+    <li>
+      <p>Write the provider block that makes the production directory refuse to run in the staging account (IDs <code>111122223333</code> for staging and <code>444455556666</code> for production). <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>provider "aws" { region = "eu-west-1"  allowed_account_ids = ["444455556666"] }</code>. With staging's credentials Terraform stops with an error before any change.</p></details>
+    </li>
+    <li>
+      <p>A module has <code>count = var.environment == "prod" ? 3 : 1</code>. Why is that a smell, and what's the alternative? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>It hides a fork inside the module, so staging doesn't test what production runs, and the difference isn't visible in either environment's code. Make it an input (<code>replicas</code>) that each environment's call sets, so the difference appears in the directory's own diff.</p></details>
+    </li>
+    <li>
+      <p>Compare workspaces and directories for preview environments (one per pull request). <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Workspaces are a good fit: identical, disposable copies in one account, created and destroyed by a pipeline with one command each, with the guard on the workspace name. Directories would mean generating and deleting a directory per pull request. The wrong-environment risk is small because previews hold nothing important.</p></details>
+    </li>
+    <li>
+      <p>Design the layout and pipeline permissions for dev, staging and production, where only production holds customer data. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A root directory each, calling shared tagged modules; production in its own account with its own state bucket and its own pipeline role, assumable only from the protected branch with a required approval; dev and staging may share an account with separate buckets and roles. <code>allowed_account_ids</code> in every provider; promotion by pull requests dev → staging → production; production values (sizes, deletion protection) set as inputs.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/cli/workspaces">workspaces</a> and the <a href="https://registry.terraform.io/providers/hashicorp/aws/latest/docs#allowed_account_ids">AWS provider's <code>allowed_account_ids</code></a>.</li>
+    <li>On this shelf: Handbook 2 (separate accounts and organisations, chapter 20) and the Cloud &amp; DevOps notebook (environment promotion).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Infrastructure as Code with Terraform</a></div>
+  <div><span>Next</span><a href="13-repository-layout.html">13 · Repository layout and ownership</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 5 · Infrastructure as Code with Terraform</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

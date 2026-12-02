@@ -1,0 +1,467 @@
+<!-- Handbook 5 · Infrastructure as Code with Terraform · Chapter 9. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part III · Modules</p>
+  <p class="chno">9</p>
+  <h1>Writing a module</h1>
+  <p class="promise">A module is a folder of Terraform with a front door: a few inputs, a few outputs, and everything else hidden. A good one lets a team create a service, a database or a network by filling in six lines, and a bad one is a copy of the provider's documentation with extra steps. This chapter shows how to decide what goes inside, how to design the inputs and reject wrong ones early, and how to write the one module Stagedoor needs most: a service on ECS.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain what a module is, and lay out a module directory the way other people expect.</li>
+      <li>Design inputs with types, defaults, <code>optional()</code> attributes and <code>validation</code> blocks, and outputs that callers actually need.</li>
+      <li>Use preconditions for rules that involve several inputs.</li>
+      <li>Decide what a module should hide and what it should expose, and keep it small.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch3">Chapter 3</a>: variables, outputs, locals. <a href="#ch8">Chapter 8</a>: addresses inside modules and <code>moved</code> blocks.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, free, no account</dd>
+      <dt>Provider</dt><dd>local in the lab; AWS in the example</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 20 April 2027 the staging account runs three services on ECS Fargate, and each has its own copy of about eighty lines of Terraform: a task definition, a service, a log group, a role, an alarm. The copies were made by pasting and editing. Tiago finds that one of them has no log retention (its logs will cost money for ever), one has an alarm that never fires because it watches the wrong metric, and the third was given a role that can read every bucket, because the example it was copied from did.</p>
+  <p>“Every service needs the same eighty lines with five things changed,” Rafaela says. “So let's write the eighty lines once, and make the five things the only things you can change.” The module she writes with Tiago that week is called <code>ecs-service</code>. By the autumn it will have twenty-odd callers, and she will wish she'd been stricter about what it let them change (<a href="#ch10">Chapter 10</a> tells part of that).</p>
+</aside>
+
+<!-- ======================================================== 9.1 -->
+<h2 class="sec" id="s9-1"><span class="n">9.1</span>What a module is</h2>
+
+<p class="lead">Every Terraform configuration is already a module: the root module (<a href="#ch2">Chapter 2</a>). A <span class="term">child module</span> is just another directory of <code>.tf</code> files that a configuration <em>calls</em>, passing values in and reading values out. It's the language's only way to package and reuse a set of resources.</p>
+
+<pre><code>module "posters" {                         <span class="c"># the caller, in the root module</span>
+  source = "./modules/ecs-service"         <span class="c"># where the module's code is</span>
+
+  name        = "posters"                  <span class="c"># inputs: the module's variables</span>
+  environment = "staging"
+  image       = "111122223333.dkr.ecr.eu-west-1.amazonaws.com/posters:2027.04.1"
+}
+
+output "posters_url" {
+  value = module.posters.url               <span class="c"># an output of the module</span>
+}</code></pre>
+
+<p>Inside, the module sees only what it was given. It can't read the caller's variables or resources; the caller can't read the module's resources, only its outputs. That wall is the point: it's what lets you change a module's insides without breaking callers, and it's why a module has an <em>interface</em> to design.</p>
+
+<p>The standard layout, which every tool and every reader expects:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 9.1 · A module's files</caption>
+    <thead><tr><th>File</th><th>Holds</th></tr></thead>
+    <tbody>
+      <tr><td><code>main.tf</code></td><td>the resources (or several files by theme, such as <code>iam.tf</code>, <code>alarms.tf</code>, when it grows)</td></tr>
+      <tr><td><code>variables.tf</code></td><td>every input, with <code>type</code>, <code>description</code> and, where sensible, <code>default</code> and <code>validation</code></td></tr>
+      <tr><td><code>outputs.tf</code></td><td>every output, each with a <code>description</code></td></tr>
+      <tr><td><code>versions.tf</code></td><td><code>required_version</code> and <code>required_providers</code> (no <code>provider</code> blocks: see below)</td></tr>
+      <tr><td><code>README.md</code></td><td>what it's for, an example call, the inputs and outputs (<code>terraform-docs</code> can generate the tables)</td></tr>
+      <tr><td><code>examples/</code></td><td>one or two complete calls that work, which also serve as tests (<a href="#ch15">Chapter 15</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: no <code>provider</code> blocks inside a module</p>
+  <p>A reusable module declares which providers it <em>needs</em> (<code>required_providers</code>) but leaves their configuration (region, credentials, role) to the caller, which passes them in. A <code>provider</code> block inside a module makes it impossible to use with <code>for_each</code> or to remove cleanly, and hard-codes a region that someone will want to change. The same goes for the account ID and region: read them with <code>data.aws_caller_identity</code> and <code>data.aws_region</code> instead of typing them.</p>
+</div>
+
+<!-- ======================================================== 9.2 -->
+<h2 class="sec" id="s9-2"><span class="n">9.2</span>Designing the inputs</h2>
+
+<p>The inputs are the module's user interface, and most of the quality of a module is in them. Four rules.</p>
+
+<ol class="steps">
+  <li><strong>Few, meaningful and in the caller's language.</strong> “Which environment, what's it called, which image, how big” are decisions a caller makes. “The name of the log group, the stream prefix, the awslogs driver” are details the module should work out. If you find yourself exposing every argument of every resource, the module adds nothing over the resources themselves.</li>
+  <li><strong>Sensible defaults for everything that has a right answer.</strong> A required input is a decision the caller <em>must</em> make; a default is a decision the module makes well on their behalf. Defaults should be safe: encrypted, private, small.</li>
+  <li><strong>Typed.</strong> Use the narrowest type that fits. For grouped settings use an <code>object</code> and give optional fields defaults with <code>optional()</code>, instead of ten loose variables:
+<pre><code>variable "autoscaling" {
+  type = object({
+    min     = optional(number, 2)
+    max     = optional(number, 10)
+    cpu_pct = optional(number, 60)
+  })
+  default     = {}
+  description = "Scaling limits and the CPU target; omit to use the defaults."
+}</code></pre>
+  A caller can write <code>autoscaling = { max = 40 }</code> and get the rest by default.</li>
+  <li><strong>Validated.</strong> A wrong value should fail at <code>plan</code> with a sentence a person can act on, not three minutes into an apply with a provider error.</li>
+</ol>
+
+<h3>Validation blocks</h3>
+
+<p>A <code>validation</code> block inside a variable has a <code>condition</code> (true means fine) and an <code>error_message</code>:</p>
+
+<p class="code-title"><span>variables.tf</span><span>HCL</span></p>
+<pre><code>variable "name" {
+  type        = string
+  description = "Service name: lower-case letters, digits and hyphens."
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{2,30}$", var.name))
+    error_message = "name must start with a letter, use only a-z, 0-9 and -, and be 3 to 31 characters long."
+  }
+}
+
+variable "environment" {
+  type        = string
+  description = "staging or prod."
+
+  validation {
+    condition     = contains(["staging", "prod"], var.environment)
+    error_message = "environment must be \"staging\" or \"prod\"."
+  }
+}
+
+variable "cpu" {
+  type        = number
+  default     = 256
+  description = "Fargate CPU units."
+
+  validation {
+    condition     = contains([256, 512, 1024, 2048, 4096], var.cpu)
+    error_message = "cpu must be one of 256, 512, 1024, 2048 or 4096 (the Fargate sizes)."
+  }
+}</code></pre>
+
+<p><code>can(expr)</code> turns an expression that might fail into true or false, which is how you validate with <code>regex</code> or <code>cidrnetmask</code>. Since Terraform 1.9 a validation may refer to other variables and data, not only its own, which helps with rules like “<code>max</code> must be at least <code>min</code>”. Keep validations to things that are <em>always</em> wrong: a rule that depends on the state of the world belongs in a precondition.</p>
+
+<h3>Preconditions and postconditions</h3>
+
+<p>A <code>precondition</code> in a resource's <code>lifecycle</code> block is checked during planning, before the resource is touched; it's the right place for a rule that spans inputs. On Fargate, the memory allowed depends on the CPU:</p>
+
+<pre><code>resource "aws_ecs_task_definition" "this" {
+  …
+  lifecycle {
+    precondition {
+      condition     = var.cpu != 256 || contains([512, 1024, 2048], var.memory)
+      error_message = "With cpu = 256, memory must be 512, 1024 or 2048."
+    }
+  }
+}</code></pre>
+
+<p>A <code>postcondition</code> is checked after the resource exists, against what the provider returned, which is how you assert something about the real object (Chapter <a href="#ch15">15</a> returns to both).</p>
+
+<!-- ======================================================== 9.3 -->
+<h2 class="sec" id="s9-3"><span class="n">9.3</span>The module Stagedoor wrote</h2>
+
+<p>This is the heart of <code>ecs-service</code>, abridged: the full version also has the security group, load balancer attachment and autoscaling, which the module gives sensible values to. Read it for the shape: few inputs, defaults that are safe, and everything else decided inside.</p>
+
+<p class="code-title"><span>modules/ecs-service/main.tf</span><span>HCL, AWS (abridged)</span></p>
+<pre><code>data "aws_region" "current" {}
+
+resource "aws_cloudwatch_log_group" "this" {
+  name              = "/stagedoor/${var.environment}/${var.name}"
+  retention_in_days = var.log_retention_days          <span class="c"># default 30: logs never cost money for ever</span>
+}
+
+resource "aws_iam_role" "task" {                       <span class="c"># the service's own role: empty until the caller attaches policies</span>
+  name = "${var.environment}-${var.name}-task"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_ecs_task_definition" "this" {
+  family                   = "${var.environment}-${var.name}"
+  requires_compatibilities = ["FARGATE"]
+  network_mode             = "awsvpc"
+  cpu                      = var.cpu
+  memory                   = var.memory
+  execution_role_arn       = var.execution_role_arn
+  task_role_arn            = aws_iam_role.task.arn
+
+  container_definitions = jsonencode([{
+    name         = var.name
+    image        = var.image
+    essential    = true
+    portMappings = [{ containerPort = var.port, protocol = "tcp" }]
+    environment  = [for k, v in var.environment_variables : { name = k, value = v }]
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        "awslogs-group"         = aws_cloudwatch_log_group.this.name
+        "awslogs-region"        = data.aws_region.current.region
+        "awslogs-stream-prefix" = var.name
+      }
+    }
+  }])
+
+  lifecycle {
+    precondition {
+      condition     = var.cpu != 256 || contains([512, 1024, 2048], var.memory)
+      error_message = "With cpu = 256, memory must be 512, 1024 or 2048."
+    }
+  }
+}
+
+resource "aws_ecs_service" "this" {
+  name            = var.name
+  cluster         = var.cluster_arn
+  task_definition = aws_ecs_task_definition.this.arn
+  desired_count   = var.desired_count
+  launch_type     = "FARGATE"
+
+  network_configuration {
+    subnets         = var.subnet_ids
+    security_groups = [aws_security_group.this.id]
+  }
+
+  lifecycle {
+    <span class="c"># the pipeline registers new task definitions on each release, and the autoscaler</span>
+    <span class="c"># owns the count: Terraform sets both once and then leaves them alone (Chapter 4)</span>
+    ignore_changes = [task_definition, desired_count]
+  }
+}</code></pre>
+
+<p>Everything a caller <em>can't</em> choose is a decision Stagedoor made once: logs go to a group with a retention period, the task role starts empty (least privilege, <a href="#ch18">Chapter 18</a>), the launch type is Fargate. The caller supplies a name, an environment, an image, a size and the network. The outputs are the few things other code needs:</p>
+
+<p class="code-title"><span>modules/ecs-service/outputs.tf</span><span>HCL</span></p>
+<pre><code>output "task_role_name" {
+  description = "Name of the task role: attach the service's own policies to it."
+  value       = aws_iam_role.task.name
+}
+
+output "service_name" {
+  description = "ECS service name, for deployment pipelines."
+  value       = aws_ecs_service.this.name
+}
+
+output "log_group_name" {
+  description = "CloudWatch log group of the service."
+  value       = aws_cloudwatch_log_group.this.name
+}</code></pre>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">A module's inputs are the decisions you want callers to make. Everything else should be decided once, inside, safely.</p>
+</div>
+
+<!-- ======================================================== 9.4 -->
+<h2 class="sec" id="s9-4"><span class="n">9.4</span>What to put inside, and what to leave out</h2>
+
+<ul>
+  <li><strong>One coherent thing.</strong> “An ECS service with its logs, role and alarm” is a module. “Everything one team needs” is a configuration. A good test: can you say what it's for in one sentence without “and also”?</li>
+  <li><strong>Resources that always go together</strong>: a bucket and its public access block, a service and its log group. If callers would ever say “everything except the…”, that part is a different module or an option.</li>
+  <li><strong>Not one module per resource.</strong> A module that wraps a single <code>aws_s3_bucket</code> adds a layer and no decision. Write a module when it saves repeated decisions, not repeated typing.</li>
+  <li><strong>Not too many knobs.</strong> Every input is a promise you must support. Start with few; adding an optional input later is easy, and removing one breaks callers (Chapter <a href="#ch10">10</a>).</li>
+  <li><strong>Outputs for what others need, nothing more.</strong> Every output is also part of the contract. An output exposing a whole resource object (<code>value = aws_ecs_service.this</code>) leaks every attribute and commits you to them all.</li>
+  <li><strong>No secrets as outputs</strong> unless marked <code>sensitive</code>, and even then they land in state (<a href="#ch5">Chapter 5</a>).</li>
+</ul>
+
+<p>A smell worth learning to recognise is the <strong>pass-through module</strong>: forty variables, each handed straight to one resource's argument with the same name. It has the complexity of the resource and none of the simplicity of a module. If that's what you're writing, either decide some of those values for the callers, or let them use the resource directly.</p>
+
+<!-- ======================================================== 9.5 -->
+<h2 class="sec" id="s9-5"><span class="n">9.5</span>Lab: a module that says no</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 9 · A module with validation and a precondition</p>
+  <p><strong>You'll</strong> write a small module that makes an event notice file, call it twice, then give it wrong inputs and read the errors. <strong>You need</strong> Terraform 1.10+ and the <code>local</code> provider. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>Written, not yet run for this book.</strong> Error text is marked <em>Expected output</em>; its wording changes between versions.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The module.</strong> In a new directory <code>lab9</code> make <code>modules/notice/</code> with three files:
+<p class="code-title"><span>modules/notice/variables.tf</span><span>HCL</span></p>
+<pre><code>variable "venue" {
+  type        = string
+  description = "Venue name, lower case, letters and hyphens."
+  validation {
+    condition     = can(regex("^[a-z][a-z-]{1,30}$", var.venue))
+    error_message = "venue must be 2 to 31 characters: lower-case letters and hyphens, starting with a letter."
+  }
+}
+
+variable "capacity" {
+  type        = number
+  description = "Number of seats."
+  validation {
+    condition     = var.capacity &gt;= 1 &amp;&amp; var.capacity == floor(var.capacity)
+    error_message = "capacity must be a whole number of at least 1."
+  }
+}
+
+variable "doors_open" {
+  type        = string
+  default     = "19:00"
+  description = "Doors-open time, 24-hour HH:MM."
+  validation {
+    condition     = can(regex("^([01][0-9]|2[0-3]):[0-5][0-9]$", var.doors_open))
+    error_message = "doors_open must look like 19:30 (24-hour HH:MM)."
+  }
+}</code></pre>
+<p class="code-title"><span>modules/notice/main.tf</span><span>HCL</span></p>
+<pre><code>terraform {
+  required_providers {
+    local = { source = "hashicorp/local", version = "~&gt; 2.5" }
+  }
+}
+
+resource "local_file" "notice" {
+  filename = "${path.root}/out/${var.venue}.txt"
+  content  = "${var.venue}: ${var.capacity} seats, doors open at ${var.doors_open}\n"
+
+  lifecycle {
+    precondition {
+      condition     = var.capacity &lt;= 5000 || var.doors_open &lt; "18:00"
+      error_message = "Venues over 5,000 seats must open doors before 18:00 (queue time)."
+    }
+  }
+}</code></pre>
+<p class="code-title"><span>modules/notice/outputs.tf</span><span>HCL</span></p>
+<pre><code>output "path" {
+  description = "Where the notice was written."
+  value       = local_file.notice.filename
+}</code></pre></li>
+  <li><strong>Call it twice.</strong> In <code>lab9/main.tf</code>:
+<pre><code>module "lisbon" {
+  source   = "./modules/notice"
+  venue    = "coliseu"
+  capacity = 3000
+}
+
+module "porto" {
+  source     = "./modules/notice"
+  venue      = "casa-da-musica"
+  capacity   = 1300
+  doors_open = "20:30"
+}
+
+output "paths" {
+  value = [module.lisbon.path, module.porto.path]
+}</code></pre>
+<pre><code>terraform init &amp;&amp; terraform apply -auto-approve
+cat out/*.txt</code></pre>
+  Expect two files. Run <code>terraform state list</code> and note the addresses: <code>module.lisbon.local_file.notice</code> and <code>module.porto.local_file.notice</code>. The same resource name, once per module call.</li>
+  <li><strong>Break the validation.</strong> Change Porto's <code>capacity</code> to <code>0</code> and run <code>terraform plan</code>.
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>Error: Invalid value for variable
+
+  on main.tf line 12, in module "porto":
+  12:   capacity   = 0
+
+capacity must be a whole number of at least 1.
+
+This was checked by the validation rule at modules/notice/variables.tf:13,3-13.</code></pre>
+  It fails at plan time, before anything is touched, and names the caller's line and the module's rule. Try <code>doors_open = "8pm"</code> and <code>venue = "Casa Da Musica"</code> and read each message.</li>
+  <li><strong>Break the precondition.</strong> Set Lisbon's <code>capacity = 6000</code> with the default <code>doors_open</code> and plan. Expect <em>Resource precondition failed</em> with the sentence about queue time. Each input is valid on its own; only the pair is wrong, which is what a precondition is for. Then set <code>doors_open = "17:30"</code>: it passes.</li>
+  <li><strong>Add an optional-attribute object.</strong> Replace <code>capacity</code> and <code>doors_open</code> in the module with one input:
+<pre><code>variable "show" {
+  type = object({
+    capacity   = number
+    doors_open = optional(string, "19:00")
+  })
+}</code></pre>
+  Change the module's references to <code>var.show.capacity</code> and <code>var.show.doors_open</code>, and the callers to <code>show = { capacity = 3000 }</code>. Decide which interface you'd rather call, and what you gave up (each field's separate <code>validation</code> now needs to be written on the one variable).</li>
+  <li><strong>Clean up.</strong> Put the old inputs back or leave them, then:
+<pre><code>terraform destroy -auto-approve
+cd .. &amp;&amp; rm -rf lab9</code></pre></li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Write an <code>examples/basic/main.tf</code> calling the module with local values, as a future test. (2) Run <code>terraform-docs markdown table .</code> in the module directory if you have <a href="https://terraform-docs.io/">terraform-docs</a>, and compare its README tables with your <code>variables.tf</code>. (3) Add an output that exposes a whole resource and think about what you'd have to keep supporting.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: three bugs, fixed once</p>
+  <p>The three staging services move onto <code>ecs-service</code> in one afternoon, with <code>moved</code> blocks (<a href="#ch8">Chapter 8</a>) so nothing is recreated. Each gets, without asking, a log group that expires after thirty days, a task role with no permissions of its own (the bucket-reading service now lists the one bucket it needs, in its own policy), and an alarm on the right metric. The pull request's plan shows exactly three changes per service: the log retention, the alarm and the role's narrowed policy.</p>
+  <p>Rafaela puts one rule in the module's README: <em>“If you need an input that isn't here, open an issue and say why. Don't fork the module.”</em> It lasts until the autumn, when the module has twenty-three inputs.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s9-6"><span class="n">9.6</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 9.2 · Module problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td><code>Module not installed</code></td><td><code>terraform init</code></td><td>a new module call or source: run <code>init</code> again</td></tr>
+      <tr><td><code>Unsupported argument</code> in a module call</td><td>the module's <code>variables.tf</code></td><td>the module has no such input: a typo, or a newer module version</td></tr>
+      <tr><td><code>Missing required argument</code></td><td>variables without a default</td><td>a required input wasn't given</td></tr>
+      <tr><td><code>Unsupported attribute</code> on <code>module.x.y</code></td><td>the module's <code>outputs.tf</code></td><td>the module doesn't output that: add it, don't reach into the module</td></tr>
+      <tr><td>A validation rule you wrote rejects a good value</td><td>the <code>condition</code> in <code>terraform console</code></td><td>a regex that is too strict, or a rule that depends on the world</td></tr>
+      <tr><td>Provider configuration error in a module</td><td>whether the module has a <code>provider</code> block</td><td>remove it and pass providers from the caller (<code>providers = { aws = aws.other }</code>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum9">
+  <h2 class="sec" id="sum9"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A <strong>module</strong> is a directory a configuration calls, with <strong>inputs</strong> in and <strong>outputs</strong> out and a wall between; the caller can't reach inside.</li>
+    <li>Standard layout: <code>main.tf</code>, <code>variables.tf</code>, <code>outputs.tf</code>, <code>versions.tf</code>, <code>README.md</code>, <code>examples/</code>. <strong>No <code>provider</code> blocks</strong> in a reusable module.</li>
+    <li>Inputs are the decisions you want callers to make: <strong>few, typed, with safe defaults</strong>; use <code>object</code> with <code>optional()</code> for grouped settings.</li>
+    <li><strong><code>validation</code></strong> rejects bad values at plan time; <strong>preconditions</strong> check rules across inputs; postconditions check the real object.</li>
+    <li>Outputs are a contract too: expose what others need, with descriptions, and never a whole resource.</li>
+    <li>Make a module for <strong>one coherent thing</strong>; avoid one-resource wrappers and pass-through modules.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Module</dt><dd>A directory of Terraform configuration that can be called from another configuration, with inputs and outputs.</dd>
+    <dt>Root module</dt><dd>The configuration in the directory where Terraform is run; it calls child modules.</dd>
+    <dt>Child module</dt><dd>A module called by another module with a <code>module</code> block.</dd>
+    <dt>Module interface</dt><dd>A module's input variables and outputs: everything callers can see and depend on.</dd>
+    <dt>Validation block</dt><dd>A rule inside a variable that rejects invalid values at plan time with a custom message.</dd>
+    <dt>Precondition</dt><dd>A check in a resource's <code>lifecycle</code> block evaluated before the resource is planned or changed.</dd>
+    <dt>Postcondition</dt><dd>A check in a resource's <code>lifecycle</code> block evaluated after the resource exists, against what the provider returned.</dd>
+    <dt>Optional attribute</dt><dd>An <code>object</code> field declared with <code>optional()</code>, which may be omitted and can carry a default.</dd>
+    <dt>Pass-through module</dt><dd>A module whose variables just hand every argument to one resource; it adds a layer without adding a decision.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why shouldn't a reusable module contain a <code>provider</code> block? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>It hard-codes a region or credentials, and a module with its own provider configuration can't be used with <code>for_each</code> or removed cleanly. Modules declare <code>required_providers</code> and let the caller configure and pass providers in.</p></details>
+    </li>
+    <li>
+      <p>When does a rule belong in a <code>validation</code> block, and when in a <code>precondition</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Validation for rules about a single input's value that are always true or false (format, allowed set, range), so the error is raised as early as possible against the caller's line. A precondition for rules that span inputs or depend on data or other resources (memory allowed for a given CPU), checked at the resource before it changes.</p></details>
+    </li>
+    <li>
+      <p>Write a variable <code>retention_days</code> that must be one of CloudWatch's allowed values 7, 14, 30 or 90, defaulting to 30. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>variable "retention_days" { type = number  default = 30  validation { condition = contains([7, 14, 30, 90], var.retention_days)  error_message = "retention_days must be 7, 14, 30 or 90." } }</code></p></details>
+    </li>
+    <li>
+      <p>A caller reads <code>module.service.aws_ecs_service.this.arn</code> and gets an error. Why, and what's the fix? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>A caller can't see a module's resources, only its outputs. Add an <code>output "service_arn"</code> to the module (if the caller legitimately needs it) and read <code>module.service.service_arn</code>.</p></details>
+    </li>
+    <li>
+      <p>Compare a module with forty inputs that mirror a resource's arguments and one with six that decide the rest. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>The forty-input module adds no decisions: callers must understand the resource anyway, and every input is something to support and document. The six-input module encodes good defaults and removes risks (retention, encryption, least privilege); callers do less and make fewer mistakes, at the cost of flexibility, which you add input by input when a real need appears.</p></details>
+    </li>
+    <li>
+      <p>Design the inputs for a module that creates a private S3 bucket for a service's uploads. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Required: <code>name</code> (validated), <code>environment</code> (validated set). Optional with safe defaults: <code>versioning</code> (true), <code>lifecycle_days</code> (object with optional fields), <code>allowed_writer_role_arns</code> (empty list). Fixed inside: public access blocked, encryption on, TLS-only policy, tags. Outputs: <code>bucket_name</code>, <code>bucket_arn</code>.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/language/modules/develop">Develop modules</a>, <a href="https://developer.hashicorp.com/terraform/language/expressions/custom-conditions">custom conditions</a> and <a href="https://developer.hashicorp.com/terraform/language/values/variables#custom-validation-rules">variable validation</a>.</li>
+    <li><a href="https://terraform-docs.io/">terraform-docs</a>, to generate a module's input and output tables.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Infrastructure as Code with Terraform</a></div>
+  <div><span>Next</span><a href="#ch10">10 · Composing and versioning modules</a></div>
+</nav>

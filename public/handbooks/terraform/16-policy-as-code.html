@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Policy as code · Infrastructure as Code with Terraform</title>
+<meta name="description" content="Rules a plan must satisfy before anyone can apply it, written once and enforced by the pipeline.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 5</a> · <a href="index.html">Infrastructure as Code with Terraform</a></span><span>Part IV · Chapter 16</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · Working as a team</p>
+  <p class="chno">16</p>
+  <h1>Policy as code</h1>
+  <p class="promise">Reviewers are good at judgement and bad at noticing one wrong line in a four-hundred-line plan. Policy as code hands that second job to a machine: rules written once, run against every plan, saying no with a sentence that tells the author what to do. This chapter covers two kinds of tool (static scanners that read your code, and policy engines that read the plan), how to write rules that people don't resent, how to introduce them without a revolt, and how to handle the exceptions that will certainly come.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain the difference between scanning code and checking a plan, and use both.</li>
+      <li>Write Rego rules for Conftest that read <code>terraform show -json</code> output and return clear messages.</li>
+      <li>Roll a policy out in warning mode, then enforce it, with exceptions that expire.</li>
+      <li>Say what a pipeline policy cannot stop, and what to put underneath it.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="13-repository-layout.html">Chapter 13</a>: checks before review. <a href="14-terraform-in-ci.html">Chapter 14</a>: the plan's JSON and the pipeline. <a href="15-testing.html">Chapter 15</a>: the ladder of tests.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>35 minutes, free; needs Conftest (or OPA) and a plan JSON</dd>
+      <dt>Provider</dt><dd>AWS in the rules; the method is the same everywhere</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 22 June 2027, reading a security scan report that nobody had asked for, Rafaela finds a line she doesn't like: the staging bastion host's security group has had port 22 open to <code>0.0.0.0/0</code> for six days. An engineer on the fans team opened it on the 16th to debug a connection from home, in a pull request whose plan ran to three hundred lines, and two tired reviewers approved it. The access logs show about three thousand failed login attempts and no successful ones. Nothing happened, in the sense that matters, and it was luck.</p>
+  <p>“We told them about it in the checklist,” Tiago says. Rafaela: “We told people. People are who this keeps happening to.” By the end of the week the rule that would have refused that plan is running in the pipeline, and the first thing it refuses is the same change from a different engineer, with a message that says what to do instead.</p>
+</aside>
+
+<!-- ======================================================== 16.1 -->
+<h2 class="sec" id="s16-1"><span class="n">16.1</span>Two places to check, and why you want both</h2>
+
+<p class="lead"><span class="term">Policy as code</span> means writing your organisation's rules (“nothing is open to the world on port 22”, “every resource has an owner tag”, “databases are never destroyed without sign-off”) as programs that run automatically on every change. There are two natural places to run them, and they see different things.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 16.1 · Static scanning and plan checking</caption>
+    <thead><tr><th></th><th>Static scanners (Trivy, Checkov, tflint)</th><th>Policy on the plan (OPA/Conftest, Sentinel)</th></tr></thead>
+    <tbody>
+      <tr><td>Reads</td><td>your <code>.tf</code> files (and sometimes the plan)</td><td>the plan's JSON: every resource as it <em>will</em> be</td></tr>
+      <tr><td>Needs credentials and state</td><td>no</td><td>yes: it needs a plan</td></tr>
+      <tr><td>Sees values from modules, variables, <code>for_each</code> and data sources</td><td>partly: it has to guess or interpret</td><td>yes, fully expanded and resolved</td></tr>
+      <tr><td>Knows what is changing versus staying the same</td><td>no</td><td>yes: <code>actions</code> tell create, update, delete</td></tr>
+      <tr><td>Rules available</td><td>hundreds, built in, maintained by others</td><td>only the ones you write (plus shared libraries)</td></tr>
+      <tr><td>Speed</td><td>seconds, on a laptop</td><td>seconds once the plan exists</td></tr>
+      <tr><td>Best for</td><td>common mistakes everyone agrees on: public buckets, unencrypted disks</td><td>your organisation's own rules: reserved ranges, protected resources, who may do what</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Use both, in order. A static scanner such as <strong>Trivy</strong> (<code>trivy config .</code>, which absorbed the older tfsec) or <strong>Checkov</strong> costs nothing to adopt and catches the common mistakes on the author's laptop before a plan is even made. A plan-level policy then enforces what only you know. The scanner is the broad net; the policy is the specific fence.</p>
+
+<figure class="wide" id="fig16-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 210" role="img" aria-hidden="false" aria-labelledby="fig16-1-t fig16-1-d">
+      <title id="fig16-1-t">Where policy runs in the pipeline</title>
+      <desc id="fig16-1-d">A left-to-right flow with five stages. The author's laptop runs pre-commit checks and a static scan. The pull request pipeline runs the static scan again, then plan, then the plan converted to JSON, then Conftest policies against that JSON. A failure at the policy stage blocks the merge; a warning is shown in the summary. After merge the approved plan is applied. Underneath, a dashed line labelled platform guardrails shows service control policies and permissions boundaries that stop actions no matter what the pipeline says.</desc>
+      <defs><marker id="c16ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="ext" x="10" y="30" width="130" height="64" rx="5"/><text class="t-label" x="22" y="56">Laptop</text><text class="t-small" x="22" y="74">pre-commit, scan</text>
+      <path class="wire" d="M140 62 H160" marker-end="url(#c16ah)"/>
+      <rect class="node" x="164" y="30" width="110" height="64" rx="5"/><text class="t-label" x="176" y="56">Scan</text><text class="t-small" x="176" y="74">Trivy / Checkov</text>
+      <path class="wire" d="M274 62 H294" marker-end="url(#c16ah)"/>
+      <rect class="node" x="298" y="30" width="100" height="64" rx="5"/><text class="t-label" x="310" y="56">Plan</text><text class="t-small" x="310" y="74">to JSON</text>
+      <path class="wire" d="M398 62 H418" marker-end="url(#c16ah)"/>
+      <rect class="node-accent" x="422" y="30" width="160" height="64" rx="5"/><text class="t-label on-accent" x="434" y="56">Policy on the plan</text><text class="t-small on-accent" x="434" y="74">deny blocks · warn shows</text>
+      <path class="wire" d="M582 62 H602" marker-end="url(#c16ah)"/>
+      <rect class="pub" x="606" y="30" width="144" height="64" rx="5"/><text class="t-label" x="618" y="56">Review, merge,</text><text class="t-small" x="618" y="74">approved apply</text>
+      <path class="wire-dash" d="M10 150 H750"/><text class="t-small" x="10" y="172">Platform guardrails (service control policies, permission boundaries): stop actions even if every pipeline check is bypassed.</text>
+      <text class="t-small t-accent" x="10" y="194">Pipeline policy keeps honest people honest; the platform's guardrails hold when something else goes wrong.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 16.1</b> Scan early and cheaply; check the plan against your own rules; keep a platform guardrail underneath.</figcaption>
+</figure>
+
+<!-- ======================================================== 16.2 -->
+<h2 class="sec" id="s16-2"><span class="n">16.2</span>Policies on the plan with OPA and Conftest</h2>
+
+<p><span class="term">Open Policy Agent</span> (OPA) is a general policy engine, and <span class="term">Rego</span> is its language. <strong>Conftest</strong> is a small command-line tool that runs Rego policies against structured files, and Terraform's plan JSON (<a href="14-terraform-in-ci.html">Chapter 14</a>) is one of them. The pipeline step is two commands:</p>
+
+<pre><code>terraform -chdir=environments/staging/services show -json tfplan &gt; plan.json
+conftest test --policy policy/ plan.json</code></pre>
+
+<p>Conftest looks in the policy directory for rules in the package <code>main</code> and reports each <code>deny</code> as a failure (exit status 1) and each <code>warn</code> as a warning. The input document is the plan, and the part you'll read most is <code>input.resource_changes</code>: one entry per resource with its <code>address</code>, <code>type</code>, and <code>change</code> (the <code>actions</code> and the <code>before</code> and <code>after</code> values).</p>
+
+<p class="code-title"><span>policy/terraform.rego</span><span>Rego (OPA 0.59+ syntax)</span></p>
+<pre><code>package main
+
+import rego.v1
+
+<span class="c"># Rule 1: never open SSH, RDP or PostgreSQL to the whole internet.</span>
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_vpc_security_group_ingress_rule"
+	rc.change.after.cidr_ipv4 == "0.0.0.0/0"
+	rc.change.after.from_port in {22, 3389, 5432}
+	msg := sprintf("%s opens port %d to the internet. Use the bastion's SSM session instead, or a narrow source range.", [rc.address, rc.change.after.from_port])
+}
+
+<span class="c"># Rule 2: every taggable resource carries the standard tags (Chapter 13).</span>
+required_tags := {"project", "environment", "managed_by"}
+
+deny contains msg if {
+	some rc in input.resource_changes
+	is_object(rc.change.after.tags_all)
+	missing := required_tags - object.keys(rc.change.after.tags_all)
+	count(missing) &gt; 0
+	msg := sprintf("%s is missing tags: %s", [rc.address, concat(", ", sort(missing))])
+}
+
+<span class="c"># Rule 3: protected resources are never deleted or replaced without an active exception.</span>
+protected := {"aws_db_instance", "aws_rds_cluster", "aws_route53_zone", "aws_kms_key"}
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type in protected
+	"delete" in rc.change.actions
+	not exception_active(rc.address)
+	msg := sprintf("%s would be destroyed or replaced. Protected resources need an exception with an expiry date (policy/exceptions.json).", [rc.address])
+}
+
+exception_active(address) if {
+	some e in data.exceptions
+	e.address == address
+	time.parse_rfc3339_ns(e.expires) &gt; time.now_ns()
+}
+
+<span class="c"># Rule 4: no long-lived access keys (Chapter 14).</span>
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_iam_access_key"
+	"create" in rc.change.actions
+	msg := sprintf("%s creates a long-lived access key. Use a role and OIDC instead.", [rc.address])
+}
+
+<span class="c"># Rule 5: a new VPC must not overlap a range already in use (Chapter 15's rule, at full strength).</span>
+reserved := {"10.40.0.0/24", "10.60.0.0/16", "10.61.0.0/16"}
+
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_vpc"
+	"create" in rc.change.actions
+	some r in reserved
+	net.cidr_intersects(rc.change.after.cidr_block, r)
+	msg := sprintf("%s uses %s, which overlaps the range %s already in use.", [rc.address, rc.change.after.cidr_block, r])
+}</code></pre>
+
+<p>Rego is a query language, and reads best as a set of conditions that must <em>all</em> hold for a rule to fire. Take Rule 1: “there is some resource change (<code>some rc in …</code>) whose type is the ingress rule resource, whose source is <code>0.0.0.0/0</code> and whose port is one of these three; if so, add this message to <code>deny</code>.” If any condition is false or undefined, the rule says nothing. Four habits make rules reliable:</p>
+
+<ul>
+  <li><strong>Match on <code>change.after</code>, and on <code>actions</code> where it matters.</strong> A resource being deleted has no <code>after</code>, so a rule about what exists afterwards correctly ignores it; a rule about deletion looks at <code>actions</code>.</li>
+  <li><strong>Check types before using values.</strong> <code>is_object(…tags_all)</code> guards against a resource that has no tags, which would otherwise be a runtime error and silently skip the rule.</li>
+  <li><strong>Make the message say what to do.</strong> “Opens port 22 to the internet” is a finding; “…Use the bastion's SSM session instead” is a fix. A rule that only says no teaches people to route around it.</li>
+  <li><strong>Test every rule with a plan that should fail and one that should pass</strong> (the lab does). Rules are code, and untested code has bugs; a rule that never fires is worse than none.</li>
+</ul>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">A good policy refuses one specific thing, in a sentence that says what to do instead, and has a test that proves it fires.</p>
+</div>
+
+<!-- ======================================================== 16.3 -->
+<h2 class="sec" id="s16-3"><span class="n">16.3</span>Rolling policy out</h2>
+
+<p>The fastest way to make a team hate policy is to switch on twenty rules on a Monday and block everyone's pull requests. The way that works is the same one used for admission policy in Kubernetes (Handbook 4, Chapter 19): <strong>observe, fix, then enforce</strong>.</p>
+
+<ol class="steps">
+  <li><strong>Warn first.</strong> Run the rules as <code>warn</code> rather than <code>deny</code> (Conftest prints them without failing the build) and put the count in the pull-request summary. Watch for two weeks.</li>
+  <li><strong>Read the findings.</strong> Some are real and get fixed. Some are wrong, usually a rule that's too broad, and the rule gets fixed. Some are real and unfixable today, which become exceptions.</li>
+  <li><strong>Enforce one rule at a time</strong>, starting with the one with the clearest value and fewest false positives (open SSH). Announce each change.</li>
+  <li><strong>Give every rule an owner and a way to ask.</strong> A link in the message to a short page: why the rule exists, how to comply, how to get an exception.</li>
+  <li><strong>Review the rules.</strong> Delete ones nobody has triggered in a year; loosen or sharpen ones that cause arguments.</li>
+</ol>
+
+<h3>Exceptions</h3>
+
+<p>Some day a rule will be wrong for a good reason: a protected database must be replaced during a migration, a port must be opened for a partner. Plan for it, or people will plan around you. An <strong>exception</strong> should be explicit, narrow, justified and temporary, and live in the repository where it can be reviewed:</p>
+
+<p class="code-title"><span>policy/exceptions.json</span><span>JSON</span></p>
+<pre><code>{
+  "exceptions": [
+    {
+      "address": "module.data.aws_db_instance.tickets",
+      "reason": "Major-version upgrade by blue/green replacement, see change CHG-412 (Handbook 6)",
+      "approved_by": "Rafaela Costa, Sasha Petrova",
+      "expires": "2027-07-15T00:00:00Z"
+    }
+  ]
+}</code></pre>
+
+<p>Rule 3 above reads it (<code>conftest test --policy policy/ --data policy/exceptions.json plan.json</code>) and honours only exceptions whose <code>expires</code> is in the future. After the date the rule fires again, so nobody has to remember to remove it. The exception file is itself under <code>CODEOWNERS</code> (<a href="13-repository-layout.html">Chapter 13</a>): changing it needs the reviewers who may approve a risk.</p>
+
+<!-- ======================================================== 16.4 -->
+<h2 class="sec" id="s16-4"><span class="n">16.4</span>What pipeline policy cannot do</h2>
+
+<p>Be clear about the limits, because they decide what else you need.</p>
+
+<ul>
+  <li><strong>It only stops changes that go through the pipeline.</strong> Someone with console access or an administrator key can open port 22 without any plan. The remedies are the earlier chapters' (read-only console, no long-lived keys, break-glass) and a <strong>platform guardrail</strong> beneath: an organisation <em>service control policy</em> that denies opening the world to SSH regardless of who asks, or a permissions boundary on the pipeline's own role (<a href="index.html#ch18">Chapter 18</a>). Pipeline policy is the polite rule; the platform guardrail is the locked door.</li>
+  <li><strong>It sees the plan, not the future.</strong> A resource whose attributes are <em>unknown until apply</em> (<code>after_unknown</code> in the JSON) can't be checked for those values. Rules about such values may need a second check after apply, or a postcondition (<a href="15-testing.html">Chapter 15</a>).</li>
+  <li><strong>It doesn't know intent.</strong> A rule can say port 22 is open to the world; it can't say whether a good reason exists. That is what exceptions and reviewers are for.</li>
+  <li><strong>Rules rot.</strong> Provider and resource names change (the AWS provider moved security group rules to separate resource types), and a rule written against the old shape silently stops firing. Test rules against plans from your current provider version, and re-run the tests when you upgrade (<a href="index.html#ch22">Chapter 22</a>).</li>
+</ul>
+
+<aside class="side"><b>Sentinel, and HCP Terraform</b>HashiCorp's own policy language, Sentinel, runs inside HCP Terraform and Terraform Enterprise at the moment between plan and apply, with enforcement levels (advisory, soft-mandatory, hard-mandatory). Those products also support OPA. The ideas in this chapter (rules over the plan, warn before deny, exceptions with owners) carry over unchanged.</aside>
+
+<!-- ======================================================== 16.5 -->
+<h2 class="sec" id="s16-5"><span class="n">16.5</span>Across providers</h2>
+
+<p>The method is provider-neutral because the plan JSON has the same shape everywhere: only resource types and attribute names change. The Azure equivalent of Rule 1 matches <code>azurerm_network_security_rule</code> with <code>source_address_prefix == "*"</code> and a destination port range containing 22; on Google Cloud, <code>google_compute_firewall</code> with <code>source_ranges</code> containing <code>0.0.0.0/0</code> and <code>allow</code> including port 22. Native platform guardrails correspond too: AWS service control policies, Azure Policy and Google Cloud's organisation policy constraints, each of which enforces at the platform, whatever tool made the request.</p>
+
+<!-- ======================================================== 16.6 -->
+<h2 class="sec" id="s16-6"><span class="n">16.6</span>Lab: policy against a bad plan</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 16 · Five rules, a failing plan, a passing plan, an exception</p>
+  <p><strong>You'll</strong> save the policy above, write two small plan files by hand, run Conftest against both, add an exception, and write a rule of your own. <strong>You need</strong> <a href="https://www.conftest.dev/install/">Conftest</a> (a single binary; <code>brew install conftest</code> or a download). No Terraform and no cloud account: the plans are hand-written JSON with just the fields the rules read. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> delete the directory.</p>
+  <p><strong>Written, not yet run for this book</strong>: Conftest and OPA were not available in the writing environment, so the Rego has not been executed. Outputs are marked <em>Expected output</em>; the exact summary lines differ between Conftest versions. If a rule doesn't fire as described, run <code>conftest test --trace</code> to see why: that is the normal way to debug Rego.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>Save the policy</strong> as <code>lab16/policy/terraform.rego</code> (the text in section 16.2) and an empty exception list as <code>lab16/policy/exceptions.json</code>:
+<pre><code>{ "exceptions": [] }</code></pre></li>
+  <li><strong>A plan that breaks four rules.</strong> Save as <code>lab16/plan-bad.json</code>:
+<p class="code-title"><span>plan-bad.json</span><span>JSON, hand-written, abridged</span></p>
+<pre><code>{
+  "format_version": "1.2",
+  "resource_changes": [
+    { "address": "aws_vpc_security_group_ingress_rule.bastion_ssh",
+      "type": "aws_vpc_security_group_ingress_rule",
+      "change": { "actions": ["create"],
+        "after": { "cidr_ipv4": "0.0.0.0/0", "from_port": 22, "to_port": 22, "ip_protocol": "tcp",
+                   "tags_all": { "project": "stagedoor", "environment": "staging", "managed_by": "terraform" } } } },
+    { "address": "aws_s3_bucket.scratch",
+      "type": "aws_s3_bucket",
+      "change": { "actions": ["create"],
+        "after": { "bucket": "stagedoor-scratch", "tags_all": { "project": "stagedoor" } } } },
+    { "address": "module.data.aws_db_instance.tickets",
+      "type": "aws_db_instance",
+      "change": { "actions": ["delete", "create"],
+        "after": { "identifier": "tickets", "tags_all": { "project": "stagedoor", "environment": "staging", "managed_by": "terraform" } } } },
+    { "address": "aws_vpc.madrid",
+      "type": "aws_vpc",
+      "change": { "actions": ["create"],
+        "after": { "cidr_block": "10.61.0.0/16", "tags_all": { "project": "stagedoor", "environment": "staging", "managed_by": "terraform" } } } }
+  ]
+}</code></pre></li>
+  <li><strong>Run Conftest.</strong>
+<pre><code>cd lab16
+conftest test --policy policy/ --data policy/exceptions.json plan-bad.json; echo "exit $?"</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>FAIL - plan-bad.json - main - aws_vpc.madrid uses 10.61.0.0/16, which overlaps the range 10.61.0.0/16 already in use.
+FAIL - plan-bad.json - main - aws_vpc_security_group_ingress_rule.bastion_ssh opens port 22 to the internet. Use the bastion's SSM session instead, or a narrow source range.
+FAIL - plan-bad.json - main - aws_s3_bucket.scratch is missing tags: environment, managed_by
+FAIL - plan-bad.json - main - module.data.aws_db_instance.tickets would be destroyed or replaced. Protected resources need an exception with an expiry date (policy/exceptions.json).
+
+exit 1</code></pre>
+  Four findings, in whatever order your version prints them. Read each as the author would: what, where, what to do.</li>
+  <li><strong>A plan that passes.</strong> Save <code>plan-good.json</code> with one create of an <code>aws_s3_bucket</code> whose <code>tags_all</code> has all three tags, one <code>aws_vpc</code> at <code>10.63.0.0/16</code> and a security group rule for port 443 from <code>0.0.0.0/0</code> (the only open-to-the-world port the policy allows), and run the same command. Expect no failures and exit 0. Test both directions, as in Chapter 15: a rule is verified by the plan that should trip it and the plan that shouldn't.</li>
+  <li><strong>An exception.</strong> Put the exception from section 16.3 into <code>policy/exceptions.json</code> with an <code>expires</code> date in the future and re-run on <code>plan-bad.json</code>: the database finding disappears and three remain. Change <code>expires</code> to a date in the past and re-run: the finding comes back with no other edit. That is what makes an exception safe to grant.</li>
+  <li><strong>Debug a rule.</strong> Change <code>from_port in {22, 3389, 5432}</code> to <code>{222}</code> and re-run: Rule 1 goes quiet. Run <code>conftest test --trace --policy policy/ plan-bad.json 2&gt;&amp;1 | grep -n "bastion_ssh" | head</code> to see how Rego evaluated it. Put the rule back. A rule that quietly stops firing is the failure to fear.</li>
+  <li><strong>Write your own rule.</strong> Add one that denies <code>aws_s3_bucket_public_access_block</code> resources with any of the four settings set to <code>false</code> (the attribute names are in Chapter 2). Add a failing case to <code>plan-bad.json</code> and a passing one to <code>plan-good.json</code>.</li>
+  <li><strong>Wire it in</strong> (on paper or in a sandbox repository): in the pull-request job of Chapter 14, after the <code>show -json</code> step, add <code>conftest test --policy policy/ --data policy/exceptions.json plan.json</code>, so a failure fails the job.</li>
+  <li><strong>Clean up.</strong> <code>cd .. &amp;&amp; rm -rf lab16</code>.</li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Turn Rule 2 into a <code>warn</code> and compare the output. (2) Run <code>trivy config .</code> or <code>checkov -d .</code> on one of your earlier lab directories and compare what they report with what your plan-level rules would. (3) Write the AWS service control policy that denies <code>ec2:AuthorizeSecurityGroupIngress</code> when the source is <code>0.0.0.0/0</code> and the port is 22, and think about who it should not apply to (Handbook 2, Chapter 20).</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: refuse, explain, expire</p>
+  <p>Rafaela starts with warnings. The first fortnight shows eleven findings in the live staging plan: seven missing tags (fixed by adding <code>default_tags</code> to two providers), two real security group rules that were wider than they needed to be (narrowed), and two false alarms caused by a rule that was too broad (fixed). Then she turns on the open-ports rule as a hard failure, and tells the whole engineering channel before she does. The first block, a week later, is an engineer on the door team who wanted port 22 open for an afternoon. The message tells her to use the bastion's SSM session, and she does, in five minutes.</p>
+  <p>Two things stay on Rafaela's list. The exception file, with its expiry dates, goes under <code>CODEOWNERS</code> so Platform and the owning lead both see every request. And she asks Leonor for the thing the pipeline can't do: a service control policy at the organisation that stops anyone, even an administrator, opening SSH to the internet in production. <a href="index.html#ch18">Chapter 18</a> comes back to it.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s16-7"><span class="n">16.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 16.2 · Policy problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>A rule never fires</td><td><code>conftest test --trace</code> on a plan that should trip it</td><td>wrong resource type or attribute name; null versus undefined; the provider changed the shape</td></tr>
+      <tr><td>Conftest says “no policies found”</td><td>the <code>--policy</code> path and the <code>package</code> name</td><td>rules aren't in package <code>main</code> (or a namespace you didn't pass with <code>--namespace</code>)</td></tr>
+      <tr><td>A tag rule fails on resources that have the tag</td><td>whether it reads <code>tags</code> or <code>tags_all</code></td><td><code>default_tags</code> are in <code>tags_all</code> (Chapter <a href="13-repository-layout.html">13</a>)</td></tr>
+      <tr><td>Rego error “var … is unsafe” or “undefined function”</td><td>the OPA version and <code>import rego.v1</code></td><td>old OPA without the v1 syntax or a built-in; upgrade Conftest</td></tr>
+      <tr><td>A plan fails policy for a resource being destroyed</td><td>whether the rule checks <code>actions</code> and <code>after</code></td><td>the rule reads <code>before</code> or ignores <code>actions</code>; match <code>after</code> for what will exist</td></tr>
+      <tr><td>Everyone asks for exceptions</td><td>which rule generates them</td><td>the rule is wrong, too broad, or lacks a documented alternative</td></tr>
+      <tr><td>Values show as unknown to the policy</td><td><code>after_unknown</code> in the plan JSON</td><td>computed values aren't known until apply; add a postcondition or an after-apply check</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum16">
+  <h2 class="sec" id="sum16"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Policy as code</strong> runs the organisation's rules on every change. <strong>Static scanners</strong> (Trivy, Checkov) read code and catch common mistakes cheaply; <strong>plan-level policy</strong> (OPA/Conftest, Sentinel) sees the resolved plan and enforces your own rules. Use both.</li>
+    <li>Conftest runs Rego rules over <code>terraform show -json</code>: <code>deny</code> fails the build, <code>warn</code> only reports. Look at <code>resource_changes</code>, <code>change.actions</code> and <code>change.after</code>.</li>
+    <li>A good rule is <strong>specific</strong>, <strong>explains the fix</strong>, and has <strong>a test that proves it fires</strong> and one that proves it doesn't over-fire.</li>
+    <li><strong>Roll out in stages</strong>: warn, read the findings, fix rules and code, enforce one rule at a time, with an owner and a link for each.</li>
+    <li><strong>Exceptions</strong> are explicit, narrow, reviewed and <strong>expire</strong>; the rule re-fires after the date.</li>
+    <li>Pipeline policy only stops what goes through the pipeline: back it with <strong>platform guardrails</strong> (service control policies, permissions boundaries), and keep testing rules as providers change.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Policy as code</dt><dd>Writing rules about what is allowed as programs that run automatically on every change.</dd>
+    <dt>Static analysis (scanning)</dt><dd>Checking source code or configuration for known problems without running or planning it.</dd>
+    <dt>Open Policy Agent (OPA)</dt><dd>A general-purpose policy engine; its rules are written in Rego.</dd>
+    <dt>Rego</dt><dd>OPA's declarative query language, in which a rule fires when all its conditions hold.</dd>
+    <dt>Conftest</dt><dd>A command-line tool that runs Rego policies against configuration files, including Terraform plan JSON.</dd>
+    <dt>Deny and warn rules</dt><dd>Conftest rule kinds: <code>deny</code> makes the run fail, <code>warn</code> reports without failing.</dd>
+    <dt>Policy exception</dt><dd>A recorded, justified, time-limited permission to violate a rule for one resource.</dd>
+    <dt>Service control policy</dt><dd>An AWS Organizations policy that limits what accounts can do, whatever the accounts' own permissions say.</dd>
+    <dt>Sentinel</dt><dd>HashiCorp's policy language, used inside HCP Terraform and Terraform Enterprise.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does a plan-level policy see things a static scanner can't? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>The plan is fully resolved: modules, variables, <code>for_each</code> and data sources are expanded into the actual resources and values, and it says which are created, updated or deleted. A scanner reading the source has to interpret or guess those, and doesn't know what is changing.</p></details>
+    </li>
+    <li>
+      <p>Why should a rule's message say what to do, not only what's wrong? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A rule that only says no creates frustration and workarounds; one that names the alternative (“use the SSM session instead”) lets the author fix the change in minutes. Policies are adopted when they're helpful.</p></details>
+    </li>
+    <li>
+      <p>Write the condition lines of a Rego rule that denies any plan creating an <code>aws_instance</code> with a public IP. (Assume the attribute is <code>associate_public_ip_address</code>.) <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>some rc in input.resource_changes</code>; <code>rc.type == "aws_instance"</code>; <code>"create" in rc.change.actions</code>; <code>rc.change.after.associate_public_ip_address == true</code>; then <code>msg := sprintf("%s has a public IP address.", [rc.address])</code> inside <code>deny contains msg if { … }</code>.</p></details>
+    </li>
+    <li>
+      <p>A tag rule never fires on a resource that is missing a tag. What would you check? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Run <code>conftest test --trace</code> on that plan. Likely causes: the rule reads <code>tags</code> but the tags are in <code>tags_all</code> (or vice versa); the attribute is <code>null</code> or unknown so a condition is undefined; the resource type isn't taggable; or the rule is in a different package or namespace.</p></details>
+    </li>
+    <li>
+      <p>Compare enforcing a rule in the pipeline with enforcing it as a service control policy. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Pipeline policy runs on plans, can be rich and specific, gives helpful messages and is easy to change, but only governs changes that go through the pipeline, and anyone with credentials can bypass it. A service control policy is enforced by the platform for every request from every tool, but is blunt, hard to test, gives terse errors and is harder to change. Use the pipeline for guidance and breadth, and the control policy for the few rules that must never be broken.</p></details>
+    </li>
+    <li>
+      <p>Design the rollout of five new rules for a team of forty engineers. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Two weeks as warnings with counts in the pull-request summary; triage findings into real, rule bugs and genuine exceptions; fix code and rules; announce and enforce one rule at a time, the clearest first; each rule links to a page with the reason, the fix and how to request an exception; exceptions in a reviewed file with expiry dates; a quarterly review to delete or sharpen rules; a platform guardrail for the one or two that must hold even if the pipeline is bypassed.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://www.conftest.dev/">Conftest</a> and the <a href="https://www.openpolicyagent.org/docs/policy-language">Rego policy language</a>; the <a href="https://developer.hashicorp.com/terraform/internals/json-format">Terraform JSON format</a>.</li>
+    <li><a href="https://trivy.dev/">Trivy</a> and <a href="https://www.checkov.io/">Checkov</a>, for static scanning.</li>
+    <li>On this shelf: Handbook 4, Chapter 19 (admission policy, audit before enforce) and Handbook 2, Chapter 20 (service control policies); the Security Patterns notebook (guardrails).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Infrastructure as Code with Terraform</a></div>
+  <div><span>Next</span><a href="index.html#ch17">17 · Networks as code</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 5 · Infrastructure as Code with Terraform</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
