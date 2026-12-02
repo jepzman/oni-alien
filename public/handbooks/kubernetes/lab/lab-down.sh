@@ -46,6 +46,8 @@ for bucket in $(aws s3api list-buckets --query 'Buckets[].Name' --output text 2>
   [[ $bucket == hb4-lab-* ]] && aws s3 rb "s3://$bucket" --force >/dev/null && echo "  bucket $bucket"
 done
 aws logs delete-log-group --log-group-name "/aws/eks/$cluster/cluster" 2>/dev/null && echo "  log group"
+aws cloudformation describe-stacks --stack-name "Karpenter-$cluster" >/dev/null 2>&1 &&
+  aws cloudformation delete-stack --stack-name "Karpenter-$cluster" && echo "  stack Karpenter-$cluster (Chapter 15)"
 for policy in $(aws iam list-policies --scope Local --output text \
     --query "Policies[?starts_with(PolicyName, 'hb4-lab-') && PolicyName != 'hb4-lab-stop-spending'].Arn"); do
   aws iam delete-policy --policy-arn "$policy" && echo "  policy $policy"   # e.g. the load balancer controller's

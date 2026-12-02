@@ -1,6 +1,6 @@
 # Handoff: Handbook 4 · Kubernetes in Practice
 
-Status as of **2026-12-02**: **Parts I–III (chapters 1–12) and Appendix C written and checked; `next=13`.** Progress: §7;
+Status as of **2026-12-02**: **Parts I–IV (chapters 1–16) and Appendix C written and checked; `next=17`.** Progress: §7;
 this book's own conventions (owner: "make the better judgment on what fits"): §8. The book is
 registered and on the shelf as "coming soon · 25 chapters planned", with a "next up" badge on Chapter 1. Outline,
 story (§3, team leads named), the two-track lab plan (kind and EKS, §4) and the EKS budget guardrails (§4.2) are
@@ -456,3 +456,26 @@ Envoy Gateway's Helm chart installing the Gateway API CRDs and its Service label
 and `defaultTags` value; `aws eks update-addon` keys `ENABLE_PREFIX_DELEGATION`, `WARM_PREFIX_TARGET`,
 `enableNetworkPolicy`; the 1,024 packets-per-second limit per interface to the VPC resolver; eksctl's naming of
 Pod Identity roles.
+
+### Part IV (chapters 13–16): written 2026-12-02
+
+| Ch. | Story (casebook §5) | Lab | Run here? | EKS variant |
+| --- | --- | --- | --- | --- |
+| 13 | 1 Jun payouts OOM; 9 Jun checkout throttled at 250m | `burn.py` under `--cpus` none/2/1/0.5/0.25 + `cpu.stat`; OOMKilled pod; QoS classes; allocatable; LimitRange + ResourceQuota | `burn.py` **run** with Docker (4 CPUs, cgroup v1), outputs as printed; kind steps **written, not run** | metrics-server add-on, repeat: **written, not run** |
+| 14 | 20 Jun, six checkout pods in one zone | `schedsim.py`; spread on kind's pretend zones; a zone with no room; taint + toleration | `schedsim.py` **run**; kind steps **written, not run** | scale the node group to 3, spread across real zones: **written, not run** |
+| 15 | 14 Jul on-sale, CPU HPA too late | `onsale.py` (4 strategies); HPA on php-apache; KEDA cron pre-scaling | `onsale.py` **run** (trace checked: CPU+CA reaches 34/36 pods by 9 min); kind steps **written, not run** | Karpenter (stack `Karpenter-hb4-lab`, NodePool with an 8-CPU limit and `project` tag), inflate, consolidation: **written, not run** |
+| 16 | 12 Sep node update, 14 Sep consolidation | `drainsim.py`; drain without and with a PDB; a budget that blocks | `drainsim.py` **run**; kind steps **written, not run** | real drain; Karpenter budgets "0" then "10%": **written, not run** |
+
+Changes made with Part IV: `lab-down.sh` deletes a `Karpenter-hb4-lab` CloudFormation stack and `leftovers.sh`
+reports it (ShellCheck clean; fake-aws tested); Appendix C lists the four new downloads and Part IV's status.
+Ch. 14's step 5 was redesigned while writing: tainting a zone's only node with checkout's zone spread in force would
+leave 4 of 6 pods Pending (default `nodeTaintsPolicy: Ignore`); the chapter explains `nodeTaintsPolicy: Honor`.
+
+Checks run for Part IV: 21 printed lab files identical; 47 YAML documents sound; ids, markers and links resolve;
+4 new figures inspected at 1280 px light/dark and 375 px; no overflow; print clipping 0.
+
+Facts to check on the first real run: HPA default scale-up policy (4 pods or 100% per 15 s, max) and the php-apache
+numbers; metrics-server's `components.yaml` URL and `--kubelet-insecure-tls` on kind; KEDA cron trigger fields and
+the `keda-hpa-<name>` HPA name; Karpenter v1 field names (`consolidateAfter`, `budgets` with `schedule`/`duration`,
+`expireAfter`, `alias: al2023@latest`) and the pause image; the metrics-server EKS add-on name; t3.medium allocatable
+memory on EKS (~3.4 GiB stated).

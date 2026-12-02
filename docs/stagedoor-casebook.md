@@ -318,3 +318,33 @@ platform group:
   namespace on both clusters (created by the platform), AND-form cross-namespace peers (required by admission
   checks, ch. 19), door also denies egress except DNS, its own pods and the database range; VPC CNI network policy
   enforcement on. `matrix.sh` grew into a CI job on kind. Debug pod deleted.
+
+### Part IV (ch. 13–16), written 2026-12-02
+
+- **Ch. 13 (Thu 1 Jun and Fri 9 Jun 2028):** May payouts run OOMKilled at 03:20 (256 MiB limit; ~1,000 venues),
+  retries harmless (idempotency keys) but each died the same way until on-call raised the limit at 04:50. Fri 9 Jun:
+  checkout's first big on-sale on the production cluster; p99 4 s from 10:01 for 20 minutes; CPU dashboard showed
+  ~60% of the 250m limit on average; throttled in over 80% of periods. Fixes: checkout requests 500m / 512 MiB, memory
+  limit 512 MiB, no CPU limit (the default pattern for services unless a team shows why not); throttling on every
+  dashboard; payouts 768 MiB and batches of 200 venues; LimitRange per team namespace (100m, 128 MiB, no CPU limit) and
+  a ResourceQuota.
+- **Ch. 14 (Tue 20 – Fri 23 Jun 2028):** Maré readiness review begins in June. Tiago finds all six checkout pods in
+  eu-west-1a (two nearly empty nodes added there a week before). By Fri 23 Jun: every service has a zone spread
+  constraint (`maxSkew: 1`, `DoNotSchedule`, `nodeTaintsPolicy: Honor`) and a node spread (`ScheduleAnyway`);
+  checkout ≥ 6 pods, two per zone; alert on pods Pending > 2 minutes. Priority classes: `stagedoor-critical`
+  (100000: checkout, waiting room, gateway proxies), `stagedoor-default` (10000, global default), `stagedoor-batch`
+  (1000, `preemptionPolicy: Never`). Batch moves to Spot nodes tainted `workload=batch:NoSchedule`.
+- **Ch. 15 (Fri 14 Jul and Fri 28 Jul 2028):** summer tour on-sale Fri 14 Jul 10:00: HPA on CPU (60%) + Cluster
+  Autoscaler; replicas grew from 10:01, nodes from 10:04, caught up ~10:06; 9% of checkout attempts failed. Fix:
+  KEDA ScaledObject (cron floor from the on-sale calendar: 40 pods from 30 min before to an hour after; plus the
+  waiting room's admission rate, one pod per 25 fans/s), same for the waiting room and gateway proxies; **Karpenter**
+  replaces the Cluster Autoscaler (on-demand NodePool for services with a CPU limit reviewed before events; Spot
+  NodePool tainted for batch); placeholder headroom pods. Rerun Fri 28 Jul (another tour): 40 pods at 09:31, no
+  failed checkouts, back to normal size by 11:15.
+- **Ch. 16 (Tue 12 – Thu 14 Sep 2028):** Tue 12 Sep 05:00 window: node-group image update with two nodes at a time
+  drained four of six checkout pods; ~30 s on two pods, a few hundred failed requests at 05:20. Thu 14 Sep 14:10,
+  afternoon presale: Karpenter consolidation evicted two checkout pods. Fixes: a PDB for every multi-replica service
+  (`maxUnavailable: 1` or 10%, `unhealthyPodEvictionPolicy: AlwaysAllow`), alert on budgets at 0 for an hour; node
+  updates one at a time, via Karpenter drift; Karpenter budgets 10% normally and 0 from 30 min before to 2 h after
+  each on-sale (from the calendar); Spot for batch only. **Maré change freeze: Fri 6 Oct to the end of the on-sale on
+  Fri 13 Oct 2028** (only fixes approved by Rafaela and Sasha together).

@@ -1,0 +1,332 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 14. Body only. Generated into 14-scheduling.html by scripts/gen_lab_appendix.py. -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Scheduling, scaling, resilience</p>
+  <p class="chno">14</p>
+  <h1>Scheduling</h1>
+  <p class="promise">The scheduler picks a node for every new pod, in milliseconds, by rules most people never look at. Left to its defaults, it does well enough, until the day it puts every copy of an important service in the same zone. This chapter opens up how it decides, and the tools for steering it: affinity, taints, topology spread and priority. The aim is a cluster where losing one zone, or one node, is a non-event.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain the scheduler's two phases, filtering and scoring, and read why a pod is <code>Pending</code>.</li>
+      <li>Steer pods with node selectors and node affinity, and keep them apart with pod anti-affinity.</li>
+      <li>Reserve nodes with taints and tolerations.</li>
+      <li>Spread a service's pods across zones and nodes with topology spread constraints.</li>
+      <li>Decide what happens when the cluster is full, with priority classes and preemption.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch13">Chapter 13</a> (requests), <a href="#ch3">Chapter 3</a> (labels; the lab cluster's pretend zones).</li>
+      <li>Python 3 and the lab cluster.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes, a Python model and kind, free; EKS variant in sitting 3</dd>
+      <dt>Provider</dt><dd>any; zones as EKS labels them</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>Preparing for Maré Festival's on-sale, the platform group starts a readiness review in June 2028. Its first question is simple: if eu-west-1a fails during the on-sale, what's left? On Tuesday 20 June Tiago lists where production's pods actually are. All six checkout pods are in eu-west-1a. Two new nodes had been added there a week earlier, nearly empty, and every checkout pod replaced since had gone to the emptiest nodes. A zone outage would have taken checkout down completely, while two zones of healthy nodes looked on.</p>
+  <p>The review finds two more things: the payouts job and the reports run on the same nodes as checkout, and nothing says which should give way when the cluster is full.</p>
+</aside>
+
+<!-- ======================================================== 14.1 -->
+<h2 class="sec" id="s14-1"><span class="n">14.1</span>How the scheduler decides</h2>
+
+<p class="lead">For each pod without a node, the scheduler does two things. It <strong>filters</strong>: removes every node that can't run the pod (not enough unrequested CPU or memory, a taint the pod doesn't tolerate, a node selector or affinity it doesn't match, a volume in another zone, a spread rule that would be broken). Then it <strong>scores</strong> the rest, by several weighted preferences (fewest requests already on the node, images already present, preferred affinities, soft spreading), and binds the pod to the highest-scoring node. It considers one pod at a time and never moves a pod afterwards.</p>
+
+<figure class="wide" id="fig14-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 220" role="img" aria-labelledby="fig14-1-t fig14-1-d">
+      <title id="fig14-1-t">Filtering and scoring</title>
+      <desc id="fig14-1-d">A pending pod, checkout, requesting 300 millicores. Five nodes enter the filter step. The spot-1 node is removed because it has a taint the pod doesn't tolerate; any node without 300 millicores of unrequested CPU would be removed too; with a zone spread rule, nodes in a zone that already has more checkout pods than allowed are removed. The remaining nodes are scored: by default the emptiest node by requests scores highest, so two nearly empty nodes in eu-west-1a score 75, against 30 for the fuller nodes in 1b and 1c. The pod is bound to the highest score. Without a spread rule, every checkout pod follows the same score to the same zone.</desc>
+      <defs><marker id="c14ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="pub" x="10" y="80" width="120" height="60" rx="5"/><text class="t-label" x="22" y="104">pod checkout</text><text class="t-small" x="22" y="124">cpu request 300m</text>
+      <path class="wire" d="M130 110 H166" marker-end="url(#c14ah)"/>
+      <rect class="node" x="170" y="20" width="250" height="180" rx="6"/><text class="t-label" x="184" y="42">1 · filter: who can?</text>
+      <text class="t-small" x="184" y="66">a-1 (1a) · a-2 (1a)       ✓</text><text class="t-small" x="184" y="86">b-1 (1b) · c-1 (1c)       ✓</text><text class="t-small t-warn" x="184" y="106">spot-1: taint workload=batch  ✕</text><text class="t-small" x="184" y="134">also removed: not enough CPU,</text><text class="t-small" x="184" y="152">affinity not matched, a volume</text><text class="t-small" x="184" y="170">in another zone, spread broken</text>
+      <path class="wire" d="M420 110 H456" marker-end="url(#c14ah)"/>
+      <rect class="node-accent" x="460" y="20" width="290" height="180" rx="6"/><text class="t-label on-accent" x="474" y="42">2 · score: who's best?</text>
+      <text class="t-mono on-accent" x="474" y="68">a-2  75   ← bound here</text><text class="t-mono on-accent" x="474" y="88">a-1  75</text><text class="t-mono on-accent" x="474" y="108">b-1  30</text><text class="t-mono on-accent" x="474" y="128">c-1  30</text>
+      <text class="t-small on-accent" x="474" y="160">emptiest by requests wins,</text><text class="t-small on-accent" x="474" y="178">plus other weighted preferences</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 14.1</b> Filters are rules; scores are preferences. Anything you need, such as “not all in one zone”, must be a filter, or the scores can override it.</figcaption>
+</figure>
+
+<p>The scheduler does spread pods a little by default, as a scoring preference. With two empty nodes in one zone and fuller nodes elsewhere, emptiness outscores spreading, which is what happened at Stagedoor. When a pod can't be placed, the scheduler says why in an event that counts the nodes rejected for each reason, such as <code>0/5 nodes are available: 1 node(s) had untolerated taint …, 4 Insufficient cpu</code>. That event is the first thing to read for any <code>Pending</code> pod.</p>
+
+<!-- ======================================================== 14.2 -->
+<h2 class="sec" id="s14-2"><span class="n">14.2</span>Choosing nodes: selectors and affinity</h2>
+
+<p>A <code>nodeSelector</code> is the simplest filter: run only on nodes with these labels (<code>workload: batch</code>, <code>kubernetes.io/arch: arm64</code>). <span class="term">Node affinity</span> is the fuller form: <code>requiredDuringSchedulingIgnoredDuringExecution</code> rules are filters, with operators such as <code>In</code>, <code>NotIn</code> and <code>Exists</code>; <code>preferredDuringScheduling…</code> rules add weighted scores. The “IgnoredDuringExecution” is literal: if a node's labels change later, running pods stay.</p>
+
+<p><span class="term">Pod affinity</span> and <strong>anti-affinity</strong> place pods relative to <em>other pods</em>: near them (a cache beside its service) or away from them (two replicas never on the same node). Required anti-affinity on <code>kubernetes.io/hostname</code> means one replica per node at most; with more replicas than nodes, the rest stay <code>Pending</code>. For spreading, topology spread constraints (<a href="#s14-4">Section 14.4</a>) are usually the better tool: they allow “evenly” rather than “at most one”.</p>
+
+<!-- ======================================================== 14.3 -->
+<h2 class="sec" id="s14-3"><span class="n">14.3</span>Reserving nodes: taints and tolerations</h2>
+
+<p>Selectors and affinity are the pod choosing nodes. A <span class="term">taint</span> is the node refusing pods: a node tainted <code>workload=batch:NoSchedule</code> accepts only pods with a matching <strong>toleration</strong>. Taints keep general workloads off special nodes (Spot capacity for batch, GPU nodes, nodes for one team); a toleration only <em>allows</em> a pod onto a tainted node, so dedicated nodes need both: a taint to keep others off, and a selector or affinity to bring the right pods on.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 14.1 · Taint effects</caption>
+    <thead><tr><th>Effect</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>NoSchedule</code></td><td>no new pods without a toleration; running pods stay</td></tr>
+      <tr><td><code>PreferNoSchedule</code></td><td>avoid if possible: a scoring preference</td></tr>
+      <tr><td><code>NoExecute</code></td><td>no new pods, and running pods without a toleration are evicted (after <code>tolerationSeconds</code>, if set). Kubernetes uses it itself: an unreachable node gets <code>node.kubernetes.io/unreachable:NoExecute</code>, and pods tolerate it for 300 seconds by default, the five minutes of <a href="#ch3">Chapter 3</a></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== 14.4 -->
+<h2 class="sec" id="s14-4"><span class="n">14.4</span>Spreading: topology spread constraints</h2>
+
+<p>A <span class="term">topology spread constraint</span> tells the scheduler to keep a set of pods evenly spread across a <strong>topology</strong>, defined by a node label: <code>topology.kubernetes.io/zone</code> for zones (EKS sets it on every node), <code>kubernetes.io/hostname</code> for nodes.</p>
+
+<pre><code>topologySpreadConstraints:
+  - maxSkew: 1                                   <span class="c"># zones may differ by at most one pod</span>
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule             <span class="c"># a filter: never break it</span>
+    labelSelector: {matchLabels: {app: checkout}}
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway            <span class="c"># a preference: spread across nodes if possible</span>
+    labelSelector: {matchLabels: {app: checkout}}</code></pre>
+
+<p><code>maxSkew</code> is the largest allowed difference between the zone with the most matching pods and the zone with the fewest. <code>DoNotSchedule</code> makes it a filter: six pods across three zones must be 2/2/2; a seventh can go anywhere, an eighth must go to a zone with two. <code>ScheduleAnyway</code> makes it a strong preference instead. The trade-off is real: with <code>DoNotSchedule</code> on zones, if one zone has no room, pods that would unbalance the spread stay <code>Pending</code> rather than pile into the other zones. For a service that must survive a zone, that's the right failure: you get an alert about a pending pod instead of a silent single point of failure.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">If a service must survive a zone, its spread across zones must be a rule (<code>DoNotSchedule</code>), not a preference, and every zone needs room for its share.</p>
+</div>
+
+<p>Two more things to know. The spread is only checked when pods are scheduled: if a zone's pods are evicted and come back elsewhere, nothing moves them back later (the <strong>descheduler</strong> project can, by evicting pods so the scheduler can place them again). And spread constraints count pods matching the selector, including those of an old ReplicaSet during a rollout; <code>matchLabelKeys: [pod-template-hash]</code> makes each rollout's pods spread among themselves. Finally, by default a zone counts as a place to spread to even when its only nodes are tainted against the pod (<code>nodeTaintsPolicy: Ignore</code>); with <code>DoNotSchedule</code>, an unusable zone with zero pods then holds every other zone back. Set <code>nodeTaintsPolicy: Honor</code> in the constraint when some zones' nodes may be tainted.</p>
+
+<!-- ======================================================== 14.5 -->
+<h2 class="sec" id="s14-5"><span class="n">14.5</span>When the cluster is full: priority and preemption</h2>
+
+<p>A <span class="term">PriorityClass</span> gives pods a number. When a high-priority pod can't be scheduled, the scheduler may <strong>preempt</strong>: evict lower-priority pods from a node to make room, respecting their PodDisruptionBudgets where it can (<a href="#ch16">Chapter 16</a>). Priority also orders the queue of pending pods. Three or four classes are enough for most clusters:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 14.2 · Stagedoor's priority classes</caption>
+    <thead><tr><th>Class</th><th>Value</th><th>For</th></tr></thead>
+    <tbody>
+      <tr><td><code>system-cluster-critical</code>, <code>system-node-critical</code></td><td>built in, highest</td><td>DNS, the CNI, the cluster's own components</td></tr>
+      <tr><td><code>stagedoor-critical</code></td><td>100000</td><td>checkout, the waiting room, the gateway's proxies: what an on-sale needs</td></tr>
+      <tr><td><code>stagedoor-default</code> (<code>globalDefault</code>)</td><td>10000</td><td>every other service</td></tr>
+      <tr><td><code>stagedoor-batch</code></td><td>1000, <code>preemptionPolicy: Never</code></td><td>payouts, reports, imports: wait their turn, never evict anyone</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Keep the high class small and deliberate: if everything is critical, nothing is. Priority decides who gets the existing room; making more room is <a href="#ch15">Chapter 15</a>'s autoscaling, and a common trick combines the two: low-priority placeholder pods that hold spare capacity and are preempted the moment real pods need it.</p>
+
+<div class="box box-provider">
+  <p class="label">On EKS, AKS and GKE</p>
+  <p>All three label nodes with <code>topology.kubernetes.io/zone</code> and <code>…/region</code>, so the same constraints work everywhere. Node groups or pools carry your own labels and taints: EKS managed node groups and Karpenter NodePools, AKS node pools, GKE node pools. On EKS, Fargate pods are scheduled by a separate Fargate scheduler, and each runs on its own; spreading them across zones follows from the Fargate profile's subnets. GKE Autopilot accepts most scheduling rules but manages the nodes behind them.</p>
+</div>
+
+<!-- ======================================================== 14.6 -->
+<h2 class="sec" id="s14-6"><span class="n">14.6</span>Lab: six pods, three zones</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 14 · Filtering, scoring, spreading, taints</p>
+  <p><strong>You'll</strong> model the scheduler's choice for six checkout pods, then on the lab cluster spread pods across its three pretend zones, see a spread rule keep pods <code>Pending</code> rather than unbalance, and reserve a node with a taint. <strong>You need</strong> Python 3, <code>schedsim.py</code> from the book's lab folder, and the lab cluster (its workers are labelled <code>lab-a</code>, <code>lab-b</code>, <code>lab-c</code>). <strong>Cost:</strong> nothing.</p>
+  <p><strong>What was run for this book:</strong> step 1 (the model), output as printed. The cluster steps are <strong>written, not yet run</strong>; their outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The model.</strong> Five nodes like Stagedoor's in June: two nearly empty in eu-west-1a, two fuller in 1b and 1c, and a tainted Spot node.
+<p class="code-title"><span>schedsim.py</span><span>Python 3.8+</span></p>
+{{FILE:schedsim.py}}
+<pre><code>python3 schedsim.py</code></pre>
+<pre><code>without a spread rule (the scheduler prefers the emptiest nodes):
+  checkout-0  -&gt;  a-2    eu-west-1a  (score 75, 4 feasible nodes)
+  checkout-1  -&gt;  a-1    eu-west-1a  (score 75, 4 feasible nodes)
+  checkout-2  -&gt;  a-2    eu-west-1a  (score 60, 4 feasible nodes)
+  checkout-3  -&gt;  a-1    eu-west-1a  (score 60, 4 feasible nodes)
+  checkout-4  -&gt;  a-2    eu-west-1a  (score 45, 4 feasible nodes)
+  checkout-5  -&gt;  a-1    eu-west-1a  (score 45, 4 feasible nodes)
+  pods per zone: {'eu-west-1a': 6}
+
+with topologySpreadConstraints on zone, maxSkew 1, DoNotSchedule:
+  checkout-0  -&gt;  a-2    eu-west-1a  (score 75, 4 feasible nodes)
+  checkout-1  -&gt;  c-1    eu-west-1c  (score 30, 2 feasible nodes)
+  checkout-2  -&gt;  b-1    eu-west-1b  (score 30, 1 feasible nodes)
+  checkout-3  -&gt;  a-1    eu-west-1a  (score 75, 4 feasible nodes)
+  checkout-4  -&gt;  c-1    eu-west-1c  (score 15, 2 feasible nodes)
+  checkout-5  -&gt;  b-1    eu-west-1b  (score 15, 1 feasible nodes)
+  pods per zone: {'eu-west-1a': 2, 'eu-west-1b': 2, 'eu-west-1c': 2}</code></pre>
+  Without the rule, every pod follows the score to 1a. With it, the filter removes nodes in zones that are ahead, and the score only chooses among what's left. The tainted Spot node is never feasible for checkout: four feasible nodes, not five. (The real scheduler adds a mild default spreading preference that the model leaves out; with emptiness this uneven, it loses.)</li>
+  <li><strong>The cluster's zones.</strong>
+<pre><code>kubectl get nodes -L topology.kubernetes.io/zone</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME                STATUS   ROLES           AGE   VERSION   ZONE
+lab-control-plane   Ready    control-plane   1h    v1.xx.x
+lab-worker          Ready    &lt;none&gt;          1h    v1.xx.x   lab-a
+lab-worker2         Ready    &lt;none&gt;          1h    v1.xx.x   lab-b
+lab-worker3         Ready    &lt;none&gt;          1h    v1.xx.x   lab-c</code></pre></li>
+  <li><strong>Spread six pods.</strong>
+<p class="code-title"><span>spread.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># spread.yaml · six checkout pods, evenly across zones (a rule) and nodes (a preference)</span>
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: checkout}
+spec:
+  replicas: 6
+  selector: {matchLabels: {app: checkout}}
+  template:
+    metadata: {labels: {app: checkout}}
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: {matchLabels: {app: checkout}}
+          matchLabelKeys: [pod-template-hash]
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: checkout}}
+          matchLabelKeys: [pod-template-hash]
+      containers:
+        - name: checkout
+          image: busybox:1.37
+          command: ["sleep", "3600"]
+          resources: {requests: {cpu: 50m, memory: 16Mi}, limits: {memory: 16Mi}}</code></pre>
+<pre><code>kubectl apply -f spread.yaml
+kubectl rollout status deployment/checkout
+kubectl get pods -l app=checkout -o custom-columns=POD:.metadata.name,NODE:.spec.nodeName --no-headers | awk '{print $2}' | sort | uniq -c</code></pre>
+  Expect two pods on each of <code>lab-worker</code>, <code>lab-worker2</code> and <code>lab-worker3</code>: the control-plane node is tainted (<code>node-role.kubernetes.io/control-plane:NoSchedule</code>) and has no zone label, so it's never a candidate.</li>
+  <li><strong>Break it on purpose: a zone with no room.</strong> Make <code>lab-c</code> unschedulable, scale to 9, and see what the rule does:
+<pre><code>kubectl cordon lab-worker3
+kubectl scale deployment checkout --replicas=9
+kubectl get pods -l app=checkout --field-selector=status.phase=Pending
+kubectl describe pod $(kubectl get pods -l app=checkout --field-selector=status.phase=Pending -o name | head -1) | grep FailedScheduling</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME                        READY   STATUS    RESTARTS   AGE
+checkout-6f9c8d7b5-7xq2m    0/1     Pending   0          5s
+  Warning  FailedScheduling  …  0/4 nodes are available: 1 node(s) didn't match pod topology spread constraints, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 1 node(s) were unschedulable. …</code></pre>
+  Zone <code>lab-c</code> can't take its share, so <code>lab-a</code> and <code>lab-b</code> may only go one ahead of it: three each, two in <code>lab-c</code>. The ninth pod would make the skew 2 and waits, visibly. Change <code>DoNotSchedule</code> to <code>ScheduleAnyway</code> on the zone constraint and apply: it starts at once, in a zone that's already ahead. That's the choice between a pending pod and an unbalanced service. Put the rule back, <code>kubectl uncordon lab-worker3</code>, and scale to 6.</li>
+  <li><strong>Reserve a node with a taint.</strong> Make <code>lab-worker3</code> a batch node; run six ordinary pods and one that belongs there:
+<pre><code>kubectl delete deployment checkout
+kubectl label node lab-worker3 workload=batch
+kubectl taint node lab-worker3 workload=batch:NoSchedule
+kubectl create deployment web --image=busybox:1.37 --replicas=6 -- sleep 3600
+kubectl rollout status deployment/web
+kubectl get pods -l app=web -o wide --no-headers | awk '{print $7}' | sort | uniq -c
+kubectl run report --image=busybox:1.37 \
+  --overrides='{"spec":{"nodeSelector":{"workload":"batch"},"tolerations":[{"key":"workload","value":"batch","effect":"NoSchedule"}]}}' -- sleep 600
+kubectl get pod report -o wide</code></pre>
+  Expect the six <code>web</code> pods on <code>lab-worker</code> and <code>lab-worker2</code> only, and the <code>report</code> pod, with both the selector and the toleration, on <code>lab-worker3</code>. (Had you kept checkout's zone rule and restarted it here, four of its six pods would have stayed <code>Pending</code>: by default the tainted node's zone still counts in the spread, with zero pods, which holds the other zones to one pod each. That's what <code>nodeTaintsPolicy: Honor</code> in <a href="#s14-4">Section 14.4</a> is for.)</li>
+  <li><strong>Clean up.</strong>
+<pre><code>kubectl delete deployment web; kubectl delete pod report
+kubectl taint node lab-worker3 workload=batch:NoSchedule-
+kubectl label node lab-worker3 workload-</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS: three real zones (written, not yet run)</p>
+  <p>The lab cluster's node group has two nodes, in two of its three zones. Scale it to three so every zone has one (<code>eksctl scale nodegroup --cluster hb4-lab --name lab --nodes 3 --nodes-max 3</code>; about $0.05 an hour more), apply <code>spread.yaml</code> with <code>public.ecr.aws/docker/library/busybox:1.37</code>, and check with <code>kubectl get nodes -L topology.kubernetes.io/zone</code> and the pod count per node. A managed node group spreads its nodes across its subnets' zones but doesn't promise one per zone: with three nodes you'll usually, not always, get three zones. If not, that's the lesson of this chapter in AWS's own form; Karpenter (<a href="#ch15">Chapter 15</a>) chooses the zone for the pods that need one. Scale back to 2 when you're done.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Replace the hostname spread with required pod anti-affinity on <code>kubernetes.io/hostname</code> and scale to 4: what happens to the fourth pod on three schedulable workers? (2) Create the four priority classes of Table 14.2, give the <code>report</code> pod <code>stagedoor-batch</code> and checkout <code>stagedoor-critical</code>, fill a node with checkout pods, and watch whether the report is preempted (with <code>preemptionPolicy: Never</code> it never preempts others; it can still be preempted). (3) Add <code>stagedoor-batch</code>'s placeholder idea: a Deployment of <code>registry.k8s.io/pause</code> pods with the lowest priority, and see them evicted when checkout scales up.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: a rule, not a hope</p>
+  <p>By Friday 23 June 2028 every service in the platform's template carries two spread constraints: zones with <code>maxSkew: 1</code>, <code>DoNotSchedule</code> and <code>nodeTaintsPolicy: Honor</code>, nodes with <code>ScheduleAnyway</code>. Checkout runs at least six pods, two per zone. An alert fires on any <code>Pending</code> pod older than two minutes, so a zone without room is noticed rather than worked around. Node capacity is kept in every zone: <a href="#ch15">Chapter 15</a>'s Karpenter makes that automatic.</p>
+  <p>The review's other findings become the four priority classes of Table 14.2, and the batch work of <a href="#ch7">Chapter 7</a> moves to Spot nodes tainted <code>workload=batch:NoSchedule</code>, which only batch pods tolerate. On an on-sale night, if the cluster runs short, checkout takes the room and payouts waits, never the other way round.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s14-7"><span class="n">14.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 14.3 · Scheduling symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Pod <code>Pending</code></td><td><code>kubectl describe pod</code>, the <code>FailedScheduling</code> event</td><td>the event counts nodes per reason: insufficient CPU or memory, untolerated taints, affinity, spread, volume zone</td></tr>
+      <tr><td>All replicas on one node or zone</td><td><code>kubectl get pods -o wide</code> with node zones</td><td>no spread constraint, or only <code>ScheduleAnyway</code>; uneven node emptiness</td></tr>
+      <tr><td>Pods never land on new dedicated nodes</td><td>the nodes' taints and labels; the pods' tolerations and selectors</td><td>a toleration without a selector (allowed, not attracted), or a selector without a toleration</td></tr>
+      <tr><td>Batch pods evict services, or the reverse</td><td><code>kubectl get pods -o custom-columns=…priorityClassName</code></td><td>missing or wrong priority classes; preemption by a class that should never preempt</td></tr>
+      <tr><td>Spread is lost after a node failure</td><td>pod counts per zone</td><td>constraints apply at scheduling only; rebalance with the descheduler or a rollout restart</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum14">
+  <h2 class="sec" id="sum14"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>The scheduler <strong>filters</strong> nodes that can't run a pod, <strong>scores</strong> the rest, and binds the pod to the best; it never moves pods later.</li>
+    <li>Node selectors and <strong>node affinity</strong> choose nodes; <strong>pod (anti-)affinity</strong> places pods relative to others.</li>
+    <li><strong>Taints</strong> keep pods off nodes unless they <strong>tolerate</strong> them; dedicated nodes need a taint and a selector.</li>
+    <li><strong>Topology spread constraints</strong> keep replicas even across zones and nodes; <code>DoNotSchedule</code> makes it a rule, at the cost of pending pods when a zone is full.</li>
+    <li><strong>PriorityClasses</strong> decide who gets room when the cluster is full, with preemption; keep the top class small.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Scheduler</dt><dd>The control-plane component that assigns each new pod to a node by filtering and scoring nodes.</dd>
+    <dt>Node affinity</dt><dd>Pod rules, required or preferred, about the labels of the nodes it may run on.</dd>
+    <dt>Pod anti-affinity</dt><dd>Pod rules that keep it away from nodes or zones running pods with given labels.</dd>
+    <dt>Taint</dt><dd>A node property that repels pods without a matching toleration; its effect is NoSchedule, PreferNoSchedule or NoExecute.</dd>
+    <dt>Toleration</dt><dd>A pod property that allows it onto nodes with a matching taint.</dd>
+    <dt>Topology spread constraint</dt><dd>A rule or preference keeping matching pods evenly spread across the values of a node label, such as zones.</dd>
+    <dt>PriorityClass</dt><dd>A named priority value given to pods, which orders scheduling and allows higher-priority pods to preempt lower ones.</dd>
+    <dt>Preemption</dt><dd>The scheduler evicting lower-priority pods to make room for a higher-priority pod that can't otherwise be placed.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What's the difference between a filter and a score in scheduling, and which kind is <code>whenUnsatisfiable: ScheduleAnyway</code>? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>A filter removes nodes that can't run the pod; a score ranks the remaining nodes. <code>ScheduleAnyway</code> makes a spread constraint a score (a preference that other scores can outweigh); <code>DoNotSchedule</code> makes it a filter.</p></details>
+    </li>
+    <li>
+      <p>Explain why a toleration alone doesn't put a pod on a dedicated batch node. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A toleration only removes the taint's objection: the pod <em>may</em> run on the tainted node, but every untainted node is still a candidate, and the score may prefer one of them. To make the pod run there, add a node selector or required node affinity for the node's label as well.</p></details>
+    </li>
+    <li>
+      <p>Three zones, 10 replicas, a zone spread constraint with <code>maxSkew: 1</code> and <code>DoNotSchedule</code>. One zone can fit only two pods. How many replicas run? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Seven: two in the constrained zone and at most three in each of the others (skew 1 above the smallest zone's two). The other three stay <code>Pending</code> until the constrained zone has room.</p></details>
+    </li>
+    <li>
+      <p>A pod is <code>Pending</code> with <code>0/6 nodes are available: 3 Insufficient cpu, 3 node(s) didn't match Pod's node affinity/selector</code>. What does that tell you, and what do you check? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Every node was filtered out: three because they lack enough unrequested CPU for the pod's request, three because the pod's selector or affinity doesn't match their labels. Check the pod's CPU request (too high?) and the nodes' allocated CPU; check the selector against the nodes' labels (a typo, or labels the nodes don't have). Either more capacity on matching nodes, a smaller request, or a corrected selector.</p></details>
+    </li>
+    <li>
+      <p>Design the scheduling rules for Stagedoor's checkout, waiting room and payouts on one production cluster. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Checkout and waiting room: at least six replicas, zone spread <code>maxSkew: 1</code> <code>DoNotSchedule</code> and node spread <code>ScheduleAnyway</code> (with <code>matchLabelKeys: [pod-template-hash]</code>), PriorityClass <code>stagedoor-critical</code>, requests from measurements. Payouts and reports: <code>stagedoor-batch</code> with <code>preemptionPolicy: Never</code>, a node selector and toleration for Spot nodes tainted <code>workload=batch:NoSchedule</code>. Node capacity in every zone; an alert on long-pending pods; PDBs for the services (Chapter 16).</p></details>
+    </li>
+    <li>
+      <p>Compare required pod anti-affinity on hostname with a hostname topology spread constraint for keeping replicas apart. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Required anti-affinity allows at most one replica per node: strict, but replicas beyond the number of nodes stay <code>Pending</code>, and it's expensive for the scheduler in large clusters. A spread constraint keeps the count per node within <code>maxSkew</code>, so it degrades gracefully (two per node when there are more replicas than nodes) and can be a preference (<code>ScheduleAnyway</code>). For most services, spread constraints fit better; anti-affinity suits “never two on one node” cases such as quorum members.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/">Kubernetes scheduler</a>, <a href="https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/">Assigning pods to nodes</a>, <a href="https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/">Taints and tolerations</a>, <a href="https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/">Pod topology spread constraints</a> and <a href="https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/">Pod priority and preemption</a>.</li>
+    <li>The <a href="https://github.com/kubernetes-sigs/descheduler">descheduler</a> project.</li>
+    <li>On this shelf: Handbook 1, Chapter 7 (regions and zones).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch15">15 · Autoscaling</a></div>
+</nav>
