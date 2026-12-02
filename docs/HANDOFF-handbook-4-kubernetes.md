@@ -269,6 +269,8 @@ up by hand.
 
 ### 4.3 Lab status: written, not run (owner, 2026-12-01)
 
+**To-do (owner, 2026-12-02): run and validate the kind and EKS labs, and replace expected outputs with real ones, once an AWS account is available** (the same to-do as Handbook 5's labs).
+
 Every lab in this book, kind and EKS, is **written, not run** until the owner runs them from a local machine. Rules
 while that's so:
 

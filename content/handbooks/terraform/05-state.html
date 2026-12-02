@@ -1,0 +1,329 @@
+<!-- Handbook 5 · Infrastructure as Code with Terraform · Chapter 5. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part II · State</p>
+  <p class="chno">5</p>
+  <h1>What state is and why it matters</h1>
+  <p class="promise">Terraform's state is a file that nobody wants to think about until it's lost, corrupted, shared badly or leaked. This chapter explains what is in it, what it's for, how to look at it without hurting it, and why it has to be treated as both essential and secret. Everything in the rest of Part II (remote backends, importing, refactoring) is a way of keeping this one file right.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Say what the state maps, and what Terraform does when it's missing, stale or duplicated.</li>
+      <li>Inspect state with <code>state list</code>, <code>state show</code>, <code>show</code> and <code>output</code>, without editing it by hand.</li>
+      <li>Explain why “sensitive” hides a value from the screen but not from the state, and what that means for how you store state.</li>
+      <li>Recover from a few common state accidents using backups and the commands that exist for it.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch2">Chapter 2</a>: a configuration, a plan and an apply. <a href="#ch4">Chapter 4</a>: how a plan compares three things.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, free, no account</dd>
+      <dt>Provider</dt><dd>any; local in the lab</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Wednesday 10 March 2027, Rafaela and Tiago are evaluating a managed database for staging (Handbook 6 tells where that went): a small test instance, with a password that Terraform generates so nobody has to invent one. The apply works. To check something else, Tiago runs <code>terraform show</code> and scrolls up. Between a subnet and a security group he sees <code>password = "kP9…"</code> in plain text.</p>
+  <p>“It's marked sensitive,” Rafaela says. “It was hidden in the plan.” They look at the file on her laptop: <code>terraform.tfstate</code>, an ordinary file, readable by anyone with the laptop and, because she'd shared it in the team's chat last week to ask a question, readable by everyone who ever saw that channel. It was a throwaway password for a throwaway database. The habit was not.</p>
+</aside>
+
+<!-- ======================================================== 5.1 -->
+<h2 class="sec" id="s5-1"><span class="n">5.1</span>What state is</h2>
+
+<p class="lead">The <span class="term">state</span> is Terraform's record of the objects it manages. Each entry ties a resource <em>address</em> in your code (<code>aws_s3_bucket.posters</code>) to a real <em>object</em> on the platform (the bucket with that ID), and holds a copy of the attributes the provider returned the last time it looked.</p>
+
+<figure class="wide" id="fig5-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 250" role="img" aria-labelledby="fig5-1-t fig5-1-d">
+      <title id="fig5-1-t">The state as a map between code and real objects</title>
+      <desc id="fig5-1-d">Three columns. On the left, the code, with two addresses: aws_s3_bucket.posters and aws_s3_bucket_public_access_block.posters. In the middle, the state, with two entries that pair each address with a real ID and a copy of attributes. On the right, the real objects: a bucket named stagedoor-staging-posters and its public access block. Arrows link each column. A third address in the code, with no state entry, is marked as not yet created. A real object on the right with no state entry is marked as unknown to Terraform: invisible.</desc>
+      <defs><marker id="c5ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <text class="t-title" x="10" y="20">Code</text><text class="t-title" x="290" y="20">State</text><text class="t-title" x="570" y="20">Real objects</text>
+      <rect class="ext" x="10" y="32" width="220" height="40" rx="5"/><text class="t-small" x="22" y="57">aws_s3_bucket.posters</text>
+      <rect class="ext" x="10" y="82" width="220" height="40" rx="5"/><text class="t-small" x="22" y="107">…_public_access_block.posters</text>
+      <rect class="ext" x="10" y="132" width="220" height="40" rx="5"/><text class="t-small" x="22" y="157">aws_dynamodb_table.new</text>
+      <rect class="node" x="290" y="32" width="220" height="40" rx="5"/><text class="t-small" x="302" y="57">id = stagedoor-staging-posters</text>
+      <rect class="node" x="290" y="82" width="220" height="40" rx="5"/><text class="t-small" x="302" y="107">id = stagedoor-staging-posters</text>
+      <path class="wire" d="M230 52 H288" marker-end="url(#c5ah)"/><path class="wire" d="M230 102 H288" marker-end="url(#c5ah)"/>
+      <rect class="pub" x="570" y="32" width="180" height="40" rx="5"/><text class="t-small" x="582" y="57">S3 bucket</text>
+      <rect class="pub" x="570" y="82" width="180" height="40" rx="5"/><text class="t-small" x="582" y="107">public access block</text>
+      <path class="wire" d="M510 52 H568" marker-end="url(#c5ah)"/><path class="wire" d="M510 102 H568" marker-end="url(#c5ah)"/>
+      <text class="t-small t-accent" x="290" y="152">no entry: “not created yet” → + create</text>
+      <rect class="priv" x="570" y="150" width="180" height="40" rx="5"/><text class="t-small" x="582" y="175">a bucket made by hand</text>
+      <text class="t-small t-warn" x="570" y="206">no entry: invisible to Terraform</text>
+      <text class="t-small" x="10" y="238">Each state entry also stores attributes (including secrets) and the provider that manages it.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 5.1</b> The state is the join between your code and the platform. Lose a row and Terraform loses track of an object; add a row by hand and it believes something that isn't true.</figcaption>
+</figure>
+
+<p>By default state lives in a file called <code>terraform.tfstate</code> in the directory where you ran <code>apply</code> (a <span class="term">local backend</span>); Chapter <a href="#ch6">6</a> moves it somewhere shared. The file is JSON, readable though not meant for you to edit. A trimmed example:</p>
+
+<p class="code-title"><span>terraform.tfstate (abridged)</span><span>JSON</span></p>
+<pre><code>{
+  "version": 4,
+  "terraform_version": "1.10.5",
+  "serial": 7,                                  <span class="c">// increases with every change to the state</span>
+  "lineage": "5b0c…",                           <span class="c">// identifies this state's history</span>
+  "outputs": { "bucket": { "value": "stagedoor-staging-posters", "type": "string" } },
+  "resources": [
+    {
+      "mode": "managed",
+      "type": "aws_s3_bucket",
+      "name": "posters",
+      "provider": "provider[\"registry.terraform.io/hashicorp/aws\"]",
+      "instances": [
+        {
+          "schema_version": 0,
+          "attributes": {
+            "id": "stagedoor-staging-posters",
+            "arn": "arn:aws:s3:::stagedoor-staging-posters",
+            "region": "eu-west-1",
+            "tags": { "env": "staging", "project": "stagedoor" }
+          }
+        }
+      ]
+    }
+  ]
+}</code></pre>
+
+<p>Four jobs rest on this one file:</p>
+
+<ol class="steps">
+  <li><strong>Mapping.</strong> It says which object belongs to which address. Without it Terraform can't tell “my bucket” from “a bucket with the same name that someone else made”, and plans to create everything again (the experiment in Lab 2).</li>
+  <li><strong>Memory.</strong> It remembers resources that have since left the configuration, so deleting a block can mean “destroy it”, not “forget it”.</li>
+  <li><strong>Metadata.</strong> It records dependencies and the provider of each resource, so removals happen in a safe order even when the code that explained the order is gone.</li>
+  <li><strong>A cache.</strong> It holds the last-known attributes, so a plan needn't ask the platform about every object for every argument (it still refreshes, by default; very large estates sometimes turn that off).</li>
+</ol>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">The state isn't a cache you can throw away. It is the only thing that says which real objects your code owns.</p>
+</div>
+
+<!-- ======================================================== 5.2 -->
+<h2 class="sec" id="s5-2"><span class="n">5.2</span>Looking inside, safely</h2>
+
+<p>Terraform gives you read-only commands for state, and you should use them instead of opening the file.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 5.1 · Commands that read state</caption>
+    <thead><tr><th>Command</th><th>Shows</th></tr></thead>
+    <tbody>
+      <tr><td><code>terraform state list</code></td><td>every resource address in the state, one per line (add an address prefix to filter)</td></tr>
+      <tr><td><code>terraform state show &lt;address&gt;</code></td><td>the attributes of one resource, as Terraform last recorded them</td></tr>
+      <tr><td><code>terraform show</code></td><td>the whole state in readable form (or a saved plan: <code>terraform show tfplan</code>)</td></tr>
+      <tr><td><code>terraform show -json</code></td><td>the same as JSON, for tools, scripts and policy checks (<a href="#ch16">Chapter 16</a>)</td></tr>
+      <tr><td><code>terraform output [-raw] [name]</code></td><td>the outputs; sensitive ones print as <code>&lt;sensitive&gt;</code> unless you name one with <code>-raw</code> or <code>-json</code></td></tr>
+      <tr><td><code>terraform state pull</code></td><td>prints the raw state JSON (from any backend), for a backup or a diff</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>And there are commands that <em>change</em> state without changing infrastructure, which you'll use rarely and deliberately: <code>state mv</code> and <code>state rm</code> (Chapter <a href="#ch8">8</a>), <code>state push</code> (replace the state with a file: very dangerous), and <code>-refresh-only</code> plans and applies (record what the real world looks like, Chapter <a href="#ch21">21</a>).</p>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: never edit the state file by hand</p>
+  <p>Hand-editing JSON that has a serial number, a lineage, checksums-by-convention and dependency data is how a bad day becomes a bad week. If you must change what the state says, use <code>terraform state mv</code>, <code>rm</code> or <code>import</code>, which update everything consistently and (with a local backend) write <code>terraform.tfstate.backup</code> first. Take a copy before any of them: <code>terraform state pull &gt; state-before.json</code>.</p>
+</div>
+
+<!-- ======================================================== 5.3 -->
+<h2 class="sec" id="s5-3"><span class="n">5.3</span>State holds secrets</h2>
+
+<p>The state stores <em>every attribute</em> the provider returned, because that's how Terraform compares next time. Some of those attributes are secrets: a generated database password, a private key, an access key's secret, a token. Marking a value <code>sensitive = true</code> (in a variable, an output, or because the provider flagged it) makes Terraform <strong>hide it from output</strong>, and does nothing for the state file, where it sits in plain text.</p>
+
+<p>The consequences are practical, and apply to every backend:</p>
+
+<ul>
+  <li><strong>Treat the state as a secret.</strong> Encrypt it at rest, restrict who can read it to those who need to (not the whole engineering team), log access, and never commit it, email it or paste it in chat.</li>
+  <li><strong>Read access to state is read access to every secret in it.</strong> Someone who may <em>not</em> see the database password but may read the state bucket can see it anyway. Chapter <a href="#ch20">20</a> shows how to keep secrets out of state where possible, and Chapter <a href="#ch6">6</a> locks down the bucket.</li>
+  <li><strong>Prefer not generating secrets in Terraform at all</strong> when you can have the platform generate and manage them (a managed database that creates its own password in a secrets store), so the value never passes through state.</li>
+</ul>
+
+<aside class="side"><b>OpenTofu</b>OpenTofu can encrypt the state itself, with a key from a passphrase or a cloud key service, so even a leaked state file is unreadable. Terraform relies on the backend's encryption (the S3 bucket's) instead.</aside>
+
+<!-- ======================================================== 5.4 -->
+<h2 class="sec" id="s5-4"><span class="n">5.4</span>How state goes wrong</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 5.2 · State accidents and what they look like</caption>
+    <thead><tr><th>Accident</th><th>What the plan shows</th><th>Recovery</th></tr></thead>
+    <tbody>
+      <tr><td><strong>State lost</strong> (deleted, laptop died)</td><td>everything “will be created”; applying either fails with “already exists” or makes duplicates</td><td>restore from a backup or a versioned bucket; otherwise <code>import</code> each object (<a href="#ch7">Chapter 7</a>)</td></tr>
+      <tr><td><strong>State stale</strong> (an old copy used)</td><td>things “will be created” that exist, or destroyed that you recently made</td><td>use the latest; with a shared backend this can't happen quietly</td></tr>
+      <tr><td><strong>Two states, one infrastructure</strong> (two people, two laptops)</td><td>each plans to create what the other made</td><td>pick one state as the truth and import the rest; then move to a shared backend (<a href="#ch6">Chapter 6</a>)</td></tr>
+      <tr><td><strong>Concurrent apply</strong> (two at once)</td><td>one run's writes overwrite the other's; the state loses resources</td><td>locking prevents it; see Chapter <a href="#ch6">6</a></td></tr>
+      <tr><td><strong>Object deleted outside</strong> (in the console)</td><td><code>+ create</code> for something in the state (refresh found it gone)</td><td>usually: let Terraform recreate it</td></tr>
+      <tr><td><strong>Object created outside</strong></td><td>nothing: invisible, or a clash on create</td><td><code>import</code> (<a href="#ch7">Chapter 7</a>) or leave it alone on purpose</td></tr>
+      <tr><td><strong>Secrets leaked</strong> through the file</td><td>—</td><td>rotate every secret that was in it; then fix where state is stored</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Two habits remove most of these. <strong>Never keep state only on one machine</strong>: use a shared backend with versioning and locking from the first real resource (Chapter <a href="#ch6">6</a>, and the story box there tells why). And <strong>one state per thing you'd want to change independently</strong> (Chapter <a href="#ch24">24</a>): a single state for everything makes every accident bigger.</p>
+
+<!-- ======================================================== 5.5 -->
+<h2 class="sec" id="s5-5"><span class="n">5.5</span>Lab: look inside a state</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 5 · A password in plain sight, and state commands</p>
+  <p><strong>You'll</strong> generate a “database password”, find it in the state file despite <code>sensitive</code>, inspect the state with the read-only commands, and see what happens when an entry is removed from state. <strong>You need</strong> Terraform 1.10+ with the <code>local</code> and <code>random</code> providers. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>Written, not yet run for this book.</strong> Outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The configuration.</strong> In a new directory <code>lab5</code> (with the <code>versions.tf</code> from Chapter 2), create:
+<p class="code-title"><span>main.tf</span><span>HCL</span></p>
+<pre><code>resource "random_password" "db" {
+  length  = 20
+  special = false
+}
+
+resource "local_file" "note" {
+  filename = "${path.module}/out/note.txt"
+  content  = "database created\n"
+}
+
+output "db_password" {
+  value     = random_password.db.result
+  sensitive = true
+}</code></pre>
+<pre><code>terraform init &amp;&amp; terraform apply -auto-approve</code></pre>
+  Notice that the apply prints <code>db_password = &lt;sensitive&gt;</code>. Terraform is hiding it.</li>
+  <li><strong>Hidden, not protected.</strong>
+<pre><code>terraform output db_password
+terraform output -raw db_password; echo
+grep -n '"result"' terraform.tfstate</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>&lt;sensitive&gt;
+kP9fT2xQ7mLw4NzVb8cA             <span class="c"># yours will differ</span>
+31:            "result": "kP9fT2xQ7mLw4NzVb8cA",</code></pre>
+  The screen hides it by default, a flag reveals it, and the state file has it in plain text. Anyone who can read the file can read the password. Say who, in your own team, can read your team's state.</li>
+  <li><strong>The read-only commands.</strong>
+<pre><code>terraform state list
+terraform state show local_file.note
+terraform state show random_password.db
+terraform show | head -30
+terraform show -json | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["format_version"], s["terraform_version"])'</code></pre>
+  <code>state show</code> on the password prints <code>result = (sensitive value)</code>: the command hides what it knows is sensitive, while <code>terraform show -json</code> and the file itself don't. Look at <code>serial</code> and <code>lineage</code> in <code>terraform.tfstate</code>.</li>
+  <li><strong>The serial counts changes.</strong> Run <code>grep serial terraform.tfstate</code>, then change <code>content</code> in <code>main.tf</code> and apply, then grep again. The number goes up. (With a remote backend, this is how Terraform notices that it's about to overwrite a newer state.)</li>
+  <li><strong>Take a copy, then forget something.</strong>
+<pre><code>terraform state pull &gt; ../state-before.json
+terraform state rm local_file.note
+terraform plan</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>Terraform will perform the following actions:
+
+  # local_file.note will be created
+  + resource "local_file" "note" {
+      …
+    }
+
+Plan: 1 to add, 0 to change, 0 to destroy.</code></pre>
+  The file is still on disk. Only the <em>record</em> was removed, and Terraform now wants to create what exists: a replay of Chapter 2's missing-state experiment, on one resource. <code>state rm</code> is how you make Terraform stop managing something without destroying it (Chapter <a href="#ch8">8</a> uses it on purpose). Run <code>terraform apply</code> to write the file again and bring the record back (the file's content is the same, so nothing is lost).</li>
+  <li><strong>Break it on purpose: a stale copy.</strong> Copy <code>terraform.tfstate</code> to <code>old.tfstate</code>, change the content and apply once more, then run <code>terraform plan -state=old.tfstate</code>. Terraform plans against the old record and proposes a change that reverses your last one. It trusts whichever state you give it. Delete <code>old.tfstate</code>.</li>
+  <li><strong>Clean up.</strong>
+<pre><code>terraform destroy -auto-approve
+cd .. &amp;&amp; rm -rf lab5 state-before.json</code></pre></li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Make the output non-sensitive and see Terraform's error message about printing a sensitive value. (2) Use <code>terraform show -json</code> and a small script to list every attribute name containing “password” or “secret”: a tiny version of the policy checks in Chapter <a href="#ch16">16</a>. (3) Read the <code>.terraform.tfstate.lock.info</code> file that appears while an apply runs (next chapter).</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: three decisions that afternoon</p>
+  <p>First, the test database's password is rotated and the chat message deleted, and everyone who saw it is told. Second, state moves to the top of Rafaela's list: by Thursday the state is in a shared bucket, set up in a hurry. <a href="#ch6">Chapter 6</a> tells what the next Monday taught them about doing it in a hurry. Third, a rule goes into the README: <em>state is a secret; it is never sent to anyone</em>. If somebody needs to see a resource's settings, they run <code>terraform state show</code> on the resource and paste the parts they need.</p>
+  <p>Tiago, who found it, writes the rule's reason as a comment above the output in the code: <code># sensitive hides it on screen; the state file still has it.</code> It saves the next person a question.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s5-6"><span class="n">5.6</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 5.3 · State problems, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Plan wants to create everything</td><td><code>ls terraform.tfstate*</code>, <code>terraform state list</code></td><td>wrong directory or workspace, state lost, or a backend setting changed</td></tr>
+      <tr><td><code>Error: Resource already exists</code> on apply</td><td>the object's ID in the provider console</td><td>made outside Terraform, or state lost: import it (<a href="#ch7">Chapter 7</a>)</td></tr>
+      <tr><td><code>Error: state snapshot was created by Terraform vX, which is newer than current</code></td><td><code>terraform version</code></td><td>a teammate used a newer Terraform; everyone upgrades to the same version (<a href="#ch22">Chapter 22</a>)</td></tr>
+      <tr><td>A resource appears in the plan as destroyed that you didn't touch</td><td><code>terraform state list | grep name</code></td><td>its block was renamed or moved: Terraform sees the old address vanish (<a href="#ch8">Chapter 8</a>)</td></tr>
+      <tr><td>Secrets visible in <code>terraform show</code></td><td>who can run it and read the backend</td><td>working as designed; restrict access to state</td></tr>
+      <tr><td><code>Error loading state</code></td><td>the backend's permissions and network</td><td>no access to the backend (credentials, VPN), not a bad file</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum5">
+  <h2 class="sec" id="sum5"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>State</strong> maps each resource address to a real object and stores its last-known attributes. It's the only thing that says which objects your code owns.</li>
+    <li>Without state, Terraform plans to create everything; with a stale state it plans wrong; with two states for one infrastructure, each plans to duplicate the other.</li>
+    <li>Inspect it with <code>state list</code>, <code>state show</code>, <code>show</code> and <code>output</code>; change it only with <code>state mv</code>, <code>state rm</code> and <code>import</code>, after taking a copy. Never edit it by hand.</li>
+    <li><strong>State contains secrets in plain text.</strong> <code>sensitive</code> hides values on screen only. Encrypt, restrict, never share or commit it.</li>
+    <li>The <code>serial</code> and <code>lineage</code> let a backend detect an attempt to overwrite newer state.</li>
+    <li>Keep state shared, versioned and locked, and split into states you can change independently.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>State file</dt><dd>The JSON record, by default <code>terraform.tfstate</code>, of the objects Terraform manages and their last-known attributes.</dd>
+    <dt>Backend</dt><dd>The place and method by which Terraform stores state and runs operations: the local disk by default, or a remote service such as S3.</dd>
+    <dt>Serial</dt><dd>A number in the state that increases with every change, used to detect that a copy is out of date.</dd>
+    <dt>Lineage</dt><dd>A unique ID given to a state when created, to stop one infrastructure's state being applied to another.</dd>
+    <dt>Refresh</dt><dd>Reading real objects to update Terraform's picture of the state.</dd>
+    <dt>Output</dt><dd>A value Terraform stores in the state and prints; one marked sensitive is hidden on screen but not in the file.</dd>
+    <dt>State surgery</dt><dd>Changing the state with commands such as <code>state mv</code> and <code>state rm</code> without changing real infrastructure.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What happens if you run <code>terraform plan</code> in a directory with the right code and no state file? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Terraform has no record of owning anything, so it plans to create every resource. Applying it may fail (the objects already exist) or make duplicates.</p></details>
+    </li>
+    <li>
+      <p>Why is a value marked <code>sensitive</code> still dangerous in the state? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p><code>sensitive</code> only changes what Terraform prints. The state stores every attribute in plain text so it can compare on the next run, so anyone who can read the state can read the value. State access has to be controlled like the secret itself.</p></details>
+    </li>
+    <li>
+      <p>You ran <code>terraform state rm aws_s3_bucket.posters</code>. What happened to the bucket, and what will the next plan show? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Nothing happened to the bucket: only Terraform's record was removed. The next plan wants to <strong>create</strong> <code>aws_s3_bucket.posters</code>, which will fail because a bucket with that name exists, unless you import it again or remove the block from the code.</p></details>
+    </li>
+    <li>
+      <p>Two engineers each ran the same configuration from their laptops last week with local state. Today each plans to create all resources. Explain, and say how to recover. <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Each laptop's state only knows what <em>that</em> run made, and neither includes the other's. Both applies may also have made duplicates or failed on conflicts. Pick the state (and infrastructure) that is the truth, import whatever is missing from it, remove or delete duplicates, and move to a shared remote backend with locking so there is one state.</p></details>
+    </li>
+    <li>
+      <p>Compare storing state in Git, on a shared drive, and in a versioned, encrypted bucket. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Git: history and review, but secrets in plain text for everyone with repository access, merge conflicts, no locking. Shared drive: simple, but no locking or versioning, and access control is usually broad. Versioned, encrypted bucket with locking: encrypted at rest, access by role, every version kept for recovery, concurrent runs blocked. The bucket is the standard answer (Chapter 6).</p></details>
+    </li>
+    <li>
+      <p>Write the three sentences a team's README should say about state. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>(1) State lives in the shared backend only; local state files are never kept or committed. (2) State contains secrets: access is limited to the pipeline and named administrators, and nobody sends it to anyone. (3) Never edit state by hand: use <code>terraform state</code> commands or <code>import</code>, after <code>terraform state pull</code> to a backup, and say in the channel when you do.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/language/state">State</a>, <a href="https://developer.hashicorp.com/terraform/language/state/sensitive-data">Sensitive data in state</a> and <a href="https://developer.hashicorp.com/terraform/cli/commands/state">the terraform state commands</a>.</li>
+    <li>OpenTofu documentation: <a href="https://opentofu.org/docs/language/state/encryption/">State encryption</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Infrastructure as Code with Terraform</a></div>
+  <div><span>Next</span><a href="#ch6">6 · Remote state and locking</a></div>
+</nav>

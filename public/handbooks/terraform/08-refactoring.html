@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Refactoring safely · Infrastructure as Code with Terraform</title>
+<meta name="description" content="Renaming, moving and splitting resources without destroying and recreating them, using moved and removed blocks, and ending on a plan with no changes.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 5</a> · <a href="index.html">Infrastructure as Code with Terraform</a></span><span>Part II · Chapter 8</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · State</p>
+  <p class="chno">8</p>
+  <h1>Refactoring safely</h1>
+  <p class="promise">Code has to be reorganised as it grows: names get better, resources move into modules, a list becomes a map, one big configuration splits in two. In most languages that changes nothing at run time. In Terraform a resource's address is its identity, so a harmless-looking rename tells Terraform to destroy one thing and create another. This chapter shows the tools that let you reorganise the code and keep the infrastructure exactly as it was, and the test that proves you did: a plan with no changes.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Say why renaming or moving a resource plans a destroy and a create, and spot it in a plan.</li>
+      <li>Use <code>moved</code> blocks to rename, move into a module and change <code>count</code> to <code>for_each</code>, with no infrastructure change.</li>
+      <li>Use <code>removed</code> blocks to stop managing something without destroying it.</li>
+      <li>Split one state into two with import and removed blocks, and know when <code>terraform state mv</code> is still needed.</li>
+      <li>Prove a refactor with a zero-change plan, and make a pipeline check for it.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="03-language.html">Chapter 3</a>: <code>count</code> and <code>for_each</code>; <a href="05-state.html">Chapter 5</a>: state and addresses; <a href="07-import.html">Chapter 7</a>: import blocks.</li>
+      <li>This chapter moves code into a module, in the simplest form: a directory of <code>.tf</code> files called with <code>module "name" { source = "./modules/name" }</code>. <a href="index.html#ch9">Chapter 9</a> shows how to write good ones.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes, free, no account</dd>
+      <dt>Provider</dt><dd>any; local in the lab</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 13 April 2027 the staging configuration has forty-one resources in one <code>main.tf</code> of nine hundred lines. Rafaela wants it in three modules, <code>network</code>, <code>dns</code> and <code>storage</code>, before production is built from it. She lets Tiago do the first pass. He moves the blocks into module directories, runs <code>terraform plan</code>, and sends her the output without comment: <code>Plan: 22 to add, 0 to change, 22 to destroy</code>.</p>
+  <p>“What did you break?” “Nothing. I only moved code.” That's the problem, and the lesson. To Terraform, <code>aws_vpc.main</code> and <code>module.network.aws_vpc.main</code> are different objects, so the old address disappeared and a new one appeared. Applied, that plan would have deleted the staging network and rebuilt it. The fix is one block per move, and the finished plan reads <code>Plan: 0 to add, 0 to change, 0 to destroy</code>.</p>
+</aside>
+
+<!-- ======================================================== 8.1 -->
+<h2 class="sec" id="s8-1"><span class="n">8.1</span>Why refactoring is dangerous</h2>
+
+<p class="lead">The <span class="term">address</span> of a resource (<code>aws_vpc.main</code>, <code>module.network.aws_vpc.main</code>, <code>aws_subnet.app["eu-west-1a"]</code>) is the key under which Terraform stores its state (Chapter <a href="05-state.html">5</a>). Change the address in the code and the state still holds the old one. Terraform then sees two things: an object in state that the code no longer mentions (to destroy), and a block in the code with no object (to create). It cannot know that you meant them to be the same.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 8.1 · Refactors that change addresses</caption>
+    <thead><tr><th>You change</th><th>Old address</th><th>New address</th></tr></thead>
+    <tbody>
+      <tr><td>The resource's <em>name</em></td><td><code>aws_s3_bucket.legacy_uploads</code></td><td><code>aws_s3_bucket.uploads</code></td></tr>
+      <tr><td>Move it <em>into</em> a module</td><td><code>aws_vpc.main</code></td><td><code>module.network.aws_vpc.main</code></td></tr>
+      <tr><td>Rename a <em>module</em> call</td><td><code>module.net.…</code></td><td><code>module.network.…</code></td></tr>
+      <tr><td><code>count</code> to <code>for_each</code></td><td><code>aws_subnet.app[0]</code></td><td><code>aws_subnet.app["eu-west-1a"]</code></td></tr>
+      <tr><td>Add or remove <code>count</code>/<code>for_each</code> on a single resource</td><td><code>aws_instance.web</code></td><td><code>aws_instance.web[0]</code></td></tr>
+      <tr><td>Change a <code>for_each</code> <em>key</em></td><td><code>…["a"]</code></td><td><code>…["zone-a"]</code></td></tr>
+      <tr><td>Split into another state</td><td>in state A</td><td>in state B</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Each of these has the same shape in a plan: some resources to destroy and the same number to create, with no argument changes. When you see that, don't read on. It's an address problem, and you should stop and fix it with one of the tools below, not apply.</p>
+
+<!-- ======================================================== 8.2 -->
+<h2 class="sec" id="s8-2"><span class="n">8.2</span><code>moved</code> blocks</h2>
+
+<p>A <code>moved</code> block records, in the code, that an address changed: “what used to be <code>from</code> is now <code>to</code>”. Terraform reads it during planning and updates the state's address, with no change to the real object.</p>
+
+<p class="code-title"><span>refactor.tf</span><span>HCL</span></p>
+<pre><code><span class="c"># a rename</span>
+moved {
+  from = aws_s3_bucket.legacy_uploads
+  to   = aws_s3_bucket.uploads
+}
+
+<span class="c"># into a module</span>
+moved {
+  from = aws_vpc.main
+  to   = module.network.aws_vpc.main
+}
+
+<span class="c"># from count to for_each (one block per instance)</span>
+moved {
+  from = aws_subnet.app[0]
+  to   = aws_subnet.app["eu-west-1a"]
+}</code></pre>
+
+<p>The plan shows the move, and the summary says nothing changes:</p>
+
+<p class="code-title"><span>plan output (abridged)</span><span>Terraform</span></p>
+<pre><code>Terraform will perform the following actions:
+
+  # aws_vpc.main has moved to module.network.aws_vpc.main
+    resource "aws_vpc" "main" {
+        id         = "vpc-0abc…"
+        # (11 unchanged attributes hidden)
+    }
+
+Plan: 0 to add, 0 to change, 0 to destroy.</code></pre>
+
+<p>Five things to know about <code>moved</code>:</p>
+
+<ul>
+  <li><strong>It works at plan time and is applied with the next apply.</strong> You can preview it, review it and run it through a pipeline. A <code>moved</code> block alone is a normal reviewable change.</li>
+  <li><strong>It can move a whole module's contents in one block</strong> (<code>from = module.net</code>, <code>to = module.network</code>), and it understands resources inside modules, not just at the top.</li>
+  <li><strong>It only moves within one state.</strong> Moving between states is <a href="#s8-5">8.5</a>.</li>
+  <li><strong>It can't change a resource's type</strong> in general (an <code>aws_instance</code> into an <code>aws_launch_template</code>). A few providers declare compatible types; most don't. That's a replacement.</li>
+  <li><strong>Keep the block until every state that uses the code has applied it.</strong> In a root configuration with one state, that's after the first apply, and you can delete the block in a later pull request. In a module that other teams use, a <code>moved</code> block must stay for a long time (it's how <em>their</em> states get updated when they upgrade), which is why Chapter <a href="index.html#ch10">10</a> treats a move inside a module as a change in its public contract.</li>
+</ul>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">A refactor is right when the plan has the same infrastructure before and after: “0 to add, 0 to change, 0 to destroy”, with the moves listed.</p>
+</div>
+
+<!-- ======================================================== 8.3 -->
+<h2 class="sec" id="s8-3"><span class="n">8.3</span><code>removed</code> blocks: forgetting without destroying</h2>
+
+<p>The opposite problem: you want Terraform to <em>stop managing</em> an object and leave it alone. Perhaps another team now owns it, or it moves to a different state. Deleting the <code>resource</code> block destroys the object. A <code>removed</code> block (Terraform 1.7+) says “forget it”:</p>
+
+<pre><code>removed {
+  from = aws_s3_bucket.legacy_uploads
+
+  lifecycle {
+    destroy = false        <span class="c"># remove from state; leave the real bucket alone</span>
+  }
+}</code></pre>
+
+<p>You delete the <code>resource</code> block and add the <code>removed</code> block in the same change. The plan says the object “will no longer be managed by Terraform, but will not be destroyed”. It does what <code>terraform state rm</code> did, with the same effects as an <code>import</code> block: reviewed and previewed. Setting <code>destroy = true</code> (the default behaviour of simply deleting a block) is also allowed, so the code can say explicitly that the destruction is intended.</p>
+
+<!-- ======================================================== 8.4 -->
+<h2 class="sec" id="s8-4"><span class="n">8.4</span>Last resorts: <code>state mv</code> and <code>state rm</code></h2>
+
+<p>Before <code>moved</code> and <code>removed</code> existed, the answer was a command that edits the state directly:</p>
+
+<pre><code>terraform state pull &gt; backup.json                       <span class="c"># always first</span>
+terraform state mv aws_vpc.main module.network.aws_vpc.main
+terraform state rm aws_s3_bucket.legacy_uploads</code></pre>
+
+<p>They still work, and they're needed in two cases: with an old Terraform that lacks the blocks, and when you must move between two states you can address (<code>state mv -state=a.tfstate -state-out=b.tfstate …</code>, for local states). Their weaknesses are the reasons the blocks exist: they act immediately, nobody reviews them, the pipeline doesn't run them, and one typo in an address moves the wrong thing. If you use them, <code>-dry-run</code> first, take the backup, say in the channel that you're doing it, and run a plan straight afterwards.</p>
+
+<!-- ======================================================== 8.5 -->
+<h2 class="sec" id="s8-5"><span class="n">8.5</span>Splitting one state into two</h2>
+
+<p>As configurations grow, you split them (Chapter <a href="index.html#ch24">24</a> says why: a smaller state is a smaller blast radius). The objects must pass from state A to state B without being touched. The method that uses only reviewable blocks:</p>
+
+<figure class="wide" id="fig8-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 240" role="img" aria-labelledby="fig8-1-t fig8-1-d">
+      <title id="fig8-1-t">Moving objects from one state to another</title>
+      <desc id="fig8-1-d">Two stacks, an old one and a new one, over the same real objects. Step one, in the new configuration: add the resource blocks and import blocks with the real IDs, and apply; the new state now also owns the objects. Step two, in the old configuration: replace the resource blocks with removed blocks with destroy false, and apply; the old state forgets them. A caution below says do both in the same sitting, with applies from nobody else in between, and finish with a zero-change plan in both.</desc>
+      <defs><marker id="c8ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="ext" x="10" y="20" width="200" height="90" rx="5"/><text class="t-label" x="24" y="46">Old state · A</text><text class="t-small" x="24" y="68">owns the objects</text><text class="t-small t-warn" x="24" y="90">2 · removed { destroy = false }</text>
+      <rect class="pub" x="280" y="20" width="200" height="90" rx="5"/><text class="t-label" x="294" y="46">Real objects</text><text class="t-small" x="294" y="68">never touched</text><text class="t-small" x="294" y="90">no plan may change them</text>
+      <rect class="node-accent" x="550" y="20" width="200" height="90" rx="5"/><text class="t-label on-accent" x="564" y="46">New state · B</text><text class="t-small on-accent" x="564" y="68">will own the objects</text><text class="t-small on-accent" x="564" y="90">1 · import blocks</text>
+      <path class="wire" d="M210 65 H278" marker-end="url(#c8ah)"/><path class="wire" d="M550 65 H482" marker-end="url(#c8ah)"/>
+      <text class="t-small" x="10" y="146">Order: import into B first (both states own the objects for a moment), then remove from A.</text>
+      <text class="t-small" x="10" y="166">While both own them, nobody applies either configuration: announce a freeze first.</text>
+      <text class="t-small t-accent" x="10" y="196">Finish: plan in A and in B. Both must say “0 to add, 0 to change, 0 to destroy”.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 8.1</b> Import first, forget second. Never forget first: for a moment, nothing would own the objects, and a mistaken apply in A would destroy them.</figcaption>
+</figure>
+
+<p>The two arrows in Figure 8.1 pointing at the same real objects show the brief intermediate state, and it's deliberate. The risk lives in that window: if someone applies A with the resource still in its code and a pending change for it, A and B can disagree about the object. Hence the freeze.</p>
+
+<!-- ======================================================== 8.6 -->
+<h2 class="sec" id="s8-6"><span class="n">8.6</span>Proving a refactor</h2>
+
+<p>The test for any refactor is that the infrastructure is unchanged: the plan contains moves and nothing else. Make that checkable by a machine as well as a reader:</p>
+
+<pre><code>terraform plan -detailed-exitcode
+echo $?</code></pre>
+
+<p><code>-detailed-exitcode</code> makes the exit status meaningful: <strong>0</strong> means no changes, <strong>2</strong> means there are changes, <strong>1</strong> is an error. (Whether a plan that only <em>moves</em> addresses counts as “changes” for the exit code has differed between versions: test it on yours before relying on it, and read the summary line as well.) A pipeline step for refactoring pull requests can require exit 0. Chapter <a href="index.html#ch14">14</a> adds it, and Chapter <a href="index.html#ch21">21</a> reuses it to detect drift on a schedule.</p>
+
+<p>Habits that keep refactors safe:</p>
+
+<ol class="steps">
+  <li><strong>One kind of change per pull request.</strong> A refactor that also changes an argument makes the plan unreadable: you can't tell a move from a modification. Refactor first, with a zero-change plan; change things afterwards.</li>
+  <li><strong>Plan before you move anything</strong> and keep the output: the “before” plan must already be clean, otherwise you can't tell what the refactor did.</li>
+  <li><strong>Write the <code>moved</code> blocks as you move the code</strong>, not after seeing a destroy in the plan.</li>
+  <li><strong>Read the plan line by line for <code>destroy</code> and <code>replace</code>.</strong> A refactor's plan should contain none.</li>
+  <li><strong>Announce it.</strong> Anyone with an unmerged pull request against the old addresses will get a surprising plan.</li>
+</ol>
+
+<!-- ======================================================== 8.7 -->
+<h2 class="sec" id="s8-7"><span class="n">8.7</span>Lab: four refactors, no changes</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 8 · Rename, move, re-index and forget</p>
+  <p><strong>You'll</strong> start with a flat configuration of local files, break it with a rename (and read the dangerous plan), then do the same refactor with <code>moved</code> blocks and get a plan with no changes. You'll then move resources into a module, change <code>count</code> to <code>for_each</code>, and forget a resource with a <code>removed</code> block. <strong>You need</strong> Terraform 1.10+ and the <code>local</code> provider. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>Written, not yet run for this book.</strong> Outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>A flat configuration.</strong> In a new directory <code>lab8</code>, with the <code>versions.tf</code> from Chapter 2:
+<p class="code-title"><span>main.tf</span><span>HCL</span></p>
+<pre><code>resource "local_file" "legacy_uploads" {
+  filename = "${path.module}/out/uploads.txt"
+  content  = "uploads\n"
+}
+
+resource "local_file" "poster" {
+  count    = 2
+  filename = "${path.module}/out/poster-${count.index}.txt"
+  content  = "poster ${count.index}\n"
+}</code></pre>
+<pre><code>terraform init &amp;&amp; terraform apply -auto-approve
+terraform plan -detailed-exitcode; echo "exit $?"</code></pre>
+  Expect <code>No changes</code> and <code>exit 0</code>: the starting point is clean.</li>
+  <li><strong>The mistake.</strong> Rename the first resource to <code>uploads</code> (keep the same filename and content) and plan:
+<pre><code>terraform plan</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>  # local_file.legacy_uploads will be destroyed
+  # (because local_file.legacy_uploads is not in configuration)
+  - resource "local_file" "legacy_uploads" { … }
+
+  # local_file.uploads will be created
+  + resource "local_file" "uploads" { … }
+
+Plan: 1 to add, 0 to change, 1 to destroy.</code></pre>
+  Same arguments, one destroy and one create, and nothing else: the address problem. Don't apply.</li>
+  <li><strong>The fix: a <code>moved</code> block.</strong> Add:
+<pre><code>moved {
+  from = local_file.legacy_uploads
+  to   = local_file.uploads
+}</code></pre>
+<pre><code>terraform plan; terraform plan -detailed-exitcode; echo "exit $?"</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>  # local_file.legacy_uploads has moved to local_file.uploads
+    resource "local_file" "uploads" {
+        id       = "…"
+        # (5 unchanged attributes hidden)
+    }
+
+Plan: 0 to add, 0 to change, 0 to destroy.</code></pre>
+  Apply it. The file on disk is never touched (check its modification time with <code>ls -l out/uploads.txt</code> before and after).</li>
+  <li><strong>Into a module.</strong> Create <code>modules/posters/main.tf</code> holding the <code>local_file.poster</code> resource, and replace the root's resource with a call:
+<p class="code-title"><span>modules/posters/main.tf</span><span>HCL</span></p>
+<pre><code>resource "local_file" "poster" {
+  count    = 2
+  filename = "${path.root}/out/poster-${count.index}.txt"
+  content  = "poster ${count.index}\n"
+}</code></pre>
+<p class="code-title"><span>main.tf (root)</span><span>HCL</span></p>
+<pre><code>module "posters" {
+  source = "./modules/posters"
+}
+
+moved {
+  from = local_file.poster
+  to   = module.posters.local_file.poster
+}</code></pre>
+  Note: one block moves <em>both</em> instances: a <code>moved</code> from a resource with <code>count</code> moves every instance. Run <code>terraform init</code> (new module), then <code>terraform plan</code>: expect two lines of <code>has moved to</code> and <code>0 to add, 0 to change, 0 to destroy</code>. Apply.</li>
+  <li><strong><code>count</code> to <code>for_each</code>.</strong> In the module, change to:
+<pre><code>resource "local_file" "poster" {
+  for_each = toset(["0", "1"])
+  filename = "${path.root}/out/poster-${each.key}.txt"
+  content  = "poster ${each.key}\n"
+}</code></pre>
+  Plan first without any <code>moved</code> block and read it: two creates and two destroys. Then add, <em>inside the module</em>, a block for each instance:
+<pre><code>moved {
+  from = local_file.poster[0]
+  to   = local_file.poster["0"]
+}
+moved {
+  from = local_file.poster[1]
+  to   = local_file.poster["1"]
+}</code></pre>
+  Plan: <code>0 to add, 0 to change, 0 to destroy</code>. Apply.</li>
+  <li><strong>Forget without destroying.</strong> Delete the <code>moved</code> block from step 3 (it has done its job), remove the <code>local_file.uploads</code> resource block from the root, and add:
+<pre><code>removed {
+  from = local_file.uploads
+  lifecycle { destroy = false }
+}</code></pre>
+<pre><code>terraform plan
+terraform apply -auto-approve
+ls out/</code></pre>
+  Expect the plan to say the resource “will no longer be managed by Terraform, but will not be destroyed”, and <code>out/uploads.txt</code> to still be on disk after the apply. <code>terraform state list</code> no longer lists it. Change <code>destroy = false</code> to <code>true</code> in a copy of the lab and see the difference.</li>
+  <li><strong>Break it on purpose: a wrong <code>from</code>.</strong> Add a <code>moved</code> block whose <code>from</code> address doesn't exist in state (<code>local_file.nothing</code>). Expect Terraform to ignore it silently. <code>moved</code> blocks are matched against the state, and a block with no match does nothing, which is also why old ones can be left in place safely. Remove it.</li>
+  <li><strong>Clean up.</strong>
+<pre><code>terraform destroy -auto-approve
+rm -rf out                                <span class="c"># the forgotten file</span>
+cd .. &amp;&amp; rm -rf lab8</code></pre></li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Rename the module call (<code>module "posters"</code> to <code>module "posters_v2"</code>) with <code>moved { from = module.posters  to = module.posters_v2 }</code>. (2) Repeat step 2 with <code>terraform state mv</code> instead of a block, after taking <code>terraform state pull &gt; backup.json</code>, and compare the two ways. (3) Split the lab into two directories, each with its own local state, using the import-first, forget-second procedure of section 8.5.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: twenty-two moves, one plan</p>
+  <p>Tiago writes twenty-two <code>moved</code> blocks, one per resource that crossed into a module, in a file called <code>moves.tf</code>. His plan lists twenty-two <em>has moved</em> lines and ends <code>0 to add, 0 to change, 0 to destroy</code>. Rafaela reviews the blocks against the code, runs the plan herself, and checks that none of the forty-one resources appears with a <code>+</code> or a <code>-</code>. They apply it on a Tuesday morning and remove <code>moves.tf</code> in the next pull request, a week later, once production's first plans from the same modules have been made.</p>
+  <p>The page they add to the repository's wiki is two sentences: <em>“If a plan has the same number of creates and destroys and no argument changes, it's a rename. Stop, and write a <code>moved</code> block.”</em> Next month's refactor, splitting the storage layer into its own state, uses the import-and-removed method from Figure 8.1, in a freeze that lasts eleven minutes.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s8-8"><span class="n">8.8</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 8.2 · Refactoring problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Equal numbers of creates and destroys, no argument changes</td><td>addresses in the plan</td><td>a rename or move with no <code>moved</code> block</td></tr>
+      <tr><td><code>moved</code> block ignored</td><td>the <code>from</code> address, including indexes and module path</td><td><code>from</code> doesn't match what's in state (<code>terraform state list</code>)</td></tr>
+      <tr><td><code>Error: Moved object still exists</code></td><td>the old address in your code</td><td>you kept a resource at the old address as well as the new</td></tr>
+      <tr><td>Resource destroyed after you deleted its block</td><td>whether a <code>removed</code> block existed</td><td>deleting a block means destroy; use <code>removed { destroy = false }</code> to forget</td></tr>
+      <tr><td>After a split, both states want to change the same object</td><td>both configurations</td><td>forgot to remove from the old state (or imported twice): finish the removal</td></tr>
+      <tr><td><code>for_each</code> instances replaced after switching from <code>count</code></td><td>one <code>moved</code> per instance</td><td>no block maps index to key, so instances look unrelated</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum8">
+  <h2 class="sec" id="sum8"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A resource's <strong>address is its identity</strong>. Renames, moves into modules, <code>count</code>/<code>for_each</code> changes and key changes all look like destroy-and-create.</li>
+    <li>The signature of an address problem: <strong>equal creates and destroys with no argument changes</strong>. Don't apply.</li>
+    <li><strong><code>moved</code></strong> blocks update addresses in state at plan time, reviewably. Keep them until every state has applied them; keep them in shared modules for good.</li>
+    <li><strong><code>removed</code></strong> blocks with <code>destroy = false</code> make Terraform forget an object without destroying it.</li>
+    <li>To split state, <strong>import into the new state first</strong>, then <strong>remove from the old</strong>, in a freeze, and finish with zero-change plans in both.</li>
+    <li><code>terraform state mv</code> and <code>rm</code> are for old versions and cross-state moves; back up first.</li>
+    <li>Prove a refactor with a <strong>zero-change plan</strong> (<code>-detailed-exitcode</code>), and keep refactors separate from changes.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Refactoring (Terraform)</dt><dd>Reorganising code without changing the infrastructure it describes.</dd>
+    <dt>Moved block</dt><dd>A block recording that a resource or module changed address, so the state follows without destroying anything.</dd>
+    <dt>Removed block</dt><dd>A block that tells Terraform an object is no longer in the configuration and says whether to destroy it or just forget it.</dd>
+    <dt>State surgery</dt><dd>Editing state with commands such as <code>state mv</code> and <code>state rm</code>, outside the plan and review process.</dd>
+    <dt>Zero-change plan</dt><dd>A plan with no creates, updates or destroys: the proof that a refactor left the infrastructure alone.</dd>
+    <dt>Detailed exit code</dt><dd>Plan's <code>-detailed-exitcode</code> option: exit 0 for no changes, 2 for changes, 1 for an error.</dd>
+    <dt>Freeze</dt><dd>A short period in which nobody applies changes to the affected states, used while objects belong to two states at once.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>You rename <code>aws_security_group.web</code> to <code>aws_security_group.frontend</code> and the plan shows one destroy and one create. What block fixes it? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p><code>moved { from = aws_security_group.web  to = aws_security_group.frontend }</code>. The plan should then show the move and no destroy or create.</p></details>
+    </li>
+    <li>
+      <p>Why is a refactor's plan safe to read as “nothing changed” when it shows moves and zero add/change/destroy? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The move only updates addresses in the state: the real objects aren't touched, and the plan found no argument differences between the (moved) state and the configuration. The infrastructure is the same before and after.</p></details>
+    </li>
+    <li>
+      <p>You change <code>count = 3</code> to <code>for_each</code> over three zone names. How many <code>moved</code> blocks do you need, and what happens without them? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Three: one per instance, mapping <code>[0]</code>, <code>[1]</code>, <code>[2]</code> to the three keys. Without them Terraform sees three old addresses leaving and three new ones arriving, so it destroys and recreates all three instances.</p></details>
+    </li>
+    <li>
+      <p>Your team deleted a <code>resource</code> block for a bucket that another team now owns, and the plan shows the bucket being destroyed. What should have been done? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Replace the block with <code>removed { from = …  lifecycle { destroy = false } }</code> so Terraform forgets the bucket without destroying it, and have the other team import it into their state. Deleting a block, with no <code>removed</code>, means “destroy”.</p></details>
+    </li>
+    <li>
+      <p>Compare <code>moved</code> blocks with <code>terraform state mv</code>. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p><code>moved</code>: in the code, previewed in the plan, reviewed and run by the pipeline, applied in every state that uses the code. <code>state mv</code>: immediate, unreviewed, run by one person on one state, easy to mistype, but it works across states and in old Terraform versions. Prefer the block.</p></details>
+    </li>
+    <li>
+      <p>Plan the steps to move a database's resources from the monolith state into their own state with no downtime and no data risk. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>1) Announce a freeze and take a backup of both states. 2) In the new configuration, write the database resources and <code>import</code> blocks; plan must show only imports and no changes; apply. 3) In the old configuration replace the resource blocks with <code>removed { destroy = false }</code>; plan must show only “no longer managed”; apply. 4) Plan both states: zero changes. 5) Confirm <code>prevent_destroy</code> and deletion protection on the new code. 6) End the freeze.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/language/modules/develop/refactoring">Refactoring</a> (moved blocks), <a href="https://developer.hashicorp.com/terraform/language/resources/syntax#removing-resources">removing resources</a> and <a href="https://developer.hashicorp.com/terraform/cli/commands/state/mv">terraform state mv</a>.</li>
+    <li>On this shelf: the Cloud &amp; DevOps notebook (expand and contract: the same idea for schemas).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Infrastructure as Code with Terraform</a></div>
+  <div><span>Next</span><a href="index.html#ch9">9 · Writing a module</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 5 · Infrastructure as Code with Terraform</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

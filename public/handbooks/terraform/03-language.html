@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>The language · Infrastructure as Code with Terraform</title>
+<meta name="description" content="Variables, outputs, locals and expressions; making many things from one block with for_each and count, and why for_each is usually the safer choice.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 5</a> · <a href="index.html">Infrastructure as Code with Terraform</a></span><span>Part I · Chapter 3</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part I · Foundations</p>
+  <p class="chno">3</p>
+  <h1>The language</h1>
+  <p class="promise">A configuration that can only say one thing, once, is a script. HCL becomes useful when the same code can make three subnets or thirty, in staging or in production, from values you pass in. This chapter covers the parts of the language that do that: variables with types, outputs, locals, expressions and functions, and the two ways to make many of a thing, <code>count</code> and <code>for_each</code>, one of which will eventually delete something you didn't mean to.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Declare input variables with types, defaults and descriptions, and set them from a file, the environment or the command line.</li>
+      <li>Use locals, conditional expressions, <code>for</code> expressions and the common functions.</li>
+      <li>Make several resources from one block with <code>for_each</code>, and say why <code>count</code> is riskier for anything with an identity.</li>
+      <li>Read an existing thing with a <code>data</code> block, and compute network ranges with <code>cidrsubnet</code>.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="02-first-configuration.html">Chapter 2</a>: blocks, references and the plan.</li>
+      <li>For the network example, CIDR notation (Handbook 1, Chapter 2, if it's new).</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, free, no account</dd>
+      <dt>Provider</dt><dd>local; AWS in the examples</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>It is mid-February 2027, and the staging network needs a subnet in each of the three zones in Ireland: <code>10.61.0.0/24</code> in <code>eu-west-1a</code>, <code>10.61.1.0/24</code> in <code>1b</code> and <code>10.61.2.0/24</code> in <code>1c</code>. Production will need the same, from <code>10.60.0.0/16</code>. Rafaela's first draft is three copy-pasted <code>aws_subnet</code> blocks, which Tiago points out will be six when production arrives and nine when somebody wants a fourth tier.</p>
+  <p>She rewrites it with one block and a list of zones, which looks tidy for a week. Then someone removes <code>eu-west-1b</code> from the list, to try something, and the plan shows <code>1c</code>'s subnet being destroyed and recreated. It isn't a bug. It's what <code>count</code> does, and this chapter shows why.</p>
+</aside>
+
+<!-- ======================================================== 3.1 -->
+<h2 class="sec" id="s3-1"><span class="n">3.1</span>Input variables</h2>
+
+<p class="lead">A <span class="term">variable</span> is an input to a configuration: a value the person running Terraform can choose without editing the code. It is what lets one configuration serve staging and production.</p>
+
+<p class="code-title"><span>variables.tf</span><span>HCL</span></p>
+<pre><code>variable "environment" {
+  type        = string
+  description = "Short name of the environment: staging or prod."
+}
+
+variable "vpc_cidr" {
+  type        = string
+  description = "Address range of the VPC, e.g. 10.61.0.0/16."
+}
+
+variable "zones" {
+  type        = list(string)
+  description = "Availability zones to use, in order."
+  default     = ["eu-west-1a", "eu-west-1b", "eu-west-1c"]
+}
+
+variable "db_password" {
+  type      = string
+  sensitive = true          <span class="c"># hidden in plan and apply output (but see Chapter 5)</span>
+}</code></pre>
+
+<p>Always give a variable a <code>type</code> and a <code>description</code>. The type catches a whole class of mistakes at plan time (a string where a number was meant) and the description is the documentation <code>terraform</code> shows you in errors. A variable with no <code>default</code> is <strong>required</strong>: Terraform asks for it, or fails in a pipeline where nobody can answer.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 3.1 · Types</caption>
+    <thead><tr><th>Type</th><th>Example value</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td><code>string</code>, <code>number</code>, <code>bool</code></td><td><code>"staging"</code>, <code>3</code>, <code>true</code></td><td>the three simple types</td></tr>
+      <tr><td><code>list(string)</code></td><td><code>["a", "b"]</code></td><td>ordered, may repeat</td></tr>
+      <tr><td><code>set(string)</code></td><td><code>toset(["a", "b"])</code></td><td>unordered, unique: what <code>for_each</code> accepts</td></tr>
+      <tr><td><code>map(string)</code></td><td><code>{ team = "venues" }</code></td><td>keys are strings, all values the same type</td></tr>
+      <tr><td><code>object({ … })</code></td><td><code>{ name = "a", size = 20 }</code></td><td>named attributes, each with its own type</td></tr>
+      <tr><td><code>any</code></td><td>anything</td><td>avoid: it turns off the checking you wanted</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>There are four ways to set a variable, and when several are used, a later one in this list wins:</p>
+
+<ol class="steps">
+  <li>the <code>default</code> in the variable block;</li>
+  <li>environment variables named <code>TF_VAR_&lt;name&gt;</code> (<code>TF_VAR_db_password</code>), handy for secrets in a pipeline;</li>
+  <li><code>terraform.tfvars</code> or <code>*.auto.tfvars</code>, files of <code>name = value</code> lines loaded automatically;</li>
+  <li><code>-var-file=staging.tfvars</code> and <code>-var 'environment=staging'</code> on the command line.</li>
+</ol>
+
+<p>A common pattern is one variable file per environment (<code>staging.tfvars</code>, <code>prod.tfvars</code>) chosen with <code>-var-file</code>. Chapter <a href="index.html#ch12">12</a> weighs it against other ways to separate environments. Rules for variables: a variable is for something that <em>genuinely differs</em> between uses. Everything else is a constant in the code. A module with forty variables is a module nobody can use (<a href="index.html#ch9">Chapter 9</a>), and Chapter <a href="index.html#ch9">9</a> also adds the <code>validation</code> block that rejects bad values early.</p>
+
+<!-- ======================================================== 3.2 -->
+<h2 class="sec" id="s3-2"><span class="n">3.2</span>Outputs and locals</h2>
+
+<p>An <span class="term">output</span> is a value a configuration offers to the outside: printed after <code>apply</code>, read by <code>terraform output</code>, and, later, read by other configurations and by modules' callers (Chapters <a href="index.html#ch9">9</a> and <a href="index.html#ch24">24</a>).</p>
+
+<pre><code>output "subnet_ids" {
+  description = "IDs of the application subnets, by zone."
+  value       = { for z, s in aws_subnet.app : z =&gt; s.id }
+}</code></pre>
+
+<p>A <span class="term">local value</span> is a name for an expression, used to avoid repeating it. It's a variable that the configuration computes for itself, and can't be set from outside.</p>
+
+<pre><code>locals {
+  name_prefix = "stagedoor-${var.environment}"
+
+  common_tags = {
+    project     = "stagedoor"
+    environment = var.environment
+    managed_by  = "terraform"
+  }
+}</code></pre>
+
+<p>Use locals for names you build in several places and for values you'd otherwise compute twice. Don't use them to hide a single use: <code>local.x</code> that appears once makes the reader go and look it up for nothing.</p>
+
+<!-- ======================================================== 3.3 -->
+<h2 class="sec" id="s3-3"><span class="n">3.3</span>Expressions and functions</h2>
+
+<p>Anywhere Terraform expects a value you can write an <span class="term">expression</span>: a literal, a reference, or a computation. Four forms cover most of what you'll write.</p>
+
+<p class="code-title"><span>expressions.tf</span><span>HCL</span></p>
+<pre><code><span class="c"># 1. Conditional: condition ? if_true : if_false</span>
+instance_count = var.environment == "prod" ? 3 : 1
+
+<span class="c"># 2. for expression: build a list or a map from another collection</span>
+upper_zones = [for z in var.zones : upper(z)]                <span class="c"># a list</span>
+zone_index  = { for i, z in var.zones : z =&gt; i }             <span class="c"># a map, zone → position</span>
+only_a_b    = [for z in var.zones : z if z != "eu-west-1c"]  <span class="c"># filtered</span>
+
+<span class="c"># 3. Splat: one attribute from every item (a shortcut for a simple for)</span>
+subnet_ids = aws_subnet.app[*].id                            <span class="c"># works on lists</span>
+
+<span class="c"># 4. Interpolation and a heredoc for text</span>
+motd = "Welcome to ${local.name_prefix}"</code></pre>
+
+<p>Terraform has about a hundred built-in <span class="term">functions</span>, and you can't define your own; you call them like <code>name(arguments)</code>. The ones used in this book:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 3.2 · Functions worth knowing</caption>
+    <thead><tr><th>Function</th><th>Does</th><th>Example → result</th></tr></thead>
+    <tbody>
+      <tr><td><code>length</code></td><td>number of items</td><td><code>length(["a","b"])</code> → <code>2</code></td></tr>
+      <tr><td><code>merge</code></td><td>combine maps; later keys win</td><td><code>merge(local.common_tags, { team = "venues" })</code></td></tr>
+      <tr><td><code>lookup</code></td><td>read a map key with a default</td><td><code>lookup(var.sizes, "prod", 1)</code></td></tr>
+      <tr><td><code>join</code>, <code>split</code></td><td>list ↔ string</td><td><code>join("-", ["a","b"])</code> → <code>"a-b"</code></td></tr>
+      <tr><td><code>format</code></td><td>printf-style text</td><td><code>format("%s-%02d", "web", 3)</code> → <code>"web-03"</code></td></tr>
+      <tr><td><code>toset</code>, <code>tolist</code></td><td>change collection type</td><td><code>toset(["b","a","a"])</code> → two items</td></tr>
+      <tr><td><code>cidrsubnet</code></td><td>carve a smaller range out of a larger</td><td><code>cidrsubnet("10.61.0.0/16", 8, 1)</code> → <code>"10.61.1.0/24"</code></td></tr>
+      <tr><td><code>file</code>, <code>templatefile</code></td><td>read a file; fill a template</td><td><code>file("${path.module}/policy.json")</code></td></tr>
+      <tr><td><code>jsonencode</code></td><td>turn a value into JSON</td><td>for IAM policies (<a href="index.html#ch18">Chapter 18</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p><code>cidrsubnet(prefix, newbits, netnum)</code> deserves a sentence: it takes <code>newbits</code> more bits from the host part of <code>prefix</code> and picks the <code>netnum</code>-th network of the new size. From a <code>/16</code>, adding 8 bits gives <code>/24</code>s; <code>netnum</code> 0, 1, 2 give <code>.0.0/24</code>, <code>.1.0/24</code>, <code>.2.0/24</code>. That is the Stagedoor layout from the story box, computed instead of typed, and Chapter <a href="index.html#ch17">17</a> uses it for the whole network.</p>
+
+<p>You can try any expression without touching infrastructure: <code>terraform console</code> opens a prompt that evaluates them (section <a href="#s3-7">3.7</a>'s lab uses it).</p>
+
+<!-- ======================================================== 3.4 -->
+<h2 class="sec" id="s3-4"><span class="n">3.4</span>Many of a thing: <code>count</code> and <code>for_each</code></h2>
+
+<p>Both meta-arguments make a resource block produce several instances. They differ in how they <em>name</em> them, and naming is everything, because the name is the instance's identity in the state (<a href="02-first-configuration.html">Chapter 2</a>'s “address”).</p>
+
+<ul>
+  <li><span class="term">count</span> takes a number and numbers the instances <code>0, 1, 2…</code>. The addresses are <code>aws_subnet.app[0]</code>, <code>aws_subnet.app[1]</code>…</li>
+  <li><span class="term">for_each</span> takes a map or a set of strings and names each instance by its key. The addresses are <code>aws_subnet.app["eu-west-1a"]</code>, <code>aws_subnet.app["eu-west-1b"]</code>…</li>
+</ul>
+
+<figure class="wide" id="fig3-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 270" role="img" aria-labelledby="fig3-1-t fig3-1-d">
+      <title id="fig3-1-t">Removing the middle item with count and with for_each</title>
+      <desc id="fig3-1-d">Two columns. Left, count: a list of three zones, a, b and c, makes instances numbered zero, one and two. After zone b is removed from the list, the list is a and c, so zone c moves from position two to position one. Terraform sees instance one change from b to c, and instance two disappear: it destroys the subnet for b and also changes the subnet for c, which is a replacement because the zone cannot change in place. Right, for_each: the same list, keyed by zone name. After b is removed, the keys are a and c. Instance a is unchanged, instance c is unchanged, and only instance b is destroyed.</desc>
+      <defs><marker id="c3ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <text class="t-title" x="10" y="22">count: identity is the position</text>
+      <rect class="ext" x="10" y="34" width="110" height="30" rx="4"/><text class="t-small" x="20" y="54">[0] zone a</text>
+      <rect class="ext" x="130" y="34" width="110" height="30" rx="4"/><text class="t-small" x="140" y="54">[1] zone b</text>
+      <rect class="ext" x="250" y="34" width="110" height="30" rx="4"/><text class="t-small" x="260" y="54">[2] zone c</text>
+      <text class="t-small" x="10" y="86">remove “b” from the list ↓</text>
+      <rect class="pub" x="10" y="98" width="110" height="30" rx="4"/><text class="t-small" x="20" y="118">[0] zone a</text><text class="t-small" x="130" y="118">unchanged</text>
+      <rect class="priv" x="10" y="136" width="170" height="30" rx="4"/><text class="t-small" x="20" y="156">[1] b → c: replaced</text>
+      <rect class="priv" x="10" y="174" width="170" height="30" rx="4"/><text class="t-small" x="20" y="194">[2] destroyed</text>
+      <text class="t-small t-warn" x="10" y="226">Two subnets destroyed (one is recreated),</text><text class="t-small t-warn" x="10" y="244">to remove one. Anything attached to them breaks.</text>
+      <text class="t-title" x="400" y="22">for_each: identity is the key</text>
+      <rect class="ext" x="400" y="34" width="110" height="30" rx="4"/><text class="t-small" x="410" y="54">["a"]</text>
+      <rect class="ext" x="520" y="34" width="110" height="30" rx="4"/><text class="t-small" x="530" y="54">["b"]</text>
+      <rect class="ext" x="640" y="34" width="110" height="30" rx="4"/><text class="t-small" x="650" y="54">["c"]</text>
+      <text class="t-small" x="400" y="86">remove “b” ↓</text>
+      <rect class="pub" x="400" y="98" width="110" height="30" rx="4"/><text class="t-small" x="410" y="118">["a"]</text><text class="t-small" x="520" y="118">unchanged</text>
+      <rect class="pub" x="400" y="136" width="110" height="30" rx="4"/><text class="t-small" x="410" y="156">["c"]</text><text class="t-small" x="520" y="156">unchanged</text>
+      <rect class="priv" x="400" y="174" width="110" height="30" rx="4"/><text class="t-small" x="410" y="194">["b"]</text><text class="t-small" x="520" y="194">destroyed (as asked)</text>
+      <text class="t-small t-accent" x="400" y="226">One change, as intended.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 3.1</b> With <code>count</code>, removing from the middle of a list shifts everything after it. With <code>for_each</code>, each instance keeps its name.</figcaption>
+</figure>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Use <code>for_each</code> whenever the instances have a natural name. Use <code>count</code> for “none or one” (<code>count = var.enabled ? 1 : 0</code>) and for identical, disposable copies.</p>
+</div>
+
+<p>Here is the Stagedoor subnet block written the safe way. Each zone becomes a key; the zone's position is carried as the value, so <code>cidrsubnet</code> gives it a stable range:</p>
+
+<p class="code-title"><span>network.tf</span><span>HCL, AWS</span></p>
+<pre><code>locals {
+  zone_index = { for i, z in var.zones : z =&gt; i }      <span class="c"># { "eu-west-1a" = 0, "eu-west-1b" = 1, … }</span>
+}
+
+resource "aws_subnet" "app" {
+  for_each = local.zone_index
+
+  vpc_id            = aws_vpc.main.id
+  availability_zone = each.key                          <span class="c"># "eu-west-1a"</span>
+  cidr_block        = cidrsubnet(var.vpc_cidr, 8, each.value)
+  tags              = { Name = "${local.name_prefix}-app-${each.key}" }
+}</code></pre>
+
+<p>Inside the block, <code>each.key</code> and <code>each.value</code> are the current instance's key and value. Other resources refer to a particular instance with <code>aws_subnet.app["eu-west-1a"].id</code>, or to all of them with <code>values(aws_subnet.app)[*].id</code>.</p>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: keys must be known at plan time</p>
+  <p><code>for_each</code> needs its keys to be known when Terraform plans. If a key comes from another resource's “known after apply” attribute (an ID that doesn't exist yet), you get <em>“The for_each map includes keys derived from resource attributes that cannot be determined until apply”</em>. Build the keys from something you wrote (names, zones, a list in a variable), and put the generated values in the map's <em>values</em>, which can be unknown.</p>
+</div>
+
+<!-- ======================================================== 3.5 -->
+<h2 class="sec" id="s3-5"><span class="n">3.5</span>Data sources and dynamic blocks</h2>
+
+<p>A <span class="term">data source</span> reads something that already exists, or that the provider computes, without managing it. It is the way to ask the platform a question:</p>
+
+<pre><code>data "aws_availability_zones" "available" {
+  state = "available"                  <span class="c"># zones usable by this account in this region</span>
+}
+
+data "aws_caller_identity" "me" {}     <span class="c"># which account am I in?</span>
+
+locals {
+  zones      = slice(data.aws_availability_zones.available.names, 0, 3)
+  account_id = data.aws_caller_identity.me.account_id
+}</code></pre>
+
+<p>Data sources are read during the plan (<code>&lt;=</code> in Figure 2.1), so a plan can depend on the real world at that moment. That's useful (the zone list is whatever the region offers today) and a small danger (the same code gives different results on a different day). For anything you want to be stable, prefer a variable you set to a data source that may change.</p>
+
+<p>A <span class="term">dynamic block</span> generates repeated <em>nested</em> blocks inside one resource, such as the ingress rules inside a security group, from a collection:</p>
+
+<pre><code>resource "aws_security_group" "web" {
+  name_prefix = "${local.name_prefix}-web-"
+  vpc_id      = aws_vpc.main.id
+
+  dynamic "ingress" {
+    for_each = var.web_ports                  <span class="c"># e.g. [80, 443]</span>
+    content {
+      from_port   = ingress.value
+      to_port     = ingress.value
+      protocol    = "tcp"
+      cidr_blocks = ["0.0.0.0/0"]
+    }
+  }
+}</code></pre>
+
+<p>Use dynamic blocks sparingly. Two or three literal blocks are easier to read than a generator; reach for <code>dynamic</code> when the number really varies, and note that for security groups the AWS provider offers separate rule resources that avoid the problem altogether (<a href="index.html#ch17">Chapter 17</a>).</p>
+
+<!-- ======================================================== 3.6 -->
+<h2 class="sec" id="s3-6"><span class="n">3.6</span>Across providers</h2>
+
+<p>The language is the same everywhere: only resource types and arguments differ. A subnet in Azure is an <code>azurerm_subnet</code> inside a virtual network, in Google Cloud a <code>google_compute_subnetwork</code> that spans a whole region (zones don't have their own subnets there), so the <code>for_each</code> over zones in section 3.4 becomes a <code>for_each</code> over regions or purposes. That difference comes from the platforms, not from Terraform, and it's why “write once, run on any cloud” never works: the <em>tool</em> is portable, the <em>design</em> is not.</p>
+
+<!-- ======================================================== 3.7 -->
+<h2 class="sec" id="s3-7"><span class="n">3.7</span>Lab: expressions, <code>count</code> and <code>for_each</code></h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 3 · Compute a network, then break <code>count</code></p>
+  <p><strong>You'll</strong> compute Stagedoor's staging subnets in <code>terraform console</code>, make files with <code>count</code> and <code>for_each</code>, and remove a middle item from each to see the difference in the plan. <strong>You need</strong> Terraform 1.10+ and the <code>local</code> provider. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>Written, not yet run for this book.</strong> Outputs are marked <em>Expected output</em>. The <code>cidrsubnet</code> values were checked by hand against Python's <code>ipaddress</code> module.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The console.</strong> Make a directory <code>lab3</code> containing only the <code>versions.tf</code> from Chapter 2 (the <code>local</code> provider is the one you need), and run <code>terraform init</code> and then <code>terraform console</code>. Type each line:
+<pre><code>cidrsubnet("10.61.0.0/16", 8, 0)
+cidrsubnet("10.61.0.0/16", 8, 2)
+cidrsubnet("10.60.0.0/16", 8, 2)
+[for i in range(3) : cidrsubnet("10.61.0.0/16", 8, i)]
+{ for i, z in ["eu-west-1a", "eu-west-1b", "eu-west-1c"] : z =&gt; cidrsubnet("10.61.0.0/16", 8, i) }</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>"10.61.0.0/24"
+"10.61.2.0/24"
+"10.60.2.0/24"
+[
+  "10.61.0.0/24",
+  "10.61.1.0/24",
+  "10.61.2.0/24",
+]
+{
+  "eu-west-1a" = "10.61.0.0/24"
+  "eu-west-1b" = "10.61.1.0/24"
+  "eu-west-1c" = "10.61.2.0/24"
+}</code></pre>
+  Press <code>Ctrl-D</code> to leave. Try <code>cidrsubnet("10.61.0.0/16", 4, 1)</code> and say which size of network you got (a <code>/20</code>: <code>10.61.16.0/20</code>).</li>
+  <li><strong>With <code>count</code>.</strong> Create <code>main.tf</code>:
+<p class="code-title"><span>main.tf</span><span>HCL</span></p>
+<pre><code>variable "zones" {
+  type    = list(string)
+  default = ["eu-west-1a", "eu-west-1b", "eu-west-1c"]
+}
+
+resource "local_file" "by_count" {
+  count    = length(var.zones)
+  filename = "${path.module}/out/count-${count.index}.txt"
+  content  = "${var.zones[count.index]} ${cidrsubnet("10.61.0.0/16", 8, count.index)}\n"
+}</code></pre>
+<pre><code>terraform apply -auto-approve
+head out/count-*.txt</code></pre>
+  Expect three files: <code>count-0.txt</code> with <code>eu-west-1a 10.61.0.0/24</code>, and so on.</li>
+  <li><strong>Remove the middle zone.</strong> Plan with a variable override:
+<pre><code>terraform plan -var='zones=["eu-west-1a","eu-west-1c"]'</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>  # local_file.by_count[1] must be replaced
+-/+ resource "local_file" "by_count" {
+      ~ content = "eu-west-1b 10.61.1.0/24\n" -&gt; "eu-west-1c 10.61.1.0/24\n" # forces replacement
+        …
+    }
+
+  # local_file.by_count[2] will be destroyed
+  # (because index [2] is not in range of the count expression)
+  - resource "local_file" "by_count" { … }
+
+Plan: 1 to add, 0 to change, 2 to destroy.</code></pre>
+  Instance <code>[1]</code>, which was zone <code>1b</code>, now describes zone <code>1c</code> with the range <code>10.61.1.0/24</code> (<code>1c</code>'s old range was <code>10.61.2.0/24</code>), and instance <code>[2]</code> is gone. If these were subnets, <code>1c</code> would have been renumbered under live servers. That's Figure 3.1, on your screen. <strong>Don't apply.</strong></li>
+  <li><strong>With <code>for_each</code>.</strong> First destroy the count version (<code>terraform destroy -auto-approve</code>) and replace <code>main.tf</code> with:
+<p class="code-title"><span>main.tf</span><span>HCL</span></p>
+<pre><code>variable "zones" {
+  type    = list(string)
+  default = ["eu-west-1a", "eu-west-1b", "eu-west-1c"]
+}
+
+locals {
+  zone_index = { for i, z in var.zones : z =&gt; i }
+}
+
+resource "local_file" "by_key" {
+  for_each = local.zone_index
+  filename = "${path.module}/out/key-${each.key}.txt"
+  content  = "${each.key} ${cidrsubnet("10.61.0.0/16", 8, each.value)}\n"
+}</code></pre>
+<pre><code>terraform apply -auto-approve
+terraform plan -var='zones=["eu-west-1a","eu-west-1c"]'</code></pre>
+  Before you run the plan, predict it. The map is built from <em>positions</em>, so removing <code>1b</code> moves <code>1c</code> from position 2 to 1, and its range changes from <code>10.61.2.0/24</code> to <code>10.61.1.0/24</code>. Expect <code>1b</code> destroyed (as asked) <em>and</em> <code>1c</code> replaced: <code>Plan: 1 to add, 0 to change, 2 to destroy</code>. The keys are stable, but the <em>values</em> derived from list order aren't. <code>for_each</code> protects the identity, not a number you compute from the order.</li>
+  <li><strong>Fix the design, not the tool.</strong> A position in a list is a fragile source for a network number. Make the number a fact you write down: a variable <code>zones = { "eu-west-1a" = 0, "eu-west-1b" = 1, "eu-west-1c" = 2 }</code> (type <code>map(number)</code>), and <code>for_each = var.zones</code>. Now plan with <code>1b</code> removed from the map: exactly one destroy, and <code>1c</code> keeps <code>10.61.2.0/24</code>. That is how Stagedoor wrote it, and why the story's “zone numbers” are in <code>variables.tf</code>, not computed.</li>
+  <li><strong>Clean up.</strong>
+<pre><code>terraform destroy -auto-approve
+cd .. &amp;&amp; rm -rf lab3</code></pre></li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Add <code>output "ranges" { value = { for k, f in local_file.by_key : k =&gt; f.content } }</code> and read it after apply. (2) Use <code>count = var.enabled ? 1 : 0</code> on a file, and see its address change from <code>local_file.x</code> to <code>local_file.x[0]</code>, which Chapter <a href="08-refactoring.html">8</a> shows how to handle. (3) Write a <code>dynamic</code> block generator for a resource of your own.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: numbers written down</p>
+  <p>Rafaela keeps <code>for_each</code>, and changes where the number comes from. In <code>variables.tf</code> the staging network says, in plain text, which zone owns which range: <code>"eu-west-1a" = 0</code>, <code>"eu-west-1b" = 1</code>, <code>"eu-west-1c" = 2</code>. The ranges <code>10.61.0.0/24</code>, <code>10.61.1.0/24</code> and <code>10.61.2.0/24</code> are therefore a fact in the repository, visible in a review, and not a side effect of list order. When the Madrid launch later adds a fourth network, it gets <code>3</code>. Nothing already built moves.</p>
+  <p>Tiago adds a note to the team's style guide, in his own words: “If deleting a line from a list could renumber something that exists, the number needs a name.”</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s3-8"><span class="n">3.8</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 3.3 · Language errors</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td><code>Invalid for_each argument … cannot be determined until apply</code></td><td>where the keys come from</td><td>keys derived from a resource attribute; build keys from values you wrote</td></tr>
+      <tr><td><code>The given "for_each" argument value is unsuitable</code></td><td>the type of the value</td><td>a list given where a set or map is needed: wrap with <code>toset()</code>, or build a map</td></tr>
+      <tr><td>A plan wants to replace several resources after a list edit</td><td>are you using <code>count</code>?</td><td>positions shifted; switch to <code>for_each</code> (and move the state, <a href="08-refactoring.html">Chapter 8</a>)</td></tr>
+      <tr><td><code>Invalid index</code> / <code>Missing resource instance key</code></td><td>the address in the message</td><td>using <code>x.y.attr</code> where <code>x.y</code> has <code>count</code> or <code>for_each</code> (needs <code>[0]</code> or <code>["key"]</code>)</td></tr>
+      <tr><td><code>Inconsistent conditional result types</code></td><td>both branches of <code>?:</code></td><td>the two branches have different types: convert one</td></tr>
+      <tr><td>A variable prompt appears in a pipeline</td><td>whether the variable has a default or a value</td><td>required variable with no value supplied</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum3">
+  <h2 class="sec" id="sum3"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Variables</strong> are inputs: give each a type and description; set them from defaults, <code>TF_VAR_*</code>, <code>.tfvars</code> files or the command line. Mark secrets <code>sensitive</code>, knowing that doesn't protect state.</li>
+    <li><strong>Outputs</strong> offer values outward; <strong>locals</strong> name expressions you use more than once.</li>
+    <li><strong>Expressions</strong>: conditionals, <code>for</code>, splat, interpolation; <strong>functions</strong> such as <code>merge</code>, <code>lookup</code>, <code>format</code> and <code>cidrsubnet</code>; try them in <code>terraform console</code>.</li>
+    <li><strong><code>count</code></strong> numbers instances, so removing from the middle shifts the rest; <strong><code>for_each</code></strong> names them by key, so each keeps its identity. Prefer <code>for_each</code>; use <code>count</code> for on/off.</li>
+    <li>Keys for <code>for_each</code> must be known at plan time; write them, don't derive them from resources.</li>
+    <li>A number that identifies something (a subnet's range) should be written down, not derived from list order.</li>
+    <li><strong>Data sources</strong> read what exists; <strong>dynamic blocks</strong> generate nested blocks; use both sparingly.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Variable (input)</dt><dd>A named input to a configuration, with a type and optional default, set by the person or pipeline running Terraform.</dd>
+    <dt>Output</dt><dd>A named value a configuration makes available after apply, to people and to other configurations.</dd>
+    <dt>Local value</dt><dd>A name for an expression inside a configuration, to avoid repeating it.</dd>
+    <dt>Expression</dt><dd>Anything that produces a value: a literal, a reference, a conditional, a <code>for</code> expression or a function call.</dd>
+    <dt>Function</dt><dd>A built-in operation such as <code>merge</code> or <code>cidrsubnet</code>; Terraform doesn't let you define your own.</dd>
+    <dt>count</dt><dd>A meta-argument that makes several instances of a resource, identified by position <code>[0]</code>, <code>[1]</code>…</dd>
+    <dt>for_each</dt><dd>A meta-argument that makes one instance per key of a map or set, identified by that key.</dd>
+    <dt>Data source</dt><dd>A <code>data</code> block that reads existing objects or computed values without managing them.</dd>
+    <dt>Dynamic block</dt><dd>A block that generates repeated nested blocks inside a resource from a collection.</dd>
+    <dt>Sensitive value</dt><dd>A value hidden from Terraform's printed output; it is still stored in plain text in the state.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What identifies an instance made with <code>count</code>, and one made with <code>for_each</code>? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p><code>count</code>: its index, <code>[0]</code>, <code>[1]</code>… <code>for_each</code>: its key, <code>["eu-west-1a"]</code>. That identity is the address used in state, so changing it means Terraform sees a different object.</p></details>
+    </li>
+    <li>
+      <p>You have <code>count = length(var.users)</code> making IAM users from a list, and you delete the first name from the list. What does the plan show, and why? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Every user after the first shifts down one position, so each of those instances now has a different name in its arguments (updates or replacements), and the last instance is destroyed. One deletion in the list causes changes to every later user, including destroying and recreating real accounts with their access keys. <code>for_each</code> over a set of names would destroy only the removed user.</p></details>
+    </li>
+    <li>
+      <p>Write an expression that turns <code>["a", "b"]</code> into <code>{ a = 0, b = 1 }</code>. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>{ for i, v in ["a", "b"] : v =&gt; i }</code></p></details>
+    </li>
+    <li>
+      <p>An error says the <code>for_each</code> keys “cannot be determined until apply”. What's wrong and how do you fix it? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The map's <em>keys</em> come from something not known at plan time, such as another resource's generated ID. Fix: build the keys from values you control (a variable, a literal list), and use the generated value as the map's <em>value</em>, or split the work into two applies (a last resort).</p></details>
+    </li>
+    <li>
+      <p>When would you use a data source instead of a variable for the list of availability zones, and what's the risk? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>A data source stays correct as the provider's offering changes and needs no one to maintain a list. The risk is that the same code can give a different plan on a different day (a new zone appears, a zone is withdrawn) and, if the zone count drives numbering, change real infrastructure. A variable is stable and explicit; use it where stability matters, especially for networks.</p></details>
+    </li>
+    <li>
+      <p>Design the variables for a module that creates one subnet per zone for either staging or production. Which are variables and which are constants? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Variables (they genuinely differ): <code>environment</code>, <code>vpc_cidr</code> (<code>10.61.0.0/16</code> vs <code>10.60.0.0/16</code>) and the zone map with its numbers. Constants in the code: the subnet prefix length (<code>/24</code>), the tag keys, the naming pattern. A <code>description</code> and <code>type</code> on each; no <code>any</code>.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/language/expressions">expressions</a>, <a href="https://developer.hashicorp.com/terraform/language/functions">the function reference</a> and <a href="https://developer.hashicorp.com/terraform/language/meta-arguments/for_each">for_each</a>.</li>
+    <li>On this shelf: Handbook 1, Chapter 2 (CIDR), and Chapter 10 (planning address space) for why the ranges in the story are what they are.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Infrastructure as Code with Terraform</a></div>
+  <div><span>Next</span><a href="04-how-terraform-decides.html">4 · How Terraform decides</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 5 · Infrastructure as Code with Terraform</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
