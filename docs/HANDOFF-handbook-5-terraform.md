@@ -11,20 +11,17 @@ Read first: `docs/HANDOFF-handbooks.md` §1–2 (what a handbook is, voice, buil
 `docs/HANDOFF-handbook-4-kubernetes.md` (how the last book was planned and written) and
 **`docs/stagedoor-casebook.md`** (facts this book must match, §4).
 
-## 1. Questions for the owner
+## 1. Owner decisions (2026-12-02)
 
-Recommendations in bold; nothing below is decided.
-
-| # | Question | Recommendation |
+| # | Question | Decided |
 | --- | --- | --- |
-| 1 | Length: **25 chapters** as outlined, or trim (e.g. merge 11 into 10 and 24 into 22) to ~22? | **25**: Handbooks 1, 2 and 4 are 25; chapters 11 and 24 are short by design |
-| 2 | Tool: Terraform as the main tool, OpenTofu in side notes (owner's earlier decision). Pin which version, and note the BSL licence in chapter 1? | Pin the latest stable 1.x when writing starts; one short licence paragraph in ch. 1 and the OpenTofu compatibility section in ch. 22 |
-| 3 | CloudFormation/CDK, Bicep and Pulumi: Appendix B only, or a full chapter? | **Appendix B only** (the book is about Terraform; a comparison table is what most readers need) |
-| 4 | Labs: free local providers (`local`, `random`, `null`, `http`) plus **optional AWS steps under $1** with clean-up. Add the budget guardrails Handbook 4 uses (budget alert, reaper) or keep AWS steps tiny and manual? | Tiny and manual with a clean-up script: under $1 doesn't justify a reaper. Reuse Handbook 4's budget-alert recipe from its Appendix C if any step could cost more |
-| 5 | Are the labs "written, not run" (like Handbook 4) or must they be run here before they're printed? | Run them here if Terraform can be installed (§4); otherwise written, not run, said plainly |
-| 6 | The `postgresql` provider lab in ch. 7 (import a local Postgres role) needs a provider from the registry: keep it? | Yes if it can be run; else a `docker`-free fallback with `local` files only |
-| 7 | The story in §3 (dates, episodes) | approve or change |
-| 8 | Start writing with Part I (ch. 1–4)? | yes, when the owner says start |
+| 1 | Length | **25 chapters** (owner asked for a view; recommendation: keep 25; ch. 11 and 24 stay short) |
+| 2 | Other tools (CloudFormation/CDK, Bicep, Pulumi) | **Appendix B only** |
+| 3 | The story in §3 | **approved** |
+| 4 | Installing Terraform here | **No.** Do not install it while labs can't be run and deployed to AWS. |
+| 5 | Labs | **Written, not run.** Running and validating them (including Handbook 1's untested Terraform labs) is a **to-do for when an AWS account is available**, same as Handbook 4's cluster labs. Mark outputs "Expected output · not from a recorded run". |
+| 6 | Version pinning, `postgresql` provider lab (ch. 7), budget guardrails for AWS steps | open; decide when writing starts. Defaults: pin latest stable 1.x then; keep the lab, written not run; tiny manual AWS steps with a clean-up script |
+| 7 | Start writing | when the owner says start (Part I first) |
 
 ## 2. Where things are
 
@@ -93,8 +90,7 @@ writing).
 
 ## 4. Labs
 
-**Tool availability here (checked 2026-12-02): Terraform is not installed in this environment, and I did not install
-it.** What was learned:
+**Owner decision (2026-12-02): Terraform is not installed here and won't be; every lab is written, not run until an AWS account is available (to-do).** Findings from the 2026-12-02 check: What was learned:
 
 | Host | Reachable? |
 | --- | --- |
@@ -136,7 +132,7 @@ never present it as tested.** Handbook 1's untested Terraform labs should be val
 
 ## 6. Next steps
 
-1. Owner answers §1 (especially 5: can Terraform be installed here?).
+1. Owner says start (§1).
 2. Create `docs/stagedoor-casebook.md` §6 for this book.
 3. Write Part I (ch. 1–4), run the §0 checks from `docs/HANDOFF-handbooks-next.md`, add `handbooks/terraform` to
    `pdf-build.json`, push. Then Parts II–VI in order, each with its checks.
