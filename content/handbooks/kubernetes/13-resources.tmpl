@@ -1,0 +1,333 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 13. Body only. Generated into 13-resources.html by scripts/gen_lab_appendix.py. -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Scheduling, scaling, resilience</p>
+  <p class="chno">13</p>
+  <h1>Requests, limits and quality of service</h1>
+  <p class="promise">Every container in this book has said how much CPU and memory it needs and may use. Those two numbers decide where a pod can run, how it shares a node, when it's slowed down, when it's killed, and which pods go first when a node runs short. This chapter explains what each number really does in the kernel, why an average CPU graph can look fine while a service crawls, and how to set the numbers from measurements instead of guesses.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain what CPU and memory requests and limits do, to the scheduler and to the kernel.</li>
+      <li>Recognise CPU throttling and the OOM killer, and find their evidence.</li>
+      <li>Predict a pod's quality-of-service class and its place in the eviction order.</li>
+      <li>Set requests and limits from measured usage, and choose whether to set CPU limits at all.</li>
+      <li>Use LimitRanges and ResourceQuotas to give a namespace sensible defaults and a ceiling.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch4">Chapter 4</a> (pods) and <a href="#ch7">Chapter 7</a> (payouts). Handbook 3, Chapters 9 and 10 (CPU, memory and cgroups on Linux) are the layer underneath.</li>
+      <li>Docker for step 1; the lab cluster for the rest.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes, Docker and kind, free; EKS variant in sitting 3</dd>
+      <dt>Provider</dt><dd>any</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Thursday 1 June 2028 at 03:20, the May payouts run was killed with <code>OOMKilled</code>: a thousand venues in two countries needed more than the 256 MiB its limit allowed. Thanks to <a href="#ch7">Chapter 7</a>'s idempotency keys, the Job's retries were harmless, and every retry died the same way, until the on-call engineer raised the limit at 04:50.</p>
+  <p>Eight days later, on Friday 9 June, checkout ran its first big on-sale on the production cluster. At 10:01 its p99 latency climbed to four seconds and stayed there for twenty minutes. The CPU dashboard showed checkout's pods using about 60% of their 250-millicore limit, on average. Nothing looked full. Fans waited anyway.</p>
+</aside>
+
+<!-- ======================================================== 13.1 -->
+<h2 class="sec" id="s13-1"><span class="n">13.1</span>Two numbers per resource</h2>
+
+<p class="lead">For CPU and for memory, each container can set a <span class="term">request</span> and a <span class="term">limit</span>. They do completely different jobs:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 13.1 · What requests and limits do</caption>
+    <thead><tr><th></th><th>Request</th><th>Limit</th></tr></thead>
+    <tbody>
+      <tr><td>Used by</td><td>the <strong>scheduler</strong>: a pod only goes to a node with that much unrequested capacity; and the kernel, as the container's share when the node is busy</td><td>the <strong>kernel</strong> only: the most the container may use</td></tr>
+      <tr><td>CPU</td><td>a guaranteed share of CPU time under contention (cgroup weight); unused CPU on the node can still be used beyond it</td><td>a hard ceiling per 100 ms period (CFS quota): over it, the container is <strong>throttled</strong>, paused until the next period, even if the node is idle</td></tr>
+      <tr><td>Memory</td><td>counted for scheduling; protects nothing by itself</td><td>a hard ceiling: over it, the kernel's <strong>OOM killer</strong> kills a process in the container (exit 137, <code>OOMKilled</code>)</td></tr>
+      <tr><td>Units</td><td colspan="2">CPU in cores or millicores (<code>250m</code> = a quarter of a core); memory in bytes (<code>256Mi</code> = 256 × 2<sup>20</sup> bytes)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>CPU is <em>compressible</em>: too little makes a program slow. Memory isn't: too little makes it dead. That asymmetry decides almost every rule in this chapter.</p>
+
+<!-- ======================================================== 13.2 -->
+<h2 class="sec" id="s13-2"><span class="n">13.2</span>CPU limits and throttling</h2>
+
+<p>A CPU limit of <code>250m</code> becomes, in the kernel, a quota of 25 ms of CPU time per 100 ms period, shared by every thread in the container. A program with four workers can use that 25 ms in the first 6 ms of a period, and then all four wait 94 ms for the next one. A request that needs 20 ms of CPU, spread over a few periods, can take hundreds of milliseconds. Over a minute, average usage looks moderate; inside each 100 ms, the container keeps hitting the wall.</p>
+
+<figure class="wide" id="fig13-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 210" role="img" aria-labelledby="fig13-1-t fig13-1-d">
+      <title id="fig13-1-t">CPU throttling with a 250-millicore limit</title>
+      <desc id="fig13-1-d">Three 100-millisecond periods drawn side by side. In each, the container's four worker processes together use the quota of 25 milliseconds of CPU in the first few milliseconds, shown as a short dark block, and are then throttled, unable to run, for the rest of the period, shown as a long hatched block, although the node has idle CPU. A request that needs 20 milliseconds of CPU, competing with three others for the same quota, finishes only after several periods: hundreds of milliseconds of waiting. A minute's average shows the container at a modest fraction of its limit; the 100-millisecond view shows it throttled in almost every period.</desc>
+      <text class="t-title" x="10" y="22">limit 250m = 25 ms of CPU per 100 ms period, for all threads together</text>
+      <g>
+        <rect class="node-accent" x="10" y="40" width="40" height="40" rx="3"/><rect class="priv" x="50" y="40" width="200" height="40" rx="3"/>
+        <rect class="node-accent" x="255" y="40" width="40" height="40" rx="3"/><rect class="priv" x="295" y="40" width="200" height="40" rx="3"/>
+        <rect class="node-accent" x="500" y="40" width="40" height="40" rx="3"/><rect class="priv" x="540" y="40" width="210" height="40" rx="3"/>
+        <text class="t-small on-accent" x="16" y="65">run</text><text class="t-small" x="60" y="65">throttled until the next period</text>
+        <text class="t-small on-accent" x="261" y="65">run</text><text class="t-small" x="305" y="65">throttled</text>
+        <text class="t-small on-accent" x="506" y="65">run</text><text class="t-small" x="550" y="65">throttled</text>
+        <text class="t-small" x="10" y="100">0 ms</text><text class="t-small" x="255" y="100">100 ms</text><text class="t-small" x="500" y="100">200 ms</text><text class="t-small" x="720" y="100">300 ms</text>
+      </g>
+      <text class="t-small" x="10" y="134">Measured in Lab 13 (four workers, requests needing 20 ms of CPU each):</text>
+      <text class="t-mono" x="10" y="156">no limit: median 20 ms   ·   limit 1 CPU: median 95 ms   ·   limit 0.25 CPU: median 302 ms, worst 401 ms</text>
+      <text class="t-small" x="10" y="184">and the kernel's own count at 0.25 CPU: throttled in 88 of 92 periods.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 13.1</b> A CPU limit isn't a speed; it's a budget per tenth of a second. Spend it early and you wait, even on an idle node.</figcaption>
+</figure>
+
+<p>The evidence is in the container's cgroup, not in average usage: <code>nr_throttled</code> and <code>throttled_time</code> in <code>cpu.stat</code>, exported by monitoring as <code>container_cpu_cfs_throttled_periods_total</code>. A service whose throttled periods are more than a few percent of its periods is being slowed by its limit.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">For latency-sensitive services, set a CPU request from measurements and no CPU limit; set memory's request and limit equal. Requests protect you; CPU limits mostly slow you down.</p>
+</div>
+
+<p>That's a common recommendation, not a law. CPU limits still make sense where predictability matters more than speed (a shared cluster where one team mustn't starve another's bursts, or batch work you want capped), and some organisations require them. If you keep them, set them well above the request and watch throttling.</p>
+
+<!-- ======================================================== 13.3 -->
+<h2 class="sec" id="s13-3"><span class="n">13.3</span>Memory limits and the OOM killer</h2>
+
+<p>When a container's memory use reaches its limit, the kernel reclaims what it can (page cache) and then kills a process in the container's cgroup, as in Handbook 3, Chapter 10. If that process is PID 1, the container exits with code 137 and Kubernetes records <code>reason: OOMKilled</code> in the container's last state; the kubelet restarts it (Deployments) or the Job retries it (<a href="#ch7">Chapter 7</a>). Memory use that grows with the work (a month-end payouts run, a big report) needs a limit sized for the biggest run, not the average one, or a program that processes its work in pieces.</p>
+
+<p>Memory requests and limits are usually best set <strong>equal</strong>. A request below the limit means the scheduler counts less than the container may use; when several containers on a node grow towards their limits together, the node runs out of memory before any of them hits its own limit, and the kubelet starts evicting pods (<a href="#s13-4">Section 13.4</a>).</p>
+
+<!-- ======================================================== 13.4 -->
+<h2 class="sec" id="s13-4"><span class="n">13.4</span>Quality of service and eviction</h2>
+
+<p>From its requests and limits, every pod gets a <span class="term">quality-of-service class</span>:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 13.2 · QoS classes</caption>
+    <thead><tr><th>Class</th><th>When</th><th>Under node memory pressure</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Guaranteed</strong></td><td>every container has CPU and memory requests equal to its limits</td><td>evicted last; lowest OOM score</td></tr>
+      <tr><td><strong>Burstable</strong></td><td>at least one request or limit set, but not Guaranteed</td><td>evicted after BestEffort, those furthest above their requests first</td></tr>
+      <tr><td><strong>BestEffort</strong></td><td>no requests or limits at all</td><td>evicted first</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Node-pressure eviction is the kubelet's own protection: when a node's available memory (or disk) falls below a threshold (by default 100 MiB of memory), it stops pods, in that order, before the kernel's OOM killer picks something at random. Evicted pods show <code>Evicted</code> and are recreated by their controllers elsewhere. Pods using more than they requested are the first to go, which is one more reason to request what you use.</p>
+
+<p>A node's <strong>allocatable</strong> capacity, what the scheduler can hand out, is its capacity minus what's reserved for the operating system, the kubelet and the eviction threshold: <code>kubectl describe node</code> shows both. A t3.medium has about 3.4 GiB allocatable of its 4 GiB.</p>
+
+<!-- ======================================================== 13.5 -->
+<h2 class="sec" id="s13-5"><span class="n">13.5</span>Setting the numbers</h2>
+
+<ol class="steps">
+  <li><strong>Measure</strong> under real load: CPU and memory per container over at least a week that includes a busy period (an on-sale, a month-end). <code>kubectl top</code> gives a moment; monitoring gives history.</li>
+  <li><strong>CPU request</strong>: around the 95th percentile of normal usage, so the service gets its share when nodes are busy. Peaks above it use spare CPU.</li>
+  <li><strong>Memory request = limit</strong>: the peak you've seen plus a margin (20–30%). For work that grows with input, the biggest input you expect.</li>
+  <li><strong>CPU limit</strong>: none for latency-sensitive services; generous, and watched, if you need one.</li>
+  <li><strong>Revisit</strong> after big changes, and let a tool suggest numbers: the Vertical Pod Autoscaler in recommendation mode (<a href="#ch15">Chapter 15</a>) or a cost tool (<a href="#ch24">Chapter 24</a>). Recent Kubernetes versions can also resize a running pod's resources without restarting it.</li>
+</ol>
+
+<p>Requests also drive cost: nodes are bought to fit the sum of requests, not of usage. Over-requesting wastes money; under-requesting packs nodes until they suffer. <a href="#ch24">Chapter 24</a> turns this into a bill per team.</p>
+
+<!-- ======================================================== 13.6 -->
+<h2 class="sec" id="s13-6"><span class="n">13.6</span>Defaults and ceilings per namespace</h2>
+
+<p>A <span class="term">LimitRange</span> gives containers in a namespace default requests and limits when they don't set their own, and can set minimums and maximums. A <span class="term">ResourceQuota</span> caps a namespace's total: requested CPU and memory, number of pods, Services of type LoadBalancer, claims. Together they stop a missing <code>resources:</code> block from producing BestEffort pods, and one team's mistake from taking the whole cluster. The platform creates both with each team's namespace (<a href="#ch17">Chapter 17</a>).</p>
+
+<div class="box box-provider">
+  <p class="label">On EKS, AKS and GKE</p>
+  <p>Requests, limits, QoS and eviction behave the same everywhere. What differs is how capacity is sold: on EKS managed node groups, AKS and GKE Standard you pay for nodes and pack pods into them; on <strong>EKS Fargate</strong> and <strong>GKE Autopilot</strong> you pay per pod, by its <em>requests</em> (rounded up to the service's sizes), so requests become the price directly. EKS Auto Mode still bills nodes. On all three, <code>metrics-server</code> provides <code>kubectl top</code> and feeds the autoscalers of <a href="#ch15">Chapter 15</a>.</p>
+</div>
+
+<!-- ======================================================== 13.7 -->
+<h2 class="sec" id="s13-7"><span class="n">13.7</span>Lab: throttling measured, an OOM kill, three classes</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 13 · CPU limits, memory limits, QoS, defaults</p>
+  <p><strong>You'll</strong> measure what a CPU limit does to request latency, then on the cluster kill a container with its memory limit, read three pods' QoS classes, and give a namespace defaults and a quota. <strong>You need</strong> Docker, <code>burn.py</code> from the book's lab folder, and the lab cluster. <strong>Cost:</strong> nothing.</p>
+  <p><strong>What was run for this book:</strong> step 1, with Docker 29 on a 4-CPU machine (cgroup v1), outputs as printed. The cluster steps are <strong>written, not yet run</strong>; their outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>Throttling, measured.</strong> Four worker processes handle 100 requests that each need 20 ms of CPU; Docker's <code>--cpus</code> sets the same CFS quota as a Kubernetes CPU limit.
+<p class="code-title"><span>burn.py</span><span>Python 3.8+</span></p>
+{{FILE:burn.py}}
+<pre><code>for c in none 2 1 0.5 0.25; do
+  printf "%-6s " "$c"
+  if [ $c = none ]; then docker run --rm -v "$PWD/burn.py:/burn.py:ro" python:3.12-slim python3 /burn.py
+  else docker run --rm --cpus $c -v "$PWD/burn.py:/burn.py:ro" python:3.12-slim python3 /burn.py; fi
+done</code></pre>
+<pre><code>none   100 requests of 20 ms CPU in 0.5 s: median 20 ms, p99 23 ms, worst 23 ms
+2      100 requests of 20 ms CPU in 1.0 s: median 21 ms, p99 73 ms, worst 78 ms
+1      100 requests of 20 ms CPU in 2.0 s: median 95 ms, p99 99 ms, worst 100 ms
+0.5    100 requests of 20 ms CPU in 4.1 s: median 191 ms, p99 201 ms, worst 287 ms
+0.25   100 requests of 20 ms CPU in 8.1 s: median 302 ms, p99 400 ms, worst 401 ms</code></pre>
+  The work is the same 20 ms each time. With a quarter of a core, the median request takes 15 times longer, because four workers share 25 ms per 100 ms. Now the kernel's own count:
+<pre><code>docker run --rm --cpus 0.25 -v "$PWD/burn.py:/burn.py:ro" python:3.12-slim \
+  sh -c 'python3 /burn.py; cat /sys/fs/cgroup/cpu/cpu.stat 2&gt;/dev/null || cat /sys/fs/cgroup/cpu.stat'</code></pre>
+<pre><code>100 requests of 20 ms CPU in 8.2 s: median 301 ms, p99 499 ms, worst 501 ms
+nr_periods 92
+nr_throttled 88
+throttled_time 29364021847
+nr_bursts 0
+burst_time 0</code></pre>
+  Throttled in 88 of 92 periods, for 29 seconds of waiting in total (<code>throttled_time</code> is in nanoseconds, summed over the processes). On a cgroup v2 machine the file has <code>nr_throttled</code> and <code>throttled_usec</code> instead.</li>
+  <li><strong>An OOM kill.</strong> A container that allocates 200 MB with a 64 MiB limit:
+<pre><code>kubectl run hog --image=python:3.12-slim --restart=Never \
+  --overrides='{"spec":{"containers":[{"name":"hog","image":"python:3.12-slim","command":["python3","-c","x = bytearray(200*1024*1024)"],"resources":{"requests":{"memory":"64Mi"},"limits":{"memory":"64Mi"}}}]}}'
+kubectl wait --for=jsonpath='{.status.phase}'=Failed pod/hog --timeout=60s
+kubectl get pod hog -o jsonpath='{.status.containerStatuses[0].state.terminated.reason} {.status.containerStatuses[0].state.terminated.exitCode}{"\n"}'</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>pod/hog condition met
+OOMKilled 137</code></pre></li>
+  <li><strong>Three classes.</strong> Three pods that differ only in their <code>resources</code>:
+<pre><code>kubectl run be --image=busybox:1.37 -- sleep 3600
+kubectl run burst --image=busybox:1.37 --overrides='{"spec":{"containers":[{"name":"burst","image":"busybox:1.37","command":["sleep","3600"],"resources":{"requests":{"cpu":"50m","memory":"16Mi"}}}]}}'
+kubectl run guar --image=busybox:1.37 --overrides='{"spec":{"containers":[{"name":"guar","image":"busybox:1.37","command":["sleep","3600"],"resources":{"requests":{"cpu":"50m","memory":"16Mi"},"limits":{"cpu":"50m","memory":"16Mi"}}}]}}'
+kubectl get pods be burst guar -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME    QOS
+be      BestEffort
+burst   Burstable
+guar    Guaranteed</code></pre>
+  Under node memory pressure, <code>be</code> would be evicted first and <code>guar</code> last.</li>
+  <li><strong>What the node can give.</strong>
+<pre><code>kubectl describe node lab-worker | grep -A6 -E '^(Capacity|Allocatable):'
+kubectl describe node lab-worker | grep -A8 'Allocated resources'</code></pre>
+  Expect capacity and allocatable to be nearly equal on kind (it reserves little), and the allocated section to list requested and limited CPU and memory as percentages of allocatable: limits can add up to more than 100% (overcommitment), requests can't.</li>
+  <li><strong>Defaults and a ceiling for a namespace.</strong>
+<p class="code-title"><span>team-limits.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># team-limits.yaml · defaults for containers that set nothing, and a ceiling for the namespace</span>
+apiVersion: v1
+kind: Namespace
+metadata: {name: venues}
+---
+apiVersion: v1
+kind: LimitRange
+metadata: {name: defaults, namespace: venues}
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: 100m, memory: 128Mi}
+      default: {memory: 128Mi}                  <span class="c"># memory limit = request; no default CPU limit</span>
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata: {name: ceiling, namespace: venues}
+spec:
+  hard: {requests.cpu: "2", requests.memory: 2Gi, limits.memory: 2Gi, pods: "20"}</code></pre>
+<pre><code>kubectl apply -f team-limits.yaml
+kubectl run nothing-set -n venues --image=busybox:1.37 -- sleep 3600
+kubectl get pod nothing-set -n venues -o jsonpath='{.spec.containers[0].resources}{"\n"}'
+kubectl create deployment many -n venues --image=busybox:1.37 --replicas=30 -- sleep 3600
+kubectl get deployment many -n venues
+kubectl describe resourcequota ceiling -n venues</code></pre>
+  Expect the pod to have received the defaults (<code>{"limits":{"memory":"128Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}</code>), the deployment to stop at 15 ready pods (2 GiB ÷ 128 MiB = 16 including <code>nothing-set</code>), and the quota to show memory requests at its ceiling. <code>kubectl get events -n venues</code> shows the ReplicaSet's <code>exceeded quota</code> refusals.</li>
+  <li><strong>Clean up.</strong>
+<pre><code>kubectl delete pod hog be burst guar
+kubectl delete namespace venues</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS (written, not yet run)</p>
+  <p>Sitting 3 (Part IV) starts here: <code>./lab-up.sh 3</code>. Install the metrics server as an EKS add-on (<code>aws eks create-addon --cluster-name hb4-lab --addon-name metrics-server</code>; if your account offers it under a different name, <code>aws eks describe-addon-versions</code> lists it), then repeat steps 2–5 with <code>public.ecr.aws/docker/library/</code> images. Two differences to look for: <code>kubectl describe node</code> shows a t3.medium's allocatable memory well below its 4 GiB (the EKS node image reserves memory for the kubelet and the system), and <code>kubectl top pod</code> works, showing usage you can compare with requests. Keep the cluster for <a href="#ch14">Chapter 14</a>.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Run <code>burn.py</code> with <code>WORKERS=1</code> at <code>--cpus 0.25</code>: one worker uses the quota more evenly; how much does the median change, and why? (2) Give the hog pod a memory request of 32Mi and a limit of 512Mi and run five of them on one kind node: watch for <code>Evicted</code>. (3) Find the throttling counters of a running pod on kind: <code>docker exec lab-worker cat /sys/fs/cgroup/…/cpu.stat</code> (the path includes the pod's ID).</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: numbers from measurements</p>
+  <p>The throttling counters told the story the average hid: during the 9 June on-sale, checkout's containers were throttled in over 80% of their periods. Checkout's pods now request 500 millicores and 512 MiB, from two weeks of measurements including that on-sale, with a 512 MiB memory limit and no CPU limit. Every service follows the same pattern unless its team can show why not; the throttling metric is on every service's dashboard.</p>
+  <p>Payouts' memory request and limit are now 768 MiB, sized from the largest month-end, and Inês's team splits the run into batches of 200 venues, so its memory no longer grows with the number of venues. The platform's LimitRange gives every team namespace defaults (100 millicores, 128 MiB, no CPU limit) and a ResourceQuota; a pod without <code>resources:</code> can no longer be BestEffort by accident.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s13-8"><span class="n">13.8</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 13.3 · Resource symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Slow under load, CPU graph moderate</td><td>throttled periods (<code>cpu.stat</code>, <code>container_cpu_cfs_throttled_periods_total</code>)</td><td>a CPU limit too low for bursts</td></tr>
+      <tr><td>Restarts with 137, <code>OOMKilled</code></td><td><code>kubectl get pod -o jsonpath='{..lastState}'</code></td><td>memory limit below the peak; work that grows with input</td></tr>
+      <tr><td>Pods <code>Evicted</code></td><td><code>kubectl describe pod</code>, node conditions</td><td>node memory or disk pressure; pods above their requests evicted first</td></tr>
+      <tr><td>Pods <code>Pending</code>, “Insufficient cpu/memory”</td><td><code>kubectl describe node</code> (allocated resources)</td><td>requests don't fit, though usage may be low: requests too high, or too few nodes</td></tr>
+      <tr><td>A ReplicaSet stops creating pods</td><td><code>kubectl get events -n &lt;ns&gt;</code></td><td>the namespace's ResourceQuota is used up, or a pod without requests in a namespace whose quota requires them</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum13">
+  <h2 class="sec" id="sum13"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Requests</strong> are for the scheduler and for sharing under contention; <strong>limits</strong> are ceilings the kernel enforces.</li>
+    <li>A CPU limit is a quota per 100 ms: over it, the container is <strong>throttled</strong>, even on an idle node. Averages hide it; <code>cpu.stat</code> shows it.</li>
+    <li>A memory limit is a wall: over it, the <strong>OOM killer</strong> (exit 137). Set memory request = limit.</li>
+    <li><strong>QoS classes</strong> (Guaranteed, Burstable, BestEffort) set the eviction order under node pressure.</li>
+    <li>Set requests from measured usage; for latency-sensitive services, no CPU limit. Requests drive node count and cost.</li>
+    <li><strong>LimitRanges</strong> give defaults; <strong>ResourceQuotas</strong> cap a namespace.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Resource request</dt><dd>The CPU or memory a container is guaranteed; the scheduler places pods by the sum of their requests.</dd>
+    <dt>Resource limit</dt><dd>The most CPU or memory a container may use, enforced by the kernel through its cgroup.</dd>
+    <dt>CPU throttling</dt><dd>The kernel pausing a container that has used its CPU quota for the current period, until the next period begins.</dd>
+    <dt>OOMKilled</dt><dd>The reason recorded when the kernel's out-of-memory killer ends a container that exceeded its memory limit.</dd>
+    <dt>QoS class</dt><dd>A pod's quality-of-service class, Guaranteed, Burstable or BestEffort, derived from its requests and limits.</dd>
+    <dt>Node-pressure eviction</dt><dd>The kubelet stopping pods when a node runs short of memory or disk, in an order based on QoS and usage above requests.</dd>
+    <dt>Allocatable</dt><dd>The part of a node's capacity available to pods, after reservations for the system and the kubelet.</dd>
+    <dt>LimitRange</dt><dd>A namespace object that sets default, minimum and maximum requests and limits for containers.</dd>
+    <dt>ResourceQuota</dt><dd>A namespace object that caps the total resources and object counts the namespace may use.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What does the scheduler use when placing a pod: requests, limits, or actual usage? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Requests only. A pod goes to a node whose allocatable capacity minus the requests of the pods already there is at least the new pod's requests. Limits and actual usage play no part in scheduling.</p></details>
+    </li>
+    <li>
+      <p>Explain how a container can be badly throttled while its average CPU use is 60% of its limit. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The limit is enforced per 100 ms period. A multi-threaded program can use its whole quota in the first part of a period and then wait, throttled, for the rest; over a minute, the average includes all those waits and looks moderate. Requests that need CPU in bursts are delayed until the next periods, so latency grows sharply. The throttling counters in <code>cpu.stat</code> show it; averages don't.</p></details>
+    </li>
+    <li>
+      <p>Measurements show a service using 180–420 millicores (95th percentile 350m) and 300–410 MiB of memory. Write its <code>resources</code> block. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>requests: {cpu: 350m, memory: 512Mi}</code>, <code>limits: {memory: 512Mi}</code>, no CPU limit. CPU request at the 95th percentile (bursts use spare CPU); memory request equal to the limit, the 410 MiB peak plus about 25%.</p></details>
+    </li>
+    <li>
+      <p>A service's pods are being evicted every afternoon, though none is <code>OOMKilled</code>. What do you look at? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The evicted pods' events and the nodes' conditions: <code>MemoryPressure</code> or <code>DiskPressure</code>. Eviction means the node, not the container, ran short: pods using more memory than they requested (Burstable with low requests, or BestEffort) are evicted first. Compare requests with real usage across the node's pods, raise requests to match usage (memory request = limit), and check for disk filling (logs, <code>emptyDir</code>s).</p></details>
+    </li>
+    <li>
+      <p>Design the defaults and quota for a new team's namespace in Stagedoor's production cluster. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A LimitRange with default requests (for example 100m CPU, 128Mi memory), a default memory limit equal to the request, no default CPU limit, and a maximum per container to catch mistakes (say 4 CPUs, 8Gi). A ResourceQuota sized from the team's expected services plus headroom for on-sales and rollouts (surge pods count), on requests.cpu, requests.memory, limits.memory, pods, and Services of type LoadBalancer (usually 0, since traffic goes through the gateway). Alerts when quota use passes 80%, and a simple way to ask for more.</p></details>
+    </li>
+    <li>
+      <p>Compare setting CPU limits equal to requests (Guaranteed QoS) with setting no CPU limit for a checkout service. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Equal limits give Guaranteed QoS (evicted last, predictable, can use CPU pinning with the static CPU manager), but cap the service at its request: bursts during an on-sale are throttled even when nodes have idle CPU. No CPU limit (Burstable, with memory request = limit) lets bursts use spare CPU, keeping latency low, while the request still guarantees its share under contention; eviction risk is driven by memory, which is still capped. For checkout, no CPU limit usually wins; Guaranteed suits services that need strict isolation.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/">Resource management for pods and containers</a>, <a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/">Pod quality of service classes</a>, <a href="https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/">Node-pressure eviction</a>, <a href="https://kubernetes.io/docs/concepts/policy/limit-range/">Limit ranges</a> and <a href="https://kubernetes.io/docs/concepts/policy/resource-quotas/">Resource quotas</a>.</li>
+    <li>The Linux kernel's <a href="https://docs.kernel.org/scheduler/sched-bwc.html">CFS bandwidth control</a> documentation: quotas and periods.</li>
+    <li>On this shelf: Handbook 3, Chapters 9 (CPU) and 10 (memory and the OOM killer).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch14">14 · Scheduling</a></div>
+</nav>

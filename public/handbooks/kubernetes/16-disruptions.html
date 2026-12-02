@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Disruptions, upgrades and PodDisruptionBudgets · Kubernetes in Practice</title>
+<meta name="description" content="Keeping a service up while nodes are drained, replaced and upgraded. The node upgrade that drained every checkout pod at once.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=ca41a78db7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 4</a> · <a href="index.html">Kubernetes in Practice</a></span><span>Part IV · Chapter 16</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · Scheduling, scaling, resilience</p>
+  <p class="chno">16</p>
+  <h1>Disruptions, upgrades and PodDisruptionBudgets</h1>
+  <p class="promise">Nodes don't last. They're drained for upgrades, replaced by Karpenter to save money, reclaimed by AWS when they're Spot, and lost with their zone on a bad day. Each time, pods are stopped. This chapter separates the disruptions you can plan from those you can't, shows how a PodDisruptionBudget lets a service say how much it can lose at once, and how to keep maintenance away from the moments that matter.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Tell voluntary disruptions from involuntary ones, and which tools apply to each.</li>
+      <li>Explain what draining a node does, and why it doesn't wait for replacements.</li>
+      <li>Write a PodDisruptionBudget, and spot one that will block every drain.</li>
+      <li>Upgrade nodes and run Karpenter's consolidation without dropping below a service's minimum.</li>
+      <li>Keep disruptions out of an on-sale with budgets on a schedule and a change freeze.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="05-deployments.html">Chapter 5</a> (rollouts), <a href="14-scheduling.html">Chapter 14</a> (spreading), <a href="15-autoscaling.html">Chapter 15</a> (Karpenter).</li>
+      <li>Python 3 and the lab cluster.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes, a Python model and kind, free; EKS variant in sitting 3</dd>
+      <dt>Provider</dt><dd>EKS node groups and Karpenter; AKS and GKE upgrades compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 12 September 2028, in the 05:00 maintenance window that dates back to the servers of 2026 (Handbook 3), the platform group updated the production node group to a new machine image. To finish sooner, its update setting allowed two nodes to be replaced at once. The update drained two nodes together: four of checkout's six pods went at the same second, and for about half a minute two pods carried checkout. At 05:20 that meant a few hundred failed requests from early risers; at 10:00 on an on-sale it would have meant a queue full of errors.</p>
+  <p>Two days later, on Thursday 14 September at 14:10, during an afternoon presale, Karpenter's consolidation replaced an underused node with a cheaper one, and evicted the two checkout pods on it to do so. Nobody had told it that 14:10 was a bad time.</p>
+</aside>
+
+<!-- ======================================================== 16.1 -->
+<h2 class="sec" id="s16-1"><span class="n">16.1</span>Two kinds of disruption</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 16.1 · Disruptions, and what protects against each</caption>
+    <thead><tr><th>Kind</th><th>Examples</th><th>Protection</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Voluntary</strong>: someone or something chose to stop pods, through the eviction API</td><td>node drains for upgrades, Karpenter consolidation and expiry, cluster autoscaler scale-down, <code>kubectl drain</code></td><td><strong>PodDisruptionBudgets</strong>, disruption schedules, maintenance windows</td></tr>
+      <tr><td><strong>Involuntary</strong>: nothing asked</td><td>a node's hardware fails, a kernel panic, a zone outage, a Spot reclaim (with two minutes' notice), node-pressure eviction (<a href="13-resources.html">Chapter 13</a>)</td><td>enough replicas, spread across nodes and zones (<a href="14-scheduling.html">Chapter 14</a>); a budget can't stop these</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Deleting a pod or a Deployment directly isn't a disruption in this sense: it bypasses the eviction API and every budget. So does a rollout, which has its own limits (<code>maxUnavailable</code>, <a href="05-deployments.html">Chapter 5</a>).</p>
+
+<!-- ======================================================== 16.2 -->
+<h2 class="sec" id="s16-2"><span class="n">16.2</span>What draining does</h2>
+
+<p><code>kubectl drain</code>, and every tool that replaces nodes, does two things: <strong>cordon</strong> the node (no new pods), then <strong>evict</strong> each pod on it through the eviction API, which stops it gracefully (<a href="04-pods.html">Chapter 4</a>) and lets its controller create a replacement elsewhere. Without a budget, the drain evicts every pod at once and moves on; it doesn't wait for the replacements to be ready. That's the trap the lab's model shows: even replacing nodes strictly one at a time briefly takes away every pod that was on the node, and two at a time takes away twice as many.</p>
+
+<figure class="wide" id="fig16-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 230" role="img" aria-labelledby="fig16-1-t fig16-1-d">
+      <title id="fig16-1-t">Draining two nodes with and without a PodDisruptionBudget</title>
+      <desc id="fig16-1-d">Top row, no budget: two old nodes, each with two checkout pods, are drained together. All four pods are evicted at the same moment; their replacements take thirty seconds to become ready; for that time only two of six pods serve. Bottom row, with a PodDisruptionBudget of maxUnavailable one: the eviction API allows one pod to be evicted; further evictions are refused with a message to retry until the replacement is ready; the drain proceeds one pod at a time, never going below five ready pods, and takes longer.</desc>
+      <text class="t-title" x="10" y="22">No budget: two nodes drained together (12 September)</text>
+      <rect class="priv" x="10" y="34" width="150" height="50" rx="5"/><text class="t-small" x="20" y="54">old-0: 2 pods</text><text class="t-small t-warn" x="20" y="72">both evicted</text>
+      <rect class="priv" x="170" y="34" width="150" height="50" rx="5"/><text class="t-small" x="180" y="54">old-1: 2 pods</text><text class="t-small t-warn" x="180" y="72">both evicted</text>
+      <rect class="node-accent" x="340" y="34" width="410" height="50" rx="5"/><text class="t-label on-accent" x="352" y="56">2 of 6 ready for 30 s</text><text class="t-small on-accent" x="352" y="74">replacements starting; requests fail</text>
+      <text class="t-title" x="10" y="124">PodDisruptionBudget: maxUnavailable 1</text>
+      <rect class="pub" x="10" y="136" width="150" height="50" rx="5"/><text class="t-small" x="20" y="156">evict 1 pod: allowed</text><text class="t-small" x="20" y="174">replacement starts</text>
+      <rect class="node" x="170" y="136" width="150" height="50" rx="5"/><text class="t-small" x="180" y="156">evict the next:</text><text class="t-small" x="180" y="174">refused, retry in 5 s</text>
+      <rect class="pub" x="330" y="136" width="150" height="50" rx="5"/><text class="t-small" x="340" y="156">replacement ready:</text><text class="t-small" x="340" y="174">next eviction allowed</text>
+      <rect class="node-accent" x="500" y="136" width="250" height="50" rx="5"/><text class="t-label on-accent" x="512" y="158">never below 5 of 6</text><text class="t-small on-accent" x="512" y="176">slower, and nobody notices</text>
+      <text class="t-small" x="10" y="214">The budget doesn't slow the drain down for its own sake: it makes each eviction wait for the last replacement to be ready.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 16.1</b> A budget turns “stop everything on these nodes” into “stop them one at a time, as fast as replacements become ready”.</figcaption>
+</figure>
+
+<!-- ======================================================== 16.3 -->
+<h2 class="sec" id="s16-3"><span class="n">16.3</span>PodDisruptionBudgets</h2>
+
+<p>A <span class="term">PodDisruptionBudget</span> (PDB) selects pods by label and says how many may be unavailable through voluntary disruption at once, as <code>maxUnavailable</code> (a number or a percentage) or <code>minAvailable</code>. The eviction API checks it: an eviction that would break the budget is refused (HTTP 429), and the drain retries until it's allowed.</p>
+
+<pre><code>apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: checkout}
+spec:
+  maxUnavailable: 1
+  selector: {matchLabels: {app: checkout}}
+  unhealthyPodEvictionPolicy: AlwaysAllow   <span class="c"># pods that are already unhealthy may always be evicted</span></code></pre>
+
+<ul>
+  <li><strong>Prefer <code>maxUnavailable</code></strong>: it keeps working when the replica count changes (an autoscaled service with <code>minAvailable: 5</code> blocks every drain the moment it's scaled down to 5).</li>
+  <li><strong>Never allow zero.</strong> <code>maxUnavailable: 0</code>, or <code>minAvailable</code> equal to the replica count, blocks every drain forever: node upgrades hang, Karpenter can't consolidate, and someone eventually deletes the PDB in a hurry. A single-replica service can't have both a budget and maintenance; give it two replicas. <code>kubectl get pdb</code> shows <code>ALLOWED DISRUPTIONS</code>; alert on budgets stuck at 0.</li>
+  <li><strong><code>unhealthyPodEvictionPolicy: AlwaysAllow</code></strong> lets a drain evict pods that are already failing readiness, so a crash-looping pod doesn't hold up maintenance by counting against the budget.</li>
+  <li>For a quorum (a StatefulSet replicating its data, <a href="08-storage.html">Chapter 8</a>), size the budget so a majority always stays: three members, <code>maxUnavailable: 1</code>.</li>
+</ul>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Every service with more than one replica gets a PodDisruptionBudget that allows at least one disruption. Drains then go at the speed of readiness, not the speed of the tool.</p>
+</div>
+
+<!-- ======================================================== 16.4 -->
+<h2 class="sec" id="s16-4"><span class="n">16.4</span>Node upgrades and Karpenter's disruptions</h2>
+
+<p><strong>Managed node group updates</strong> (a new Kubernetes version or machine image) launch new nodes, then cordon and drain the old ones, respecting PDBs, in batches set by the group's <code>updateConfig</code> (<code>maxUnavailable</code> nodes at once). A pod whose budget never allows eviction makes the update fail after a timeout, unless forced, which ignores budgets: never force on a busy cluster.</p>
+
+<p><strong>Karpenter</strong> disrupts nodes for three reasons: <em>consolidation</em> (empty or underused nodes), <em>drift</em> (a node no longer matches its NodePool or EC2NodeClass, for example after a new machine image is published) and <em>expiry</em> (<code>expireAfter</code>). It respects PDBs, and adds its own <strong>disruption budgets</strong> per NodePool: how many nodes may be disrupted at once, optionally only for some reasons and on a <strong>schedule</strong>:</p>
+
+<pre><code>disruption:
+  consolidationPolicy: WhenEmptyOrUnderutilized
+  budgets:
+    - nodes: "10%"                          <span class="c"># normally: one node in ten at a time</span>
+    - nodes: "0"                            <span class="c"># on-sale window: no voluntary disruption at all</span>
+      schedule: "30 9 * * *"                <span class="c"># cron, in UTC: from 09:30 UTC…</span>
+      duration: 3h                          <span class="c"># …for three hours</span></code></pre>
+
+<p>Budgets combine: the most restrictive active one wins. Generated from the on-sale calendar, like <a href="15-autoscaling.html">Chapter 15</a>'s pre-scaling, a schedule like this makes the cluster hold still while it matters, and catch up afterwards.</p>
+
+<!-- ======================================================== 16.5 -->
+<h2 class="sec" id="s16-5"><span class="n">16.5</span>Involuntary disruptions: Spot and zones</h2>
+
+<p><strong>Spot</strong> instances can be reclaimed with two minutes' notice. Karpenter listens for the notices (through an SQS queue fed by EventBridge) and cordons and drains the node at once, so pods get most of those two minutes to stop gracefully; without Karpenter, the AWS Node Termination Handler does the same. Budgets can't refuse a reclaim: workloads on Spot must tolerate losing pods at any moment, which is why <a href="07-jobs.html">Chapter 7</a> made the jobs idempotent before moving them there.</p>
+
+<p>A <strong>zone outage</strong> takes a third of the nodes at once. Nothing in this chapter prevents it; <a href="14-scheduling.html">Chapter 14</a>'s spread makes it survivable, if the other zones have room for the lost pods' replacements: capacity planning for an on-sale includes a zone's worth of spare. AWS's Application Recovery Controller can also <em>shift</em> an EKS cluster away from a zone that's misbehaving but not dead (a zonal shift), and <a href="index.html#ch25">Chapter 25</a>'s tabletop exercise practises it.</p>
+
+<div class="box box-provider">
+  <p class="label">On AKS and GKE</p>
+  <p>Both drain nodes during upgrades and respect PDBs. AKS uses a <em>max surge</em> setting per node pool and offers planned maintenance windows; GKE offers surge and blue-green node pool upgrades, maintenance windows and exclusions (periods with no upgrades), the counterpart of the schedules above. AKS node auto-provisioning has Karpenter's disruption budgets; Spot VMs on Azure and Spot VMs on Google Cloud give 30 seconds' notice, less than AWS's two minutes.</p>
+</div>
+
+<!-- ======================================================== 16.6 -->
+<h2 class="sec" id="s16-6"><span class="n">16.6</span>Lab: draining with and without a budget</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 16 · Drains, PDBs, a budget that blocks</p>
+  <p><strong>You'll</strong> model a node-group upgrade, then on the lab cluster drain a node with no budget, drain another with one, and make a budget that blocks maintenance. <strong>You need</strong> Python 3, <code>drainsim.py</code> from the book's lab folder, and the lab cluster. <strong>Cost:</strong> nothing.</p>
+  <p><strong>What was run for this book:</strong> step 1 (the model), output as printed. The cluster steps are <strong>written, not yet run</strong>; their outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The model.</strong> Six checkout pods on three old nodes; checkout needs five ready pods; replacements take 30 seconds to become ready, and the upgrade waits a minute between batches for the next new node:
+<p class="code-title"><span>drainsim.py</span><span>Python 3.8+</span></p>
+<pre><code><span class="c"># drainsim.py · Chapter 16: a node-group upgrade drains nodes; how many checkout pods stay ready?</span>
+<span class="c"># Six checkout pods, two on each of three old nodes. Replacement pods need 30 s to become ready.</span>
+<span class="c"># Checkout needs 5 ready pods for normal traffic. The upgrade waits 60 s between batches (a new node starting).</span>
+NEEDED, START_SECONDS, GAP = 5, 30, 60
+
+
+def upgrade(name, nodes_at_once, max_unavailable=None):
+    pods = [{"node": f"old-{i // 2}", "ready_at": -1} for i in range(6)]
+    old_nodes = ["old-0", "old-1", "old-2"]
+    draining, lowest, short_seconds, t, next_batch = [], 6, 0, 0, 0
+    while old_nodes or draining:
+        if not draining and t &gt;= next_batch:               <span class="c"># start the next batch of drains</span>
+            draining, old_nodes = old_nodes[:nodes_at_once], old_nodes[nodes_at_once:]
+        for node in draining:
+            for pod in [p for p in pods if p["node"] == node]:
+                not_ready = sum(1 for p in pods if p["ready_at"] &gt; t)
+                if max_unavailable is not None and not_ready &gt;= max_unavailable:
+                    break                                  <span class="c"># the eviction API refuses: the budget is used up</span>
+                pod["node"], pod["ready_at"] = "new", t + START_SECONDS   <span class="c"># evicted; replacement starts</span>
+        if draining and not [n for n in draining if any(p["node"] == n for p in pods)]:
+            next_batch = t + GAP                           <span class="c"># batch drained: the next waits for a new node</span>
+        draining = [n for n in draining if any(p["node"] == n for p in pods)]
+        ready = sum(1 for p in pods if p["ready_at"] &lt;= t)
+        lowest = min(lowest, ready)
+        short_seconds += ready &lt; NEEDED
+        t += 1
+    while any(p["ready_at"] &gt; t for p in pods):            <span class="c"># let the last replacements finish</span>
+        ready = sum(1 for p in pods if p["ready_at"] &lt;= t)
+        lowest, short_seconds, t = min(lowest, ready), short_seconds + (ready &lt; NEEDED), t + 1
+    print(f"{name:&lt;40}{lowest:&gt;14}{short_seconds:&gt;16} s{t:&gt;10} s")
+
+
+print(f"{'drain':&lt;40}{'fewest ready':&gt;14}{'below 5 ready':&gt;18}{'took':&gt;11}")
+upgrade("one node at a time, no budget", 1)
+upgrade("two nodes at once, no budget", 2)
+upgrade("two nodes at once, maxUnavailable: 1", 2, max_unavailable=1)</code></pre>
+<pre><code>python3 drainsim.py</code></pre>
+<pre><code>drain                                     fewest ready     below 5 ready       took
+one node at a time, no budget                        4              90 s       150 s
+two nodes at once, no budget                         2              60 s        90 s
+two nodes at once, maxUnavailable: 1                 5               0 s       210 s</code></pre>
+  Without a budget, even one node at a time costs a minute and a half below the minimum; two at a time, Stagedoor's 12 September, drops to two pods. With the budget, the batch size stops mattering: evictions wait for readiness, the service never drops below five, and the upgrade takes two minutes longer.</li>
+  <li><strong>Six pods that take 15 seconds to become ready.</strong>
+<p class="code-title"><span>checkout-slow.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># checkout-slow.yaml · six pods that take 15 seconds to become ready</span>
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: checkout}
+spec:
+  replicas: 6
+  selector: {matchLabels: {app: checkout}}
+  template:
+    metadata: {labels: {app: checkout}}
+    spec:
+      containers:
+        - name: checkout
+          image: busybox:1.37
+          command: ["sh", "-c", "sleep 15; touch /tmp/ready; exec sleep 3600"]
+          readinessProbe: {exec: {command: ["test", "-f", "/tmp/ready"]}, periodSeconds: 2}
+          resources: {requests: {cpu: 10m, memory: 8Mi}, limits: {memory: 16Mi}}</code></pre>
+<pre><code>kubectl apply -f checkout-slow.yaml
+kubectl rollout status deployment/checkout
+kubectl get pods -l app=checkout -o wide --no-headers | awk '{print $7}' | sort | uniq -c</code></pre>
+  Expect six ready pods spread over the three workers (the default spreading preference usually gives two each).</li>
+  <li><strong>Drain without a budget.</strong> In a second terminal, watch the ready count; in the first, drain the node with the most checkout pods:
+<pre><code>while true; do kubectl get deployment checkout -o jsonpath='{.status.readyReplicas}{"\n"}'; sleep 1; done   <span class="c"># terminal 2</span>
+kubectl drain lab-worker --ignore-daemonsets --delete-emptydir-data</code></pre>
+  Expect the drain to evict lab-worker's checkout pods at once and finish in seconds, and the ready count to drop by that many (to 4, with two there) for about 15 seconds, until the replacements are ready. Bring the node back: <code>kubectl uncordon lab-worker</code>.</li>
+  <li><strong>Drain with a budget.</strong>
+<p class="code-title"><span>checkout-pdb.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># checkout-pdb.yaml · at most one checkout pod disrupted at a time</span>
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: checkout}
+spec:
+  maxUnavailable: 1
+  selector: {matchLabels: {app: checkout}}
+  unhealthyPodEvictionPolicy: AlwaysAllow</code></pre>
+<pre><code>kubectl apply -f checkout-pdb.yaml
+kubectl get pdb checkout
+kubectl drain lab-worker2 --ignore-daemonsets --delete-emptydir-data</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME       MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+checkout   N/A             1                 1                     2s
+node/lab-worker2 cordoned
+evicting pod default/checkout-7d9f8c6b5-k2xqp
+evicting pod default/checkout-7d9f8c6b5-r8m4t
+error when evicting pods/"checkout-7d9f8c6b5-r8m4t" -n "default" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+pod/checkout-7d9f8c6b5-k2xqp evicted
+evicting pod default/checkout-7d9f8c6b5-r8m4t
+error when evicting pods/"checkout-7d9f8c6b5-r8m4t" -n "default" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
+…
+pod/checkout-7d9f8c6b5-r8m4t evicted
+node/lab-worker2 drained</code></pre>
+  One eviction at a time, each waiting until the previous replacement was ready; the loop in terminal 2 never shows less than 5. <code>kubectl uncordon lab-worker2</code>.</li>
+  <li><strong>Break it on purpose: a budget that allows nothing.</strong>
+<pre><code>kubectl patch pdb checkout --type=json -p '[{"op":"remove","path":"/spec/maxUnavailable"},{"op":"add","path":"/spec/minAvailable","value":6}]'
+kubectl get pdb checkout
+kubectl drain lab-worker3 --ignore-daemonsets --delete-emptydir-data --timeout=60s; echo "exit $?"</code></pre>
+  Expect <code>ALLOWED DISRUPTIONS 0</code>, a minute of refused evictions, then <code>error: unable to drain node "lab-worker3" due to error: … global timeout reached: 1m0s</code> and exit 1: the node is cordoned and still full. This is what a node-group update meets in production, until it times out or someone forces it. <code>kubectl uncordon lab-worker3</code>.</li>
+  <li><strong>Clean up.</strong>
+<pre><code>kubectl delete -f checkout-pdb.yaml -f checkout-slow.yaml
+kubectl get nodes      <span class="c"># all Ready, none SchedulingDisabled</span></code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS: a real drain and Karpenter's budgets (written, not yet run)</p>
+  <p>Repeat steps 2–5 on the sitting's cluster: draining a real node also shows DaemonSet pods (<code>aws-node</code>, <code>kube-proxy</code>) being skipped by <code>--ignore-daemonsets</code>. With Karpenter from <a href="15-autoscaling.html">Chapter 15</a> installed, add budgets to the <code>lab</code> NodePool and watch consolidation respect them:</p>
+<pre><code>kubectl patch nodepool lab --type=merge -p '{"spec":{"disruption":{"budgets":[{"nodes":"0"}]}}}'
+kubectl scale deployment inflate --replicas=4 &amp;&amp; sleep 120 &amp;&amp; kubectl scale deployment inflate --replicas=0
+kubectl get nodeclaims; kubectl describe nodepool lab | grep -A3 -i disruption
+kubectl patch nodepool lab --type=merge -p '{"spec":{"disruption":{"budgets":[{"nodes":"10%"}]}}}'
+kubectl get nodeclaims -w</code></pre>
+  <p>Expect the empty node to stay while the budget is <code>"0"</code>, and to be removed within a couple of minutes of setting it to 10%. This ends sitting 3: delete the deployments and the NodePool, then <code>./lab-down.sh</code>.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Change the model's <code>START_SECONDS</code> to 90 (a slow-starting service) and see how long the budgeted upgrade takes: what does that mean for a maintenance window? (2) Give the checkout pods a 20-second <code>terminationGracePeriodSeconds</code> with a slow shutdown, and see that a drain waits for graceful termination too. (3) Write the Karpenter budget schedule for an on-sale on Saturday at 20:00 Lisbon time, remembering that Karpenter's schedules are in UTC (and Lisbon is UTC+1 in summer).</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: hold still when it matters</p>
+  <p>Every multi-replica service now gets a PodDisruptionBudget from the platform template: <code>maxUnavailable: 1</code> (or 10% for large ones) with <code>AlwaysAllow</code> for unhealthy pods; an alert fires on any budget stuck at zero allowed disruptions for an hour. The node group's update setting is back to one node at a time, and node updates now go through Karpenter's drift, which respects the budgets.</p>
+  <p>Karpenter's NodePools get two budgets: 10% of nodes normally, and zero from 30 minutes before each on-sale to two hours after, generated from the same calendar as the pre-scaling of <a href="15-autoscaling.html">Chapter 15</a>. Spot stays for batch only. And for Maré Festival, the platform group declares a change freeze from Friday 6 October to the end of the on-sale on Friday 13 October: no node updates, no cluster changes, routes frozen (<a href="10-ingress-gateway.html">Chapter 10</a>), only fixes approved by Rafaela and Sasha together.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s16-7"><span class="n">16.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 16.2 · Disruption symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Capacity drops during node maintenance</td><td><code>kubectl get pdb -A</code></td><td>no budget for the service, or several nodes drained at once</td></tr>
+      <tr><td>A drain or node-group update hangs</td><td><code>kubectl get pdb -A</code> (ALLOWED DISRUPTIONS 0)</td><td>a budget that allows nothing, or replacements that can't be scheduled (spread rules, no room), so the budget never frees up</td></tr>
+      <tr><td>Karpenter never removes empty nodes</td><td><code>kubectl describe nodepool</code>; node events</td><td>a budget of 0 in force, pods with <code>karpenter.sh/do-not-disrupt</code>, or a blocking PDB</td></tr>
+      <tr><td>Pods killed at random times on Spot nodes</td><td>node events (interruption)</td><td>Spot reclaims: expected; keep only interruption-tolerant work there</td></tr>
+      <tr><td>A crash-looping pod blocks a drain</td><td>the PDB's <code>unhealthyPodEvictionPolicy</code></td><td>the default lets unhealthy pods count against the budget; use <code>AlwaysAllow</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum16">
+  <h2 class="sec" id="sum16"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Voluntary</strong> disruptions (drains, consolidation, upgrades) go through the eviction API and respect budgets; <strong>involuntary</strong> ones (failures, Spot, zones) don't.</li>
+    <li>A drain cordons and evicts; without a budget it doesn't wait for replacements to be ready.</li>
+    <li>A <strong>PodDisruptionBudget</strong> limits disruptions at once: prefer <code>maxUnavailable</code>, never allow zero, use <code>AlwaysAllow</code> for unhealthy pods.</li>
+    <li>Node-group updates and Karpenter respect budgets; Karpenter's own <strong>disruption budgets</strong> can stop voluntary disruption on a schedule.</li>
+    <li>Survive involuntary disruption with replicas, spread and spare capacity; hold still around big events with schedules and a change freeze.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Voluntary disruption</dt><dd>A pod stopped on purpose through the eviction API, such as by a node drain or consolidation; budgets apply.</dd>
+    <dt>Involuntary disruption</dt><dd>A pod lost without being asked, such as by hardware failure, a zone outage or a Spot reclaim.</dd>
+    <dt>Drain</dt><dd>Cordoning a node and evicting its pods so it can be removed or maintained.</dd>
+    <dt>Eviction API</dt><dd>The API through which tools ask to stop a pod gracefully; it refuses evictions that would break a PodDisruptionBudget.</dd>
+    <dt>PodDisruptionBudget</dt><dd>An object limiting how many of a set of pods may be voluntarily disrupted at the same time.</dd>
+    <dt>Consolidation</dt><dd>Karpenter removing empty nodes or replacing underused ones with fewer or cheaper nodes.</dd>
+    <dt>Disruption budget (Karpenter)</dt><dd>A NodePool limit on how many nodes Karpenter may disrupt at once, optionally on a schedule.</dd>
+    <dt>Change freeze</dt><dd>A period in which only approved, urgent changes are made, around an important event.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Which of these does a PodDisruptionBudget protect against: a node drain, a Spot reclaim, <code>kubectl delete pod</code>, Karpenter consolidation? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>The node drain and Karpenter consolidation, which use the eviction API. Not a Spot reclaim (involuntary; Karpenter drains on notice, but the node goes regardless) and not <code>kubectl delete pod</code>, which bypasses the eviction API.</p></details>
+    </li>
+    <li>
+      <p>Explain why replacing nodes strictly one at a time, without a budget, still reduces a service's capacity. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Draining a node evicts all its pods at once and doesn't wait for their replacements to become ready. Every pod that was on that node is missing until its replacement is scheduled, started and ready, so the service loses as many pods as the node held, for as long as replacements take, at each step.</p></details>
+    </li>
+    <li>
+      <p>A service runs 4–20 replicas under an autoscaler. Write its PodDisruptionBudget, and explain why not <code>minAvailable: 4</code>. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>maxUnavailable: 1</code> (or <code>10%</code>, which rounds up to 1 for small counts), with the service's selector and <code>unhealthyPodEvictionPolicy: AlwaysAllow</code>. <code>minAvailable: 4</code> allows zero disruptions whenever the autoscaler is at its minimum of 4, blocking every drain during quiet periods, exactly when maintenance happens.</p></details>
+    </li>
+    <li>
+      <p>A managed node group update has been stuck for an hour, with one node cordoned and still running pods. What do you check? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p><code>kubectl get pdb -A</code> for budgets with 0 allowed disruptions, and the pods left on the node. Either a budget can never allow an eviction (minAvailable equal to replicas, a single-replica service with a budget), or the evicted pods' replacements can't be scheduled (spread rules with no room in their zone, insufficient capacity), so the budget never frees up. Fix the budget or capacity; don't force the update on a busy cluster.</p></details>
+    </li>
+    <li>
+      <p>Design the disruption rules for Stagedoor's production cluster around Maré Festival's on-sale. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>PDBs on every multi-replica service (<code>maxUnavailable: 1</code> or 10%, <code>AlwaysAllow</code>), an alert on budgets stuck at 0. Karpenter budgets of 10% normally and 0 from well before to well after the on-sale, generated from the calendar; no node-group or cluster upgrades in the freeze week; Spot only for batch, with batch paused during the on-sale. Spread across zones with a zone's worth of spare capacity pre-scaled; a zonal-shift runbook practised in a tabletop (Chapter 25).</p></details>
+    </li>
+    <li>
+      <p>Compare a PodDisruptionBudget with a Deployment's <code>maxUnavailable</code>. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>The Deployment's <code>maxUnavailable</code> limits how many pods its own rollouts take away at once; it doesn't affect drains or consolidation. A PDB limits voluntary disruptions from outside the Deployment (drains, autoscalers, upgrades) through the eviction API; it doesn't limit rollouts. A service needs both: safe rollouts and safe maintenance.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/concepts/workloads/pods/disruptions/">Disruptions</a>, <a href="https://kubernetes.io/docs/tasks/run-application/configure-pdb/">Specifying a disruption budget</a> and <a href="https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/">Safely drain a node</a>.</li>
+    <li>Amazon EKS: <a href="https://docs.aws.amazon.com/eks/latest/userguide/update-managed-node-group.html">Updating a managed node group</a> and <a href="https://docs.aws.amazon.com/eks/latest/userguide/zone-shift.html">zonal shift</a>; Karpenter: <a href="https://karpenter.sh/docs/concepts/disruption/">Disruption</a>.</li>
+    <li>On this shelf: Handbook 3, Chapter 8 (maintenance windows on servers).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="index.html#ch17">17 · RBAC and namespaces per team</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 4 · Kubernetes in Practice</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

@@ -1,6 +1,6 @@
 # Handoff: Handbook 4 · Kubernetes in Practice
 
-Status as of **2026-12-01**: **Parts I–II (chapters 1–8) and Appendix C written and checked; `next=9`.** Progress: §7;
+Status as of **2026-12-02**: **Parts I–IV (chapters 1–16) and Appendix C written and checked; `next=17`.** Progress: §7;
 this book's own conventions (owner: "make the better judgment on what fits"): §8. The book is
 registered and on the shelf as "coming soon · 25 chapters planned", with a "next up" badge on Chapter 1. Outline,
 story (§3, team leads named), the two-track lab plan (kind and EKS, §4) and the EKS budget guardrails (§4.2) are
@@ -344,8 +344,8 @@ overflow; print (A4) of `all.html`: 0 clipped blocks.
 The owner asked for judgment over copying Handbooks 1–3's pattern exactly. What Handbook 4 does differently, and why:
 
 1. **One lab cluster file for the whole book**: `lab/kind-lab.yaml`, one control plane and three workers labelled
-   `topology.kubernetes.io/zone` = `lab-a/b/c` (for ch. 14), control plane labelled `ingress-ready` with ports
-   8080/8443 mapped (for ch. 10). Chapter 3 now uses it (four nodes; expected outputs updated). If ch. 12's network
+   `topology.kubernetes.io/zone` = `lab-a/b/c` (for ch. 14). (The ingress port mappings were removed on 2026-12-02:
+   ch. 10 uses Envoy Gateway reached with `kubectl port-forward`, since ingress-nginx is retired.) Chapter 3 now uses it (four nodes; expected outputs updated). If ch. 12's network
    policies need Calico (kindnet may or may not enforce them in the pinned kind version: check when writing),
    Part III creates its own cluster with `disableDefaultCNI`.
 2. **One cluster per part**, on both tracks: created at the part's first lab, deleted at its end. The kind track
@@ -425,3 +425,57 @@ Facts stated that weren't verifiable here, to check on the first real run: the `
 Kubernetes versions); native sidecars stable since 1.33; ESO's `external-secrets.io/v1` API (older releases
 `v1beta1`, the chapter says so); EKS's default KMS envelope encryption on current versions; the EBS CSI
 `tagSpecification_N` parameter and service-account name `ebs-csi-controller-sa`.
+
+### Part III (chapters 9–12): written 2026-12-02
+
+| Ch. | Story (casebook §5) | Lab | Run here? | EKS variant |
+| --- | --- | --- | --- | --- |
+| 9 | Tue 9 May 2028, `app: event` vs `events`; ndots DNS timeouts | Service with a typo, EndpointSlices, kube-proxy rules, resolv.conf, `ndots.py`, CoreDNS query log | `ndots.py` **run** (ndots 5 and 2), outputs as printed; cluster steps **written, not run** | installs the AWS Load Balancer Controller (Pod Identity, `defaultTags`), NLB with `ip` targets: **written, not run** |
+| 10 | Wed 24 May 2028, IngressGroup conflict; waiting-room canary | Envoy Gateway on kind: GatewayClass, Gateway with allowed namespaces, two teams' HTTPRoutes, 90/10 then 50/50, a refused route | **written, not run** (version pinned by the reader: `EG=v1.x.y`) | ALB Ingress with readiness gates and a 30 s deregistration delay; Ch. 5's step 7 behind it: **written, not run** |
+| 11 | Fri 12 May 2028, a full `/24` | `ipbudget.py` (warm ENI, WARM_IP_TARGET, prefixes, custom networking); kind's pod ranges | `ipbudget.py` **run**, output as printed; kind step **written, not run** | fill a t3.medium (17 pods), prefix delegation via the add-on's configuration, a `--max-pods-per-node 110` node group: **written, not run** |
+| 12 | Tue 13 Jun 2028, scan-api open to all | `policycheck.py`; five pods in four namespaces; `matrix.sh`; deny, AND allow, the OR dash, egress + DNS | `policycheck.py` **run**; `matrix.sh` ShellCheck-clean; cluster steps **written, not run** | `enableNetworkPolicy` in the VPC CNI add-on, repeat: **written, not run** |
+
+Changes to earlier work made with Part III:
+- `kind-lab.yaml` lost its ingress port mappings and `ingress-ready` label (ch. 10 uses Envoy Gateway via
+  `kubectl port-forward`; ingress-nginx is retired); ch. 3's printed copy and text updated, Appendix C's table row
+  about busy ports removed.
+- Pod Identity roles in ch. 6, 8 and 9 are now named by eksctl (`--role-name` removed), so they're
+  `eksctl-hb4-lab-…` and inside the reaper's IAM permissions; `lab-down.sh` now also deletes customer-managed IAM
+  policies named `hb4-lab-…` except `hb4-lab-stop-spending` (ShellCheck clean; not run against AWS).
+- New lab files: `ndots.py`, `ipbudget.py`, `policycheck.py`; chapters 9, 11 and 12 are generated from `.tmpl`.
+
+Checks run for Part III: 17 printed lab files identical to `lab/`; 39 YAML documents parse and pass the sanity
+checks; `matrix.sh` ShellCheck-clean; ids, `aria-labelledby`, markers and in-page links resolve; the 6 new figures
+inspected at 1280 px light and dark and 375 px (fixed: Figure 10.1's label, Figure 12.1's arrow through a box); no
+page overflow; print of `all.html`: 0 clipped blocks.
+
+Facts to check on the first real run: kindnet enforcing NetworkPolicies in the pinned kind version (step 3 of
+Lab 12 detects it); the ingress-nginx retirement dates as stated (announced Nov 2025, maintenance ended Mar 2026);
+Envoy Gateway's Helm chart installing the Gateway API CRDs and its Service labels
+(`gateway.envoyproxy.io/owning-gateway-name/-namespace`); the AWS Load Balancer Controller's Gateway API support
+and `defaultTags` value; `aws eks update-addon` keys `ENABLE_PREFIX_DELEGATION`, `WARM_PREFIX_TARGET`,
+`enableNetworkPolicy`; the 1,024 packets-per-second limit per interface to the VPC resolver; eksctl's naming of
+Pod Identity roles.
+
+### Part IV (chapters 13–16): written 2026-12-02
+
+| Ch. | Story (casebook §5) | Lab | Run here? | EKS variant |
+| --- | --- | --- | --- | --- |
+| 13 | 1 Jun payouts OOM; 9 Jun checkout throttled at 250m | `burn.py` under `--cpus` none/2/1/0.5/0.25 + `cpu.stat`; OOMKilled pod; QoS classes; allocatable; LimitRange + ResourceQuota | `burn.py` **run** with Docker (4 CPUs, cgroup v1), outputs as printed; kind steps **written, not run** | metrics-server add-on, repeat: **written, not run** |
+| 14 | 20 Jun, six checkout pods in one zone | `schedsim.py`; spread on kind's pretend zones; a zone with no room; taint + toleration | `schedsim.py` **run**; kind steps **written, not run** | scale the node group to 3, spread across real zones: **written, not run** |
+| 15 | 14 Jul on-sale, CPU HPA too late | `onsale.py` (4 strategies); HPA on php-apache; KEDA cron pre-scaling | `onsale.py` **run** (trace checked: CPU+CA reaches 34/36 pods by 9 min); kind steps **written, not run** | Karpenter (stack `Karpenter-hb4-lab`, NodePool with an 8-CPU limit and `project` tag), inflate, consolidation: **written, not run** |
+| 16 | 12 Sep node update, 14 Sep consolidation | `drainsim.py`; drain without and with a PDB; a budget that blocks | `drainsim.py` **run**; kind steps **written, not run** | real drain; Karpenter budgets "0" then "10%": **written, not run** |
+
+Changes made with Part IV: `lab-down.sh` deletes a `Karpenter-hb4-lab` CloudFormation stack and `leftovers.sh`
+reports it (ShellCheck clean; fake-aws tested); Appendix C lists the four new downloads and Part IV's status.
+Ch. 14's step 5 was redesigned while writing: tainting a zone's only node with checkout's zone spread in force would
+leave 4 of 6 pods Pending (default `nodeTaintsPolicy: Ignore`); the chapter explains `nodeTaintsPolicy: Honor`.
+
+Checks run for Part IV: 21 printed lab files identical; 47 YAML documents sound; ids, markers and links resolve;
+4 new figures inspected at 1280 px light/dark and 375 px; no overflow; print clipping 0.
+
+Facts to check on the first real run: HPA default scale-up policy (4 pods or 100% per 15 s, max) and the php-apache
+numbers; metrics-server's `components.yaml` URL and `--kubelet-insecure-tls` on kind; KEDA cron trigger fields and
+the `keda-hpa-<name>` HPA name; Karpenter v1 field names (`consolidateAfter`, `budgets` with `schedule`/`duration`,
+`expireAfter`, `alias: al2023@latest`) and the pause image; the metrics-server EKS add-on name; t3.medium allocatable
+memory on EKS (~3.4 GiB stated).

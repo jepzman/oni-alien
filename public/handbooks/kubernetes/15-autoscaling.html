@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Autoscaling · Kubernetes in Practice</title>
+<meta name="description" content="Scaling pods on the right signal and nodes fast enough for a ten-minute on-sale: HPA, KEDA on the queue length, scheduled pre-scaling and Karpenter.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=ca41a78db7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 4</a> · <a href="index.html">Kubernetes in Practice</a></span><span>Part IV · Chapter 15</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · Scheduling, scaling, resilience</p>
+  <p class="chno">15</p>
+  <h1>Autoscaling</h1>
+  <p class="promise">An on-sale is ten minutes of traffic twenty times higher than the hour before. Scaling for it is a race between how fast demand arrives and how fast a signal notices, a decision is made, nodes are bought and pods become ready. This chapter takes the race apart: the Horizontal Pod Autoscaler and its lag, KEDA and better signals, Karpenter and faster nodes, and the cheapest trick of all for events you know are coming: scale before they start.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain how the Horizontal Pod Autoscaler computes replicas, and where its delay comes from.</li>
+      <li>Scale on a signal that leads demand (a queue, a schedule) with KEDA.</li>
+      <li>Explain how Karpenter and the Cluster Autoscaler add nodes, and why Karpenter is faster.</li>
+      <li>Pre-scale for known events, and keep headroom for unknown ones.</li>
+      <li>Use the Vertical Pod Autoscaler's recommendations without fighting the HPA.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="13-resources.html">Chapter 13</a> (requests) and <a href="14-scheduling.html">Chapter 14</a> (scheduling, priority).</li>
+      <li>Python 3, the lab cluster and <code>helm</code>.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Lab</dt><dd>45 minutes, a Python model and kind, free; EKS variant with Karpenter in sitting 3, about $0.10</dd>
+      <dt>Provider</dt><dd>EKS with Karpenter; AKS and GKE node autoscaling compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Friday 14 July 2028 a summer tour went on sale at 10:00, the biggest on the production cluster so far. Checkout scaled the way it had on ECS, only through Kubernetes: a Horizontal Pod Autoscaler with a CPU target of 60%, and the Cluster Autoscaler adding nodes to the managed node groups when pods were pending. The waiting room let fans through at 10:00; checkout's replicas began to grow at 10:01; new nodes joined from 10:04; checkout caught up at about 10:06. In those six minutes, 9% of checkout attempts failed and fans were sent back to the queue.</p>
+  <p>Maré Festival's on-sale is twelve weeks away, with twenty times the fans. Rafaela's question for the review: why does scaling start after the fans have arrived, when the on-sale has been in the calendar for a month?</p>
+</aside>
+
+<!-- ======================================================== 15.1 -->
+<h2 class="sec" id="s15-1"><span class="n">15.1</span>The race</h2>
+
+<p class="lead">Every reactive autoscaler goes through the same steps, and each one takes time:</p>
+
+<figure class="wide" id="fig15-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 210" role="img" aria-labelledby="fig15-1-t fig15-1-d">
+      <title id="fig15-1-t">Where scaling time goes</title>
+      <desc id="fig15-1-d">A timeline of a reactive scale-up, left to right. Demand arrives at 10:00. First, the signal must show it: CPU averaged over a minute rises slowly and can't show more than 100 percent, while a queue's length shows the arrival at once. Second, the autoscaler's loop notices on its next run, every 15 seconds, and decides how many pods to add, at most doubling per step by default. Third, if the nodes have no room, new nodes must be bought: minutes with the Cluster Autoscaler and node groups, about a minute with Karpenter. Fourth, each pod starts and passes readiness: tens of seconds. Pre-scaling moves all four steps before 10:00.</desc>
+      <defs><marker id="c15ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <path class="wire" d="M10 30 H746" marker-end="url(#c15ah)"/><text class="t-small" x="10" y="20">10:00 demand arrives</text><text class="t-small" x="746" y="20" text-anchor="end">capacity matches demand</text>
+      <rect class="node" x="10" y="44" width="170" height="70" rx="5"/><text class="t-label" x="22" y="66">1 · signal</text><text class="t-small" x="22" y="86">CPU: a minute's average</text><text class="t-small" x="22" y="102">queue: at once</text>
+      <rect class="node" x="190" y="44" width="170" height="70" rx="5"/><text class="t-label" x="202" y="66">2 · decision</text><text class="t-small" x="202" y="86">every 15 s; at most</text><text class="t-small" x="202" y="102">doubling per step</text>
+      <rect class="node-accent" x="370" y="44" width="200" height="70" rx="5"/><text class="t-label on-accent" x="382" y="66">3 · nodes</text><text class="t-small on-accent" x="382" y="86">node groups: minutes</text><text class="t-small on-accent" x="382" y="102">Karpenter: about 1 min</text>
+      <rect class="node" x="580" y="44" width="170" height="70" rx="5"/><text class="t-label" x="592" y="66">4 · pods ready</text><text class="t-small" x="592" y="86">pull, start, readiness:</text><text class="t-small" x="592" y="102">tens of seconds</text>
+      <rect class="pub" x="10" y="134" width="740" height="56" rx="5"/><text class="t-label" x="22" y="156">pre-scaling: do all four before 10:00</text><text class="t-small" x="22" y="176">a known event needs no signal, no decision and no waiting for nodes: only a schedule</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 15.1</b> Reactive scaling is a sum of delays. A better signal removes the first, faster nodes shrink the third, and pre-scaling removes them all for events you know about.</figcaption>
+</figure>
+
+<!-- ======================================================== 15.2 -->
+<h2 class="sec" id="s15-2"><span class="n">15.2</span>The Horizontal Pod Autoscaler</h2>
+
+<p>The <span class="term">Horizontal Pod Autoscaler</span> (HPA) changes a Deployment's (or StatefulSet's) <code>replicas</code> to keep a metric near a target. Every 15 seconds it computes:</p>
+
+<pre><code>desired replicas = ceil( current replicas × current metric value / target value )</code></pre>
+
+<p>With CPU as the metric, “current value” is average usage as a percentage of the pods' <strong>requests</strong> (<a href="13-resources.html">Chapter 13</a>: requests matter here too), read from <code>metrics-server</code>, which samples about every 15 seconds and averages over a window. Its <code>behavior</code> settings limit how fast it moves: by default it may roughly double per step going up, and it waits five minutes of lower values (the <em>stabilisation window</em>) before scaling down, so a brief dip doesn't throw away capacity.</p>
+
+<p>CPU is a good signal for steady growth and a poor one for an on-sale. It <strong>lags</strong>: it's an average of the recent past. It <strong>saturates</strong>: a pod can't use more than it has, so a service needing four times its capacity shows the same 100% as one needing 1.7 times, and the HPA scales by the smaller amount, step after step. And it measures the <strong>effect</strong> of load, not the load: fans waiting in the queue use no checkout CPU at all.</p>
+
+<!-- ======================================================== 15.3 -->
+<h2 class="sec" id="s15-3"><span class="n">15.3</span>Better signals with KEDA</h2>
+
+<p>The HPA can use other metrics through adapters, but the simplest route is <span class="term">KEDA</span> (Kubernetes Event-Driven Autoscaling). You describe a <code>ScaledObject</code>: which workload, which <strong>triggers</strong> (dozens of them: queue lengths in SQS, Kafka or RabbitMQ, Prometheus queries, HTTP request rates, schedules), and the bounds; KEDA creates and drives an HPA for you, and can scale to zero when there's nothing to do. Two triggers matter for an on-sale:</p>
+
+<ul>
+  <li><strong>A leading signal</strong>: the waiting room's queue, or the rate at which it admits fans. It rises at 10:00:01, before checkout's CPU moves at all. One pod per 25 fans admitted per second is a rule KEDA can apply directly.</li>
+  <li><strong>A schedule</strong>: KEDA's <code>cron</code> trigger holds a minimum number of replicas between two times. An on-sale at 10:00 gets 40 checkout pods from 09:30 to 11:00, and the nodes come with them (<a href="#s15-4">Section 15.4</a>), well before anyone arrives.</li>
+</ul>
+
+<p>When several triggers are set, KEDA uses whichever asks for the most replicas, so the schedule provides the floor and the queue handles surprises above it. Don't also attach a separate HPA to the same workload: KEDA's HPA is the one.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Scale on what causes load, not on what load causes, and for events in the calendar, scale before they start.</p>
+</div>
+
+<!-- ======================================================== 15.4 -->
+<h2 class="sec" id="s15-4"><span class="n">15.4</span>Node autoscaling: Cluster Autoscaler and Karpenter</h2>
+
+<p>More pods need somewhere to run. When pods are <code>Pending</code> because no node has room, a node autoscaler adds nodes; when nodes are underused, it removes them.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 15.1 · Two node autoscalers on EKS</caption>
+    <thead><tr><th></th><th>Cluster Autoscaler</th><th>Karpenter</th></tr></thead>
+    <tbody>
+      <tr><td>Adds capacity by</td><td>raising the desired size of an existing node group (an EC2 Auto Scaling group), one instance type per group</td><td>choosing and launching instances directly (EC2 Fleet), from any types allowed by a <code>NodePool</code>, sized for the pending pods</td></tr>
+      <tr><td>Speed</td><td>minutes: notice, resize the group, launch, join</td><td>about a minute from pending pod to ready node</td></tr>
+      <tr><td>Removes capacity by</td><td>scaling down underused groups</td><td><strong>consolidation</strong>: deletes empty nodes and replaces underused ones with fewer or cheaper ones</td></tr>
+      <tr><td>Spot</td><td>Spot node groups, set up per group</td><td>a requirement in the NodePool; it picks from many types to lower interruptions, and handles the two-minute notices</td></tr>
+      <tr><td>Elsewhere</td><td>the standard on many clouds (AKS and GKE's node autoscaling build on it)</td><td>AWS first; an Azure provider exists (AKS's node auto-provisioning is based on it)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Karpenter is configured with two objects: a <code>NodePool</code> (what pods it may serve, which instance types, Spot or on-demand, zones, taints, how many CPUs in total at most, when to consolidate) and an <code>EC2NodeClass</code> (the AWS side: machine image, subnets, security groups, IAM role, tags). Stagedoor's production cluster gets two NodePools: on-demand capacity for services, and Spot capacity tainted for batch (<a href="14-scheduling.html">Chapter 14</a>). The NodePool's CPU <code>limits</code> are also a cost guard: Karpenter never buys past them, whatever is pending.</p>
+
+<!-- ======================================================== 15.5 -->
+<h2 class="sec" id="s15-5"><span class="n">15.5</span>Headroom, and the Vertical Pod Autoscaler</h2>
+
+<p>For surges you can't schedule, keep <strong>headroom</strong>: a deployment of placeholder pods (the tiny <code>pause</code> image, with requests the size of a few checkout pods) at a negative-value priority class. They hold nodes ready; when checkout scales, the scheduler preempts them at once (<a href="14-scheduling.html">Chapter 14</a>), checkout's pods start in seconds, and the placeholders, now pending, make the node autoscaler buy capacity in the background.</p>
+
+<p>The <span class="term">Vertical Pod Autoscaler</span> (VPA) changes a different number: each pod's requests. Its recommender watches usage and suggests requests; in recommendation-only mode it changes nothing and is a good source for <a href="13-resources.html">Chapter 13</a>'s numbers. Don't let VPA set CPU or memory on a workload that an HPA scales on the same metric: one adds pods because usage per pod is high, the other raises requests so usage per pod looks low, and they chase each other.</p>
+
+<div class="box box-provider">
+  <p class="label">On AKS and GKE</p>
+  <p>The HPA and KEDA work the same everywhere (AKS offers KEDA as a managed add-on). For nodes, AKS has the cluster autoscaler per node pool and <strong>node auto-provisioning</strong>, based on Karpenter; GKE has the cluster autoscaler with <strong>node auto-provisioning</strong> that creates node pools as needed, and in Autopilot you scale pods and Google provides the capacity. Pre-scaling for known events works on every platform; it's a schedule, not a feature.</p>
+</div>
+
+<!-- ======================================================== 15.6 -->
+<h2 class="sec" id="s15-6"><span class="n">15.6</span>Lab: the race, modelled and run</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 15 · HPA, KEDA, pre-scaling</p>
+  <p><strong>You'll</strong> model a ten-minute on-sale against four scaling strategies, then on the lab cluster watch an HPA follow CPU under load, and pre-scale with a KEDA schedule. <strong>You need</strong> Python 3, <code>onsale.py</code> from the book's lab folder, the lab cluster and <code>helm</code>. <strong>Cost:</strong> nothing.</p>
+  <p><strong>What was run for this book:</strong> step 1 (the model), output as printed. The cluster steps are <strong>written, not yet run</strong>; their outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The model.</strong> Demand jumps from 50 to 900 requests a second at 10:00; each checkout pod serves 25; the cluster starts with six pods and room for four more.
+<p class="code-title"><span>onsale.py</span><span>Python 3.8+</span></p>
+<pre><code><span class="c"># onsale.py · Chapter 15: a ten-minute on-sale against three ways of scaling checkout.</span>
+<span class="c"># Each pod serves 25 requests a second. Demand jumps from 50 to 900 a second at 10:00 and falls at 10:10.</span>
+<span class="c"># A model with round numbers, not a benchmark: compare the strategies, not the absolute values.</span>
+import math
+
+POD_RPS, SLOTS_PER_NODE = 25, 8
+
+
+def demand(t):                                   <span class="c"># t in seconds from 10:00</span>
+    return 900 if 0 &lt;= t &lt; 600 else 50
+
+
+def run(name, signal, node_delay, prescale=0):
+    ready = max(6, prescale)                     <span class="c"># pods serving</span>
+    starting = []                                <span class="c"># times at which pending pods become ready</span>
+    free_slots = 4 + max(0, prescale - 6)        <span class="c"># spare room on existing nodes (pre-scaling brought nodes too)</span>
+    nodes_coming = []                            <span class="c"># (time ready, slots)</span>
+    unserved, caught_up = 0, None
+    for t in range(-60, 900):
+        for when, slots in [n for n in nodes_coming if n[0] == t]:
+            free_slots += slots
+        nodes_coming = [n for n in nodes_coming if n[0] &gt; t]
+        ready += sum(1 for s in starting if s == t)
+        starting = [s for s in starting if s &gt; t]
+        if t % 15 == 0:                          <span class="c"># the autoscaler's loop</span>
+            want = signal(t, ready)
+            extra = want - ready - len(starting)
+            while extra &gt; 0 and free_slots &gt; 0:  <span class="c"># pods that fit start in 20 s</span>
+                starting.append(t + 20); free_slots -= 1; extra -= 1
+            if extra &gt; 0:                        <span class="c"># the rest wait for new nodes</span>
+                waiting = extra - sum(s for _, s in nodes_coming)
+                for _ in range(max(0, math.ceil(waiting / SLOTS_PER_NODE))):
+                    nodes_coming.append((t + node_delay, SLOTS_PER_NODE))
+        short = max(0, demand(t) - ready * POD_RPS)
+        if t &gt;= 0:
+            unserved += short
+            if caught_up is None and short == 0 and t &lt; 600:
+                caught_up = t
+    print(f"{name:&lt;44}{(caught_up if caught_up is not None else 600):&gt;7} s{unserved:&gt;12,}")
+
+
+def hpa_on_cpu(t, ready):                        <span class="c"># CPU averaged over the last minute; it can't show more than 100%</span>
+    used = sum(min(demand(s), ready * POD_RPS) for s in range(t - 60, t)) / 60
+    utilisation = used / (ready * POD_RPS)
+    return min(ready * 2, math.ceil(ready * utilisation / 0.6))   <span class="c"># target 60%, at most doubling per step</span>
+
+
+def keda_on_queue(t, ready):                     <span class="c"># the waiting room's queue shows demand as it arrives</span>
+    return math.ceil(demand(t) / POD_RPS * 1.1)
+
+
+print(f"{'strategy':&lt;44}{'caught up':&gt;9}{'unserved requests':&gt;18}")
+run("HPA on CPU, Cluster Autoscaler (nodes 180 s)", hpa_on_cpu, node_delay=180)
+run("HPA on CPU, Karpenter (nodes 60 s)", hpa_on_cpu, node_delay=60)
+run("KEDA on queue length, Karpenter", keda_on_queue, node_delay=60)
+run("KEDA, Karpenter, pre-scaled to 40 at 09:30", keda_on_queue, node_delay=60, prescale=40)</code></pre>
+<pre><code>python3 onsale.py</code></pre>
+<pre><code>strategy                                    caught up unserved requests
+HPA on CPU, Cluster Autoscaler (nodes 180 s)    600 s     280,250
+HPA on CPU, Karpenter (nodes 60 s)              320 s     146,250
+KEDA on queue length, Karpenter                  80 s      54,000
+KEDA, Karpenter, pre-scaled to 40 at 09:30        0 s           0</code></pre>
+  With CPU and slow nodes, checkout never catches up within the ten minutes (600 s means “not before the end”): CPU saturates at 100%, so each step only adds about two-thirds more pods, and every step waits three minutes for nodes. Faster nodes halve the shortfall; a leading signal cuts it to a fifth; pre-scaling removes it. The absolute numbers are the model's; the order isn't. Try <code>node_delay=30</code>, or a pod start of 60 s, and see which strategy cares.</li>
+  <li><strong>An HPA on CPU.</strong> Install metrics-server (kind needs it told to skip kubelet certificate checks), run Kubernetes' own example app and an HPA:
+<pre><code>kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+kubectl patch deployment metrics-server -n kube-system --type=json \
+  -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+kubectl create deployment php-apache --image=registry.k8s.io/hpa-example
+kubectl set resources deployment php-apache --requests=cpu=200m --limits=cpu=500m
+kubectl expose deployment php-apache --port=80
+kubectl autoscale deployment php-apache --cpu-percent=50 --min=1 --max=10
+kubectl run load --image=busybox:1.37 --restart=Never -- sh -c 'while true; do wget -q -O- http://php-apache; done'
+kubectl get hpa php-apache -w</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME         REFERENCE               TARGETS        MINPODS   MAXPODS   REPLICAS   AGE
+php-apache   Deployment/php-apache   cpu: 0%/50%    1         10        1          30s
+php-apache   Deployment/php-apache   cpu: 248%/50%  1         10        1          75s
+php-apache   Deployment/php-apache   cpu: 248%/50%  1         10        5          90s
+php-apache   Deployment/php-apache   cpu: 61%/50%   1         10        5          2m
+php-apache   Deployment/php-apache   cpu: 48%/50%   1         10        7          3m</code></pre>
+  The first reading takes a while to appear; then the HPA jumps (ceil(1 × 248 / 50) = 5, which its default policy of “up to four more pods or double, whichever is more, per 15 seconds” allows), and settles over a couple of minutes. Usage above 100% is possible here because it's measured against the 200m request, with a 500m limit. Stop the load (<code>kubectl delete pod load</code>) and watch the replicas stay up for about five minutes before falling: the scale-down stabilisation window.</li>
+  <li><strong>Pre-scaling with KEDA.</strong> Install KEDA and give checkout a scheduled floor that starts two minutes from now:
+<pre><code>helm repo add kedacore https://kedacore.github.io/charts
+helm install keda kedacore/keda -n keda --create-namespace
+kubectl wait -n keda deployment --all --for=condition=Available --timeout=3m
+kubectl create deployment checkout --image=busybox:1.37 --replicas=2 -- sleep 3600
+start=$(date -u -d '+2 min' '+%M %H' 2&gt;/dev/null || date -u -v+2M '+%M %H')
+end=$(date -u -d '+12 min' '+%M %H' 2&gt;/dev/null || date -u -v+12M '+%M %H')
+cat &gt; prescale.yaml &lt;&lt;EOF
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: {name: checkout}
+spec:
+  scaleTargetRef: {name: checkout}
+  minReplicaCount: 2
+  maxReplicaCount: 12
+  triggers:
+    - type: cron                       # the on-sale calendar: a floor of 9 pods for ten minutes
+      metadata: {timezone: Etc/UTC, start: "$start * * *", end: "$end * * *", desiredReplicas: "9"}
+EOF
+kubectl apply -f prescale.yaml
+kubectl get hpa                        # KEDA created it
+kubectl get deployment checkout -w</code></pre>
+  Expect an HPA named <code>keda-hpa-checkout</code>, the deployment to stay at 2 replicas until the start minute, then go to 9 within about 30 seconds, and back to 2 some minutes after the end (the scale-down window again). In production, the calendar of on-sales generates these triggers; add a second trigger on the waiting room's queue for what the calendar didn't predict.</li>
+  <li><strong>Clean up</strong> (keep the cluster for <a href="16-disruptions.html">Chapter 16</a>):
+<pre><code>kubectl delete scaledobject checkout; kubectl delete deployment checkout
+kubectl delete hpa php-apache; kubectl delete deployment php-apache; kubectl delete service php-apache
+kubectl delete pod load --ignore-not-found
+helm uninstall keda -n keda</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS: Karpenter buys a node (written, not yet run)</p>
+  <p>Karpenter needs IAM roles for itself and its nodes, an SQS queue for Spot interruption notices, and tags on the subnets and security group it may use. Follow the “Getting started” guide in Karpenter's documentation for an existing cluster, with three changes for this lab: name everything with <code>hb4-lab</code>, deploy its CloudFormation stack as <code>Karpenter-hb4-lab</code> (<code>lab-down.sh</code> deletes a stack with that name), and use this NodePool and EC2NodeClass, whose CPU limit caps what it can buy and whose tag lets the reaper find its instances:</p>
+<p class="code-title"><span>nodepool.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># nodepool.yaml · what Karpenter may buy for the lab: small instances, Spot first, 8 CPUs at most</span>
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata: {name: lab}
+spec:
+  template:
+    spec:
+      requirements:
+        - {key: karpenter.sh/capacity-type, operator: In, values: ["spot", "on-demand"]}
+        - {key: node.kubernetes.io/instance-type, operator: In, values: ["t3.medium", "t3a.medium", "t3.large"]}
+      nodeClassRef: {group: karpenter.k8s.aws, kind: EC2NodeClass, name: lab}
+      expireAfter: 6h
+  limits: {cpu: "8"}
+  disruption: {consolidationPolicy: WhenEmptyOrUnderutilized, consolidateAfter: 1m}
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata: {name: lab}
+spec:
+  role: KarpenterNodeRole-hb4-lab
+  amiSelectorTerms: [{alias: al2023@latest}]
+  subnetSelectorTerms: [{tags: {karpenter.sh/discovery: hb4-lab}}]
+  securityGroupSelectorTerms: [{tags: {karpenter.sh/discovery: hb4-lab}}]
+  tags: {project: hb4-lab}</code></pre>
+<pre><code>kubectl apply -f nodepool.yaml
+kubectl create deployment inflate --image=public.ecr.aws/eks-distro/kubernetes/pause:3.7 --replicas=0
+kubectl set resources deployment inflate --requests=cpu=1
+kubectl scale deployment inflate --replicas=4
+kubectl get nodeclaims -w                 <span class="c"># Karpenter's record of each node it launches</span></code></pre>
+  <p>Expect a NodeClaim within seconds, a new node <code>Ready</code> in about a minute, most likely a Spot t3 instance, and the pods running on it. Scale <code>inflate</code> back to 0 and watch consolidation remove the node about a minute later. Delete the NodePool before you stop: <code>lab-down.sh</code> does it first, so Karpenter terminates its own instances.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Add a <code>behavior</code> block to the php-apache HPA that allows scaling up by 300% per 15 seconds, and compare the climb. (2) Add a second, queue-like trigger to the ScaledObject (KEDA's <code>metrics-api</code> or <code>prometheus</code> scaler, against anything you can run on kind) and check that KEDA takes the larger of the two. (3) Install the VPA in recommendation-only mode and read its suggestion for php-apache after the load test.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: scaled before the fans arrive</p>
+  <p>Checkout's HPA is replaced by a KEDA ScaledObject with two triggers: a <code>cron</code> floor generated from the on-sale calendar (40 pods from 30 minutes before each big on-sale to an hour after) and the waiting room's admission rate (one pod per 25 fans a second), whichever asks for more. The waiting room and the gateway's proxies get the same treatment. Karpenter replaces the Cluster Autoscaler: an on-demand NodePool for services with a CPU limit that's reviewed before each big event, and a Spot NodePool tainted for batch. A small headroom of placeholder pods absorbs surprises.</p>
+  <p>The rerun came on Friday 28 July 2028, another tour on-sale. Checkout was at 40 pods at 09:31, on nodes Karpenter had bought for it; at 10:00 the queue opened; no checkout attempt failed; by 11:15 consolidation had returned the cluster to its usual size. Twenty times the fans for Maré will need more than 40 pods, which is now a number in a calendar, not a race.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s15-7"><span class="n">15.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 15.2 · Autoscaling symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>HPA shows <code>&lt;unknown&gt;</code></td><td><code>kubectl describe hpa</code>; <code>kubectl top pods</code></td><td>no metrics-server, or the pods have no CPU request to compute a percentage from</td></tr>
+      <tr><td>Scales too late for bursts</td><td>the timeline of the metric, replicas and pending pods</td><td>a lagging signal (CPU), slow nodes, slow pod starts; pre-scale or use a leading signal</td></tr>
+      <tr><td>Replicas flap up and down</td><td>the HPA's events</td><td>a short scale-down window, or VPA and HPA acting on the same metric</td></tr>
+      <tr><td>Pods <code>Pending</code>, no new nodes</td><td>Karpenter's logs; <code>kubectl get nodeclaims</code></td><td>NodePool limits reached, no instance type fits the requests, taints or zones the NodePool doesn't offer, IAM or subnet tags missing</td></tr>
+      <tr><td>Nodes keep being replaced</td><td>Karpenter's disruption events</td><td>consolidation on a busy cluster; set disruption budgets (<a href="16-disruptions.html">Chapter 16</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum15">
+  <h2 class="sec" id="sum15"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Reactive scaling is a sum of delays: signal, decision, nodes, pod start.</li>
+    <li>The <strong>HPA</strong> computes replicas from a metric and a target every 15 seconds; on CPU it lags, saturates and measures effects, not load.</li>
+    <li><strong>KEDA</strong> scales on leading signals (queues, rates) and schedules, and drives an HPA for you.</li>
+    <li><strong>Karpenter</strong> buys right-sized nodes in about a minute and consolidates them away; NodePool limits cap spending.</li>
+    <li>For known events, <strong>pre-scale</strong>; for unknown ones, keep <strong>headroom</strong>. Use the VPA's recommendations, not its control, beside an HPA.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Horizontal Pod Autoscaler</dt><dd>A controller that changes a workload's replica count to keep a metric near a target.</dd>
+    <dt>metrics-server</dt><dd>A cluster add-on that collects CPU and memory usage from kubelets for <code>kubectl top</code> and the HPA.</dd>
+    <dt>Stabilisation window</dt><dd>The period an HPA waits, looking at recent recommendations, before scaling down (five minutes by default).</dd>
+    <dt>KEDA</dt><dd>Kubernetes Event-Driven Autoscaling: scales workloads on external triggers such as queue lengths and schedules, through an HPA it manages.</dd>
+    <dt>Cluster Autoscaler</dt><dd>A node autoscaler that resizes existing node groups when pods are pending or nodes are underused.</dd>
+    <dt>Karpenter</dt><dd>A node autoscaler that launches right-sized instances directly for pending pods and consolidates underused nodes.</dd>
+    <dt>Vertical Pod Autoscaler</dt><dd>A component that recommends, and optionally applies, CPU and memory requests based on observed usage.</dd>
+    <dt>Pre-scaling</dt><dd>Raising capacity on a schedule before a known peak, instead of waiting for a signal.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>An HPA targets 60% CPU. Four pods average 90% of their requests. How many replicas does it ask for? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>ceil(4 × 90 / 60) = ceil(6) = 6, subject to its scale-up policy (by default it may roughly double per step, so 6 is allowed).</p></details>
+    </li>
+    <li>
+      <p>Explain why CPU usage alone makes an HPA scale up slowly when demand jumps to four times capacity. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Pods can't use more CPU than they have, so usage saturates near 100% of what's available whether demand is 1.7 or 4 times capacity. With a 60% target, each step multiplies replicas by at most about 1.67 (100/60), and the averaged metric lags behind. Reaching four times capacity takes several steps, each waiting for the metric to update, and for nodes if the pods don't fit.</p></details>
+    </li>
+    <li>
+      <p>An on-sale starts at 20:00 on Saturday. Write the KEDA <code>cron</code> trigger that holds 30 replicas from 19:30 to 21:00 Lisbon time that day. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>type: cron</code>, <code>metadata: {timezone: Europe/Lisbon, start: "30 19 * * 6", end: "0 21 * * 6", desiredReplicas: "30"}</code>. For a single date rather than every Saturday, generate the trigger from the calendar shortly before and remove it afterwards, or add the day of the month and month to the cron fields.</p></details>
+    </li>
+    <li>
+      <p>Pods have been <code>Pending</code> for five minutes and Karpenter hasn't launched anything. What do you check? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Karpenter's logs and events on the pending pods: whether the NodePool's CPU or memory <code>limits</code> are reached; whether any allowed instance type can fit the pods' requests; whether the pods' requirements (zones, architecture, taints they don't tolerate, node selectors) match what the NodePool offers; whether the EC2NodeClass finds subnets and security groups (discovery tags) and its IAM role works; whether Spot capacity is unavailable with no on-demand fallback; and <code>kubectl get nodeclaims</code> for launches that failed.</p></details>
+    </li>
+    <li>
+      <p>Design checkout's scaling for Maré Festival's on-sale, from the calendar to the nodes. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A KEDA ScaledObject with a cron floor generated from the on-sale calendar (enough pods for the forecast peak, from an hour before to well after), plus a trigger on the waiting room's admission rate for anything above the forecast, and a <code>maxReplicaCount</code> with margin. Karpenter on-demand NodePool for critical services with limits raised for the event, nodes in all three zones (spread constraints), headroom placeholders, images pre-pulled or small for fast starts, readiness that's honest. The waiting room itself scaled the same way, and the gateway's proxies. Rehearse with a load test at full size the week before, then freeze changes (Chapter 16).</p></details>
+    </li>
+    <li>
+      <p>Compare the Cluster Autoscaler with Karpenter for a cluster with spiky on-sales and nightly batch on Spot. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>The Cluster Autoscaler resizes predefined node groups: predictable, widely used, but slower (minutes), tied to each group's instance type, and Spot diversity needs many groups. Karpenter launches right-sized instances from a list of types in about a minute, diversifies Spot automatically, handles interruptions and consolidates aggressively; it's AWS-centric, and consolidation needs disruption budgets so it doesn't move critical pods at the wrong moment. For spiky on-sales and Spot batch, Karpenter fits better.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/">Horizontal Pod Autoscaling</a> and its <a href="https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale-walkthrough/">walkthrough</a> (the php-apache example).</li>
+    <li><a href="https://keda.sh/">KEDA</a>: scalers, including cron, AWS SQS and Prometheus.</li>
+    <li><a href="https://karpenter.sh/">Karpenter</a>: getting started with EKS, NodePools, disruption.</li>
+    <li>On this shelf: the Cloud &amp; DevOps notebook (autoscaling) and Handbook 7 (the metrics behind good signals).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="16-disruptions.html">16 · Disruptions, upgrades and PodDisruptionBudgets</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 4 · Kubernetes in Practice</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

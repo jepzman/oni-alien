@@ -1,0 +1,367 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 9. Body only. Generated into 09-services.html by scripts/gen_lab_appendix.py. -->
+<header class="opener">
+  <p class="eyebrow">Part III · Networking and traffic</p>
+  <p class="chno">9</p>
+  <h1>Services and cluster DNS</h1>
+  <p class="promise">Pods come and go, each with a new address. A Service gives a set of pods one stable name and address, and sends each connection to one of the pods that are ready. This chapter shows how a Service finds its pods, how a connection to its address reaches one of them, how names are resolved inside the cluster, and the two small settings, a label and <code>ndots</code>, behind a surprising share of Kubernetes networking problems.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain how a Service selects pods, and debug a Service with no endpoints.</li>
+      <li>Choose between ClusterIP, NodePort, LoadBalancer, headless and ExternalName Services.</li>
+      <li>Describe what kube-proxy does to make a Service's address work.</li>
+      <li>Read a pod's <code>/etc/resolv.conf</code>, predict the DNS queries a name causes, and cut the wasted ones.</li>
+      <li>Expose a Service through an AWS Network Load Balancer on EKS.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch3">Chapter 3</a> (labels and selectors) and <a href="#ch4">Chapter 4</a> (readiness).</li>
+      <li>Handbook 1, Chapters 5 (DNS) and 19 (container networking), if networking is new to you.</li>
+      <li>The lab cluster (<a href="#appC">Appendix C</a>) and Python 3.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes on kind, free; EKS variant in sitting 2, with an NLB, a few cents</dd>
+      <dt>Provider</dt><dd>any; AWS load balancers and VPC DNS noted</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 9 May 2028 Diogo's Fans team moved the events service, which serves event pages, to the staging cluster. The pods started, passed their probes and showed <code>1/1 Running</code>. The web front end, calling <code>http://events</code>, got nothing but connection errors all afternoon. Everyone looked at the pods; the pods were fine.</p>
+  <p>Two weeks later, in an on-sale load test, Sasha's checkout pods began logging DNS timeouts when calling the payment provider, <code>api.payments.example</code>, though nothing was wrong with the provider or its DNS. CoreDNS, the cluster's DNS server, was busier than checkout itself.</p>
+</aside>
+
+<!-- ======================================================== 9.1 -->
+<h2 class="sec" id="s9-1"><span class="n">9.1</span>Why Services exist</h2>
+
+<p class="lead">Every pod gets its own IP address, and every replacement gets a new one (<a href="#ch3">Chapter 3</a>). A caller can't keep a list of pod addresses up to date by itself. A <span class="term">Service</span> solves that: it has a stable virtual address (the <span class="term">ClusterIP</span>) and a stable DNS name, and it keeps track of which pods are behind it right now. Callers use the name; Kubernetes does the rest.</p>
+
+<figure class="wide" id="fig9-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 270" role="img" aria-labelledby="fig9-1-t fig9-1-d">
+      <title id="fig9-1-t">How a Service reaches its pods</title>
+      <desc id="fig9-1-d">A client pod asks DNS for events and gets the Service's virtual address, 10.96.140.21. Separately, the endpoints controller watches pods whose labels match the Service's selector, app equals events, and that are ready, and writes their addresses, 10.244.1.5, 10.244.2.7 and 10.244.3.4, into EndpointSlice objects. kube-proxy on every node watches Services and EndpointSlices and programs the node's packet rules so that a connection to 10.96.140.21 port 80 is rewritten to one of the three pod addresses, port 8080. A pod that's not ready is left out of the EndpointSlice, and a pod whose labels don't match the selector is never included at all.</desc>
+      <defs><marker id="c9ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="pub" x="10" y="20" width="150" height="60" rx="5"/><text class="t-label" x="22" y="42">client pod</text><text class="t-mono" x="22" y="64">GET http://events</text>
+      <path class="wire" d="M160 50 H206" marker-end="url(#c9ah)"/><text class="t-small" x="164" y="42">DNS</text>
+      <rect class="node" x="210" y="20" width="200" height="60" rx="5"/><text class="t-label" x="222" y="42">Service events</text><text class="t-mono" x="222" y="64">10.96.140.21:80</text>
+      <rect class="node" x="210" y="100" width="200" height="60" rx="5"/><text class="t-label" x="222" y="122">selector</text><text class="t-mono" x="222" y="144">app=events</text>
+      <path class="wire" d="M310 80 V96"/>
+      <rect class="node-accent" x="450" y="20" width="300" height="140" rx="5"/><text class="t-label on-accent" x="464" y="42">EndpointSlice (ready pods only)</text><text class="t-mono on-accent" x="464" y="66">10.244.1.5:8080</text><text class="t-mono on-accent" x="464" y="88">10.244.2.7:8080</text><text class="t-mono on-accent" x="464" y="110">10.244.3.4:8080</text><text class="t-small on-accent" x="464" y="140">written by the endpoints controller</text>
+      <path class="wire" d="M410 130 H446" marker-end="url(#c9ah)"/>
+      <rect class="priv" x="10" y="190" width="740" height="66" rx="5"/><text class="t-label" x="22" y="212">kube-proxy, on every node</text><text class="t-small" x="22" y="232">watches Services and EndpointSlices and programs packet rules (iptables, IPVS or nftables):</text><text class="t-small" x="22" y="248">a connection to 10.96.140.21:80 is rewritten to one ready pod's address, chosen per connection</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 9.1</b> The Service is a name, an address and a selector; the EndpointSlices are the current answer; kube-proxy turns the answer into packet rules on every node. Nothing listens on the Service's address itself.</figcaption>
+</figure>
+
+<p>The link between a Service and its pods is nothing but the <strong>selector</strong>: every ready pod in the Service's namespace whose labels match it. Not the Deployment, not the name. So a one-letter difference between the Service's selector and the pods' labels gives a Service with no endpoints: the DNS name resolves, the address exists, and every connection fails. That was the Fans team's Tuesday afternoon (<code>app: event</code> in the Service, <code>app: events</code> on the pods). The first command for any “can't reach the service” problem is therefore:</p>
+
+<pre><code>kubectl get endpointslices -l kubernetes.io/service-name=events</code></pre>
+
+<p>No addresses means a selector that matches nothing, or matching pods that aren't ready (<a href="#ch4">Chapter 4</a>). Readiness is where Services and probes meet: a pod that fails readiness is removed from the slices, which is how traffic is kept away from pods that are warming up or stopping.</p>
+
+<!-- ======================================================== 9.2 -->
+<h2 class="sec" id="s9-2"><span class="n">9.2</span>Kinds of Service</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 9.1 · Service types</caption>
+    <thead><tr><th>Type</th><th>Gives you</th><th>Use for</th></tr></thead>
+    <tbody>
+      <tr><td><code>ClusterIP</code> (default)</td><td>a virtual address reachable only inside the cluster</td><td>almost every service-to-service call</td></tr>
+      <tr><td>Headless (<code>clusterIP: None</code>)</td><td>no virtual address; DNS returns the pods' own addresses</td><td>StatefulSets (<a href="#ch8">Chapter 8</a>), clients that balance themselves</td></tr>
+      <tr><td><code>NodePort</code></td><td>a port (30000–32767) on every node, forwarded to the Service</td><td>rarely directly; a building block for load balancers</td></tr>
+      <tr><td><code>LoadBalancer</code></td><td>a cloud load balancer in front of the Service</td><td>TCP or UDP traffic from outside; HTTP usually goes through a gateway instead (<a href="#ch10">Chapter 10</a>)</td></tr>
+      <tr><td><code>ExternalName</code></td><td>a DNS alias (CNAME) to a name outside the cluster</td><td>giving an external dependency a cluster name, such as <code>db</code> for an RDS endpoint</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>A Service's <code>port</code> is what callers use; its <code>targetPort</code> is the container's port (a number or a named port from the pod spec, which lets pods change ports without breaking callers). A Service can expose several ports, each needing a name.</p>
+
+<!-- ======================================================== 9.3 -->
+<h2 class="sec" id="s9-3"><span class="n">9.3</span>How a ClusterIP works: kube-proxy</h2>
+
+<p>No process listens on a ClusterIP. On every node, <strong>kube-proxy</strong> turns each Service and its EndpointSlices into kernel packet rules: when a connection to the Service's address and port leaves a pod, the kernel rewrites its destination to one of the endpoints (destination NAT, Handbook 1 explains NAT), chosen at random per connection. Replies are rewritten back. Because the choice is made per <em>connection</em>, a client that keeps one long connection open (HTTP/2, gRPC, a database pool) talks to one pod for as long as it lasts: load spreads across connections, not requests. Long-lived clients should open several connections or balance requests themselves.</p>
+
+<p>kube-proxy has three modes: <strong>iptables</strong> (the long-time default, and EKS's), <strong>IPVS</strong> (kernel load balancing, faster with thousands of Services) and <strong>nftables</strong> (the successor to iptables, stable in recent Kubernetes versions). Some CNI plugins, Cilium for one, replace kube-proxy with eBPF programs. The behaviour you see is the same; the rules you'd inspect differ.</p>
+
+<aside class="side"><b>Staying in the zone</b>By default a connection may go to a pod in any zone, and cross-zone traffic costs money on AWS (Handbook 1, Chapter 23). A Service's <code>trafficDistribution: PreferClose</code>, on recent versions, prefers endpoints in the caller's zone when there are healthy ones.</aside>
+
+<!-- ======================================================== 9.4 -->
+<h2 class="sec" id="s9-4"><span class="n">9.4</span>Cluster DNS</h2>
+
+<p>The cluster runs a DNS server, <strong>CoreDNS</strong>, as an ordinary Deployment in <code>kube-system</code> behind a Service of its own. Every Service gets a name of the form <code>&lt;service&gt;.&lt;namespace&gt;.svc.cluster.local</code>; headless Services also get one per pod. Every pod's <code>/etc/resolv.conf</code> points at CoreDNS and lists <strong>search domains</strong>, so short names work:</p>
+
+<pre><code>search fans.svc.cluster.local svc.cluster.local cluster.local eu-west-1.compute.internal
+nameserver 172.20.0.10
+options ndots:5</code></pre>
+
+<p>(That's a pod in namespace <code>fans</code> on EKS, whose last search domain is the VPC's; on kind it ends at <code>cluster.local</code>.) A pod in <code>fans</code> can call <code>events</code>, and <code>db.checkout</code> for a Service in another namespace. The cost is in the last line. <code>ndots:5</code> means: a name with fewer than five dots is tried with every search domain appended <em>before</em> it's tried as written. <code>api.payments.example</code> has two dots, so a pod asks for <code>api.payments.example.fans.svc.cluster.local</code>, then three more wrong names, and only then the real one: five lookups, each usually an A and an AAAA query, for one name. The lab's simulator shows the sequence.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Inside a pod, every external name costs several DNS lookups before the right one. For services that call outside a lot, that multiplies DNS load by five or ten.</p>
+</div>
+
+<p>At normal load nobody notices. In an on-sale, when checkout makes thousands of payment calls a minute, the wasted queries can saturate CoreDNS, or hit a limit underneath it: on AWS, each network interface may send at most 1,024 packets a second to the VPC's DNS resolver, which CoreDNS forwards external names to. Four fixes, cheapest first:</p>
+
+<ol class="steps">
+  <li><strong>A trailing dot</strong> for external names in configuration (<code>api.payments.example.</code>): fully qualified, so it's tried once, as written. Many HTTP libraries accept it; test yours.</li>
+  <li><strong>Lower <code>ndots</code></strong> for pods that mostly call outside the cluster: <code>dnsConfig: {options: [{name: ndots, value: "2"}]}</code> in the pod spec. Short cluster names (<code>events</code>, <code>db.checkout</code>) still work.</li>
+  <li><strong>Enough CoreDNS</strong>: replicas scaled with the cluster (EKS's CoreDNS add-on can autoscale), spread across nodes and zones.</li>
+  <li><strong>NodeLocal DNSCache</strong>: a small DNS cache on every node, so most lookups never leave it.</li>
+</ol>
+
+<!-- ======================================================== 9.5 -->
+<h2 class="sec" id="s9-5"><span class="n">9.5</span>On EKS: load balancers for Services</h2>
+
+<p>On EKS, a <code>type: LoadBalancer</code> Service should be handled by the <strong>AWS Load Balancer Controller</strong>, a controller you install (this chapter's EKS lab does), which creates a <strong>Network Load Balancer</strong> for it. Two choices matter. The <strong>target type</strong> <code>ip</code> sends traffic straight to pod addresses (possible because pods have VPC addresses, <a href="#ch11">Chapter 11</a>), skipping the extra hop through a NodePort that <code>instance</code> targets take. And the <strong>scheme</strong>: <code>internal</code> for load balancers only the VPC should reach, <code>internet-facing</code> for the rest. Without the controller, EKS's built-in cloud provider still answers <code>type: LoadBalancer</code>, with an older Classic Load Balancer, which you rarely want.</p>
+
+<div class="box box-provider">
+  <p class="label">On AKS and GKE</p>
+  <p>Services, EndpointSlices, kube-proxy and CoreDNS work the same everywhere (GKE's Dataplane V2 replaces kube-proxy with eBPF, and uses kube-dns or Cloud DNS instead of CoreDNS). <code>type: LoadBalancer</code> creates an <strong>Azure Load Balancer</strong> on AKS and a passthrough <strong>Network Load Balancer</strong> on GKE, each configured with annotations; for internal ones, AKS uses <code>service.beta.kubernetes.io/azure-load-balancer-internal: "true"</code> and GKE <code>networking.gke.io/load-balancer-type: "Internal"</code>.</p>
+</div>
+
+<!-- ======================================================== 9.6 -->
+<h2 class="sec" id="s9-6"><span class="n">9.6</span>Lab: a Service with no endpoints, and five lookups for one name</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 9 · Selectors, EndpointSlices, kube-proxy, DNS</p>
+  <p><strong>You'll</strong> reproduce the Fans team's afternoon with a one-letter selector typo, find it from the EndpointSlices, look at the rules kube-proxy writes, read a pod's DNS configuration, and count the lookups an external name costs. <strong>You need</strong> the lab cluster, Python 3 and <code>ndots.py</code> from the book's lab folder. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>What was run for this book:</strong> step 5 (the DNS simulator), output as printed. The cluster steps are <strong>written, not yet run</strong>; their outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>Three pods that say who they are, and a Service with a typo.</strong>
+<p class="code-title"><span>events.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># events.yaml · three small web servers, and a Service whose selector has a typo</span>
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: events}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: events}}
+  template:
+    metadata: {labels: {app: events}}
+    spec:
+      containers:
+        - name: web
+          image: busybox:1.37
+          command: ["sh", "-c", "echo \"events from $(hostname)\" &gt; /tmp/index.html; exec httpd -f -p 8080 -h /tmp"]
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe: {tcpSocket: {port: http}, periodSeconds: 2}
+          resources: {requests: {cpu: 10m, memory: 8Mi}, limits: {memory: 16Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: events}
+spec:
+  selector: {app: event}            <span class="c"># the typo: the pods are labelled app=events</span>
+  ports: [{port: 80, targetPort: http}]</code></pre>
+<pre><code>kubectl apply -f events.yaml
+kubectl rollout status deployment/events
+kubectl run client --image=busybox:1.37 --restart=Never -- sleep 3600
+kubectl exec client -- wget -q -T 3 -O- http://events</code></pre>
+  Expect the pods to be <code>Running</code> and ready, and the <code>wget</code> to fail with <code>wget: download timed out</code> (or “connection refused”, depending on the kube-proxy mode). The name resolved; nothing answered.</li>
+  <li><strong>Find it from the endpoints.</strong>
+<pre><code>kubectl get endpointslices -l kubernetes.io/service-name=events
+kubectl get service events -o jsonpath='{.spec.selector}'; echo
+kubectl get pods --show-labels | grep events</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME           ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+events-xk2p8   IPv4          &lt;unset&gt;   &lt;unset&gt;     40s
+{"app":"event"}
+events-5c8d9f7b6-2tq4k   1/1   Running   0   40s   app=events,pod-template-hash=5c8d9f7b6
+…</code></pre>
+  An EndpointSlice with no endpoints, a selector of <code>app=event</code>, and pods labelled <code>app=events</code>. Fix the selector and watch it fill:
+<pre><code>kubectl patch service events -p '{"spec":{"selector":{"app":"events"}}}'
+kubectl get endpointslices -l kubernetes.io/service-name=events
+for i in 1 2 3 4 5 6; do kubectl exec client -- wget -q -T 3 -O- http://events; done</code></pre>
+  Expect three endpoints on port 8080, and six answers spread over the three pods' names (random, so not necessarily two each).</li>
+  <li><strong>Where the address lives: kube-proxy's rules.</strong> The ClusterIP is in no pod and on no interface; it exists as packet rules on every node:
+<pre><code>kubectl get service events -o jsonpath='{.spec.clusterIP}'; echo
+docker exec lab-worker iptables-save -t nat | grep -E 'default/events' | head -8</code></pre>
+  Expect rules mentioning <code>default/events</code>: one that matches the ClusterIP and port 80 and jumps to a <code>KUBE-SVC-…</code> chain, and three <code>KUBE-SEP-…</code> rules, one per endpoint, chosen with <code>-m statistic --mode random --probability</code> 0.333…, then 0.5, then the rest: an even split, built from coin tosses. If your kind version runs kube-proxy in nftables mode, <code>docker exec lab-worker nft list ruleset | grep -A3 events</code> shows the same idea.</li>
+  <li><strong>DNS from inside a pod.</strong>
+<pre><code>kubectl exec client -- cat /etc/resolv.conf
+kubectl exec client -- nslookup events
+kubectl exec client -- nslookup kube-dns.kube-system</code></pre>
+  Expect <code>search default.svc.cluster.local svc.cluster.local cluster.local</code>, a nameserver address (CoreDNS's Service), <code>options ndots:5</code>; <code>events</code> resolving to the Service's ClusterIP as <code>events.default.svc.cluster.local</code>; and the DNS Service itself, which is a Service like any other. (busybox's <code>nslookup</code> may also print a failed AAAA lookup: there are no IPv6 addresses.)</li>
+  <li><strong>Count the lookups</strong>, with the search list of a pod in <code>fans</code> on EKS. This step was run:
+<p class="code-title"><span>ndots.py</span><span>Python 3.8+</span></p>
+{{FILE:ndots.py}}
+<pre><code>python3 ndots.py</code></pre>
+<pre><code>pod in namespace fans, ndots:5
+
+events  -&gt;  events.fans.svc.cluster.local after 1 lookup(s)
+db.checkout  -&gt;  db.checkout.svc.cluster.local after 2 lookup(s)
+    NXDOMAIN  db.checkout.fans.svc.cluster.local
+api.payments.example  -&gt;  api.payments.example after 5 lookup(s)
+    NXDOMAIN  api.payments.example.fans.svc.cluster.local
+    NXDOMAIN  api.payments.example.svc.cluster.local
+    NXDOMAIN  api.payments.example.cluster.local
+    NXDOMAIN  api.payments.example.eu-west-1.compute.internal
+api.payments.example.  -&gt;  api.payments.example after 1 lookup(s)
+sqs.eu-west-1.amazonaws.com  -&gt;  sqs.eu-west-1.amazonaws.com after 5 lookup(s)
+    NXDOMAIN  sqs.eu-west-1.amazonaws.com.fans.svc.cluster.local
+    NXDOMAIN  sqs.eu-west-1.amazonaws.com.svc.cluster.local
+    NXDOMAIN  sqs.eu-west-1.amazonaws.com.cluster.local
+    NXDOMAIN  sqs.eu-west-1.amazonaws.com.eu-west-1.compute.internal
+
+(each lookup is usually two queries, A and AAAA, so double the count for the DNS server's load)</code></pre>
+  Short cluster names cost one or two lookups; external names cost five, unless written with a trailing dot. Now as it would be with <code>ndots: 2</code>:
+<pre><code>python3 ndots.py 2</code></pre>
+<pre><code>pod in namespace fans, ndots:2
+
+events  -&gt;  events.fans.svc.cluster.local after 1 lookup(s)
+db.checkout  -&gt;  db.checkout.svc.cluster.local after 2 lookup(s)
+    NXDOMAIN  db.checkout.fans.svc.cluster.local
+api.payments.example  -&gt;  api.payments.example after 1 lookup(s)
+api.payments.example.  -&gt;  api.payments.example after 1 lookup(s)
+sqs.eu-west-1.amazonaws.com  -&gt;  sqs.eu-west-1.amazonaws.com after 1 lookup(s)
+
+(each lookup is usually two queries, A and AAAA, so double the count for the DNS server's load)</code></pre>
+  Every external name now costs one lookup, and the cluster names behave exactly as before.</li>
+  <li><strong>Prove it on the cluster.</strong> Compare CoreDNS's log for one external lookup from a pod with <code>ndots:5</code> and one with <code>ndots: 2</code>. Turn on query logging first (it's noisy: turn it off again afterwards): <code>kubectl -n kube-system edit configmap coredns</code>, add a line <code>log</code> under the line <code>errors</code>, save, and wait half a minute for CoreDNS to reload.
+<pre><code>kubectl exec client -- nslookup example.com &gt; /dev/null
+sleep 5; kubectl -n kube-system logs -l k8s-app=kube-dns --since=20s | grep -c example.com</code></pre>
+  Expect around eight log lines (four names, A and AAAA each: kind's search list has three domains) for one lookup; busybox's <code>nslookup</code> may handle the search list a little differently from a program using the system resolver, so treat the exact count as approximate and compare the two pods. Now a pod with <code>ndots: 2</code>:
+<pre><code>kubectl run client2 --image=busybox:1.37 --restart=Never \
+  --overrides='{"spec":{"dnsConfig":{"options":[{"name":"ndots","value":"2"}]}}}' -- sleep 3600
+kubectl exec client2 -- nslookup example.com &gt; /dev/null
+sleep 5; kubectl -n kube-system logs -l k8s-app=kube-dns --since=10s | grep -c example.com</code></pre>
+  Expect about two. Remove the <code>log</code> line from the ConfigMap again the same way.</li>
+  <li><strong>Break it on purpose: readiness empties a Service.</strong> Point the readiness probe at a port nothing listens on:
+<pre><code>kubectl patch deployment events --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/tcpSocket/port","value":9999}]'
+kubectl get endpointslices -l kubernetes.io/service-name=events -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]} ready={.conditions.ready}{"\n"}{end}'</code></pre>
+  Expect the new pods listed with <code>ready=false</code> while the rollout waits for them; with the default rollout settings, the old pods stay ready and keep serving. Undo with <code>kubectl rollout undo deployment/events</code>.</li>
+  <li><strong>Clean up</strong> (keep the cluster for <a href="#ch10">Chapter 10</a>):
+<pre><code>kubectl delete -f events.yaml
+kubectl delete pod client client2</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS: the load balancer controller and an NLB (written, not yet run)</p>
+  <p>This starts sitting 2 (Part III): <code>./lab-up.sh 3</code> first. Install the AWS Load Balancer Controller, which <a href="#ch10">Chapter 10</a> uses too. Its IAM policy is published with each release; the controller gets it through Pod Identity (<a href="#ch18">Chapter 18</a>), and its <code>defaultTags</code> tag everything it creates <code>project=hb4-lab</code>, so the reaper can find it. An NLB costs about $0.025 an hour plus its addresses.</p>
+<pre><code>LBC=v2.x.y      <span class="c"># the current release: github.com/kubernetes-sigs/aws-load-balancer-controller/releases</span>
+curl -fsSLo lbc-policy.json https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/$LBC/docs/install/iam_policy.json
+aws iam create-policy --policy-name hb4-lab-lbc --policy-document file://lbc-policy.json
+eksctl create podidentityassociation --cluster hb4-lab --namespace kube-system \
+  --service-account-name aws-load-balancer-controller \
+  --permission-policy-arns arn:aws:iam::$(aws sts get-caller-identity --query Account --output text):policy/hb4-lab-lbc
+helm repo add eks https://aws.github.io/eks-charts
+helm install aws-load-balancer-controller eks/aws-load-balancer-controller -n kube-system \
+  --set clusterName=hb4-lab --set serviceAccount.name=aws-load-balancer-controller \
+  --set defaultTags.project=hb4-lab \
+  --set vpcId=$(aws eks describe-cluster --name hb4-lab --query cluster.resourcesVpcConfig.vpcId --output text)</code></pre>
+  <p>Then repeat steps 1–2, and expose events through an NLB that targets pod addresses:</p>
+<pre><code>kubectl patch service events -p '{"spec":{"type":"LoadBalancer","loadBalancerClass":"service.k8s.aws/nlb"},
+  "metadata":{"annotations":{"service.beta.kubernetes.io/aws-load-balancer-scheme":"internet-facing",
+  "service.beta.kubernetes.io/aws-load-balancer-nlb-target-type":"ip"}}}'
+kubectl get service events -w      <span class="c"># EXTERNAL-IP becomes the NLB's DNS name after a minute or two</span>
+curl -s http://$(kubectl get service events -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')/</code></pre>
+  <p>Expect an answer from one of the pods once the NLB's targets are healthy (another minute or two). Also try step 4 on EKS: the search list ends with <code>eu-west-1.compute.internal</code>, as in step 5. Delete the Service before you stop (the controller deletes the NLB), and keep the controller for <a href="#ch10">Chapter 10</a>. At the end of the sitting, <code>lab-down.sh</code> deletes the <code>hb4-lab-lbc</code> policy too (IAM policies cost nothing, but it tidies up).</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Make the Service headless (<code>clusterIP: None</code>, which means recreating it) and compare <code>nslookup events</code>: three addresses instead of one. (2) Create an <code>ExternalName</code> Service <code>payments</code> pointing at <code>example.com</code> and resolve <code>payments</code> from the client. (3) Add a second port to the Service and see why it must be named.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: check the endpoints, then the name</p>
+  <p>Tiago found the events typo in a minute on Wednesday morning, with <code>kubectl get endpointslices</code>, after a whole afternoon of looking at healthy pods. The platform template (<a href="#ch21">Chapter 21</a>) now generates a service's Deployment and Service from one name, so their labels can't disagree, and the platform's dashboard shows every Service with zero ready endpoints in red.</p>
+  <p>For the DNS timeouts, the load test's CoreDNS logs showed four failed lookups before every payment call. Checkout's pods now set <code>ndots: 2</code>, its configuration writes the provider's name with a trailing dot, the CoreDNS add-on autoscales with the cluster, and NodeLocal DNSCache runs on every node. The rerun on Thursday 25 May showed CoreDNS at a fifth of its earlier load and no DNS timeouts.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s9-7"><span class="n">9.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 9.2 · Service symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Name resolves, connections time out or are refused</td><td><code>kubectl get endpointslices -l kubernetes.io/service-name=&lt;svc&gt;</code></td><td>selector matches no pods, or no pod is ready</td></tr>
+      <tr><td>Some requests fail, others work</td><td>the slices' <code>ready</code> conditions; each pod directly</td><td>one bad pod still ready: a readiness probe that lies; or a wrong <code>targetPort</code> on some pods</td></tr>
+      <tr><td><code>could not resolve host</code> for a Service</td><td><code>nslookup &lt;svc&gt;.&lt;ns&gt;</code> from a pod</td><td>wrong namespace in the name, the Service doesn't exist, or CoreDNS is down</td></tr>
+      <tr><td>DNS timeouts under load</td><td>CoreDNS pods' CPU and logs; NodeLocal cache</td><td><code>ndots:5</code> multiplying external lookups; too few CoreDNS replicas; the VPC resolver's per-interface limit</td></tr>
+      <tr><td>One pod gets all the traffic</td><td>connection counts per pod</td><td>long-lived connections (gRPC, HTTP/2, pools) balanced per connection</td></tr>
+      <tr><td><code>LoadBalancer</code> Service stays <code>&lt;pending&gt;</code></td><td><code>kubectl describe service</code>; controller logs</td><td>no controller for its class, the controller lacks permissions, or no suitable subnets (tags)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum9">
+  <h2 class="sec" id="sum9"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A <strong>Service</strong> is a stable name and address for the ready pods its <strong>selector</strong> matches; <strong>EndpointSlices</strong> list them. No endpoints: check the selector, then readiness.</li>
+    <li>ClusterIP for calls inside the cluster, headless for per-pod names, LoadBalancer for outside traffic, ExternalName for aliases.</li>
+    <li><strong>kube-proxy</strong> turns Services into packet rules on every node; balancing is per connection.</li>
+    <li>CoreDNS answers <code>&lt;svc&gt;.&lt;ns&gt;.svc.cluster.local</code>; search domains make short names work, and <code>ndots:5</code> makes external names cost five lookups. Trailing dots, lower <code>ndots</code>, enough CoreDNS and a node-local cache fix it.</li>
+    <li>On EKS, the AWS Load Balancer Controller turns LoadBalancer Services into NLBs that can target pod addresses directly.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Service</dt><dd>A stable name and virtual address for the ready pods matching its selector.</dd>
+    <dt>ClusterIP</dt><dd>A Service's virtual IP address, reachable inside the cluster and implemented by packet rules on every node.</dd>
+    <dt>EndpointSlice</dt><dd>An object listing a Service's current endpoints (pod addresses and ports) and whether each is ready.</dd>
+    <dt>Headless Service</dt><dd>A Service without a ClusterIP, whose DNS name returns the addresses of its pods.</dd>
+    <dt>kube-proxy</dt><dd>The node component that programs packet rules so traffic to a Service's address reaches one of its endpoints.</dd>
+    <dt>CoreDNS</dt><dd>The DNS server that runs in most Kubernetes clusters and answers names of Services and pods.</dd>
+    <dt>Search domain</dt><dd>A domain the resolver appends to a short name before looking it up, listed in <code>/etc/resolv.conf</code>.</dd>
+    <dt>ndots</dt><dd>The resolver option giving the number of dots below which a name is tried with search domains first.</dd>
+    <dt>AWS Load Balancer Controller</dt><dd>A controller that creates and manages AWS load balancers for Kubernetes Services, Ingresses and Gateways.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What decides which pods a Service sends traffic to? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Its selector: every pod in the Service's namespace whose labels match it and which is ready. The endpoints controller writes those pods' addresses into EndpointSlices; kube-proxy turns the slices into rules. Deployments and pod names play no part.</p></details>
+    </li>
+    <li>
+      <p>Explain why a gRPC client that opens one connection to a three-pod Service sends all its requests to one pod. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>kube-proxy's rules choose an endpoint when a connection is opened, and every packet of that connection then goes to the same pod. gRPC multiplexes all requests over one long-lived HTTP/2 connection, so they all reach the pod chosen at the start. Fixes: several connections, client-side load balancing over a headless Service's addresses, or a proxy or mesh that balances per request.</p></details>
+    </li>
+    <li>
+      <p>A pod in namespace <code>checkout</code> calls <code>api.bank.example</code> 500 times a second. With <code>ndots:5</code> and four search domains, how many DNS queries a second does that cause, and how do you cut it? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Five lookups per call (four search domains, then the name as written), each with an A and an AAAA query: about 5,000 queries a second, against 1,000 needed (fewer with caching in the app). Write the name as <code>api.bank.example.</code>, or set <code>ndots: 2</code> in the pod's <code>dnsConfig</code>, and add NodeLocal DNSCache; then most calls cost one cached lookup.</p></details>
+    </li>
+    <li>
+      <p><code>wget http://orders</code> from a pod times out; <code>nslookup orders</code> returns an address; the orders pods are <code>Running</code> and <code>1/1</code>. What do you check, in order? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The Service's EndpointSlices: empty means the selector doesn't match the pods' labels (compare <code>kubectl get svc orders -o jsonpath='{.spec.selector}'</code> with <code>--show-labels</code>). If endpoints exist, check the <code>targetPort</code> matches the port the container listens on, then call a pod's address directly. Then network policies (Chapter 12), which can block traffic to ready pods.</p></details>
+    </li>
+    <li>
+      <p>Design how Stagedoor's services should find the RDS database and the payment provider by name. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Configuration holds fully qualified names with trailing dots where the libraries accept them (the RDS endpoint, <code>api.payments.example.</code>). Optionally an <code>ExternalName</code> Service <code>db</code> per namespace pointing at the RDS endpoint, so a failover or migration changes one object, not every service's configuration. Pods that call outside a lot set <code>ndots: 2</code>; NodeLocal DNSCache on every node; the CoreDNS add-on autoscaled and spread across zones; DNS latency and errors watched on on-sale dashboards.</p></details>
+    </li>
+    <li>
+      <p>Compare a <code>type: LoadBalancer</code> Service with <code>ip</code> targets and one with <code>instance</code> targets on EKS. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>With <code>ip</code> targets, the NLB sends traffic straight to pod addresses: one hop, the client's address can be preserved, and health checks test the pods themselves, but it relies on pods having VPC addresses (the VPC CNI) and on readiness gates for clean rollouts. With <code>instance</code> targets, the NLB sends traffic to a NodePort on every node, and kube-proxy forwards it to a pod, possibly on another node or zone: an extra hop, extra cross-zone traffic, and health checks that test nodes rather than pods. <code>ip</code> is the usual choice on EKS.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/concepts/services-networking/service/">Service</a>, <a href="https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/">EndpointSlices</a>, <a href="https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/">DNS for Services and Pods</a> and <a href="https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/">NodeLocal DNSCache</a>.</li>
+    <li><a href="https://kubernetes-sigs.github.io/aws-load-balancer-controller/">AWS Load Balancer Controller</a> documentation (Network Load Balancers, target types).</li>
+    <li>Amazon EKS best practices: <a href="https://docs.aws.amazon.com/eks/latest/best-practices/networking.html">networking</a>, including CoreDNS scaling.</li>
+    <li>On this shelf: Handbook 1, Chapters 5 (DNS), 16 (load balancers) and 19 (containers and Kubernetes).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch10">10 · Ingress and the Gateway API</a></div>
+</nav>

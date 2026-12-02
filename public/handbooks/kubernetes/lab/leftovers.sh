@@ -8,7 +8,7 @@ found=$(
   {
     aws eks list-clusters --query 'clusters[]' --output text | tr '\t' '\n' | { grep -x "$cluster" || true; } | sed 's/^/eks cluster /'
     aws cloudformation list-stacks --query \
-      "StackSummaries[?starts_with(StackName, 'eksctl-$cluster-') && StackStatus != 'DELETE_COMPLETE'].[StackName, StackStatus]" \
+      "StackSummaries[?(starts_with(StackName, 'eksctl-$cluster-') || StackName == 'Karpenter-$cluster') && StackStatus != 'DELETE_COMPLETE'].[StackName, StackStatus]" \
       --output text | sed 's/^/stack /'
     # everything else carries one of these tags: ours, eksctl's, or the controllers'
     for tag in "project=hb4-lab" "alpha.eksctl.io/cluster-name=$cluster" "elbv2.k8s.aws/cluster=$cluster" \
