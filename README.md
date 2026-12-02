@@ -71,7 +71,7 @@ The landing page (`/`) is a **bookcase**: one tile per series (a row of the seri
 
 Long, chaptered pages that start where a note stops (`/deep-dives/<slug>/`): the real mechanism, failure drills,
 testing, operations and tools, in the “annotated textbook” skin with a skim mode and a phone chapter dock.
-Written so far: **Saga**, **Reliable Messaging**, **The Resilience Stack**, **Event Sourcing & CQRS**, **Caching**, **Zero-Downtime Change**, **Sign-in, Tokens & Sessions**, **Replication, Failover & Leader Election**, **Sharding & Partitioning**, **Indexes & Query Plans**, **Rendering on the Web**, **From App Database to Warehouse**, **History in the Warehouse**, **One Number Everywhere** and **Data Quality & Pipeline Observability** (10 chapters each, about a 30-minute read). Content `content/deep-dives/<slug>.py`, renderer `scripts/dive.py`, styles and
+Written so far: **Saga**, **Reliable Messaging**, **The Resilience Stack**, **Event Sourcing & CQRS**, **Caching**, **Zero-Downtime Change**, **Sign-in, Tokens & Sessions**, **Replication, Failover & Leader Election**, **Sharding & Partitioning**, **Indexes & Query Plans**, **Rendering on the Web**, **From App Database to Warehouse**, **History in the Warehouse**, **One Number Everywhere** and **Data Quality & Pipeline Observability** **Multitenancy** and **Kafka, the Log Underneath** (10 chapters each, about a 30-minute read). Content `content/deep-dives/<slug>.py`, renderer `scripts/dive.py`, styles and
 script `public/assets/dive.css` / `dive.js`. Plan and format: `docs/HANDOFF-deep-dives.md`.
 
 ## Revisions to finished notes

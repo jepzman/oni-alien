@@ -14,6 +14,12 @@ chasm traps, defining a metric, caching, metric tests and governance). It was wr
 deep dive 12 already covers reruns and holds those notes' “go deeper” links. The landing page spells counts up to twenty
 (`NUMBER_WORDS`). Then 15 Data Quality & Pipeline Observability (`/deep-dives/data-quality-observability/`: write–audit–publish,
 contracts, quality checks and lineage; six checkpoints, data SLOs, severities, alert tiers, fault injection for data).
+Then 16 Multitenancy (`/deep-dives/multitenancy/`, written 2 Dec: Ledgerly, an invoicing SaaS; the leak map beyond the database, row-level
+security and its four bypasses, five drills, noisy neighbours, pool / bridge / silo / cells, moving a tenant, isolation tests; the lab ran on a real
+PostgreSQL 16.15 scratch cluster and every printed result is from that run; outline in `docs/OUTLINE-deep-dives-16-17.md`). Then 17 Kafka, the Log Underneath (`/deep-dives/kafka-log/`, written 2 Dec: order 42 on `orders`; the log on disk, replication and acks, idempotent producer,
+consumer groups and rebalances, six drills, transactions, schema compatibility, sizing; the lab ran on a real three-node KRaft cluster, Apache Kafka 4.1.2,
+Java 21, confluent-kafka 2.16; only drill 1, a leader crash right after an `acks=1` reply, was not run). It has no note-to-dive links (`notes=[]`)
+because the four notes it builds on already point to deep dive 02, and the dict holds one link per note.
 Remaining candidates (section 2, and in the future log):
 Observability & SLOs, Multitenancy (and the later data-engineering dives in `docs/PLAN-data-pipelines.md`); also suggested on 19 Nov: A Test Suite You Trust
 (flaky tests, deterministic tests, parallel and selective runs) for the testing volume.
