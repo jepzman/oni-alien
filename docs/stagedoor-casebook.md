@@ -284,3 +284,37 @@ platform group:
   StorageClass gp3 + `WaitForFirstConsumer`, tagged with the owning team. Decision record: the **ticketing database
   stays on Amazon RDS** (Handbook 6), as do payments' data and the uploads in S3; review if the number of databases
   outgrows RDS management.
+
+### Part III (ch. 9–12), written 2026-12-02
+
+- **Network canon (Handbook 5 must match):** Stagedoor's VPCs (built 2027 for ECS): **production `10.60.0.0/16`,
+  staging `10.61.0.0/16`**, one private `/24` per zone for compute (staging: `10.61.0.0/24` 1a, `10.61.1.0/24` 1b,
+  `10.61.2.0/24` 1c). From June 2028 a secondary range **`100.64.0.0/16`** on each VPC with a `/19` pod subnet per
+  zone (`100.64.0.0/19` 1a, `100.64.32.0/19` 1b, `100.64.64.0/19` 1c) via VPC CNI custom networking (`ENIConfig`
+  per zone); nodes stay in the `/24`s. Production node groups: `m5.large`.
+- **Ch. 9 (Tue 9 May 2028; rerun Thu 25 May):** events service (Fans team, event pages) on staging: Service selector
+  `app: event`, pods `app: events` → no endpoints, connection errors all afternoon; Tiago finds it Wednesday morning
+  with `kubectl get endpointslices`. Platform template generates Deployment and Service from one name; dashboard
+  shows Services with zero ready endpoints. Two weeks later (on-sale load test): checkout DNS timeouts calling
+  `api.payments.example` (ndots:5, four failed lookups per call). Fixes: checkout `ndots: 2`, provider name with a
+  trailing dot, CoreDNS add-on autoscaling, NodeLocal DNSCache. Rerun Thu 25 May: CoreDNS at a fifth of its load,
+  no timeouts.
+- **Ch. 10 (Wed 24 May 2028 → mid-June):** first services shared one ALB via an IngressGroup; the Fans team's
+  annotation changed the group's listen ports; the controller refused the conflicting group; two hours with no
+  routing changes for any team. Same week Sasha asks for a 10% canary of the waiting room for Maré. By mid-June:
+  CloudFront + AWS WAF → one NLB per cluster → **Envoy Gateway** (platform owns GatewayClass, Gateway, listeners,
+  certificates from cert-manager, allowed namespaces; teams own HTTPRoutes). IngressGroup retired service by service.
+  `waitingroom-v2` at 10% for two days, then 50%, then 100%. Routes frozen a week before Maré (ch. 16).
+- **Ch. 11 (Fri 12 May 2028; rerun late June):** staging load test with node-group max raised to 24 `m5.large`
+  (8 per zone): at about the 20th node, pods in eu-west-1a stuck `ContainerCreating`, `failed to assign an IP address
+  to container` (`/24` exhausted; ~30 addresses per node with the default warm ENI). Decision: custom networking with
+  the secondary range (above); prefix delegation rejected (uses more addresses in small subnets), IPv6 deferred
+  (dependencies). New node groups rolled in June, a zone at a time. Rerun reached 24 nodes; alert at 20% free
+  addresses per subnet.
+- **Ch. 12 (Tue 13 – Fri 16 Jun 2028):** Door team (Javier) preparing `scan-api` for production: every pod could
+  reach it, incl. a `debug-shell` pod left in the gateway namespace since the Envoy Gateway migration (ch. 17 explains
+  how it got there). First attempt (staging, Tue 13 Jun): default-deny egress broke DNS and the workers' calls;
+  second: an OR (extra dash) let the debug pod through. By Fri 16 Jun: default-deny ingress in every application
+  namespace on both clusters (created by the platform), AND-form cross-namespace peers (required by admission
+  checks, ch. 19), door also denies egress except DNS, its own pods and the database range; VPC CNI network policy
+  enforcement on. `matrix.sh` grew into a CI job on kind. Debug pod deleted.
