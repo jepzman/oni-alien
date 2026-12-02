@@ -1,0 +1,500 @@
+<!-- Handbook 5 · Infrastructure as Code with Terraform · Chapter 14. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Working as a team</p>
+  <p class="chno">14</p>
+  <h1>Terraform in CI</h1>
+  <p class="promise">As long as one person's laptop can change production, production is as safe as that laptop and as available as that person. This chapter moves <code>plan</code> and <code>apply</code> into a pipeline: a plan on every pull request that reviewers can read, an apply after merge that a human approves for production, and credentials that exist only for the minutes a job runs, obtained without any stored key.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Design a pipeline with a read-only plan job on pull requests and an approved apply job after merge, and say why the plan is made again after merge.</li>
+      <li>Set up OpenID Connect so a GitHub Actions job assumes an AWS role with no stored access key, with trust limited to the repository and event.</li>
+      <li>Give plan and apply different roles, and avoid two pipeline runs fighting over one state.</li>
+      <li>Summarise a plan for reviewers and block dangerous deletions with a script that reads the plan's JSON.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch2">Chapter 2</a>: saved plans. <a href="#ch6">Chapter 6</a>: locks. <a href="#ch12">Chapter 12</a>: a directory per environment. <a href="#ch13">Chapter 13</a>: checks and ownership.</li>
+      <li>For the OIDC steps: a GitHub repository and an AWS sandbox account (<a href="#appC">Appendix C</a>).</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>part A (a plan summariser) 20 minutes, free, Python only; part B (the pipeline and OIDC) 45 minutes, optional, AWS and GitHub</dd>
+      <dt>Provider</dt><dd>AWS and GitHub Actions; GitLab and others compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 8 June 2027 Rafaela books a week off, starting the 14th, and realises while writing the handover note that nobody else can apply Terraform. The administrator role is on her laptop; the state is shared, but the habit is not. If production needs a change during her week, the plan is to call her on a beach. Leonor, reading the note, asks a second question: “How many long-lived AWS keys exist right now?” There is one, created in March by Sasha's team so that a GitHub workflow can push container images, stored in the repository's secrets and never rotated.</p>
+  <p>They decide to fix both with one change: a pipeline that does the planning and applying with no human credential, and an identity for the pipeline that exists only while a job runs. It takes the week before the holiday, in the order this chapter follows, and at the end the image-push key is deleted too.</p>
+</aside>
+
+<!-- ======================================================== 14.1 -->
+<h2 class="sec" id="s14-1"><span class="n">14.1</span>The shape of a pipeline</h2>
+
+<p class="lead">Almost every team converges on the same two-stage design, because it matches the two questions a reviewer asks: <em>“what will this change?”</em> before the merge, and <em>“go ahead”</em> after it.</p>
+
+<figure class="wide" id="fig14-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 290" role="img" aria-labelledby="fig14-1-t fig14-1-d">
+      <title id="fig14-1-t">Plan on pull request, apply after merge</title>
+      <desc id="fig14-1-d">Two lanes. The top lane, on a pull request: checks (fmt, validate, lint, repository rules), then plan with a read-only role, then a plan summary posted as a comment, then review by the owners. The bottom lane, after merge to main: plan again with the apply role, then wait for approval in the protected environment, then apply the saved plan from that run, then a clean confirmation plan. A note says the plan after merge is new because main and the real world may have changed since the pull request's plan.</desc>
+      <defs><marker id="c14ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <text class="t-title" x="10" y="20">On a pull request: read-only</text>
+      <rect class="ext" x="10" y="30" width="160" height="56" rx="5"/><text class="t-label" x="22" y="54">Checks</text><text class="t-small" x="22" y="72">fmt · validate · rules</text>
+      <path class="wire" d="M170 58 H196" marker-end="url(#c14ah)"/>
+      <rect class="node" x="200" y="30" width="160" height="56" rx="5"/><text class="t-label" x="212" y="54">Plan</text><text class="t-small" x="212" y="72">plan role: read-only</text>
+      <path class="wire" d="M360 58 H386" marker-end="url(#c14ah)"/>
+      <rect class="node" x="390" y="30" width="170" height="56" rx="5"/><text class="t-label" x="402" y="54">Summary comment</text><text class="t-small" x="402" y="72">what changes, what's risky</text>
+      <path class="wire" d="M560 58 H586" marker-end="url(#c14ah)"/>
+      <rect class="pub" x="590" y="30" width="160" height="56" rx="5"/><text class="t-label" x="602" y="54">Owners review</text><text class="t-small" x="602" y="72">then merge</text>
+      <text class="t-title" x="10" y="132">After merge to main: the only way to change anything</text>
+      <rect class="node" x="10" y="142" width="160" height="56" rx="5"/><text class="t-label" x="22" y="166">Plan again</text><text class="t-small" x="22" y="184">saved as tfplan</text>
+      <path class="wire" d="M170 170 H196" marker-end="url(#c14ah)"/>
+      <rect class="node-accent" x="200" y="142" width="160" height="56" rx="5"/><text class="t-label on-accent" x="212" y="166">Approval</text><text class="t-small on-accent" x="212" y="184">protected environment</text>
+      <path class="wire" d="M360 170 H386" marker-end="url(#c14ah)"/>
+      <rect class="node" x="390" y="142" width="170" height="56" rx="5"/><text class="t-label" x="402" y="166">Apply tfplan</text><text class="t-small" x="402" y="184">apply role; exactly that plan</text>
+      <path class="wire" d="M560 170 H586" marker-end="url(#c14ah)"/>
+      <rect class="pub" x="590" y="142" width="160" height="56" rx="5"/><text class="t-label" x="602" y="166">Confirm</text><text class="t-small" x="602" y="184">a plan with no changes</text>
+      <text class="t-small" x="10" y="232">Why plan again after merge? Between the pull request and the merge, main moved and the real world may have changed.</text>
+      <text class="t-small" x="10" y="250">The plan you approve must be the plan you apply: make it fresh, show it to the approver, apply that file.</text>
+      <text class="t-small t-accent" x="10" y="274">Two roles: a read-only one that can run on any pull request, and an apply role that only the protected environment can assume.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 14.1</b> Plan early, cheaply and read-only; apply late, with approval and a fresh, saved plan.</figcaption>
+</figure>
+
+<p>The plan on the pull request is a <strong>preview</strong>, for reviewers; it's allowed to be slightly out of date. The plan after merge is the <strong>contract</strong>: it's made against the current <code>main</code> and the current real world, shown to whoever approves, and then applied as a saved file, so nothing changes between the approval and the apply (<a href="#ch2">Chapter 2</a>). If the two plans differ, the second wins, and the approver is looking at it.</p>
+
+<!-- ======================================================== 14.2 -->
+<h2 class="sec" id="s14-2"><span class="n">14.2</span>No keys: OpenID Connect to AWS</h2>
+
+<p>A pipeline has to prove to AWS who it is. The old way stores an access key in the CI system's secrets: a long-lived password that anyone with access to the repository settings can read, that doesn't expire, and that is copied into every fork of the workflow. The better way is <span class="term">OpenID Connect</span> (OIDC; Handbook 2, Chapter 4 explains the protocol): every job asks GitHub for a short-lived signed token that says <em>which repository, which branch or environment and which workflow</em> it is, and AWS exchanges that token for temporary credentials, only if the token meets conditions you set.</p>
+
+<figure class="wide" id="fig14-2">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 240" role="img" aria-labelledby="fig14-2-t fig14-2-d">
+      <title id="fig14-2-t">A pipeline job gets AWS credentials without a stored key</title>
+      <desc id="fig14-2-d">Four steps. One: the job asks GitHub's identity service for a token. Two: GitHub returns a signed token that states the repository, the environment and the workflow. Three: the job presents the token to AWS Security Token Service and names a role. Four: AWS checks the token's signature against GitHub's published keys and checks the role's trust policy conditions on repository and environment, then returns credentials that expire in about an hour. Nothing secret was stored in the repository.</desc>
+      <defs><marker id="c14bh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="ext" x="10" y="30" width="150" height="80" rx="5"/><text class="t-label" x="24" y="56">CI job</text><text class="t-small" x="24" y="76">repo + environment</text><text class="t-small" x="24" y="94">id-token: write</text>
+      <rect class="node" x="270" y="10" width="190" height="60" rx="5"/><text class="t-label" x="284" y="36">GitHub token service</text><text class="t-small" x="284" y="54">signs a short-lived token</text>
+      <rect class="node-accent" x="560" y="30" width="190" height="80" rx="5"/><text class="t-label on-accent" x="574" y="56">AWS STS + role</text><text class="t-small on-accent" x="574" y="76">checks signature and the</text><text class="t-small on-accent" x="574" y="94">role's trust conditions</text>
+      <path class="wire" d="M160 50 H268" marker-end="url(#c14bh)"/><text class="t-small t-accent" x="170" y="42">1 ask</text>
+      <path class="wire" d="M268 62 H162" marker-end="url(#c14bh)"/><text class="t-small t-accent" x="196" y="82">2 token</text>
+      <path class="wire" d="M160 100 C300 140 460 140 558 100" marker-end="url(#c14bh)"/><text class="t-small t-accent" x="330" y="150">3 token + role name</text>
+      <path class="wire" d="M558 88 C460 112 300 112 162 92" marker-end="url(#c14bh)"/><text class="t-small t-accent" x="330" y="96">4 temporary credentials</text>
+      <text class="t-small" x="10" y="196">No secret in the repository or its settings. The credentials expire in about an hour.</text>
+      <text class="t-small t-accent" x="10" y="218">The role's trust policy is the whole security story: who may become it.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 14.2</b> The job proves what it is; AWS decides whether that may become the role.</figcaption>
+</figure>
+
+<p>On the AWS side you create, once per account, an OIDC identity provider for GitHub, and then one role per job type whose <span class="term">trust policy</span> says which tokens may assume it. All of it is Terraform:</p>
+
+<p class="code-title"><span>environments/staging/identity/github-oidc.tf</span><span>HCL, AWS</span></p>
+<pre><code>resource "aws_iam_openid_connect_provider" "github" {
+  url            = "https://token.actions.githubusercontent.com"
+  client_id_list = ["sts.amazonaws.com"]
+  <span class="c"># older AWS provider versions also required thumbprint_list; current ones don't</span>
+}
+
+<span class="c"># The plan role: jobs from this repository's pull requests, or running on main, may assume it.</span>
+data "aws_iam_policy_document" "trust_plan" {
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.github.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values = [
+        "repo:stagedoor/infrastructure:pull_request",
+        "repo:stagedoor/infrastructure:ref:refs/heads/main",
+      ]
+    }
+  }
+}
+
+<span class="c"># The apply role: only jobs that run in the protected "staging" environment may assume it.</span>
+data "aws_iam_policy_document" "trust_apply" {
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.github.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["repo:stagedoor/infrastructure:environment:staging"]
+    }
+  }
+}
+
+resource "aws_iam_role" "terraform_plan" {
+  name               = "stagedoor-staging-terraform-plan"
+  assume_role_policy = data.aws_iam_policy_document.trust_plan.json
+}
+
+resource "aws_iam_role" "terraform_apply" {
+  name               = "stagedoor-staging-terraform-apply"
+  assume_role_policy = data.aws_iam_policy_document.trust_apply.json
+}
+
+resource "aws_iam_role_policy_attachment" "plan_readonly" {
+  role       = aws_iam_role.terraform_plan.name
+  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+}</code></pre>
+
+<p>The <code>sub</code> (subject) condition is the lock. GitHub builds the subject from what the job is: <code>repo:ORG/REPO:pull_request</code> for any pull-request job, <code>repo:ORG/REPO:ref:refs/heads/main</code> for a run on a branch, <code>repo:ORG/REPO:environment:NAME</code> for a job that uses a protected environment (the environment's name replaces the branch in the subject). With those, two things are true: a fork or another repository cannot assume either role, and a pull request cannot assume the apply role, because only a job approved in the <code>staging</code> environment carries that subject.</p>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: a trust policy without a <code>sub</code> condition</p>
+  <p>A role that trusts GitHub's OIDC provider but checks only the audience can be assumed by <em>any repository on GitHub</em>: the audience (<code>sts.amazonaws.com</code>) is the same for everyone. Always constrain <code>sub</code> to your organisation and repository, and for powerful roles to an environment or a branch. Treat the plan role's permissions as readable-by-anyone who can open a pull request, because that is what it is: <code>ReadOnlyAccess</code> can read data in some services, so scope it more tightly for sensitive accounts (<a href="#ch18">Chapter 18</a>).</p>
+</div>
+
+<!-- ======================================================== 14.3 -->
+<h2 class="sec" id="s14-3"><span class="n">14.3</span>The workflow</h2>
+
+<p>This is the staging pipeline in GitHub Actions, abridged to its essential steps. The same shape works in GitLab CI, Azure DevOps or Jenkins; only the syntax of triggers, environments and OIDC differs.</p>
+
+<p class="code-title"><span>.github/workflows/terraform-staging.yml</span><span>GitHub Actions</span></p>
+<pre><code>name: terraform-staging
+
+on:
+  pull_request:
+    paths: ["environments/staging/**", "modules/**"]
+  push:
+    branches: [main]
+    paths: ["environments/staging/**", "modules/**"]
+
+permissions:
+  id-token: write          <span class="c"># lets the job request an OIDC token</span>
+  contents: read
+  pull-requests: write     <span class="c"># lets the plan job comment on the pull request</span>
+
+concurrency:
+  group: terraform-staging          <span class="c"># one run at a time for this state</span>
+  cancel-in-progress: false         <span class="c"># never cancel a running apply</span>
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  WORKDIR: environments/staging/services
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4          <span class="c"># pin to a full commit SHA in a real repository</span>
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: "1.10.5" }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/stagedoor-staging-terraform-plan   <span class="c"># read-only, in both cases</span>
+          aws-region: eu-west-1
+      - run: python3 repo-check.py .
+      - run: terraform -chdir=$WORKDIR init
+      - run: terraform -chdir=$WORKDIR fmt -check
+      - run: terraform -chdir=$WORKDIR validate
+      - run: terraform -chdir=$WORKDIR plan -lock-timeout=10m -out=tfplan
+      - run: terraform -chdir=$WORKDIR show -json tfplan | python3 plan-summary.py | tee summary.md
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with: { name: tfplan, path: "${{ env.WORKDIR }}/tfplan", retention-days: 1 }
+
+  apply:
+    if: github.event_name == 'push'
+    needs: plan
+    runs-on: ubuntu-24.04
+    environment: staging                  <span class="c"># protected: requires approval; its name is in the OIDC subject</span>
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: "1.10.5" }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/stagedoor-staging-terraform-apply
+          aws-region: eu-west-1
+      - uses: actions/download-artifact@v4
+        with: { name: tfplan, path: "${{ env.WORKDIR }}" }
+      - run: terraform -chdir=$WORKDIR init
+      - run: terraform -chdir=$WORKDIR apply -lock-timeout=10m tfplan
+      - run: terraform -chdir=$WORKDIR plan -detailed-exitcode     <span class="c"># confirm: 0 = nothing left to change</span></code></pre>
+
+<p>Reading it for the decisions rather than the syntax:</p>
+
+<ul>
+  <li><strong>The same job plans in both cases, read-only.</strong> On a pull request its token's subject is <code>pull_request</code>; on a push to <code>main</code> it is the branch. The plan role trusts both and can only read. Only the <code>apply</code> job, which uses the protected environment, can assume the role that changes things.</li>
+  <li><strong><code>concurrency</code></strong> serialises runs, so two merges in a minute queue instead of fighting for the lock. <code>-lock-timeout</code> is the second line: if something else holds the lock, wait. Never cancel an apply in progress: a cancelled apply can leave state half-written.</li>
+  <li><strong>The plan is saved as an artifact</strong> and applied by the second job after approval. Plan files can contain secrets, so keep the retention short (here a day) and the artifact private.</li>
+  <li><strong>The <code>environment: staging</code> line</strong> is what attaches approval: in the repository's settings the <code>staging</code> environment lists required reviewers (for production, Platform, with a second reviewer, and a wait timer if you want one), and the job pauses until they approve.</li>
+  <li><strong>Pin the actions you use to a full commit SHA</strong> in a real repository, not <code>@v4</code>: a tag can be moved by whoever controls the action. Handbook 8 covers pipeline supply-chain hygiene in depth.</li>
+  <li><strong>One pipeline per directory or layer</strong>, in practice (a matrix, or a workflow per layer with <code>paths:</code> filters as above), so a change to <code>services/fans</code> doesn't plan the network (<a href="#ch13">Chapter 13</a>).</li>
+</ul>
+
+<!-- ======================================================== 14.4 -->
+<h2 class="sec" id="s14-4"><span class="n">14.4</span>Making the plan readable</h2>
+
+<p>A plan of four hundred lines in a pull request comment is a plan nobody reads. The remedy is a <strong>summary</strong> that puts the dangerous lines first, built from the machine-readable plan. <code>terraform show -json tfplan</code> prints a JSON document in which <code>resource_changes</code> lists every resource with a <code>change.actions</code> array: <code>["create"]</code>, <code>["update"]</code>, <code>["delete"]</code>, <code>["delete","create"]</code> for a replace (or <code>["create","delete"]</code> with <code>create_before_destroy</code>), and <code>["no-op"]</code> or <code>["read"]</code> for the rest. A short script can turn that into a verdict, and can refuse a plan that deletes something precious unless a second person has agreed.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">The pipeline's job is to put the plan in front of the right human, short enough to read, with the risky lines first, and to apply only what they approved.</p>
+</div>
+
+<!-- ======================================================== 14.5 -->
+<h2 class="sec" id="s14-5"><span class="n">14.5</span>Across providers</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 14.1 · The same pipeline on other platforms</caption>
+    <thead><tr><th>Piece</th><th>GitHub Actions</th><th>GitLab CI</th><th>Azure DevOps</th></tr></thead>
+    <tbody>
+      <tr><td>Keyless identity</td><td>OIDC token, <code>id-token: write</code></td><td>ID tokens (<code>id_tokens:</code> in the job)</td><td>workload identity federation on a service connection</td></tr>
+      <tr><td>Approval gate</td><td>environment with required reviewers</td><td>protected environment, <code>when: manual</code></td><td>environment with approvals and checks</td></tr>
+      <tr><td>One run at a time</td><td><code>concurrency</code></td><td><code>resource_group</code></td><td><code>lockBehavior</code> and exclusive locks</td></tr>
+      <tr><td>Plan on review</td><td><code>pull_request</code> trigger</td><td>merge request pipeline</td><td>pull request validation</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>For Azure and Google Cloud the keyless idea is the same: Azure workload identity federation and Google's workload identity federation both exchange the CI system's token for short-lived cloud credentials, with the same attention to conditions on repository and branch. Hosted Terraform services (HCP Terraform and similar) run plans and applies themselves and handle credentials, locking, approval and history for you, at a price; the pipeline in this chapter is what they replace.</p>
+
+<!-- ======================================================== 14.6 -->
+<h2 class="sec" id="s14-6"><span class="n">14.6</span>Lab: the plan summary, then the pipeline</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 14 · A summary that blocks, and an OIDC pipeline</p>
+  <p><strong>You'll</strong> (A) run a script that summarises a plan's JSON and blocks deletions of protected resources, and (B, optional) build the OIDC trust and the workflow in a sandbox repository and AWS account. <strong>You need</strong> Python 3 for part A; for part B Terraform 1.10+, a GitHub repository you may experiment in and an AWS sandbox (<a href="#appC">Appendix C</a>). <strong>Cost:</strong> part A nothing; part B nothing (IAM and OIDC are free; GitHub's free minutes cover the run). <strong>Clean-up:</strong> the last step of each part.</p>
+  <p><strong>Part A was run; part B was not.</strong> The script was run on two hand-written plan files in the documented JSON format, not on a real Terraform plan, and the outputs below are pasted from that run. Part B is written, not yet run.</p>
+</div>
+
+<h3>Part A · The plan summariser</h3>
+
+<ol class="steps">
+  <li><strong>Save the script</strong> as <code>plan-summary.py</code> in a new directory <code>lab14</code>:
+<p class="code-title"><span>plan-summary.py</span><span>Python 3</span></p>
+<pre><code>#!/usr/bin/env python3
+"""plan-summary.py: turns `terraform show -json &lt;planfile&gt;` output into a short summary for a pull request.
+Usage:  terraform show -json tfplan | python3 plan-summary.py [--allow-delete]
+Exit status 1 if the plan deletes a protected resource type and --allow-delete was not given."""
+import json
+import sys
+from collections import Counter
+
+PROTECTED = {"aws_db_instance", "aws_rds_cluster", "aws_route53_zone", "aws_s3_bucket", "aws_kms_key"}
+allow_delete = "--allow-delete" in sys.argv
+
+plan = json.load(sys.stdin)
+counts = Counter()
+risky = []   # (label, address)
+blocked = []
+
+for rc in plan.get("resource_changes", []):
+    actions = rc["change"]["actions"]
+    if actions in (["no-op"], ["read"]):
+        continue
+    if set(actions) == {"delete", "create"}:
+        kind = "replace"
+    elif actions == ["delete"]:
+        kind = "destroy"
+    elif actions == ["update"]:
+        kind = "update"
+    else:
+        kind = "create"
+    counts[kind] += 1
+    if kind in ("replace", "destroy"):
+        risky.append((kind.upper(), rc["address"]))
+        if rc["type"] in PROTECTED:
+            blocked.append(rc["address"])
+
+print("### Terraform plan")
+print(f"**{counts['create']} to add, {counts['update']} to change, "
+      f"{counts['replace']} to replace, {counts['destroy']} to destroy**")
+if risky:
+    print("\nLook at these first:")
+    for label, address in risky:
+        print(f"- {label} `{address}`")
+if blocked and not allow_delete:
+    print("\nBLOCKED: protected resources would be deleted: " + ", ".join(blocked))
+    print("Re-run with --allow-delete only after a second reviewer has approved the deletion.")
+    sys.exit(1)</code></pre></li>
+  <li><strong>Two sample plans.</strong> Save these as <code>plan-ok.json</code> and <code>plan-bad.json</code>. They contain only the fields the script reads; a real plan has many more:
+<p class="code-title"><span>plan-ok.json</span><span>JSON</span></p>
+<pre><code>{"format_version":"1.2","resource_changes":[
+ {"address":"aws_s3_bucket.posters","type":"aws_s3_bucket","change":{"actions":["no-op"]}},
+ {"address":"module.posters.aws_cloudwatch_log_group.this","type":"aws_cloudwatch_log_group","change":{"actions":["update"]}},
+ {"address":"module.posters.aws_cloudwatch_metric_alarm.cpu","type":"aws_cloudwatch_metric_alarm","change":{"actions":["create"]}},
+ {"address":"module.events.aws_cloudwatch_metric_alarm.cpu","type":"aws_cloudwatch_metric_alarm","change":{"actions":["create"]}},
+ {"address":"data.aws_region.current","type":"aws_region","change":{"actions":["read"]}}
+]}</code></pre>
+<p class="code-title"><span>plan-bad.json</span><span>JSON</span></p>
+<pre><code>{"format_version":"1.2","resource_changes":[
+ {"address":"module.data.aws_db_instance.tickets","type":"aws_db_instance","change":{"actions":["delete","create"]}},
+ {"address":"module.network.aws_security_group.web","type":"aws_security_group","change":{"actions":["create","delete"]}},
+ {"address":"module.posters.aws_ecs_service.this","type":"aws_ecs_service","change":{"actions":["update"]}},
+ {"address":"aws_route53_record.old","type":"aws_route53_record","change":{"actions":["delete"]}}
+]}</code></pre></li>
+  <li><strong>Run it.</strong>
+<pre><code>python3 plan-summary.py &lt; plan-ok.json; echo "exit $?"
+python3 plan-summary.py &lt; plan-bad.json; echo "exit $?"
+python3 plan-summary.py --allow-delete &lt; plan-bad.json; echo "exit $?"</code></pre>
+<p class="code-title"><span>Output</span><span>from a recorded run</span></p>
+<pre><code>$ python3 plan-summary.py &lt; plan-ok.json
+### Terraform plan
+**2 to add, 1 to change, 0 to replace, 0 to destroy**
+exit 0
+
+$ python3 plan-summary.py &lt; plan-bad.json
+### Terraform plan
+**0 to add, 1 to change, 2 to replace, 1 to destroy**
+
+Look at these first:
+- REPLACE `module.data.aws_db_instance.tickets`
+- REPLACE `module.network.aws_security_group.web`
+- DESTROY `aws_route53_record.old`
+
+BLOCKED: protected resources would be deleted: module.data.aws_db_instance.tickets
+Re-run with --allow-delete only after a second reviewer has approved the deletion.
+exit 1
+
+$ python3 plan-summary.py --allow-delete &lt; plan-bad.json
+### Terraform plan
+**0 to add, 1 to change, 2 to replace, 1 to destroy**
+
+Look at these first:
+- REPLACE `module.data.aws_db_instance.tickets`
+- REPLACE `module.network.aws_security_group.web`
+- DESTROY `aws_route53_record.old`
+exit 0</code></pre>
+  The good plan passes quietly. The bad one is blocked: the database <em>replacement</em> (a delete and a create) counts as deleting a protected type, and the summary names it first. With <code>--allow-delete</code> it prints the same summary and exits 0: that flag is what a second reviewer's approval would switch on, for example from a pull-request label the pipeline checks.</li>
+  <li><strong>Try it on a real plan.</strong> With any Terraform directory you have: <code>terraform plan -out=tfplan &amp;&amp; terraform show -json tfplan | python3 plan-summary.py</code>. (Written, not run: check that the field names match your Terraform version's JSON.)</li>
+  <li><strong>Extend it.</strong> Add a check that blocks any plan that <em>creates</em> an <code>aws_iam_user</code> or an <code>aws_iam_access_key</code>: long-lived credentials Stagedoor doesn't want.</li>
+</ol>
+
+<h3>Part B · OIDC and the workflow (optional)</h3>
+
+<ol class="steps" start="6">
+  <li><strong>Create the identity provider and roles</strong> with the Terraform in section 14.2, in a sandbox account, replacing <code>repo:stagedoor/infrastructure</code> with your own <code>OWNER/REPO</code> and the account ID with yours. Apply it from your laptop once: this is the bootstrap, the only apply that doesn't come from the pipeline.</li>
+  <li><strong>Add the workflow</strong> from section 14.3 to your sandbox repository (a directory with a trivial configuration, such as one S3 bucket), with the role ARNs of the roles you made. In the repository's <em>Settings → Environments</em>, create <code>staging</code> and add yourself as a required reviewer.</li>
+  <li><strong>Open a pull request</strong> that adds a resource. Expect the plan job to run with no stored secret, to assume the plan role, and to print the summary. In the job's log, find the line from <code>configure-aws-credentials</code> naming the role it assumed.</li>
+  <li><strong>Merge it.</strong> The push run plans again and then waits at <em>Review deployments</em>. Read the plan, approve, and watch the apply and the confirming plan (exit code 0).</li>
+  <li><strong>Break it on purpose.</strong> Change the trust policy's <code>sub</code> to a different repository name and re-run: expect <code>Not authorized to perform sts:AssumeRoleWithWebIdentity</code>. That error is the control working. Then try to make the <em>pull request</em> job assume the apply role (change <code>role-to-assume</code>): the subject is <code>pull_request</code>, not <code>environment:staging</code>, so it must fail.</li>
+  <li><strong>Clean up.</strong> Delete the sandbox repository's workflow and environment, and run <code>terraform destroy</code> for the identity provider and roles.</li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Post <code>summary.md</code> as a pull-request comment with <code>actions/github-script</code>, updating one comment instead of adding a new one each push. (2) Add a nightly <code>plan -detailed-exitcode</code> run that opens an issue when exit code 2 appears: the drift check of Chapter <a href="#ch21">21</a>. (3) Make the apply role's permissions narrower than administrator, one layer at a time (Chapter <a href="#ch18">18</a>).</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: Rafaela goes on holiday</p>
+  <p>By the 11th the staging pipeline works: pull requests show a plan and a short summary, merges wait for an approval, and applies come from a role that exists for four minutes. They repeat it for production with its own approvals (Platform plus the owning team) and a rule that the summariser's <code>--allow-delete</code> flag can only be set by a label that a second Platform member adds. The image-push key is replaced by a third narrow role, using the same OIDC trust, and Sasha's team deletes the secret on Thursday. The count of long-lived AWS keys in the account is zero.</p>
+  <p>On Monday the 14th Tiago and Sasha merge a small change, approve their own plan with a second pair of eyes, and watch it apply. “It's better than when I'm here,” Rafaela says, from a beach, when the message reaches her. It's a joke that is also the point: the pipeline made her one reviewer among several, not the only person who could press the button.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s14-7"><span class="n">14.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 14.2 · Pipeline problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td><code>Not authorized to perform sts:AssumeRoleWithWebIdentity</code></td><td>the token's <code>sub</code> (print it in a debug step) against the trust policy</td><td>the subject doesn't match: repository, branch, environment or event is different from the condition</td></tr>
+      <tr><td><code>Credentials could not be loaded</code> in the job</td><td>the workflow's <code>permissions:</code></td><td>missing <code>id-token: write</code></td></tr>
+      <tr><td>Plan fine on the pull request, different after merge</td><td>what changed in <code>main</code> or in the real world in between</td><td>expected: that's why the plan is made again; read the new one</td></tr>
+      <tr><td><code>Error acquiring the state lock</code> in a run</td><td>the lock's <em>Who</em> and the other runs</td><td>another run is active, or a cancelled run left a lock (Chapter <a href="#ch6">6</a>)</td></tr>
+      <tr><td><code>Saved plan is stale</code> at apply</td><td>whether anything applied between plan and apply</td><td>another apply ran in between; plan again (the approval step should have been the only gap)</td></tr>
+      <tr><td>The plan artifact contains a secret</td><td>retention and who can download</td><td>plan files include sensitive values; short retention, restricted access</td></tr>
+      <tr><td>Pull requests from forks can't plan</td><td>the workflow's trigger</td><td>forks don't receive the OIDC token or secrets by design; don't work around it with <code>pull_request_target</code> without understanding the risk</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum14">
+  <h2 class="sec" id="sum14"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Plan on pull request</strong> (read-only, a preview for reviewers); <strong>plan again after merge</strong>, show it to an approver, and <strong>apply that saved file</strong>, then confirm with a clean plan.</li>
+    <li>Use <strong>OIDC</strong>, not stored keys: the job gets a short-lived token, AWS exchanges it for temporary credentials if the role's <strong>trust policy</strong> allows the token's <code>sub</code>.</li>
+    <li>Always constrain <code>sub</code> to your repository and, for powerful roles, to an <strong>environment or branch</strong>. Plan and apply get <strong>different roles</strong>.</li>
+    <li><strong>Serialise runs</strong> (<code>concurrency</code> plus <code>-lock-timeout</code>); never cancel an apply; keep plan artifacts short-lived because they hold secrets.</li>
+    <li><strong>Approval</strong> is a protected environment with required reviewers; pin actions to commit SHAs.</li>
+    <li>Make plans <strong>readable</strong>: summarise from <code>terraform show -json</code>, risky lines first, and block deletion of protected types without a second approval.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Pipeline (CI/CD)</dt><dd>An automated sequence of steps, here the checks, plan and apply that change infrastructure from a repository.</dd>
+    <dt>OpenID Connect (OIDC)</dt><dd>A protocol by which one system issues a signed token describing an identity that another system can verify and exchange for access.</dd>
+    <dt>Trust policy</dt><dd>The part of an IAM role that states who may assume it and under what conditions.</dd>
+    <dt>Subject (sub) claim</dt><dd>The token field that states what the job is, such as repository plus environment, used in the role's conditions.</dd>
+    <dt>Protected environment</dt><dd>A CI environment that requires approval before a job can use it, and whose name appears in the job's OIDC subject.</dd>
+    <dt>Saved plan</dt><dd>A plan written to a file so that exactly that plan can be reviewed and applied.</dd>
+    <dt>Concurrency group</dt><dd>A CI setting that lets only one run of a workflow proceed at a time.</dd>
+    <dt>Plan JSON</dt><dd>The machine-readable form of a plan, printed by <code>terraform show -json</code>.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is the plan made again after the merge instead of applying the pull request's plan? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Between the pull request and the merge, <code>main</code> and the real world may have changed, so the old plan may be stale or wrong. A fresh plan is made against the current state, shown to the approver, and then applied exactly.</p></details>
+    </li>
+    <li>
+      <p>What stops a pull request from running <code>apply</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The apply role's trust policy only accepts tokens whose <code>sub</code> is <code>repo:…:environment:staging</code>, which only jobs approved in the protected environment have; a pull-request job's subject is <code>repo:…:pull_request</code>, so AWS refuses it.</p></details>
+    </li>
+    <li>
+      <p>Write the <code>sub</code> condition value for a role only the <code>main</code> branch of <code>stagedoor/infrastructure</code> may assume. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>repo:stagedoor/infrastructure:ref:refs/heads/main</code> (with a <code>StringEquals</code> condition on <code>token.actions.githubusercontent.com:sub</code>).</p></details>
+    </li>
+    <li>
+      <p>A role trusts GitHub's OIDC provider with only an <code>aud</code> condition. Who can assume it? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Any workflow in any repository on GitHub, because every job's token has the same audience. Without a <code>sub</code> condition the role is effectively public.</p></details>
+    </li>
+    <li>
+      <p>Compare stored access keys with OIDC for a pipeline. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Keys are long-lived, readable by anyone with access to the CI settings, copied into forks, and rarely rotated. OIDC issues credentials per job that expire in about an hour, only if the job's identity (repository, environment, branch) matches the trust policy; there's nothing to steal from the repository. OIDC needs a one-time identity provider and careful trust conditions.</p></details>
+    </li>
+    <li>
+      <p>Design the production pipeline's approvals and permissions. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Read-only plan role for pull requests; a separate apply role assumable only from the <code>production</code> environment; that environment requires two approvers (Platform plus the owning team), optionally with a wait timer; applies run only from <code>main</code>, serialised with <code>concurrency</code>, applying the saved plan the approvers saw; plan files retained one day; the summariser blocks deletion of protected types without a second approval; a confirming plan must exit 0; alerts on any failure.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>GitHub documentation: <a href="https://docs.github.com/actions/security-for-github-actions/security-hardening-your-deployments/configuring-openid-connect-in-amazon-web-services">OIDC in AWS</a> and <a href="https://docs.github.com/actions/deployment/targeting-different-environments/using-environments-for-deployment">environments</a>.</li>
+    <li>HashiCorp: <a href="https://developer.hashicorp.com/terraform/tutorials/automation/github-actions">automating Terraform with GitHub Actions</a> and the <a href="https://developer.hashicorp.com/terraform/internals/json-format">JSON output format</a>.</li>
+    <li>On this shelf: Handbook 2, Chapter 17 (CI/CD and OIDC), and Handbook 8 (pipelines end to end).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Infrastructure as Code with Terraform</a></div>
+  <div><span>Next</span><a href="#ch15">15 · Testing</a></div>
+</nav>

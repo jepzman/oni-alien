@@ -464,3 +464,38 @@ the platform group only on Mon 6 Mar 2028, Handbook 4).
   `dns` and `storage` modules, plan `22 to add, 22 to destroy`; 22 `moved` blocks (`moves.tf`) give 0/0/0; applied,
   `moves.tf` removed a week later. Next month's split of the storage layer's state uses import-first, removed-second,
   an 11-minute freeze.
+
+### Parts III–IV (ch. 9–16), written 2026-12-02
+
+- **Ch. 9 (Tue 20 Apr 2027):** three staging services each have ~80 lines of copied ECS Terraform (one without log
+  retention, one with an alarm on the wrong metric, one with a role that reads every bucket). The **`ecs-service`**
+  module (Fargate service, task definition, log group with 30-day retention, an empty task role, an alarm; inputs:
+  name, environment, image, cpu, memory, network); the services move onto it with `moved` blocks. By autumn it has
+  23 inputs (Handbook 4's "25 near-identical definitions" pain point grows from this).
+- **Ch. 10 (Tue 18 May):** nine services in two accounts call the module by local path; a log-group naming change
+  would replace the log group. Modules move to their own repository **`stagedoor-terraform-modules`** with one tag
+  series per module (`ecs-service/v1.4.0`); the change ships opt-in as input `log_group_prefix`; Renovate opens
+  upgrade pull requests. Rules: every release has an upgrade test; no caller uses a branch.
+- **Ch. 11 (second week of May):** Leonor asks about the popular public load-balancer module; Tiago reviews it.
+  Decision: public module **wrapped** as Stagedoor's `alb` (six inputs, exact pin, HTTPS only, access logs);
+  IAM and small modules stay their own. Rule of three: owner, exact version, wrapper if more than one team.
+- **Ch. 12 (Tue 25 May):** the **load-test twin** of staging uses a workspace `loadtest`; Tiago nearly destroys
+  `staging` (workspace selected that morning); `prevent_destroy` on staging's database would have stopped it.
+  Fix: `environments/staging/` and `environments/prod/`, each with its own bucket and `allowed_account_ids`
+  (staging `111122223333`, production `444455556666`); the twin keeps its workspace with a guard precondition.
+- **Ch. 13 (Tue 1 Jun):** Inês and Javier's questions; layout `modules/`, `environments/{staging,prod}/{network,
+  identity,data,services/{checkout,fans,venues,door}}`; `CODEOWNERS` (production always needs Platform);
+  standard: `stagedoor-<env>-<purpose>`, `default_tags` plus `team` and `service`; `repo-check.py` (first run on
+  the real repository: 14 findings). Javier's team may leave for its own repository in August.
+- **Ch. 14 (Tue 8 – Mon 14 Jun):** Rafaela's week off; the one long-lived AWS key (image push, created in March by
+  Sasha's team) and the apply role on her laptop. Pipeline: plan on pull request (read-only role), plan again after
+  merge, protected-environment approval, apply the saved plan, confirming plan; OIDC roles
+  `stagedoor-staging-terraform-plan` and `-apply`; production approval by Platform plus the owning team; summariser
+  blocks deletion of protected types. Long-lived keys in the account: zero.
+- **Ch. 15 (Tue 15 Jun):** Javier's team gives a Madrid-facing test environment staging's `10.61.0.0/16`;
+  Tiago spots it in review. `network` module validation rejects reserved ranges (`10.40.0.0/24` Atlantica's
+  private network, `10.60.0.0/16`, `10.61.0.0/16`); Madrid gets **`10.62.0.0/16`**; `terraform test` per module.
+- **Ch. 16 (Tue 22 Jun):** a staging bastion's security group had port 22 open to `0.0.0.0/0` from Wed 16 to
+  Tue 22 Jun (about 3,000 failed logins, none successful), approved in a 300-line plan. Conftest rules (open
+  ports, tags, protected deletes with expiring exceptions, no access keys, reserved ranges); warn for two weeks
+  (11 findings), then enforce open ports; a service control policy asked of Leonor (Chapter 18 returns to it).

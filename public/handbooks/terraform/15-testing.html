@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Testing · Infrastructure as Code with Terraform</title>
+<meta name="description" content="What to test in infrastructure code and how: validation, checks, preconditions and terraform test.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 5</a> · <a href="index.html">Infrastructure as Code with Terraform</a></span><span>Part IV · Chapter 15</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · Working as a team</p>
+  <p class="chno">15</p>
+  <h1>Testing</h1>
+  <p class="promise">“How do you test infrastructure?” has a short answer (you apply it to a copy and look) and a long one, because applying costs money and time and most mistakes are visible long before then. This chapter is a tour of the cheapest tests first: what <code>validate</code> and <code>plan</code> already prove, the rules that live inside your code (validation, preconditions, postconditions), Terraform's own <code>terraform test</code> with mocked providers, checks that keep watching after the apply, and the few tests that really need a cloud account.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Place infrastructure tests on a ladder from static checks to real applies, and choose the cheapest that can catch a given mistake.</li>
+      <li>Write a <code>.tftest.hcl</code> file with <code>run</code> blocks that assert values, expect failures and use mocked providers.</li>
+      <li>Use <code>check</code> blocks for assertions that keep running against the real system.</li>
+      <li>Say what an integration test in a sandbox account must do to stay cheap and clean.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="09-writing-modules.html">Chapter 9</a>: validations and preconditions. <a href="10-composing-modules.html">Chapter 10</a>: the upgrade test. <a href="13-repository-layout.html">Chapter 13</a>: checks before review.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>35 minutes, free, no account (local provider)</dd>
+      <dt>Provider</dt><dd>local in the lab; AWS in the examples</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 15 June 2027 Javier Ortega's team, planning Stagedoor's Spanish launch, copies the staging network call to make a Madrid-facing test environment and changes the name but not the address: <code>10.61.0.0/16</code>, which is staging's. It passes <code>terraform validate</code>, because it's a perfectly good CIDR block. It would have planned cleanly, too, because the new VPC is in a different account. The two networks would have been unable to connect to each other for the life of the company, because peering needs non-overlapping ranges (Handbook 1, Chapter 10).</p>
+  <p>Nobody notices until Tiago, reading the pull request, spots a number he recognises. “Can the computer notice that?” Rafaela says: yes, in three places, each cheaper than the last. A rule inside the module rejects it. A test proves the rule works. A check in the pipeline would have caught it before a human looked.</p>
+</aside>
+
+<!-- ======================================================== 15.1 -->
+<h2 class="sec" id="s15-1"><span class="n">15.1</span>A ladder of tests</h2>
+
+<p class="lead">Testing infrastructure is different from testing an application in one way that shapes everything: <strong>the real thing is slow and costs money to create</strong>. A unit test of a function runs in a millisecond; “create a VPC with a database and see” takes ten minutes and a bill. So the discipline is to catch each mistake at the cheapest rung of a ladder that can see it, and to climb only for what the lower rungs can't.</p>
+
+<figure class="wide" id="fig15-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 300" role="img" aria-labelledby="fig15-1-t fig15-1-d">
+      <title id="fig15-1-t">The ladder of infrastructure tests</title>
+      <desc id="fig15-1-d">Five rungs from bottom to top, each narrower. Bottom, static checks: fmt, validate, lint, security scan, repository rules; seconds, free, no credentials. Next, rules in the code: variable validation, preconditions and postconditions; run during plan, free. Next, plan-level tests: terraform test with command plan and mocked providers; seconds, free, no credentials. Next, apply tests in a sandbox: terraform test with command apply, or Terratest; minutes and cents to dollars, needs an account. Top, checks in production: check blocks, monitoring and drift detection; continuous. A note on the side says that cost and time rise going up, and the number of tests should fall.</desc>
+      <rect class="pub" x="10" y="236" width="740" height="50" rx="5"/><text class="t-label" x="24" y="258">1 · Static checks</text><text class="t-small" x="260" y="258">fmt · validate · lint · security scan · repository rules</text><text class="t-small" x="260" y="276">seconds · free · no credentials · run on every commit</text>
+      <rect class="pub" x="40" y="184" width="680" height="46" rx="5"/><text class="t-label" x="54" y="205">2 · Rules inside the code</text><text class="t-small" x="290" y="205">validation · preconditions · postconditions</text><text class="t-small" x="290" y="221">fail at plan time with a message · free</text>
+      <rect class="node" x="70" y="132" width="620" height="46" rx="5"/><text class="t-label" x="84" y="153">3 · Plan-level tests</text><text class="t-small" x="320" y="153">terraform test, command = plan, mocked providers</text><text class="t-small" x="320" y="169">assert on what the plan would build · seconds · free</text>
+      <rect class="node" x="100" y="80" width="560" height="46" rx="5"/><text class="t-label" x="114" y="101">4 · Apply tests in a sandbox</text><text class="t-small" x="400" y="101">terraform test, command = apply (or Terratest)</text><text class="t-small" x="400" y="117">minutes · cents or dollars · needs an account</text>
+      <rect class="node-accent" x="130" y="28" width="500" height="46" rx="5"/><text class="t-label on-accent" x="144" y="49">5 · Checks on the real system</text><text class="t-small on-accent" x="330" y="49">check blocks · monitoring · drift detection</text><text class="t-small on-accent" x="330" y="65">continuous · catches later changes</text>
+      <text class="t-small t-accent" x="10" y="16">Cost and time rise going up: write many tests at the bottom, few at the top.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 15.1</b> Catch each mistake on the lowest rung that can see it.</figcaption>
+</figure>
+
+<p>Rung 1 you met in Chapter <a href="13-repository-layout.html">13</a>, and the plan itself is a test (a configuration that plans cleanly has references that resolve and arguments the provider accepts). Rung 2 you wrote in Chapter <a href="09-writing-modules.html">9</a>. Rungs 3 to 5 are this chapter.</p>
+
+<!-- ======================================================== 15.2 -->
+<h2 class="sec" id="s15-2"><span class="n">15.2</span>Rules in the code, first</h2>
+
+<p>The cheapest test is a rule the code enforces on itself. The Madrid mistake is caught by a <code>validation</code> block in the network module that knows which ranges are taken:</p>
+
+<p class="code-title"><span>modules/network/variables.tf</span><span>HCL</span></p>
+<pre><code>variable "reserved_cidrs" {
+  type        = list(string)
+  description = "Ranges already used elsewhere in the company: a new VPC must not use any of these."
+  default = [
+    "10.40.0.0/24",    # Atlantica's private network, until the last server is switched off
+    "10.60.0.0/16",    # production
+    "10.61.0.0/16",    # staging
+  ]
+}
+
+variable "vpc_cidr" {
+  type        = string
+  description = "The VPC's address range: a /16 inside 10.0.0.0/8, not one of reserved_cidrs."
+
+  validation {
+    condition     = can(cidrnetmask(var.vpc_cidr)) &amp;&amp; endswith(var.vpc_cidr, "/16") &amp;&amp; startswith(var.vpc_cidr, "10.")
+    error_message = "vpc_cidr must be a /16 inside 10.0.0.0/8, for example 10.62.0.0/16."
+  }
+
+  validation {
+    condition     = !contains(var.reserved_cidrs, var.vpc_cidr)
+    error_message = "vpc_cidr is already used by another network (see reserved_cidrs). Choose an unused /16."
+  }
+}</code></pre>
+
+<p>The second validation reads another variable, which Terraform allows since version 1.9. It catches an <em>identical</em> range, not one that merely overlaps (<code>10.60.4.0/24</code> sits inside production's <code>/16</code> and would pass). Full overlap checking is easier in a policy that sees the whole plan, where Rego's <code>net.cidr_intersects</code> does it (<a href="16-policy-as-code.html">Chapter 16</a>), and is a fair thing to start with the simple rule and add the stronger one when you have a second tool.</p>
+
+<p>A <strong>postcondition</strong> checks something about the thing that was created, after the provider has made it. For example, that a subnet really got the address you intended, or that a bucket's encryption is on:</p>
+
+<pre><code>resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
+  …
+  lifecycle {
+    postcondition {
+      condition     = length(self.rule) &gt; 0
+      error_message = "The bucket has no encryption rule after apply."
+    }
+  }
+}</code></pre>
+
+<p>Inside a <code>postcondition</code>, <code>self</code> is the resource. A failed postcondition stops the apply and makes dependants wait, which is useful, because nothing should build on a resource that isn't what you asked for.</p>
+
+<!-- ======================================================== 15.3 -->
+<h2 class="sec" id="s15-3"><span class="n">15.3</span><code>terraform test</code></h2>
+
+<p>Since Terraform 1.6 the tool has a test runner. A test is a file ending in <code>.tftest.hcl</code>, by convention in a <code>tests/</code> directory of the module, made of <code>run</code> blocks. Each <code>run</code> runs a plan or an apply with the variables you give it and then checks <code>assert</code> conditions, and Terraform destroys whatever the test created when the file ends. <code>terraform test</code> finds and runs them all. (OpenTofu has <code>tofu test</code> with the same file format.)</p>
+
+<p class="code-title"><span>modules/network/tests/validation.tftest.hcl</span><span>HCL</span></p>
+<pre><code>mock_provider "aws" {}                       <span class="c"># no account, no network: the provider is faked</span>
+
+variables {
+  environment = "staging"
+  vpc_cidr    = "10.62.0.0/16"
+}
+
+run "accepts_an_unused_range" {
+  command = plan
+
+  assert {
+    condition     = aws_vpc.this.cidr_block == "10.62.0.0/16"
+    error_message = "The VPC should use the requested range."
+  }
+}
+
+run "rejects_staging_s_range" {
+  command = plan
+
+  variables {
+    vpc_cidr = "10.61.0.0/16"                <span class="c"># the Madrid mistake</span>
+  }
+
+  expect_failures = [var.vpc_cidr]           <span class="c"># this run passes only if that validation fails</span>
+}
+
+run "rejects_a_wrong_size" {
+  command = plan
+
+  variables {
+    vpc_cidr = "10.62.0.0/24"
+  }
+
+  expect_failures = [var.vpc_cidr]
+}</code></pre>
+
+<p>Five features carry most of the weight:</p>
+
+<ul>
+  <li><strong><code>command = plan</code></strong> (or <code>apply</code>, the default). A plan test asserts on what the plan would build and creates nothing; an apply test really creates the resources, and Terraform destroys them afterwards.</li>
+  <li><strong><code>assert</code></strong> blocks hold a <code>condition</code> over the resources and outputs in the configuration under test, and an <code>error_message</code>. All asserts in a run are evaluated.</li>
+  <li><strong><code>variables</code></strong> at the top level apply to every run; inside a run they override for that run.</li>
+  <li><strong><code>expect_failures</code></strong> names the checkable objects (variables, outputs, resources with preconditions) that <em>should</em> fail. The run passes if they do, and fails if they don't: a test of a rule, not just of the happy path.</li>
+  <li><strong><code>mock_provider</code></strong> replaces a provider with a fake that returns generated values for computed attributes, so a plan test needs no credentials and no network. Where a test needs a specific value (an account ID, a data source's answer), set it with <code>mock_data</code> or <code>override_resource</code> inside the mock.</li>
+</ul>
+
+<p>A mocked plan test is fast and free, which means you can run it on every commit. Its limit is the limit of every mock: it checks <em>your code's logic</em> (are the right resources planned, with the values you meant) and says nothing about whether AWS would accept them. Whether an instance type exists in a region, or an IAM policy is valid, only the real provider and the real API can say.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Test the rules you wrote, in both directions: a good input is accepted, and each bad input is rejected for the reason you intended.</p>
+</div>
+
+<!-- ======================================================== 15.4 -->
+<h2 class="sec" id="s15-4"><span class="n">15.4</span>Checks that keep running</h2>
+
+<p>Tests run when you change code. Some assertions should keep being true while nothing changes: the certificate hasn't expired, the website answers, a bucket is still private. A <code>check</code> block (Terraform 1.5+) is an assertion that runs at every plan and apply, against the real system, and reports a <em>warning</em>, not an error:</p>
+
+<pre><code>check "staging_site_is_up" {
+  data "http" "site" {
+    url = "https://tickets.staging.stagedoor.example/healthz"
+  }
+
+  assert {
+    condition     = data.http.site.status_code == 200
+    error_message = "The staging site did not answer 200 (got ${data.http.site.status_code})."
+  }
+}</code></pre>
+
+<p>Because a failed check doesn't stop a plan, it can't block an emergency fix, and because it runs on every plan, a nightly <code>plan</code> in the pipeline (<a href="index.html#ch21">Chapter 21</a>) turns it into a monitor. Don't mistake it for monitoring proper: it only runs when Terraform does. Use it for things Terraform can verify cheaply that would otherwise go unnoticed between deploys, and leave alerting to the tools built for it (Handbook 7).</p>
+
+<!-- ======================================================== 15.5 -->
+<h2 class="sec" id="s15-5"><span class="n">15.5</span>Tests that really apply</h2>
+
+<p>Some questions can only be answered by making the thing: does the security group let the service reach the database? Does the IAM policy allow what the code needs? Does the module still apply after a provider upgrade (<a href="index.html#ch22">Chapter 22</a>)? These tests are <code>command = apply</code> in <code>terraform test</code>, or written in a general-purpose language with a library such as <strong>Terratest</strong> (Go), which can also call the deployed endpoint and check the answer. They need a real account, so they need rules:</p>
+
+<ol class="steps">
+  <li><strong>A dedicated sandbox account</strong>, never one that holds anything of value, with a budget alert (<a href="appendix-c-lab-setup.html">Appendix C</a>).</li>
+  <li><strong>Everything tagged and expiring</strong>, so a test that crashes in the middle leaves leftovers a reaper can find (<code>test = "true"</code>, an expiry time).</li>
+  <li><strong>Few and focused</strong>: one per module's essential behaviour and one per upgrade path. They are slow, so run them on a schedule or when a module's code changes, not on every commit.</li>
+  <li><strong>Unique names</strong> (a random suffix) so two test runs don't collide.</li>
+  <li><strong>Always tear down</strong>, and check for leftovers after.</li>
+</ol>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 15.1 · Which test for which mistake</caption>
+    <thead><tr><th>Mistake</th><th>Cheapest rung that catches it</th></tr></thead>
+    <tbody>
+      <tr><td>A typo in a variable name, wrong argument type</td><td>1: <code>validate</code></td></tr>
+      <tr><td>A CIDR that equals staging's</td><td>2: validation; 3: a test that proves it</td></tr>
+      <tr><td>A module that plans the wrong number of subnets</td><td>3: mocked plan test with an assert</td></tr>
+      <tr><td>A security group open to the internet</td><td>1: security scan; then a policy on the plan (<a href="16-policy-as-code.html">Chapter 16</a>)</td></tr>
+      <tr><td>An IAM policy the service can't use</td><td>4: apply test that calls the service</td></tr>
+      <tr><td>An upgrade that replaces the database</td><td>plan of the old-then-new version (Chapter 10), and review (Chapter 19)</td></tr>
+      <tr><td>A certificate about to expire</td><td>5: a check (and a monitor)</td></tr>
+      <tr><td>A console edit that opened a port</td><td>5: scheduled plan (drift, Chapter 21)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== 15.6 -->
+<h2 class="sec" id="s15-6"><span class="n">15.6</span>Lab: tests for the notice module</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 15 · A <code>terraform test</code> suite, both directions</p>
+  <p><strong>You'll</strong> write tests for the <code>notice</code> module of Chapter 9: one that creates a file and checks its content, and two that prove the validation and the precondition really reject bad input. <strong>You need</strong> Terraform 1.10+ and the Lab 9 module (recreate it from Chapter 9 if you deleted it). <strong>Cost:</strong> nothing: the <code>local</code> provider needs no mock. <strong>Clean-up:</strong> <code>terraform test</code> destroys what it created.</p>
+  <p><strong>Written, not yet run for this book.</strong> Output is marked <em>Expected output</em>; the exact wording of the runner's progress lines varies between versions.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>Put the module in its own directory</strong> (copy <code>lab9/modules/notice</code> to <code>lab15/notice</code>) and create the test file:
+<p class="code-title"><span>lab15/notice/tests/notice.tftest.hcl</span><span>HCL</span></p>
+<pre><code>variables {
+  venue    = "coliseu"
+  capacity = 3000
+}
+
+run "writes_the_notice" {
+  command = apply
+
+  assert {
+    condition     = local_file.notice.content == "coliseu: 3000 seats, doors open at 19:00\n"
+    error_message = "The notice text is not what was expected."
+  }
+
+  assert {
+    condition     = endswith(output.path, "/out/coliseu.txt")
+    error_message = "The notice should be written to out/coliseu.txt."
+  }
+}
+
+run "rejects_zero_capacity" {
+  command = plan
+
+  variables {
+    capacity = 0
+  }
+
+  expect_failures = [var.capacity]
+}
+
+run "rejects_a_bad_time" {
+  command = plan
+
+  variables {
+    doors_open = "8pm"
+  }
+
+  expect_failures = [var.doors_open]
+}
+
+run "rejects_a_big_venue_with_late_doors" {
+  command = plan
+
+  variables {
+    capacity   = 6000
+    doors_open = "19:00"
+  }
+
+  expect_failures = [local_file.notice]      <span class="c"># the precondition lives on this resource</span>
+}
+
+run "accepts_a_big_venue_with_early_doors" {
+  command = plan
+
+  variables {
+    capacity   = 6000
+    doors_open = "17:30"
+  }
+
+  assert {
+    condition     = local_file.notice.content == "coliseu: 6000 seats, doors open at 17:30\n"
+    error_message = "A large venue with early doors should be accepted."
+  }
+}</code></pre></li>
+  <li><strong>Run the suite.</strong>
+<pre><code>cd lab15/notice
+terraform init
+terraform test</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>tests/notice.tftest.hcl... in progress
+  run "writes_the_notice"... pass
+  run "rejects_zero_capacity"... pass
+  run "rejects_a_bad_time"... pass
+  run "rejects_a_big_venue_with_late_doors"... pass
+  run "accepts_a_big_venue_with_early_doors"... pass
+tests/notice.tftest.hcl... tearing down
+tests/notice.tftest.hcl... pass
+
+Success! 5 tests passed, 0 failed.</code></pre>
+  Note the three kinds of run: one that creates something and checks it, three that expect a failure (and pass because they get one), one that checks the boundary of a rule from the accepting side.</li>
+  <li><strong>Break the code, see the test fail.</strong> Change the validation of <code>capacity</code> to <code>var.capacity &gt;= 0</code> and run <code>terraform test</code>. Expect <code>rejects_zero_capacity</code> to fail with a message saying the expected failure did not occur. A test that cannot fail is not a test; this is how you know yours can.</li>
+  <li><strong>Break the test, not the code.</strong> Change the expected text in <code>writes_the_notice</code> by one character and see the assertion's <code>error_message</code> printed. Read it as a stranger would: does it say what was expected and what happened? (Add the actual value to the message with <code>${local_file.notice.content}</code> if it doesn't.)</li>
+  <li><strong>Run one file or one run.</strong> <code>terraform test -filter=tests/notice.tftest.hcl</code> runs one file; add <code>-verbose</code> to print each run's plan or state as it goes. Find out how to run in a pipeline: <code>terraform test</code> exits non-zero on failure, which is all a CI step needs.</li>
+  <li><strong>Add a mocked provider test.</strong> If you have AWS credentials <em>or not</em>, write a second test file for a tiny module with an <code>aws_s3_bucket</code> using <code>mock_provider "aws" {}</code> at the top, <code>command = plan</code>, and an assert on the bucket's name. It runs without any account.</li>
+  <li><strong>Clean up.</strong> Nothing was left (the apply test destroyed its file). <code>rm -rf lab15</code>.</li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Test the Chapter 10 upgrade as a <code>terraform test</code>: a first run applies the old module version, a second run (a <code>module</code> block in the test) plans the new one and asserts no resources change. (2) Add a <code>check</code> block to the module that warns when <code>capacity</code> is over 4,000 and see it appear in a plan. (3) Run <code>terraform test</code> in a GitHub Actions job (Chapter 14's workflow) on changes under <code>modules/</code>.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: the rule, the test, the pipeline</p>
+  <p>The <code>network</code> module gets the validation above and the three-run test file, which runs in under three seconds with a mocked provider. Madrid gets <code>10.62.0.0/16</code>; the range is added to a company address register in the repository (<code>reserved_cidrs</code>), which also records Atlantica's <code>10.40.0.0/24</code>, reserved until the last old server is switched off. A pull-request job runs <code>terraform test</code> for every module whose code changed, and the checker from Chapter 13 flags a module without a <code>tests/</code> directory as a warning.</p>
+  <p>Rafaela adds a rule of thumb to the contributing guide: <em>“Every rule you write gets a test that tries to break it.”</em> Two weeks later a test catches Rafaela herself: a refactor of the validation made <code>10.60.0.0/16</code> acceptable again, and the suite went red before the pull request had a reviewer.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s15-7"><span class="n">15.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 15.2 · Test problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td><code>terraform test</code> asks for credentials</td><td>whether the provider is mocked</td><td>no <code>mock_provider</code> for a plan test, or a data source can't be mocked: use <code>mock_data</code></td></tr>
+      <tr><td>An <code>expect_failures</code> run fails</td><td>whether the object it names really has the rule</td><td>the rule wasn't triggered, or <code>expect_failures</code> names the wrong object (variable vs resource precondition)</td></tr>
+      <tr><td>An assert on a computed value is unknown at plan</td><td><code>command</code> of the run</td><td>values like ARNs aren't known in a plan; assert on arguments you set, or use <code>command = apply</code> or a mock that sets it</td></tr>
+      <tr><td>A test run leaves resources behind</td><td>the output after a failed run</td><td>a crash during an apply test; list by the test tag and delete (<a href="appendix-c-lab-setup.html">Appendix C</a>)</td></tr>
+      <tr><td>Tests pass but the real apply fails</td><td>what the mock can't know</td><td>invalid values the real API rejects: add a sandbox apply test for that path</td></tr>
+      <tr><td>Tests are slow and nobody runs them</td><td>how many are <code>command = apply</code></td><td>too many apply tests; move logic checks down to plan tests</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum15">
+  <h2 class="sec" id="sum15"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Infrastructure tests form a <strong>ladder</strong>: static checks, rules in the code, plan-level tests, sandbox applies, checks on the real system. Catch each mistake on the cheapest rung that can see it.</li>
+    <li><strong>Validation</strong>, <strong>preconditions</strong> and <strong>postconditions</strong> are tests that live in the code and fail at plan or apply.</li>
+    <li><strong><code>terraform test</code></strong> runs <code>.tftest.hcl</code> files: <code>run</code> blocks with <code>command = plan</code> or <code>apply</code>, <code>assert</code>, <code>variables</code>, <code>expect_failures</code> and <code>mock_provider</code>.</li>
+    <li>Test <strong>both directions</strong>: good input accepted, each bad input rejected for the right reason. Break the code once to prove the test can fail.</li>
+    <li><strong><code>check</code> blocks</strong> keep asserting against the real system at every plan, as warnings.</li>
+    <li>Apply tests need a <strong>sandbox account</strong>, tagging, unique names and teardown; keep them few and run them on a schedule or on module changes.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>terraform test</dt><dd>The built-in test runner, which executes <code>run</code> blocks from <code>.tftest.hcl</code> files and reports passes and failures.</dd>
+    <dt>Run block</dt><dd>One step of a test: a plan or apply with given variables, followed by assertions.</dd>
+    <dt>Assert</dt><dd>A condition and message in a run (or check) that must hold for the test to pass.</dd>
+    <dt>expect_failures</dt><dd>A run setting naming the variables, outputs or resources whose checks are expected to fail; the run passes only if they do.</dd>
+    <dt>Mock provider</dt><dd>A fake provider used in tests that returns generated values, so plans need no account or network.</dd>
+    <dt>Check block</dt><dd>A block of assertions, optionally with its own data source, evaluated at every plan and apply and reported as warnings.</dd>
+    <dt>Postcondition</dt><dd>A rule checked after a resource exists, against what the provider returned.</dd>
+    <dt>Terratest</dt><dd>A Go library for writing infrastructure tests that apply real resources and check the result.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Name the rungs of the test ladder, lowest first. <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Static checks; rules in the code (validation, pre- and postconditions); plan-level tests with mocks; apply tests in a sandbox; checks on the real system.</p></details>
+    </li>
+    <li>
+      <p>What does a mocked plan test prove, and what can it not prove? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It proves your code's logic: that the right resources and values are planned for given inputs, and that your rules reject bad input. It can't prove that the real API would accept those values, that a policy is valid, or that things work together. That needs the real provider.</p></details>
+    </li>
+    <li>
+      <p>Write a <code>run</code> block that passes only if <code>vpc_cidr = "10.60.0.0/16"</code> is rejected. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>run "rejects_production_range" { command = plan  variables { vpc_cidr = "10.60.0.0/16" }  expect_failures = [var.vpc_cidr] }</code></p></details>
+    </li>
+    <li>
+      <p>Your <code>expect_failures</code> run fails with “expected failure did not occur”. Name two possible causes. <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The rule has a bug and accepts the bad input (the test found a real defect), or <code>expect_failures</code> names the wrong object, such as a variable when the failure comes from a resource's precondition. Check what raised the failure and name that object.</p></details>
+    </li>
+    <li>
+      <p>Compare a <code>precondition</code> and a <code>check</code> block. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>A precondition belongs to a resource and fails the plan or apply as an error, blocking the change. A check is standalone, can have its own data source, runs on every plan and apply, and only warns, so it can watch the real system without blocking work. Use preconditions to protect a change, checks to notice what's wrong around it.</p></details>
+    </li>
+    <li>
+      <p>Design the test suite for a new <code>private-bucket</code> module. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Validation on <code>name</code> and <code>environment</code>; a mocked plan test asserting encryption, versioning and public-access-block resources exist for the defaults, and that bad names are rejected; a postcondition that encryption is configured; one sandbox apply test (random name, tagged, torn down) that writes and reads an object and checks a public request is denied; run mocked tests on every commit and the apply test on changes to the module.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/language/tests">Tests</a>, <a href="https://developer.hashicorp.com/terraform/language/block/check">check blocks</a> and <a href="https://developer.hashicorp.com/terraform/language/expressions/custom-conditions">custom conditions</a>.</li>
+    <li><a href="https://terratest.gruntwork.io/">Terratest</a>, and OpenTofu's <a href="https://opentofu.org/docs/cli/commands/test/">tofu test</a>.</li>
+    <li>On this shelf: the Testing Patterns notebook (the pyramid, test doubles) and the Fitness Functions note in Architect volume 1.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Infrastructure as Code with Terraform</a></div>
+  <div><span>Next</span><a href="16-policy-as-code.html">16 · Policy as code</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 5 · Infrastructure as Code with Terraform</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

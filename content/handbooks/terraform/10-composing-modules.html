@@ -1,0 +1,332 @@
+<!-- Handbook 5 · Infrastructure as Code with Terraform · Chapter 10. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part III · Modules</p>
+  <p class="chno">10</p>
+  <h1>Composing and versioning modules</h1>
+  <p class="promise">One module is a convenience; a tree of them, used by many teams, is a product. Products have versions, and a version is a promise about what will not break. This chapter shows how modules call each other and pass values along, where module code can live, what counts as a breaking change, and how to publish a new version so that callers upgrade when they choose to and never find out by surprise.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Wire modules together by passing one module's outputs to another's inputs.</li>
+      <li>Choose a module source (local path, Git tag, registry) and pin it to a version.</li>
+      <li>List what is and isn't a breaking change to a module, and apply semantic versioning to it.</li>
+      <li>Release a breaking change with <code>moved</code> blocks and upgrade notes, and test that an upgrade plans zero changes.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch8">Chapter 8</a>: <code>moved</code> blocks. <a href="#ch9">Chapter 9</a>: a module's interface.</li>
+      <li>Git installed (the lab uses a local repository).</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes, free, no account</dd>
+      <dt>Provider</dt><dd>local in the lab</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 18 May 2027 the <code>ecs-service</code> module is a month old, lives in the same repository as its callers, and is used by nine services in two accounts. Sasha's team wants log groups named by team, <code>/stagedoor/checkout/…</code> instead of <code>/stagedoor/staging/…</code>, so that dashboards can filter by owner. It's a one-line change in the module. Rafaela makes it, runs the plan against the checkout service, and sees <code>Plan: 1 to add, 0 to change, 1 to destroy</code>. The log group would be replaced, and with it every log written so far.</p>
+  <p>“It's a rename,” Tiago says, and he's right, though a new <em>name</em> is a replacement for a log group, not a move. The change is legitimate and still breaking, for nine callers who didn't ask for it. What the team needs is a way to ship it so each caller can see the change, choose when to take it, and keep its logs when it does.</p>
+</aside>
+
+<!-- ======================================================== 10.1 -->
+<h2 class="sec" id="s10-1"><span class="n">10.1</span>Modules calling modules</h2>
+
+<p class="lead">A module can call other modules, and the root module is usually little more than a list of calls. The glue is simple: <strong>outputs flow into inputs</strong>. One module's output is read as <code>module.&lt;name&gt;.&lt;output&gt;</code> and handed to the next module as an argument, and Terraform's graph (<a href="#ch4">Chapter 4</a>) makes the second wait for the first.</p>
+
+<pre><code>module "network" {
+  source      = "../../modules/network"
+  environment = "staging"
+  vpc_cidr    = "10.61.0.0/16"
+}
+
+module "posters" {
+  source      = "../../modules/ecs-service"
+  name        = "posters"
+  environment = "staging"
+  image       = var.posters_image
+  subnet_ids  = module.network.private_subnet_ids     <span class="c"># output of one → input of the next</span>
+  cluster_arn = module.cluster.arn
+}</code></pre>
+
+<figure class="wide" id="fig10-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 230" role="img" aria-labelledby="fig10-1-t fig10-1-d">
+      <title id="fig10-1-t">Modules wired together by outputs and inputs</title>
+      <desc id="fig10-1-d">A root module on top contains four module calls. Network produces private subnet IDs, which flow to the ECS cluster module and to two ECS service modules. The cluster module produces a cluster ARN, which flows to both service modules. Each service module has its own log group, role and alarm inside it, hidden. The caller sees only inputs and outputs.</desc>
+      <defs><marker id="c10ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="ext" x="10" y="10" width="740" height="210" rx="6"/><text class="t-small" x="22" y="30">root module (the environment): a list of calls and the values passed between them</text>
+      <rect class="node-accent" x="30" y="50" width="150" height="60" rx="5"/><text class="t-label on-accent" x="44" y="76">module.network</text><text class="t-small on-accent" x="44" y="94">VPC, subnets</text>
+      <rect class="node" x="270" y="50" width="150" height="60" rx="5"/><text class="t-label" x="284" y="76">module.cluster</text><text class="t-small" x="284" y="94">ECS cluster</text>
+      <rect class="pub" x="530" y="40" width="200" height="60" rx="5"/><text class="t-label" x="544" y="66">module.posters</text><text class="t-small" x="544" y="84">log group · role · alarm (hidden)</text>
+      <rect class="pub" x="530" y="130" width="200" height="60" rx="5"/><text class="t-label" x="544" y="156">module.events</text><text class="t-small" x="544" y="174">log group · role · alarm (hidden)</text>
+      <path class="wire" d="M180 80 H268" marker-end="url(#c10ah)"/><text class="t-small t-accent" x="188" y="72">subnet ids</text>
+      <path class="wire" d="M420 70 H528" marker-end="url(#c10ah)"/><text class="t-small t-accent" x="436" y="62">cluster arn</text>
+      <path class="wire" d="M105 110 V160 H528" marker-end="url(#c10ah)"/><text class="t-small t-accent" x="200" y="152">subnet ids</text>
+      <path class="wire" d="M345 110 V150 H528" marker-end="url(#c10ah)"/>
+      <text class="t-small" x="30" y="206">Arrows are output → input. Terraform builds the order from them: network, then cluster, then the services.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 10.1</b> The root module wires; the child modules do the work. The caller never sees inside.</figcaption>
+</figure>
+
+<p>Two habits keep trees of modules healthy. <strong>Keep them shallow</strong>: a module calling a module calling a module is hard to read, and each level multiplies the address length (<code>module.a.module.b.module.c.aws_x.y</code>) and the places a change can hide. Two levels is plenty for most teams. And <strong>pass values, not providers' worth of detail</strong>: give the service module the subnet IDs it needs, not the whole network module's output object.</p>
+
+<p>Modules can also be given a different provider configuration (another region or account) with the <code>providers</code> argument, which is how one root module builds the same thing in two places:</p>
+
+<pre><code>provider "aws" {
+  alias  = "dublin"
+  region = "eu-west-1"
+}
+
+module "dns_backup" {
+  source    = "../../modules/dns"
+  providers = { aws = aws.dublin }
+}</code></pre>
+
+<!-- ======================================================== 10.2 -->
+<h2 class="sec" id="s10-2"><span class="n">10.2</span>Where module code lives</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 10.1 · Module sources</caption>
+    <thead><tr><th>Source</th><th>Example</th><th>Versioning</th><th>Good for</th></tr></thead>
+    <tbody>
+      <tr><td>Local path</td><td><code>source = "../../modules/ecs-service"</code></td><td>none: it is whatever is in the working tree</td><td>one team, one repository, a module that changes with its callers</td></tr>
+      <tr><td>Git repository</td><td><code>source = "git::https://git.example/stagedoor/modules.git//ecs-service?ref=ecs-service/v1.3.0"</code></td><td>a tag (or commit) in <code>ref</code></td><td>modules shared across repositories without running a registry</td></tr>
+      <tr><td>Terraform / OpenTofu registry</td><td><code>source = "terraform-aws-modules/vpc/aws"</code> with <code>version = "6.0.1"</code></td><td>the <code>version</code> argument, with constraints</td><td>public modules (<a href="#ch11">Chapter 11</a>), or a private registry</td></tr>
+      <tr><td>Object storage</td><td><code>source = "s3::https://s3.eu-west-1.amazonaws.com/stagedoor-modules/ecs-service-1.3.0.zip"</code></td><td>the file name</td><td>air-gapped networks</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>The <code>//</code> in a Git source separates the repository from a subdirectory inside it, so one repository can hold many modules. Two facts about versions are easy to miss:</p>
+
+<ul>
+  <li><strong>A local path has no version.</strong> Every caller gets whatever the working tree holds, so a change to the module changes every caller at their next plan. That is fine for code owned by one team that reviews plans for all callers together, and a trap for anything else.</li>
+  <li><strong>Modules aren't locked like providers.</strong> The <code>.terraform.lock.hcl</code> file covers providers only. A registry module with <code>version = "~&gt; 6.0"</code> can move to 6.4 at the next <code>init -upgrade</code>, and a Git <code>ref</code> that is a <em>branch</em> moves with every commit. For anything that matters, pin an exact version or a tag, and change it through a pull request.</li>
+</ul>
+
+<!-- ======================================================== 10.3 -->
+<h2 class="sec" id="s10-3"><span class="n">10.3</span>Semantic versioning for modules</h2>
+
+<p>Give each release a number of the form <code>MAJOR.MINOR.PATCH</code> (<span class="term">semantic versioning</span>) and keep the promise it makes: a <strong>patch</strong> fixes a bug without changing the interface, a <strong>minor</strong> adds something without breaking existing callers, a <strong>major</strong> may break them. For a module, “break” has a precise meaning: <em>a caller who changes nothing but the version number would get a plan they didn't have before</em>.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 10.2 · What counts as breaking</caption>
+    <thead><tr><th>Change to the module</th><th>Breaking?</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>Add an optional input with a default that keeps today's behaviour</td><td>no (minor)</td><td>existing calls plan the same</td></tr>
+      <tr><td>Add an output</td><td>no (minor)</td><td>nobody depended on it</td></tr>
+      <tr><td>Fix a bug that changes nothing in a correct caller's plan</td><td>no (patch)</td><td></td></tr>
+      <tr><td>Remove or rename an input or output</td><td><strong>yes</strong></td><td>callers' code stops validating</td></tr>
+      <tr><td>Add a required input (no default)</td><td><strong>yes</strong></td><td>existing calls are now missing an argument</td></tr>
+      <tr><td>Change a default so that existing callers' plans change</td><td><strong>yes</strong></td><td>same code, different infrastructure</td></tr>
+      <tr><td>Rename or move a resource inside without a <code>moved</code> block</td><td><strong>yes</strong></td><td>destroy and create (<a href="#ch8">Chapter 8</a>)</td></tr>
+      <tr><td>Change something that forces replacement (a name, an immutable argument)</td><td><strong>yes</strong></td><td>the 18 May log group</td></tr>
+      <tr><td>Require a newer provider major version or Terraform version</td><td><strong>yes</strong></td><td>callers must upgrade first</td></tr>
+      <tr><td>Add a new resource that creates cost or changes security</td><td>judgement: usually a major, or behind an input defaulting to off</td><td>a plan that creates things nobody asked for</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">A module change is breaking if a caller who only bumps the version gets a plan they didn't ask for. The test is the plan, not the diff.</p>
+</div>
+
+<!-- ======================================================== 10.4 -->
+<h2 class="sec" id="s10-4"><span class="n">10.4</span>Shipping a breaking change</h2>
+
+<p>Breaking changes will be needed. The aim is to make them boring. For the 18 May log-group change, Rafaela does five things:</p>
+
+<ol class="steps">
+  <li><strong>Make the change opt-in first.</strong> Version 1.4.0 adds an input <code>log_group_prefix</code> that defaults to today's pattern. Checkout can take the new naming whenever it likes, and nobody else sees a difference. Often this is enough, and no major release is needed.</li>
+  <li><strong>When a default must change, release a major version</strong> (2.0.0) that changes it, and put the migration in the module, not in a wiki page: a <code>moved</code> block where an address changed, and where a <em>name</em> change forces replacement, an input that keeps the old name for existing callers.</li>
+  <li><strong>Write the upgrade note</strong> in <code>CHANGELOG.md</code> and the release description: what changed, what the plan will show, what to do. Keep each line a caller can act on (“set <code>log_group_prefix = "/stagedoor/staging"</code> to keep existing logs”).</li>
+  <li><strong>Test the upgrade</strong> before tagging: apply the previous version in a scratch directory, switch the source to the new one, and run <code>terraform plan</code>. The expected result is either no changes or exactly the changes the note describes.</li>
+  <li><strong>Tag and announce.</strong> In a repository that holds several modules, tag each separately (<code>ecs-service/v2.0.0</code>) so a change to one module doesn't bump the others, and tell callers' owners where the note is.</li>
+</ol>
+
+<p>Callers then upgrade by changing one line in their own pull request (<code>?ref=ecs-service/v2.0.0</code>), reading the plan, and merging when they're ready. Tools such as Renovate and Dependabot can open those pull requests for module versions automatically, so a module no one remembers to upgrade doesn't stay at 1.0 for ever.</p>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: a <code>moved</code> block in a shared module stays</p>
+  <p>In a root configuration with one state you remove a <code>moved</code> block after the first apply (Chapter 8). In a shared module you can't: each caller applies the move when it upgrades, which might be next week or next year. Keep the block until you drop support for versions older than the move, and say so in the changelog. Moves are the one kind of code that makes a module <em>older</em>-version-friendly.</p>
+</div>
+
+<!-- ======================================================== 10.5 -->
+<h2 class="sec" id="s10-5"><span class="n">10.5</span>Lab: a module with three versions</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 10 · Release a module, then a breaking change</p>
+  <p><strong>You'll</strong> create a module in a local Git repository, tag version 1.0.0, use it, release a breaking 2.0.0 that renames a resource, see the destructive plan, then fix it with a <code>moved</code> block in 2.0.1 and get no changes. <strong>You need</strong> Terraform 1.10+, Git and the <code>local</code> provider. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>Written, not yet run for this book.</strong> Git's <code>file://</code> sources are the part to check on a first run; if your Terraform rejects them, use a path to a bare repository on disk or push to a throwaway repository.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The module, version 1.0.0.</strong>
+<pre><code>mkdir lab10 &amp;&amp; cd lab10
+mkdir -p modules-repo/greeting caller
+cd modules-repo &amp;&amp; git init -q -b main
+cat &gt; greeting/main.tf &lt;&lt;'EOF'
+terraform {
+  required_providers {
+    local = { source = "hashicorp/local", version = "~&gt; 2.5" }
+  }
+}
+variable "name" { type = string }
+
+resource "local_file" "hello" {
+  filename = "${path.root}/out/${var.name}.txt"
+  content  = "hello ${var.name}\n"
+}
+EOF
+git add . &amp;&amp; git commit -q -m "greeting 1.0.0" &amp;&amp; git tag v1.0.0
+cd ..</code></pre></li>
+  <li><strong>Use it, pinned to the tag.</strong>
+<pre><code>cat &gt; caller/main.tf &lt;&lt;EOF
+module "greeting" {
+  source = "git::file://$PWD/modules-repo//greeting?ref=v1.0.0"
+  name   = "porto"
+}
+EOF
+cd caller &amp;&amp; terraform init &amp;&amp; terraform apply -auto-approve &amp;&amp; terraform state list</code></pre>
+  Expect <code>module.greeting.local_file.hello</code> in state, and <code>out/porto.txt</code> on disk. Look in <code>.terraform/modules/modules.json</code> to see where Terraform recorded the module's source and version.</li>
+  <li><strong>Release 2.0.0 with a rename.</strong> In <code>modules-repo/greeting/main.tf</code> rename the resource <code>hello</code> to <code>greeting</code>, commit, and tag:
+<pre><code>cd ../modules-repo
+sed -i.bak 's/"local_file" "hello"/"local_file" "greeting"/' greeting/main.tf &amp;&amp; rm greeting/main.tf.bak
+git commit -qam "greeting 2.0.0: rename resource" &amp;&amp; git tag v2.0.0
+cd ../caller</code></pre></li>
+  <li><strong>Upgrade the caller and read the plan.</strong> Change <code>?ref=v1.0.0</code> to <code>?ref=v2.0.0</code> in <code>main.tf</code>, then:
+<pre><code>terraform init -upgrade
+terraform plan</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>  # module.greeting.local_file.hello will be destroyed
+  # (because local_file.hello is not in configuration)
+  - resource "local_file" "hello" { … }
+
+  # module.greeting.local_file.greeting will be created
+  + resource "local_file" "greeting" { … }
+
+Plan: 1 to add, 0 to change, 1 to destroy.</code></pre>
+  Equal creates and destroys with no argument changes: Chapter 8's signature. <strong>Don't apply.</strong> This is exactly what 2.0.0 does to every caller that upgrades, because the author forgot the move.</li>
+  <li><strong>Fix it: release 2.0.1 with a <code>moved</code> block.</strong>
+<pre><code>cd ../modules-repo
+cat &gt;&gt; greeting/main.tf &lt;&lt;'EOF'
+
+moved {
+  from = local_file.hello
+  to   = local_file.greeting
+}
+EOF
+git commit -qam "greeting 2.0.1: moved block" &amp;&amp; git tag v2.0.1
+cd ../caller
+sed -i.bak 's/ref=v2.0.0/ref=v2.0.1/' main.tf &amp;&amp; rm main.tf.bak
+terraform init -upgrade &amp;&amp; terraform plan</code></pre>
+  Expect <code>module.greeting.local_file.hello has moved to module.greeting.local_file.greeting</code> and <code>0 to add, 0 to change, 0 to destroy</code>. Apply. The module now carries its own migration, and any caller still on 1.0.0 gets the same clean plan when it upgrades.</li>
+  <li><strong>A compatibility test you can automate.</strong> The steps you just did by hand are a test: apply the old version, switch to the new, assert zero changes. In a pipeline: <code>terraform plan -detailed-exitcode</code> (<a href="#ch8">Chapter 8</a>) after the switch, failing the release if it isn't clean. Write the commands down as a script in the module's repository.</li>
+  <li><strong>Break it on purpose: a branch as a source.</strong> Change the source to <code>?ref=main</code> and commit a harmless change in <code>modules-repo</code>. Run <code>terraform init -upgrade</code> in the caller and see the module move without anyone changing the caller's code. This is why production callers pin tags, never branches.</li>
+  <li><strong>Clean up.</strong>
+<pre><code>terraform destroy -auto-approve
+cd ../.. &amp;&amp; rm -rf lab10</code></pre></li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Release 1.1.0 that adds an optional input <code>suffix</code> defaulting to <code>""</code> and confirm that a caller on 1.0.0 who bumps to 1.1.0 plans no changes. (2) Release 3.0.0 that adds a <em>required</em> input and see the error callers get. (3) Write a <code>CHANGELOG.md</code> for the four releases.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: tags, notes and a bot</p>
+  <p>The module moves into its own repository, <code>stagedoor-terraform-modules</code>, with one directory and one tag series per module. The log-group change ships as <code>ecs-service/v1.4.0</code>, an input called <code>log_group_prefix</code> with today's value as its default, and nobody's plan moves. Checkout sets the new prefix in its own pull request, in a window it chooses, and the changelog tells it how to keep its history: leave the prefix alone until the old logs have passed their thirty-day retention, then switch.</p>
+  <p>Two rules join the README. <strong>Every release has an upgrade test.</strong> And <strong>no caller uses a branch.</strong> Renovate is set to open one pull request per module upgrade, so by August nine services are on a current version without anyone remembering to look.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s10-6"><span class="n">10.6</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 10.3 · Composition and version problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>A module's version changed with no code change</td><td><code>.terraform/modules/modules.json</code>, the source's <code>ref</code> or <code>version</code></td><td>a branch or range was used as the source, and <code>init -upgrade</code> moved it</td></tr>
+      <tr><td>Upgrading a module plans destroy and create</td><td>addresses in the plan</td><td>a rename inside the module with no <code>moved</code> block (<a href="#ch8">Chapter 8</a>)</td></tr>
+      <tr><td><code>Error: Cycle</code> between module calls</td><td>the outputs and inputs involved</td><td>two modules each need the other's output; split the shared part into a third</td></tr>
+      <tr><td>Module's own outputs can't be read by another module</td><td>the call's <code>module.x.y</code> name</td><td>output not declared, or the module call has <code>count</code> or <code>for_each</code> (needs an index)</td></tr>
+      <tr><td>Unexpected provider or region in a module's resources</td><td>the <code>providers</code> argument on the call</td><td>the module inherited the default provider; pass the right one</td></tr>
+      <tr><td>Callers stuck on old versions</td><td>who owns the upgrade</td><td>no automation; add a bot and a support window</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum10">
+  <h2 class="sec" id="sum10"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Modules compose by passing <strong>outputs to inputs</strong>; Terraform orders them by those references. Keep trees shallow, and pass only the values a module needs.</li>
+    <li>Sources: local paths (no version), Git with a <code>ref</code> tag, registries with <code>version</code>. <strong>Modules aren't in the lock file</strong>: pin tags or exact versions, never branches.</li>
+    <li><strong>Semantic versioning</strong>: a change is breaking if a caller who only bumps the version gets a plan they didn't ask for: removed or renamed inputs and outputs, new required inputs, changed defaults, unmoved resources, forced replacements.</li>
+    <li>Ship breaking changes <strong>opt-in first</strong>, with <code>moved</code> blocks, an upgrade note, and an <strong>upgrade test</strong> (apply old, switch, plan: no changes).</li>
+    <li><code>moved</code> blocks in shared modules stay until old versions are unsupported.</li>
+    <li>Tag each module separately in a shared repository, and automate upgrade pull requests.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Module composition</dt><dd>Building a configuration from several module calls whose outputs feed each other's inputs.</dd>
+    <dt>Module source</dt><dd>The location a <code>module</code> block loads code from: a path, a Git URL, a registry address or an archive.</dd>
+    <dt>Semantic versioning</dt><dd>A <code>MAJOR.MINOR.PATCH</code> numbering in which major releases may break callers, minor add features and patches fix bugs.</dd>
+    <dt>Breaking change (module)</dt><dd>A change after which a caller who only updates the version gets a different, unexpected plan.</dd>
+    <dt>Upgrade note</dt><dd>A short instruction in a changelog or release describing what an upgrade changes and what callers should do.</dd>
+    <dt>Upgrade test</dt><dd>Applying the old module version and switching to the new one, expecting a plan with the documented changes only.</dd>
+    <dt>Version pinning</dt><dd>Fixing a module or provider to an exact version or tag so that it only changes through a deliberate edit.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Is the lock file protecting you from a module changing under you? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>No. The lock file records provider versions and checksums only. A module changes when its <code>version</code> range allows a new release or its Git <code>ref</code> is a branch; pin tags or exact versions yourself.</p></details>
+    </li>
+    <li>
+      <p>Why is adding a <em>required</em> variable a major change, and adding an <em>optional</em> one a minor change? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Existing callers don't pass a new required input, so their code fails to validate after a version bump. An optional input has a default that preserves behaviour, so existing callers plan the same.</p></details>
+    </li>
+    <li>
+      <p>A module upgrade plans <code>1 to add, 1 to destroy</code> for a bucket and nothing else changed in the arguments. What do you check and what does the author owe callers? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Look at the addresses: it's probably a renamed or moved resource. The author owes a <code>moved</code> block (kept in the module for supported old versions) and an upgrade test that would have caught it, plus a changelog note.</p></details>
+    </li>
+    <li>
+      <p>Nine services call <code>source = "../../modules/ecs-service"</code>, and someone improves the module. What will the next plan of every service show, and why is that a problem for an unrelated team? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Every service plans the change immediately, because a local path has no version. A team that didn't want it (or isn't ready) finds changes in its plan, perhaps a replacement. Releasing versions and pinning tags lets each team take the change when it chooses.</p></details>
+    </li>
+    <li>
+      <p>Compare a branch, a tag and a registry version range as module sources. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>A branch moves with every commit, so callers change without editing their code. A tag is fixed, so the module changes only when a caller changes the <code>ref</code>. A registry range (<code>~&gt; 6.0</code>) picks the newest matching release at <code>init -upgrade</code>, so it can move within the range; an exact version is fixed. Use tags or exact versions for anything important.</p></details>
+    </li>
+    <li>
+      <p>Write the release checklist for a module's major version. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>1) Is it opt-in first? 2) <code>moved</code> blocks for every changed address. 3) Defaults that preserve behaviour where possible. 4) Upgrade test: old version applied, new version planned, zero changes or exactly the documented ones. 5) Changelog with the plan callers will see and what to do. 6) Tag with the module's own tag series. 7) Notify owners; let the bot open upgrade pull requests. 8) State how long old versions are supported.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/language/modules/sources">module sources</a>, <a href="https://developer.hashicorp.com/terraform/language/modules/develop/structure">standard module structure</a> and <a href="https://developer.hashicorp.com/terraform/language/modules/develop/refactoring">refactoring modules</a>.</li>
+    <li><a href="https://semver.org/">semver.org</a>, and the <a href="https://docs.renovatebot.com/modules/manager/terraform/">Renovate Terraform manager</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Infrastructure as Code with Terraform</a></div>
+  <div><span>Next</span><a href="#ch11">11 · Public modules: when to use them and how to read them</a></div>
+</nav>
