@@ -14,6 +14,9 @@ chasm traps, defining a metric, caching, metric tests and governance). It was wr
 deep dive 12 already covers reruns and holds those notes' “go deeper” links. The landing page spells counts up to twenty
 (`NUMBER_WORDS`). Then 15 Data Quality & Pipeline Observability (`/deep-dives/data-quality-observability/`: write–audit–publish,
 contracts, quality checks and lineage; six checkpoints, data SLOs, severities, alert tiers, fault injection for data).
+Then 16 Multitenancy (`/deep-dives/multitenancy/`, written 2 Dec: Ledgerly, an invoicing SaaS; the leak map beyond the database, row-level
+security and its four bypasses, five drills, noisy neighbours, pool / bridge / silo / cells, moving a tenant, isolation tests; the lab ran on a real
+PostgreSQL 16.15 scratch cluster and every printed result is from that run; outline in `docs/OUTLINE-deep-dives-16-17.md`). Next: 17 Kafka.
 Remaining candidates (section 2, and in the future log):
 Observability & SLOs, Multitenancy (and the later data-engineering dives in `docs/PLAN-data-pipelines.md`); also suggested on 19 Nov: A Test Suite You Trust
 (flaky tests, deterministic tests, parallel and selective runs) for the testing volume.
