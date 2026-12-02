@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Networks as code · Terraform for Teams</title>
+<meta name="description" content="A VPC, its subnets, routes and endpoints written once and reused for production, staging and Spain.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 5</a> · <a href="index.html">Terraform for Teams</a></span><span>Part V · Chapter 17</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part V · Real infrastructure</p>
+  <p class="chno">17</p>
+  <h1>Networks as code</h1>
+  <p class="promise">A network is the part of the infrastructure that everything else stands on and that is hardest to change once something stands on it. Addresses can't be renumbered under live servers; a replaced NAT gateway changes the address a payment provider has on its allow-list; a missing route is silent until the day it matters. This chapter writes Stagedoor's network as a module, with addresses computed from a plan you can read, routes and endpoints you can reason about, and the habits that keep a network change from becoming an outage.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Write a VPC module with public, application and data subnets in three zones, addressed with <code>cidrsubnet</code> from numbers you wrote down.</li>
+      <li>Build routing with explicit route tables, a NAT gateway choice per environment, and a free S3 gateway endpoint.</li>
+      <li>Write security groups as separate rule resources that refer to each other, not to address ranges.</li>
+      <li>Read the plan of a network change for what's dangerous: replaced VPCs and subnets, changed routes, replaced NAT addresses.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="03-language.html">Chapter 3</a>: <code>for_each</code> and <code>cidrsubnet</code>. <a href="04-how-terraform-decides.html">Chapter 4</a>: replacement and lifecycle. <a href="15-testing.html">Chapter 15</a>: tests with mocked providers.</li>
+      <li>Handbook 1 for the networking ideas (CIDR, routing, NAT, security groups); this chapter shows them in code.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>part A (address plan) 15 minutes, Python only, run; part B (module tests) 30 minutes, mocked provider, no account</dd>
+      <dt>Provider</dt><dd>AWS; Azure and Google Cloud compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 6 July 2027 Rafaela builds the production network. Staging's has existed since February, written by hand and then moved into a module (<a href="08-refactoring.html">Chapter 8</a>); production's is the same module with different values: <code>10.60.0.0/16</code> instead of <code>10.61.0.0/16</code>, three NAT gateways instead of one. The plan says <code>Plan: 38 to add, 0 to change, 0 to destroy</code>, and Tiago reads every line of it.</p>
+  <p>He stops at the NAT gateways. “Why does staging have one and production three?” Because a NAT gateway lives in one zone: if that zone fails, every private subnet routing through it loses the internet. Production pays for three to survive a zone; staging pays for one because nobody sells tickets from it. And because the payment provider allow-lists the addresses of the NAT gateways (<code>198.51.100.11</code> to <code>.13</code> in production), those addresses must never change by accident. That, Rafaela says, is what <code>prevent_destroy</code> on an Elastic IP is for.</p>
+</aside>
+
+<!-- ======================================================== 17.1 -->
+<h2 class="sec" id="s17-1"><span class="n">17.1</span>The address plan, as code</h2>
+
+<p class="lead">Chapter 3 ended with a rule: <em>if deleting a line from a list could renumber something that exists, the number needs a name.</em> A network is where that rule matters most, because an address is not a label. It is the thing every route, security group and allow-list refers to. Stagedoor's plan, which Handbook 4 will later extend, is small and regular:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 17.1 · Subnets in a Stagedoor VPC (a <code>/16</code>, shown for staging, <code>10.61.0.0/16</code>)</caption>
+    <thead><tr><th>Tier</th><th>Purpose</th><th><code>cidrsubnet(vpc, 8, n)</code></th><th>Zone 1a</th><th>Zone 1b</th><th>Zone 1c</th></tr></thead>
+    <tbody>
+      <tr><td><strong>app</strong></td><td>services and batch jobs; no inbound from the internet</td><td><code>n</code> = 0, 1, 2</td><td><code>10.61.0.0/24</code></td><td><code>10.61.1.0/24</code></td><td><code>10.61.2.0/24</code></td></tr>
+      <tr><td><strong>public</strong></td><td>load balancers and NAT gateways</td><td><code>n</code> = 100, 101, 102</td><td><code>10.61.100.0/24</code></td><td><code>10.61.101.0/24</code></td><td><code>10.61.102.0/24</code></td></tr>
+      <tr><td><strong>data</strong></td><td>databases; reachable only from the app tier</td><td><code>n</code> = 200, 201, 202</td><td><code>10.61.200.0/24</code></td><td><code>10.61.201.0/24</code></td><td><code>10.61.202.0/24</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>The first row is the compute layout that Handbook 4 builds on (<code>10.61.0.0/24</code> in zone <code>a</code> and so on). The gaps (0, 100, 200) leave room: if a tier needs another subnet per zone, it takes the next number in its block and nothing already built moves. Each zone owns a number, written once in the module call and never derived from a list's order:</p>
+
+<pre><code>module "network" {
+  source      = "../../modules/network"
+  environment = "staging"
+  vpc_cidr    = "10.61.0.0/16"
+  zones       = { "eu-west-1a" = 0, "eu-west-1b" = 1, "eu-west-1c" = 2 }
+  nat_mode    = "single"                 <span class="c"># "per_zone" in production</span>
+}</code></pre>
+
+<p>Check the plan before you write any resource. A few lines of arithmetic show what the module will build, and catch an overlap with another network before Terraform is involved (Lab 17, part A runs exactly this):</p>
+
+<figure class="wide" id="fig17-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 300" role="img" aria-labelledby="fig17-1-t fig17-1-d">
+      <title id="fig17-1-t">One Stagedoor VPC: tiers, zones and the routes between them</title>
+      <desc id="fig17-1-d">A VPC box containing three columns for zones 1a, 1b and 1c, and three rows for tiers. The public tier holds a load balancer node and a NAT gateway in each zone; the app tier holds services; the data tier holds the database. The public tier's route table sends 0.0.0.0/0 to an internet gateway above the VPC. Each app subnet's route table sends 0.0.0.0/0 to the NAT gateway in its zone (or in zone a, in staging, which has only one NAT). The data tier has no route to the internet at all. A gateway endpoint for S3 is attached to the app route tables, so S3 traffic doesn't use the NAT gateway.</desc>
+      <defs><marker id="c17ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="ext" x="300" y="6" width="160" height="28" rx="5"/><text class="t-label" x="316" y="25">Internet gateway</text>
+      <rect class="vpc" x="10" y="44" width="740" height="248" rx="6" fill="none"/><text class="t-small" x="22" y="62">VPC 10.61.0.0/16</text>
+      <text class="t-small" x="30" y="86">zone 1a</text><text class="t-small" x="270" y="86">zone 1b</text><text class="t-small" x="510" y="86">zone 1c</text>
+      <rect class="pub" x="20" y="94" width="220" height="52" rx="4"/><text class="t-small" x="30" y="114">public 10.61.100.0/24</text><text class="t-small" x="30" y="132">load balancer · NAT</text>
+      <rect class="pub" x="260" y="94" width="220" height="52" rx="4"/><text class="t-small" x="270" y="114">public 10.61.101.0/24</text><text class="t-small" x="270" y="132">load balancer · NAT (prod)</text>
+      <rect class="pub" x="500" y="94" width="240" height="52" rx="4"/><text class="t-small" x="510" y="114">public 10.61.102.0/24</text><text class="t-small" x="510" y="132">load balancer · NAT (prod)</text>
+      <rect class="node" x="20" y="154" width="220" height="52" rx="4"/><text class="t-small" x="30" y="174">app 10.61.0.0/24</text><text class="t-small" x="30" y="192">services</text>
+      <rect class="node" x="260" y="154" width="220" height="52" rx="4"/><text class="t-small" x="270" y="174">app 10.61.1.0/24</text><text class="t-small" x="270" y="192">services</text>
+      <rect class="node" x="500" y="154" width="240" height="52" rx="4"/><text class="t-small" x="510" y="174">app 10.61.2.0/24</text><text class="t-small" x="510" y="192">services</text>
+      <rect class="priv" x="20" y="214" width="220" height="44" rx="4"/><text class="t-small" x="30" y="234">data 10.61.200.0/24</text><text class="t-small" x="30" y="250">database (no internet route)</text>
+      <rect class="priv" x="260" y="214" width="220" height="44" rx="4"/><text class="t-small" x="270" y="234">data 10.61.201.0/24</text><text class="t-small" x="270" y="250">replica (no internet route)</text>
+      <rect class="priv" x="500" y="214" width="240" height="44" rx="4"/><text class="t-small" x="510" y="234">data 10.61.202.0/24</text><text class="t-small" x="510" y="250">(spare)</text>
+      <path class="wire" d="M380 34 V94" marker-end="url(#c17ah)"/>
+      <text class="t-small t-accent" x="20" y="280">public → internet gateway · app → NAT in its zone · data → nothing · S3 → gateway endpoint (free), not NAT</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 17.1</b> Three tiers in three zones. What a subnet can reach is decided by its route table, not by its name.</figcaption>
+</figure>
+
+<!-- ======================================================== 17.2 -->
+<h2 class="sec" id="s17-2"><span class="n">17.2</span>The module</h2>
+
+<p>Here is the module's core, abridged to what carries a decision. The subnets are the three tiers of Table 17.1, built by <code>for_each</code> over the zones map:</p>
+
+<p class="code-title"><span>modules/network/main.tf</span><span>HCL, AWS (abridged)</span></p>
+<pre><code>data "aws_region" "current" {}
+
+resource "aws_vpc" "this" {
+  cidr_block           = var.vpc_cidr
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+  tags                 = { Name = "stagedoor-${var.environment}" }
+}
+
+resource "aws_internet_gateway" "this" {
+  vpc_id = aws_vpc.this.id
+}
+
+<span class="c"># Three tiers, one subnet per zone. The zone's number comes from the caller's map.</span>
+resource "aws_subnet" "public" {
+  for_each          = var.zones
+  vpc_id            = aws_vpc.this.id
+  availability_zone = each.key
+  cidr_block        = cidrsubnet(var.vpc_cidr, 8, 100 + each.value)
+  tags              = { Name = "stagedoor-${var.environment}-public-${each.key}" }
+}
+
+resource "aws_subnet" "app" {
+  for_each          = var.zones
+  vpc_id            = aws_vpc.this.id
+  availability_zone = each.key
+  cidr_block        = cidrsubnet(var.vpc_cidr, 8, each.value)
+  tags              = { Name = "stagedoor-${var.environment}-app-${each.key}" }
+}
+
+resource "aws_subnet" "data" {
+  for_each          = var.zones
+  vpc_id            = aws_vpc.this.id
+  availability_zone = each.key
+  cidr_block        = cidrsubnet(var.vpc_cidr, 8, 200 + each.value)
+  tags              = { Name = "stagedoor-${var.environment}-data-${each.key}" }
+}</code></pre>
+
+<h3>Routes decide what a subnet is</h3>
+
+<p>A subnet is “public” if its route table sends <code>0.0.0.0/0</code> to an internet gateway, “private” if it sends it to a NAT gateway or nowhere. The names don't matter, the routes do, so write them explicitly, one route table per purpose:</p>
+
+<pre><code>resource "aws_route_table" "public" {
+  vpc_id = aws_vpc.this.id
+}
+
+resource "aws_route" "public_internet" {
+  route_table_id         = aws_route_table.public.id
+  destination_cidr_block = "0.0.0.0/0"
+  gateway_id             = aws_internet_gateway.this.id
+}
+
+resource "aws_route_table_association" "public" {
+  for_each       = aws_subnet.public
+  subnet_id      = each.value.id
+  route_table_id = aws_route_table.public.id
+}
+
+<span class="c"># One app route table per zone, so each can use its own zone's NAT gateway.</span>
+resource "aws_route_table" "app" {
+  for_each = var.zones
+  vpc_id   = aws_vpc.this.id
+}
+
+resource "aws_route" "app_internet" {
+  for_each               = var.zones
+  route_table_id         = aws_route_table.app[each.key].id
+  destination_cidr_block = "0.0.0.0/0"
+  nat_gateway_id         = aws_nat_gateway.this[contains(local.nat_zones, each.key) ? each.key : local.nat_zones[0]].id
+}
+
+resource "aws_route_table_association" "app" {
+  for_each       = aws_subnet.app
+  subnet_id      = each.value.id
+  route_table_id = aws_route_table.app[each.key].id
+}</code></pre>
+
+<p>The data tier gets <strong>no route table of its own</strong> and no internet route: it uses the VPC's main route table, which only knows the local VPC range, so a database can't reach out or be reached from outside, whatever a security group says. That is a second lock behind the first.</p>
+
+<h3>NAT: one decision, written as an input</h3>
+
+<p>Private subnets reach the internet through a NAT gateway in a public subnet, and it lives in <em>one zone</em>. The module turns the staging-versus-production difference into one input, <code>nat_mode</code>, instead of a condition on the environment's name (<a href="12-environments.html">Chapter 12</a>):</p>
+
+<pre><code>locals {
+  nat_zones = var.nat_mode == "per_zone" ? sort(keys(var.zones)) : [sort(keys(var.zones))[0]]
+}
+
+resource "aws_eip" "nat" {
+  for_each = toset(local.nat_zones)
+  domain   = "vpc"
+
+  lifecycle { prevent_destroy = true }          <span class="c"># partners allow-list these addresses (see below)</span>
+}
+
+resource "aws_nat_gateway" "this" {
+  for_each      = toset(local.nat_zones)
+  allocation_id = aws_eip.nat[each.key].id
+  subnet_id     = aws_subnet.public[each.key].id
+  depends_on    = [aws_internet_gateway.this]
+}</code></pre>
+
+<p>Two NAT facts that cost money or break things. <strong>The Elastic IP is the address the world sees</strong>, so a payment provider's allow-list contains it: if the EIP is replaced, outbound calls fail until the provider updates its list. Protect it. And <strong>a NAT gateway bills by the hour and by the gigabyte</strong> (check current prices; at list price a gateway is tens of dollars a month before data), so keep traffic that doesn't need to go through it off it.</p>
+
+<h3>Endpoints: keeping AWS traffic inside</h3>
+
+<p>A <span class="term">gateway endpoint</span> for S3 (also available for DynamoDB) adds a route to the app route tables so that traffic to S3 goes straight there over AWS's network, <em>not</em> through the NAT gateway, at no charge. It's the cheapest improvement a VPC has:</p>
+
+<pre><code>resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = aws_vpc.this.id
+  service_name      = "com.amazonaws.${data.aws_region.current.region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = [for rt in aws_route_table.app : rt.id]
+}</code></pre>
+
+<p><em>Interface</em> endpoints (for ECR, Secrets Manager, CloudWatch and most other services) put a network interface in your subnets and bill per zone-hour plus data, so they pay off only above some traffic level; Stagedoor's staging keeps using its NAT for image pulls, and production gets them when the numbers justify it. Handbook 1, Chapter 12 explains the choice.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">In a network, addresses and routes are the contract. Write them down as numbers and tables, compute everything else from them, and protect what other people have copied.</p>
+</div>
+
+<!-- ======================================================== 17.3 -->
+<h2 class="sec" id="s17-3"><span class="n">17.3</span>Security groups as separate rules</h2>
+
+<p>A <span class="term">security group</span> is a stateful firewall attached to network interfaces. The AWS provider offers two ways to write its rules: nested <code>ingress</code> and <code>egress</code> blocks inside <code>aws_security_group</code>, and separate resources, <code>aws_vpc_security_group_ingress_rule</code> and <code>…_egress_rule</code>, one rule each. Use the separate resources. A nested block treats the list of rules as the group's whole truth (and removes any others), two groups that refer to each other form a dependency cycle (<a href="04-how-terraform-decides.html">Chapter 4</a>), and a rule you add in the console is deleted at the next apply. Separate rules avoid all three, and are the form Chapter <a href="16-policy-as-code.html">16</a>'s policy reads.</p>
+
+<p>Refer to <em>groups</em>, not to address ranges, wherever you can. “The database accepts PostgreSQL from the application's security group” stays true when the application moves to new addresses; “from <code>10.61.0.0/24</code>” has to be remembered and updated. It is also the translation of Handbook 3's host firewall rules into AWS (<code>door-1</code> accepted PostgreSQL only from the application servers):</p>
+
+<pre><code>resource "aws_security_group" "db" {
+  name_prefix = "stagedoor-${var.environment}-db-"
+  vpc_id      = aws_vpc.this.id
+  lifecycle { create_before_destroy = true }     <span class="c"># Chapter 4: the first rename comes sooner than planned</span>
+}
+
+resource "aws_vpc_security_group_ingress_rule" "db_from_app" {
+  security_group_id            = aws_security_group.db.id
+  referenced_security_group_id = aws_security_group.app.id
+  from_port                    = 5432
+  to_port                      = 5432
+  ip_protocol                  = "tcp"
+  description                  = "PostgreSQL from the application tier"
+}</code></pre>
+
+<p>No egress rule is needed for the database to answer, because security groups are stateful. Add egress rules only to restrict what a group may start (the default allows everything out).</p>
+
+<!-- ======================================================== 17.4 -->
+<h2 class="sec" id="s17-4"><span class="n">17.4</span>Reading the plan of a network change</h2>
+
+<p>Networks make the Chapter 4 habit (“what depends on it, and what happens to that?”) concrete. In a network plan, look first for these:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 17.2 · Network plans: what to be afraid of</caption>
+    <thead><tr><th>In the plan</th><th>What it means</th><th>What to do</th></tr></thead>
+    <tbody>
+      <tr><td><code>aws_vpc … # forces replacement</code> (usually <code>cidr_block</code>)</td><td>the whole network is destroyed, and everything in it</td><td>stop; a VPC's range can't be changed in place (you can add secondary ranges)</td></tr>
+      <tr><td><code>aws_subnet</code> replaced</td><td>every interface in the subnet is detached or destroyed; the subnet's addresses are gone</td><td>stop; fix the address source (Chapter 3)</td></tr>
+      <tr><td><code>aws_eip</code> or <code>aws_nat_gateway</code> replaced</td><td>the egress addresses change; partners' allow-lists break</td><td>stop; <code>prevent_destroy</code> should already be stopping it</td></tr>
+      <tr><td><code>aws_route</code> changed or removed</td><td>traffic that used to flow may now go nowhere (a black hole, silently)</td><td>list what used the route; check the new one has a target</td></tr>
+      <tr><td><code>aws_route_table_association</code> replaced</td><td>a subnet briefly has the wrong route table</td><td>apply in a quiet period</td></tr>
+      <tr><td>A security group rule removed</td><td>connections that were allowed start failing</td><td>find the service that depended on it</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Network changes are also the ones best made <em>additively</em>. To change a route, add the new path first, move traffic, and remove the old one in a later change. To resize or restructure, build the new tier next to the old (the spare numbers exist for that), move the workloads, and delete the old tier last.</p>
+
+<!-- ======================================================== 17.5 -->
+<h2 class="sec" id="s17-5"><span class="n">17.5</span>Across providers</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 17.3 · The same network on the three clouds</caption>
+    <thead><tr><th>Idea</th><th>AWS</th><th>Azure</th><th>Google Cloud</th></tr></thead>
+    <tbody>
+      <tr><td>The network</td><td><code>aws_vpc</code> (regional)</td><td><code>azurerm_virtual_network</code> (regional)</td><td><code>google_compute_network</code> (global, custom mode)</td></tr>
+      <tr><td>Subnets</td><td><code>aws_subnet</code>: <strong>one zone each</strong></td><td><code>azurerm_subnet</code>: spans the region</td><td><code>google_compute_subnetwork</code>: <strong>spans the region</strong></td></tr>
+      <tr><td>Outbound for private subnets</td><td>NAT gateway per zone (or shared)</td><td>NAT gateway on the subnet</td><td>Cloud NAT on the router</td></tr>
+      <tr><td>Firewall</td><td>security groups (stateful, attached to interfaces) and network ACLs</td><td>network security groups (on subnet or interface)</td><td>VPC firewall rules (by tag or service account)</td></tr>
+      <tr><td>Private access to services</td><td>gateway and interface endpoints</td><td>private endpoints, service endpoints</td><td>Private Service Connect, Private Google Access</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Because AWS subnets are zonal, the module's <code>for_each</code> over zones is an AWS idea; on Azure or Google Cloud the same module would take a list of <em>purposes</em> or regions, and a zone would be a property of the compute, not of the subnet. The address-plan method (computed from written-down numbers, with spare room) is the same.</p>
+
+<!-- ======================================================== 17.6 -->
+<h2 class="sec" id="s17-6"><span class="n">17.6</span>Lab: an address plan, then tests for the module</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 17 · The address plan, checked; the module, tested</p>
+  <p><strong>You'll</strong> (A) run a script that computes the three-tier subnet plan for a VPC and checks it for overlaps, and (B) write mocked-provider tests for the network module. <strong>You need</strong> Python 3 for part A; Terraform 1.10+ and the module above (saved as <code>modules/network</code> with <code>variables.tf</code> for <code>environment</code>, <code>vpc_cidr</code>, <code>zones</code> and <code>nat_mode</code>) for part B. <strong>Cost:</strong> nothing; no account. <strong>Clean-up:</strong> delete the directory.</p>
+  <p><strong>Part A was run; part B was not.</strong> The script's outputs are pasted from a run on Python 3. Part B is written, not yet run: check the module against the real provider with <code>terraform validate</code> before trusting the tests.</p>
+</div>
+
+<h3>Part A · The address plan</h3>
+
+<ol class="steps">
+  <li><strong>Save the script</strong> as <code>ip-plan.py</code> in a new directory <code>lab17</code>:
+<p class="code-title"><span>ip-plan.py</span><span>Python 3</span></p>
+<pre><code>#!/usr/bin/env python3
+"""ip-plan.py: prints a VPC's subnet plan the way cidrsubnet(vpc, 8, n) computes it, and checks it.
+Usage: python3 ip-plan.py &lt;vpc-cidr&gt; [reserved-cidr ...]"""
+import ipaddress
+import sys
+
+ZONES = ["eu-west-1a", "eu-west-1b", "eu-west-1c"]
+TIERS = {"app": 0, "public": 100, "data": 200}   # netnum offsets: app 0-2, public 100-102, data 200-202
+
+vpc = ipaddress.ip_network(sys.argv[1])
+reserved = [ipaddress.ip_network(r) for r in sys.argv[2:]]
+subnets = list(vpc.subnets(new_prefix=24))          # cidrsubnet(vpc, 8, n) is subnets[n]
+problems = []
+
+for r in reserved:
+    if vpc.overlaps(r):
+        problems.append(f"{vpc} overlaps the reserved range {r}")
+
+rows = []
+for tier, base in TIERS.items():
+    for i, zone in enumerate(ZONES):
+        net = subnets[base + i]
+        rows.append((tier, zone, net, net.num_addresses - 5))   # AWS keeps 5 addresses in every subnet
+
+print(f"{'tier':&lt;8}{'zone':&lt;12}{'subnet':&lt;18}{'usable':&gt;6}")
+for tier, zone, net, usable in rows:
+    print(f"{tier:&lt;8}{zone:&lt;12}{str(net):&lt;18}{usable:&gt;6}")
+
+nets = [r[2] for r in rows]
+for i, a in enumerate(nets):
+    for b in nets[i + 1:]:
+        if a.overlaps(b):
+            problems.append(f"{a} overlaps {b}")
+used = sum(n.num_addresses for n in nets)
+print(f"\nusing {used} of {vpc.num_addresses} addresses ({used / vpc.num_addresses:.1%}); the rest is free for growth")
+
+if problems:
+    print("\n".join("PROBLEM: " + p for p in problems))
+    sys.exit(1)
+print("OK: no overlaps")</code></pre></li>
+  <li><strong>Run it for staging, and then for a clash.</strong> The first run gives the table of Figure 17.1; the second is Chapter 15's Madrid mistake, caught before any Terraform:
+<pre><code>python3 ip-plan.py 10.61.0.0/16 10.40.0.0/24 10.60.0.0/16
+python3 ip-plan.py 10.61.0.0/16 10.40.0.0/24 10.60.0.0/16 10.61.0.0/16 | tail -3</code></pre>
+<p class="code-title"><span>Output</span><span>from a recorded run</span></p>
+<pre><code>$ python3 ip-plan.py 10.61.0.0/16 10.40.0.0/24 10.60.0.0/16
+tier    zone        subnet            usable
+app     eu-west-1a  10.61.0.0/24         251
+app     eu-west-1b  10.61.1.0/24         251
+app     eu-west-1c  10.61.2.0/24         251
+public  eu-west-1a  10.61.100.0/24       251
+public  eu-west-1b  10.61.101.0/24       251
+public  eu-west-1c  10.61.102.0/24       251
+data    eu-west-1a  10.61.200.0/24       251
+data    eu-west-1b  10.61.201.0/24       251
+data    eu-west-1c  10.61.202.0/24       251
+
+using 2304 of 65536 addresses (3.5%); the rest is free for growth
+OK: no overlaps
+exit 0
+
+$ python3 ip-plan.py 10.61.0.0/16 10.40.0.0/24 10.60.0.0/16 10.61.0.0/16
+
+using 2304 of 65536 addresses (3.5%); the rest is free for growth
+PROBLEM: 10.61.0.0/16 overlaps the reserved range 10.61.0.0/16
+exit 1</code></pre>
+  Note the <em>usable</em> column: 251, not 256. AWS keeps five addresses in every subnet (the network address, the router, DNS, one reserved for future use and the broadcast address). A <code>/28</code>, 16 addresses, leaves 11. Handbook 4's chapter on pod networking runs out of exactly these.</li>
+  <li><strong>Change the plan.</strong> Edit the script's <code>TIERS</code> to add a <code>"cache": 150</code> tier, run it, and confirm the new subnets sit between public and data without moving anything. That is the room the gaps are for.</li>
+</ol>
+
+<h3>Part B · Tests for the module</h3>
+
+<ol class="steps" start="4">
+  <li><strong>The test file.</strong> In <code>modules/network/tests/network.tftest.hcl</code>:
+<p class="code-title"><span>modules/network/tests/network.tftest.hcl</span><span>HCL</span></p>
+<pre><code>mock_provider "aws" {}
+
+variables {
+  environment = "staging"
+  vpc_cidr    = "10.61.0.0/16"
+  zones       = { "eu-west-1a" = 0, "eu-west-1b" = 1, "eu-west-1c" = 2 }
+}
+
+run "builds_nine_subnets_with_the_planned_ranges" {
+  command = plan
+
+  assert {
+    condition     = length(aws_subnet.app) + length(aws_subnet.public) + length(aws_subnet.data) == 9
+    error_message = "Expected three subnets in each of three tiers."
+  }
+  assert {
+    condition     = aws_subnet.app["eu-west-1b"].cidr_block == "10.61.1.0/24"
+    error_message = "App subnet in zone b should be 10.61.1.0/24."
+  }
+  assert {
+    condition     = aws_subnet.public["eu-west-1a"].cidr_block == "10.61.100.0/24"
+    error_message = "Public subnet in zone a should be 10.61.100.0/24."
+  }
+  assert {
+    condition     = aws_subnet.data["eu-west-1c"].cidr_block == "10.61.202.0/24"
+    error_message = "Data subnet in zone c should be 10.61.202.0/24."
+  }
+}
+
+run "single_nat_for_staging" {
+  command = plan
+  variables { nat_mode = "single" }
+
+  assert {
+    condition     = length(aws_nat_gateway.this) == 1
+    error_message = "Single mode should build one NAT gateway."
+  }
+}
+
+run "nat_per_zone_for_production" {
+  command = plan
+  variables { nat_mode = "per_zone" }
+
+  assert {
+    condition     = length(aws_nat_gateway.this) == 3
+    error_message = "Per-zone mode should build one NAT gateway in each zone."
+  }
+}
+
+run "removing_a_zone_keeps_the_others_ranges" {
+  command = plan
+  variables {
+    zones = { "eu-west-1a" = 0, "eu-west-1c" = 2 }       <span class="c"># 1b removed</span>
+  }
+
+  assert {
+    condition     = aws_subnet.app["eu-west-1c"].cidr_block == "10.61.2.0/24"
+    error_message = "Zone c must keep 10.61.2.0/24 when zone b is removed."
+  }
+}</code></pre>
+  The last run is Chapter 3's lesson as a test: remove a zone and the others must not be renumbered.</li>
+  <li><strong>Run and break it.</strong> <code>terraform test</code> in <code>modules/network</code>; expect four runs to pass. Then change <code>100 + each.value</code> in the public subnet to <code>each.value + 10</code> and watch the second assertion fail with your message. Change it back.</li>
+  <li><strong>Add the rule from Chapter 15</strong> (the validation that rejects reserved ranges) and a run with <code>expect_failures = [var.vpc_cidr]</code> for <code>10.60.0.0/16</code>.</li>
+  <li><strong>Clean up.</strong> Nothing was created; delete the directory.</li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Add a security group and the <code>db_from_app</code> rule to the module and a test that the rule's <code>from_port</code> is 5432. (2) Write the policy from Chapter 16 that denies any <code>aws_route</code> to <code>0.0.0.0/0</code> through an internet gateway from a subnet in the data tier. (3) In a sandbox account, <code>terraform plan</code> the module for real and compare the resource count with the story's <code>Plan: 38 to add</code> (the exact count depends on your NAT mode and what you include).</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: the plan for production</p>
+  <p>Production is applied that afternoon, through the pipeline, after the approval of Platform and Sasha. <code>terraform plan</code> afterwards says <code>No changes</code>, and the three NAT addresses (<code>198.51.100.11</code>, <code>.12</code>, <code>.13</code>) go to the payment provider with a request to allow-list them, a week before launch. Nobody touches the elastic IPs afterwards: the <code>prevent_destroy</code> would stop a plan that tried.</p>
+  <p>The address register (<code>reserved_cidrs</code> from Chapter 15, now a file in the repository) gains <code>10.60.0.0/16</code>. Rafaela adds the lesson from Table 17.2 to the pull-request template, as a single sentence: <em>“Network plans: no VPC, subnet, EIP or NAT replacement, and no removed route without a named reason.”</em></p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s17-7"><span class="n">17.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 17.4 · Network problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Services can't reach the internet</td><td>the app route table's <code>0.0.0.0/0</code> target</td><td>NAT in a failed zone, a missing route, or the NAT in a subnet whose own route table lacks the internet gateway route</td></tr>
+      <tr><td>A subnet plan wants to replace it</td><td><code>cidr_block</code> in the plan</td><td>the address changed (derived from list order, or a variable changed)</td></tr>
+      <tr><td><code>InvalidSubnet.Conflict</code> / <code>CIDR conflicts</code></td><td>other subnets and the VPC's ranges</td><td>overlapping CIDRs: check the address register</td></tr>
+      <tr><td>Database unreachable from the app</td><td>security group rules and the data tier's routes</td><td>missing ingress rule from the app group, or the app and data subnets in different VPCs</td></tr>
+      <tr><td>High NAT bill</td><td>what the traffic is (VPC Flow Logs, the NAT metrics)</td><td>S3 or DynamoDB traffic through NAT; add gateway endpoints</td></tr>
+      <tr><td><code>DependencyViolation</code> on destroy</td><td>interfaces and gateways still attached</td><td>something is using the subnet or VPC; remove the users first</td></tr>
+      <tr><td>A partner rejects calls after a change</td><td>the NAT gateways' public addresses</td><td>an EIP was replaced; restore the old one or ask for the new address</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum17">
+  <h2 class="sec" id="sum17"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>An <strong>address plan</strong> is a table of numbers written down once: tiers at 0, 100 and 200 with room to grow, each zone owning a number. Compute subnets with <code>cidrsubnet</code>; check overlaps before building.</li>
+    <li><strong>Routes, not names, make a subnet public or private.</strong> Write route tables explicitly; give the data tier no internet route.</li>
+    <li><strong>NAT</strong> lives in one zone: one per zone for production, a choice made through an input like <code>nat_mode</code>, not an environment-name condition. Protect the Elastic IPs that partners allow-list.</li>
+    <li>A free <strong>S3 gateway endpoint</strong> keeps S3 traffic off the NAT gateway; interface endpoints cost per zone and pay off with volume.</li>
+    <li>Write <strong>security group rules as separate resources</strong>, referring to groups rather than ranges.</li>
+    <li>In a network plan, fear <strong>replaced VPCs, subnets, EIPs and NATs</strong> and removed routes. Make changes additively.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>VPC</dt><dd>A private network in a cloud region, with its own address range, subnets and routing.</dd>
+    <dt>Subnet tier</dt><dd>A group of subnets with the same purpose and routing, such as public, app or data.</dd>
+    <dt>Route table</dt><dd>The set of rules that says where traffic from a subnet goes, by destination range.</dd>
+    <dt>NAT gateway</dt><dd>A managed service that lets private subnets start connections to the internet with a shared public address.</dd>
+    <dt>Gateway endpoint</dt><dd>A free route from a VPC to S3 or DynamoDB that stays inside AWS's network.</dd>
+    <dt>Interface endpoint</dt><dd>A network interface in your subnet through which a VPC reaches an AWS service privately, billed per zone and per gigabyte.</dd>
+    <dt>Security group</dt><dd>A stateful firewall attached to network interfaces, whose rules can name other security groups as sources.</dd>
+    <dt>Address register</dt><dd>The company's list of address ranges in use, checked before any new network is created.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What makes a subnet “public”? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Its route table sends <code>0.0.0.0/0</code> to an internet gateway (and its resources have public addresses). The name is irrelevant; the routes decide.</p></details>
+    </li>
+    <li>
+      <p>Why does the module keep three NAT gateways in production but one in staging, and how is that expressed? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A NAT gateway lives in one zone; with a single one, a zone failure takes down outbound access for every private subnet. Production pays for one per zone to survive a zone; staging doesn't need to. The difference is an input (<code>nat_mode</code>) set by each environment's call, not a condition on the environment name.</p></details>
+    </li>
+    <li>
+      <p>Compute the public subnet for zone <code>eu-west-1c</code> (zone number 2) in <code>10.60.0.0/16</code> using the module's formula. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>cidrsubnet("10.60.0.0/16", 8, 100 + 2)</code>, which is <code>10.60.102.0/24</code>.</p></details>
+    </li>
+    <li>
+      <p>A plan shows <code>aws_eip.nat["eu-west-1a"]</code> being replaced and the payment provider starts rejecting calls after an earlier apply. Explain, and say what should have prevented it. <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The Elastic IP is the public source address of outbound calls; the provider allow-lists it, so a new address is unknown to them. <code>lifecycle { prevent_destroy = true }</code> on the EIP would have failed the plan; a reviewer's rule (no EIP or NAT replacement) and a policy on the plan are the second and third lines.</p></details>
+    </li>
+    <li>
+      <p>Compare nested security group rules with separate rule resources. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Nested blocks make the list the group's complete truth (extra rules are removed), invite dependency cycles when groups refer to each other, and are harder to review and to check by policy. Separate rule resources are added and removed independently, avoid cycles, and appear individually in plans. Prefer separate rules.</p></details>
+    </li>
+    <li>
+      <p>Design the change to add a fourth tier (a cache) to a live VPC. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Choose a block with spare numbers (150 to 152); add the subnets, route tables and associations in one pull request whose plan shows only creates; update the address-plan table and the tests; add security group rules for the cache; apply; only then move workloads onto it. Nothing existing is renumbered or replaced.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp registry documentation: <a href="https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc">aws_vpc</a>, <a href="https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/nat_gateway">aws_nat_gateway</a> and <a href="https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule">aws_vpc_security_group_ingress_rule</a>.</li>
+    <li>On this shelf: Handbook 1, Chapters 8 to 12 (a VPC, firewalls, IP planning and private access) and Chapter 24 (networks as code and landing zones).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Terraform for Teams</a></div>
+  <div><span>Next</span><a href="18-identity.html">18 · Identity as code</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 5 · Terraform for Teams</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

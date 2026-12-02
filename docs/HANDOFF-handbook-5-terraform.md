@@ -1,9 +1,12 @@
-# Handoff: Handbook 5 · Infrastructure as Code with Terraform
+# Handoff: Handbook 5 · Terraform for Teams
 
-Status as of **2026-12-02**: **Parts I–IV written: chapters 1–16 and Appendix C (lab setup); D and E are generated.**
-`next=17` in `book.py`. Every lab is **written, not run** (to-do when an AWS account exists), with these exceptions: the
-**Chapter 13 checker** (`repo-check.py`) and the **Chapter 14 plan summariser** (`plan-summary.py`) were run on Python 3 here,
-and the pages print the exact files and the pasted outputs. Remaining: Parts V–VI (chapters 17–25) and Appendices A and B.
+Status as of **2026-12-02**: **complete: all 25 chapters and Appendices A–C written; D and E are generated; `next` removed from
+`book.py`.** The title was shortened from "Infrastructure as Code with Terraform" to **"Terraform for Teams"** for the cover (subtitle
+unchanged). Every lab is **written, not run** (to-do when an AWS account exists), **except** the labs built on small scripts, which were
+**run** on Python 3 or Bash with the files and outputs printed in the chapter: ch. 13 `repo-check.py`, ch. 14 `plan-summary.py`,
+ch. 17 `ip-plan.py`, ch. 18 `iam-lint.py`, ch. 19 `why-replace.py`, ch. 20 `state-secrets.py`, ch. 21 `drift-check.sh` (against a
+stand-in `terraform-stub`), ch. 22 `lock-diff.py`, ch. 23 `new-env.py`, ch. 24 `split-advisor.py` and `make-state-list.py`, ch. 25
+`freeze-check.py`. They were tested on hand-written inputs in the documented formats, not on real Terraform output.
 
 Read first: `docs/HANDOFF-handbooks.md` §1–2 (what a handbook is, voice, building blocks, look),
 `docs/HANDOFF-handbooks-next.md` §0 (mechanics) and §5 (where this outline came from),
@@ -181,8 +184,40 @@ provider version used (ch. 14); every Rego rule, `object.keys`, `net.cidr_inters
 
 Figure fixes made after looking at renders: arrow removed in Figure 12.1, a label moved in 14.2, text shortened in 15.1.
 
+## 5d. Parts V and VI as written (2026-12-02)
+
+Episodes are in `docs/stagedoor-casebook.md` §6. Differences from the plan in §3: ch. 16's SCP idea was corrected (an SCP can't
+express "SSH open to the world"; a detective Config rule with remediation backs the pipeline policy, and SCPs are for coarse limits
+such as regions); ch. 19's provider-upgrade replacement uses `db_name` as an *illustrative* argument (the page says so); ch. 21's
+console change is a break-glass edit on an on-sale night; ch. 23 uses the real output of `new-env.py` (Madrid test `10.62.0.0/16`
+rejected, Spain `10.63.0.0/16`); ch. 25 ends at the Fri 10 Dec 2027 on-sale that Handbook 4's chapter 1 opens with.
+
+| Ch. | Lab | Run? |
+| --- | --- | --- |
+| 17 | `ip-plan.py` address plan and overlap check; `terraform test` for the network module (mocked provider) | A **run**; B written, not run |
+| 18 | `iam-lint.py` on five policies | **run** |
+| 19 | `why-replace.py` on two hand-written plans | **run** |
+| 20 | `state-secrets.py` on two hand-written states | **run** |
+| 21 | `drift-check.sh` with `terraform-stub`; real drift with local files | A **run** (stub); B written, not run (the `local` provider re-creates a changed file, so the output is hedged) |
+| 22 | `lock-diff.py` on two hand-written lock files | **run**; the optional Terraform steps not |
+| 23 | `new-env.py` with an address register | **run** |
+| 24 | `split-advisor.py` + `make-state-list.py`; `-target`/`-replace` with local files | A **run**; B written, not run |
+| 25 | `freeze-check.py` for five dates; the reader's own estate page | **run** |
+
+Appendix A (cheat sheet) and B (tools compared, with the same bucket in six tools) are hand-written; B's snippets and claims about
+other tools were written from memory and not run: check them when the book is next reviewed. Appendix C covers all labs.
+
+Things to check on the first real run, beyond Parts I–IV: the `network` module as a whole (ch. 17 is abridged; `aws_nat_gateway`,
+`aws_eip`, route tables, the gateway endpoint, `data.aws_region.current.region` with provider 6.x); the `ecs-service`/`country`
+modules and the `aws_budgets_budget` cost filter (ch. 23: `format("user:country%s%s", "$", …)`); the `aws_ssoadmin_*` and
+`aws_identitystore_group` blocks and the region-lock SCP (ch. 18); `manage_master_user_password` with the ECS `valueFrom` form
+`ARN:password::` (ch. 20); the existence of `ephemeral "aws_secretsmanager_secret_version"` and the `_wo` arguments in the provider
+version used (ch. 20); `aws_ssm_parameter` data source `insecure_value` (ch. 24); that `plan -refresh-only` and the `local_file`
+behaviours in ch. 21 are as described; the OpenTofu differences table (ch. 22) against the current OpenTofu release; the
+provider-upgrade-guide URL for AWS 6 (ch. 19, 22).
+
+Figure fixes made after looking at renders: a clipped label in Figure 21.1 and in 24.1.
+
 ## 6. Next steps
 
-1. Part V (ch. 17–21), when the owner says start, with the same checks; then Part VI.
-2. Appendices A (cheat sheet) and B (tools compared) after the chapters they summarise.
-3. When an AWS account exists: run the labs, replace expected outputs with real ones, and validate Handbook 1's Terraform labs.
+1. When an AWS account exists: run the labs, replace expected outputs with real ones, and validate Handbook 1's Terraform labs.

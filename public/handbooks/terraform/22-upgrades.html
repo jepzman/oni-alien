@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Upgrades · Terraform for Teams</title>
+<meta name="description" content="Upgrading Terraform, providers and modules without surprises, and what OpenTofu compatibility means in practice.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 5</a> · <a href="index.html">Terraform for Teams</a></span><span>Part VI · Chapter 22</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part VI · Running it</p>
+  <p class="chno">22</p>
+  <h1>Upgrades</h1>
+  <p class="promise">Terraform, its providers and your modules all move, and they move on their own schedule, not yours. Fall too far behind and the next upgrade is a project; stay current carelessly and a Tuesday bump replaces a database. This chapter is about a calm routine: what each kind of upgrade can break, how to pin and lock so nothing moves until you say so, how to take a major provider upgrade one layer at a time, and how to answer the Terraform-or-OpenTofu question with a test instead of an opinion.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Set version constraints for Terraform, providers and modules, and say what the lock file does and doesn't pin.</li>
+      <li>Upgrade a provider across layers and environments, in order, reading each plan, with the lock-file change reviewed.</li>
+      <li>Plan a major provider upgrade from its guide and your own deprecation warnings.</li>
+      <li>Explain why upgrading Terraform is easier to start than to undo, and keep every machine on one version.</li>
+      <li>Test whether OpenTofu is a drop-in for your configuration, and list the real differences.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="02-first-configuration.html">Chapter 2</a>: the lock file. <a href="10-composing-modules.html">Chapter 10</a> and <a href="11-public-modules.html">11</a>: module versions. <a href="19-databases.html">Chapter 19</a>: provider upgrades are changes. <a href="13-repository-layout.html">Chapter 13</a>: layers.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes, Python only, no account; run</dd>
+      <dt>Provider</dt><dd>AWS; the method is the same everywhere</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 26 October 2027 the weekly bot opens a pull request that makes the AWS provider's next <em>major</em> version available: <code>~&gt; 5.0</code> becomes <code>~&gt; 6.0</code>. It doesn't merge itself; the checks fail on a deprecation, and Tiago asks the question every team asks at this moment: “Can we skip it?” Rafaela shows him the version they run: the 5.x line has had one fix in three months, and when it stops getting fixes the cost of staying becomes the cost of every provider bug and every new AWS feature they can't use, paid at once.</p>
+  <p>The same week Leonor, who reads the news, asks whether Stagedoor should move to OpenTofu, given that HashiCorp changed its licence. “Let's find out,” Rafaela says, and gives Tiago the afternoon. That afternoon, and the plan for the major upgrade, are this chapter.</p>
+</aside>
+
+<!-- ======================================================== 22.1 -->
+<h2 class="sec" id="s22-1"><span class="n">22.1</span>Three things that get upgraded</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 22.1 · What moves, what pins it, what can break</caption>
+    <thead><tr><th>Thing</th><th>Pinned by</th><th>Upgrade changes</th><th>Biggest risk</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Terraform</strong> (the CLI)</td><td><code>required_version</code> in code, the version installed in CI and on laptops</td><td>language features, state format (rarely), behaviour</td><td>newer Terraform writes state older versions can't read</td></tr>
+      <tr><td><strong>Providers</strong></td><td>a constraint in <code>required_providers</code> and the <strong>lock file</strong></td><td>resource behaviour, defaults, argument names</td><td>a plan that replaces something (<a href="19-databases.html">Chapter 19</a>)</td></tr>
+      <tr><td><strong>Modules</strong></td><td>a tag or exact version in <code>source</code> (not in the lock file)</td><td>whatever the module's authors changed</td><td>an unmoved resource (<a href="10-composing-modules.html">Chapter 10</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Each needs its own pin and its own routine. They interact, though: a new provider version may need a minimum Terraform, and a module may require a minimum provider. The order that avoids surprises is <strong>Terraform first (small steps), then providers, then modules</strong>, one layer at a time.</p>
+
+<!-- ======================================================== 22.2 -->
+<h2 class="sec" id="s22-2"><span class="n">22.2</span>Pinning, and what the lock file does</h2>
+
+<pre><code>terraform {
+  required_version = "&gt;= 1.10, &lt; 2.0"            <span class="c"># the language's compatibility promise is per major version</span>
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~&gt; 6.0"                         <span class="c"># 6.x, never 7 unless someone chooses it</span>
+    }
+  }
+}</code></pre>
+
+<p>The <em>constraint</em> says what you accept. The <em>lock file</em> (<code>.terraform.lock.hcl</code>, <a href="02-first-configuration.html">Chapter 2</a>) records the one version actually chosen, with checksums, so that every machine gets the same bytes. Three rules about it:</p>
+
+<ul>
+  <li><strong>Commit it, and change it only on purpose.</strong> <code>terraform init -upgrade</code> is the only command that moves versions inside the constraint. A change to the lock file in a pull request is an upgrade and should be reviewed as one: the lab's script shows it as a readable diff.</li>
+  <li><strong>Include every platform's checksums.</strong> A lock file made on a Mac laptop contains the checksum for macOS only; the Linux pipeline then fails with a checksum error or quietly records its own. Run <code>terraform providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64</code> (with the platforms your team and CI use) and commit the result.</li>
+  <li><strong>It pins providers only.</strong> Modules and the Terraform version are pinned elsewhere (constraints, tags, a <code>.terraform-version</code> file read by a version manager and by the pipeline).</li>
+</ul>
+
+<!-- ======================================================== 22.3 -->
+<h2 class="sec" id="s22-3"><span class="n">22.3</span>Upgrading Terraform itself</h2>
+
+<p>Terraform has promised since 1.0 that configurations written for one 1.x version keep working in later 1.x versions, so minor upgrades are usually uneventful: read the changelog's “upgrade notes”, bump, run <code>plan</code> everywhere, expect no changes. Two things deserve attention.</p>
+
+<ol class="steps">
+  <li><strong>The state remembers the version that last wrote it.</strong> Once a state has been applied by a newer Terraform, older versions refuse to read it (“state snapshot was created by Terraform vX, which is newer than current vY”). That's what makes an upgrade <strong>easy to start and hard to undo</strong>: the first apply by the new version is a one-way door. So upgrade <em>everyone and everything</em> together: the pipeline, the pre-commit hooks, the laptops, the <code>required_version</code>, in one change, and don't let one person apply from a newer version.</li>
+  <li><strong>Move in small steps.</strong> Going from 1.8 to 1.10 is two small upgrades, not one big one. When you're several minors behind, upgrade one at a time and plan between them, so any problem has one suspect.</li>
+</ol>
+
+<!-- ======================================================== 22.4 -->
+<h2 class="sec" id="s22-4"><span class="n">22.4</span>Upgrading a provider</h2>
+
+<p>This is where the risk is, because the provider turns your unchanged code into API calls. The routine has seven steps and is the same for a patch and a major:</p>
+
+<figure class="wide" id="fig22-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 290" role="img" aria-labelledby="fig22-1-t fig22-1-d">
+      <title id="fig22-1-t">Upgrading a provider, layer by layer</title>
+      <desc id="fig22-1-d">A grid with environments as rows (staging, production) and layers as columns (network, identity, data, services), ordered from slowest-changing to fastest. Numbered steps run through staging first: read the notes; bump the constraint and run init upgrade in a branch; plan each layer and read replacements; fix code or pin back; apply staging layer by layer, network first; let it bake for a week; then repeat for production with its own plans. A note says every upgrade is its own pull request and the lock file diff is part of the review.</desc>
+      <rect class="ext" x="10" y="14" width="740" height="30" rx="4"/>
+      <text class="t-label" x="24" y="34">order</text><text class="t-small" x="140" y="34">network</text><text class="t-small" x="290" y="34">identity</text><text class="t-small" x="440" y="34">data</text><text class="t-small" x="590" y="34">services</text>
+      <rect class="pub" x="10" y="52" width="740" height="50" rx="4"/><text class="t-label" x="24" y="82">staging</text>
+      <rect class="node" x="120" y="60" width="130" height="34" rx="4"/><text class="t-small" x="130" y="82">1 · plan, apply</text>
+      <rect class="node" x="270" y="60" width="130" height="34" rx="4"/><text class="t-small" x="280" y="82">2 · plan, apply</text>
+      <rect class="node" x="420" y="60" width="130" height="34" rx="4"/><text class="t-small" x="430" y="82">3 · plan, apply</text>
+      <rect class="node" x="570" y="60" width="170" height="34" rx="4"/><text class="t-small" x="580" y="82">4 · plan, apply</text>
+      <text class="t-small t-accent" x="24" y="122">bake for a week: let on-sales, jobs and alarms exercise the new version</text>
+      <rect class="priv" x="10" y="136" width="740" height="50" rx="4"/><text class="t-label" x="24" y="166">production</text>
+      <rect class="node" x="120" y="144" width="130" height="34" rx="4"/><text class="t-small" x="130" y="166">5 · plan, apply</text>
+      <rect class="node" x="270" y="144" width="130" height="34" rx="4"/><text class="t-small" x="280" y="166">6 · plan, apply</text>
+      <rect class="node" x="420" y="144" width="130" height="34" rx="4"/><text class="t-small" x="430" y="166">7 · plan, apply</text>
+      <rect class="node" x="570" y="144" width="170" height="34" rx="4"/><text class="t-small" x="580" y="166">8 · plan, apply</text>
+      <text class="t-small" x="10" y="214">At each step: read the plan for replacements and unexpected changes (Chapter 19). Any surprise: stop, fix the code or pin back.</text>
+      <text class="t-small" x="10" y="234">One pull request per layer-step, with the lock file diff in it. Never mix an upgrade with a code change.</text>
+      <text class="t-small t-accent" x="10" y="262">The slow layers go first because a clean plan there is the strongest evidence, and a surprise there is cheapest to find.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 22.1</b> Staging first, slow layers first, every plan read, a week between environments.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><strong>Read the notes.</strong> The changelog for every version between yours and the target; for a major, the <em>upgrade guide</em>, which lists removed and renamed arguments, resources split into several, and changed defaults.</li>
+  <li><strong>Clear your own deprecation warnings first.</strong> Run <code>terraform validate</code> and <code>plan</code> on the <em>current</em> version and fix every deprecation warning. A major upgrade removes what the previous one deprecated, so a configuration without warnings has the least to change.</li>
+  <li><strong>Bump the constraint in a branch</strong> and run <code>terraform init -upgrade</code>; include all platforms' checksums (<code>providers lock</code>).</li>
+  <li><strong>Plan every directory</strong> that uses the provider. Read for replacements (Chapter 19) and for changes you didn't expect. Fix the code for renamed arguments; for a default that changed, set the old value explicitly.</li>
+  <li><strong>Apply staging layer by layer</strong>, slowest-changing first (<a href="13-repository-layout.html">Chapter 13</a>).</li>
+  <li><strong>Bake.</strong> A week in staging with real jobs and a load test.</li>
+  <li><strong>Repeat for production</strong>, with its own plans: production has data and settings staging doesn't.</li>
+</ol>
+
+<p>For a major upgrade, treat the upgrade guide as a checklist and expect the work to be code changes that produce <em>no infrastructure change</em>: renamed arguments, resources that were split. Chapter <a href="08-refactoring.html">8</a>'s <code>moved</code> blocks and Chapter <a href="07-import.html">7</a>'s import blocks are the tools when a resource's address or identity changes with the upgrade.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">A good upgrade is boring: the same plan before and after, in small steps, one layer at a time, with a week between environments.</p>
+</div>
+
+<!-- ======================================================== 22.5 -->
+<h2 class="sec" id="s22-5"><span class="n">22.5</span>Terraform or OpenTofu?</h2>
+
+<p>OpenTofu is a fork of Terraform made in 2023, after HashiCorp changed Terraform's licence from MPL to the Business Source License, and run since by the Linux Foundation. The first OpenTofu release (1.6, early 2024) was compatible with Terraform 1.6, and both projects have kept adding their own features since. For most configurations, moving is a matter of installing <code>tofu</code> and running <code>init</code>; what it takes to be sure is a test.</p>
+
+<h3>The compatibility test, in a sandbox, in an afternoon</h3>
+
+<ol class="steps">
+  <li><strong>Copy a directory and its state</strong> (<code>terraform state pull</code> to a file, a local backend in the copy). Never test against the live backend with a tool that might write to it.</li>
+  <li><strong>Run <code>tofu init</code> and <code>tofu plan</code>.</strong> The plan should say <code>No changes</code>. The lock file entries are keyed by registry address (<code>registry.terraform.io</code> versus <code>registry.opentofu.org</code>), so <code>init</code> downloads and records providers afresh; the same providers are available from both.</li>
+  <li><strong>Run your tests</strong> (<code>tofu test</code> reads the same <code>.tftest.hcl</code> files) and your policy checks on the plan JSON (the format is shared).</li>
+  <li><strong>List what you use that differs</strong> (below), and decide whether you rely on any of it.</li>
+</ol>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 22.2 · Differences that matter, at the time of writing</caption>
+    <thead><tr><th>Area</th><th>Terraform</th><th>OpenTofu</th></tr></thead>
+    <tbody>
+      <tr><td>Licence</td><td>Business Source License 1.1 (source-available)</td><td>MPL 2.0 (open source), Linux Foundation</td></tr>
+      <tr><td>State encryption</td><td>by the backend (the bucket's encryption)</td><td>built in: encrypt the state and plan files with a key you control</td></tr>
+      <tr><td>Ephemeral values, write-only arguments</td><td>1.10 and 1.11 onward (<a href="20-secrets.html">Chapter 20</a>)</td><td>arrived later and on their own schedule: check your version</td></tr>
+      <tr><td>Other features</td><td>its own additions each release</td><td>its own additions (for example, evaluating variables earlier so that module sources and backends can use them, and excluding resources from a plan)</td></tr>
+      <tr><td>Registry</td><td>registry.terraform.io</td><td>registry.opentofu.org</td></tr>
+      <tr><td>Hosted service and support</td><td>HCP Terraform and vendor support</td><td>third-party platforms and community support</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>The honest summary is that the two tools are compatible for the language most teams use, diverge at the edges, and that <em>the first apply by one makes the state's version a one-way door for the other</em>, as it does between Terraform versions. So the decision is organisational, not technical: licence preferences and legal advice, features you rely on (state encryption or Terraform's newer secrets features), the ecosystem you buy support from, and the cost of retraining nobody. Decide once, per repository, write it down, and don't let both tools apply to the same state.</p>
+
+<!-- ======================================================== 22.6 -->
+<h2 class="sec" id="s22-6"><span class="n">22.6</span>A cadence that doesn't hurt</h2>
+
+<ul>
+  <li><strong>Patch and minor provider versions:</strong> an automated pull request per provider (Renovate or Dependabot), plan on all affected directories, auto-merge into staging when every plan is empty, a human for production. Weekly or fortnightly.</li>
+  <li><strong>Terraform minor versions:</strong> monthly or when a feature you want arrives, everywhere at once.</li>
+  <li><strong>Major provider versions:</strong> planned like a small project, a week or two of attention, starting when the guide appears (not when the old line stops being fixed).</li>
+  <li><strong>Modules:</strong> by their own release notes, with a bot (Chapter <a href="10-composing-modules.html">10</a>).</li>
+  <li><strong>A recorded “last upgraded” date</strong> per directory, so that a layer nobody touched for a year stands out.</li>
+</ul>
+
+<!-- ======================================================== 22.7 -->
+<h2 class="sec" id="s22-7"><span class="n">22.7</span>Across providers</h2>
+
+<p>Every provider has its own major-version story. The Azure provider (<code>azurerm</code>) and the Google providers (<code>google</code>, <code>google-beta</code>) each publish upgrade guides, and each major has asked users to change configuration in ways that look small (a required setting, a renamed argument, a resource replaced by a newer one). The routine in section 22.4 doesn't change: read the guide, clear deprecation warnings, bump, plan every directory, apply by layer. A team that uses several providers keeps a short table of which directories use which, so an upgrade of one doesn't miss a corner.</p>
+
+<!-- ======================================================== 22.8 -->
+<h2 class="sec" id="s22-8"><span class="n">22.8</span>Lab: review a lock-file change</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 22 · See exactly what an upgrade changed</p>
+  <p><strong>You'll</strong> save a script that compares two lock files and reports each provider's change, flagging major versions, run it on an old and a new file, and then (optionally) upgrade a real directory. <strong>You need</strong> Python 3 for part A; Terraform 1.10+ for the optional part. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> delete the directory.</p>
+  <p><strong>Run for this book</strong> on Python 3, on two hand-written lock files in the real format with made-up checksums. The optional steps with Terraform are written, not run.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The script.</strong> In a new directory <code>lab22</code>, save <code>lock-diff.py</code>:
+<p class="code-title"><span>lock-diff.py</span><span>Python 3</span></p>
+<pre><code>#!/usr/bin/env python3
+"""lock-diff.py: compares two .terraform.lock.hcl files and reports provider changes.
+Usage: python3 lock-diff.py old.hcl new.hcl      Exit status 1 if any provider's major version changed."""
+import re
+import sys
+
+
+def read(path):
+    text = open(path).read()
+    out = {}
+    for m in re.finditer(r'provider\s+"([^"]+)"\s*\{(.*?)\n\}', text, re.S):
+        version = re.search(r'version\s*=\s*"([^"]+)"', m.group(2))
+        constraint = re.search(r'constraints\s*=\s*"([^"]+)"', m.group(2))
+        out[m.group(1).split("/")[-1]] = (version.group(1), constraint.group(1) if constraint else "")
+    return out
+
+
+old, new = read(sys.argv[1]), read(sys.argv[2])
+major_change = False
+for name in sorted(set(old) | set(new)):
+    if name not in old:
+        print(f"ADDED    {name} {new[name][0]}")
+    elif name not in new:
+        print(f"REMOVED  {name} (was {old[name][0]})")
+    elif old[name][0] != new[name][0]:
+        major = old[name][0].split(".")[0] != new[name][0].split(".")[0]
+        major_change = major_change or major
+        kind = "MAJOR   " if major else "upgraded"
+        print(f"{kind} {name} {old[name][0]} -&gt; {new[name][0]}   (constraint {new[name][1]})")
+    else:
+        print(f"same     {name} {old[name][0]}")
+if major_change:
+    print("\nA major version changed: read the provider's upgrade guide and plan every state that uses it.")
+sys.exit(1 if major_change else 0)</code></pre></li>
+  <li><strong>Two lock files.</strong> Save the version Stagedoor had before and after the bot's pull request:
+<p class="code-title"><span>lock-old.hcl</span><span>HCL, hand-written</span></p>
+<pre><code>provider "registry.terraform.io/hashicorp/aws" {
+  version     = "5.100.0"
+  constraints = "~&gt; 5.0"
+  hashes = [
+    "h1:AAAAexamplehash=",
+  ]
+}
+
+provider "registry.terraform.io/hashicorp/random" {
+  version     = "3.6.3"
+  constraints = "~&gt; 3.6"
+  hashes = [
+    "h1:BBBBexamplehash=",
+  ]
+}</code></pre>
+<p class="code-title"><span>lock-new.hcl</span><span>HCL, hand-written</span></p>
+<pre><code>provider "registry.terraform.io/hashicorp/aws" {
+  version     = "6.2.0"
+  constraints = "~&gt; 6.0"
+  hashes = [
+    "h1:CCCCexamplehash=",
+  ]
+}
+
+provider "registry.terraform.io/hashicorp/random" {
+  version     = "3.7.2"
+  constraints = "~&gt; 3.6"
+  hashes = [
+    "h1:DDDDexamplehash=",
+  ]
+}
+
+provider "registry.terraform.io/hashicorp/http" {
+  version     = "3.5.0"
+  constraints = "~&gt; 3.4"
+  hashes = [
+    "h1:EEEEexamplehash=",
+  ]
+}</code></pre></li>
+  <li><strong>Run it.</strong>
+<pre><code>python3 lock-diff.py lock-old.hcl lock-new.hcl; echo "exit $?"</code></pre>
+<p class="code-title"><span>Output</span><span>from a recorded run</span></p>
+<pre><code>$ python3 lock-diff.py lock-old.hcl lock-new.hcl
+MAJOR    aws 5.100.0 -&gt; 6.2.0   (constraint ~&gt; 6.0)
+ADDED    http 3.5.0
+upgraded random 3.6.3 -&gt; 3.7.2   (constraint ~&gt; 3.6)
+
+A major version changed: read the provider's upgrade guide and plan every state that uses it.
+exit 1</code></pre>
+  Three different stories in one diff: a <strong>major</strong> bump (read the guide), a harmless minor bump, and a <strong>new provider</strong> that arrived because a module started using it (read what that module now does with your credentials). Exit status 1 on a major version is what a pipeline would use to demand a second reviewer.</li>
+  <li><strong>Try it with Terraform</strong> (optional, written, not run). In a directory with a provider pinned to an older minor version, run <code>terraform init</code>, copy <code>.terraform.lock.hcl</code> to <code>lock-old.hcl</code>, loosen nothing, then <code>terraform init -upgrade</code> and compare with the script. Run <code>terraform providers lock -platform=linux_amd64 -platform=darwin_arm64</code> and see the extra checksums appear in the lock file.</li>
+  <li><strong>Break the rule on purpose.</strong> In a copy, delete <code>.terraform.lock.hcl</code> and run <code>terraform init</code>: it picks the newest version within your constraint. This is what an unlocked pipeline does on every run.</li>
+  <li><strong>Add it to CI.</strong> In the pull-request job, if <code>.terraform.lock.hcl</code> changed, run <code>lock-diff.py</code> against the version on <code>main</code> (<code>git show origin/main:path/.terraform.lock.hcl</code>) and post the output; require an extra reviewer on exit 1.</li>
+  <li><strong>Clean up.</strong> <code>cd .. &amp;&amp; rm -rf lab22</code>.</li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Run the compatibility test of section 22.5 on a directory from an earlier lab: <code>tofu init</code>, <code>tofu plan</code>, <code>tofu test</code>, and write down every difference you see. (2) Add a <code>.terraform-version</code> file and check that your pipeline and a teammate's machine both obey it. (3) Write the upgrade pull request template: a checklist for “provider major bump”, with the guide link, the deprecation-warnings step, the layer order and the bake period.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: a week for the major, an afternoon for the question</p>
+  <p>The plan for AWS provider 6 takes a week. Step 2 finds eleven deprecation warnings on version 5, mostly an attribute that has a new name, and Tiago fixes them in one pull request before any upgrade: a diff with no plan changes. Then the bump goes layer by layer through staging (network first, then identity, data and services), one pull request each, with the lock-file diff pasted in. The data layer's plan is clean because <code>db_name</code> has been set since September. The services layer needs <code>data.aws_region.current.name</code> changed to <code>.region</code>, with no resource change. Production follows a week later, again by layer, with Platform and the owning team approving each plan.</p>
+  <p>The OpenTofu afternoon ends with a clean <code>tofu plan</code> on a copy of staging's network, a passing <code>tofu test</code> on the modules, and a list of two differences that matter to Stagedoor: it relies on Terraform's ephemeral values (<a href="20-secrets.html">Chapter 20</a>) and on the vendor support contract Leonor wants. The decision, written in the repository: <em>stay on Terraform; re-run this test every six months; never let both tools apply to one state.</em></p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s22-9"><span class="n">22.9</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 22.3 · Upgrade problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td><code>state snapshot was created by Terraform vX, which is newer than current</code></td><td><code>terraform version</code> on each machine and in CI</td><td>someone applied with a newer Terraform; upgrade everything to that version (or restore the state from before)</td></tr>
+      <tr><td><code>the cached package … does not match any of the checksums</code></td><td>the lock file's <code>hashes</code> and the platform</td><td>lock file made on a different platform; run <code>providers lock -platform=…</code> for all platforms</td></tr>
+      <tr><td>A plan shows many changes after <code>init -upgrade</code></td><td>the lock-file diff and the changelog</td><td>changed defaults or renamed arguments in the new provider version</td></tr>
+      <tr><td><code>Unsupported argument</code> after a major upgrade</td><td>the upgrade guide</td><td>an argument was removed or renamed</td></tr>
+      <tr><td>Module needs a newer provider or Terraform than you have</td><td>the module's <code>versions.tf</code></td><td>upgrade the dependency first, or pin the module to an older tag</td></tr>
+      <tr><td><code>tofu plan</code> shows changes where <code>terraform plan</code> showed none</td><td>the first changed attribute</td><td>a provider version difference or a feature that differs; pin the same provider version in both and compare</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum22">
+  <h2 class="sec" id="sum22"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Upgrade <strong>Terraform</strong>, <strong>providers</strong> and <strong>modules</strong> separately, each with its own pin; do them in that order, one layer at a time.</li>
+    <li>The <strong>lock file</strong> pins providers with checksums: commit it, include all platforms (<code>providers lock</code>), change it only with <code>init -upgrade</code>, and review its diff as an upgrade.</li>
+    <li>Terraform's <strong>state remembers its version</strong>: the first apply by a newer version is a one-way door. Upgrade every machine and pipeline together, in small steps.</li>
+    <li>A provider upgrade: <strong>read the notes, clear deprecation warnings, bump, plan every directory, apply staging layer by layer, bake, repeat in production</strong>.</li>
+    <li>For <strong>OpenTofu</strong>, test compatibility in a sandbox copy; differences are at the edges (state encryption, newer features); decide per repository and never mix tools on one state.</li>
+    <li>Keep a cadence: bot pull requests for patches and minors, planned projects for majors, a recorded last-upgraded date.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Version constraint</dt><dd>A rule such as <code>~&gt; 6.0</code> stating which versions of a provider, module or Terraform are acceptable.</dd>
+    <dt>Lock file</dt><dd><code>.terraform.lock.hcl</code>: the exact provider versions and checksums chosen by <code>init</code>.</dd>
+    <dt>Deprecation warning</dt><dd>A message that a feature will be removed in a later version, to be fixed before upgrading.</dd>
+    <dt>Upgrade guide</dt><dd>A document listing breaking changes and how to adapt, published for major versions.</dd>
+    <dt>Bake period</dt><dd>The time a change runs in staging, under real use, before it is applied to production.</dd>
+    <dt>OpenTofu</dt><dd>An open-source fork of Terraform maintained under the Linux Foundation.</dd>
+    <dt>Platform checksums</dt><dd>The per-operating-system hashes of a provider recorded in the lock file so all machines accept it.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What does the lock file pin, and what doesn't it? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>It pins the exact provider versions and their checksums. It doesn't pin module versions or the Terraform version: those are pinned by module sources and <code>required_version</code> plus the installed CLI.</p></details>
+    </li>
+    <li>
+      <p>Why should every machine upgrade Terraform at the same time? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Once a newer Terraform applies, it writes a state that older versions refuse to read. An upgrade by one person or one pipeline therefore breaks everyone still on the old version, and can't easily be undone, so upgrade the pipeline, hooks, laptops and <code>required_version</code> together.</p></details>
+    </li>
+    <li>
+      <p>The Linux pipeline fails with a checksum mismatch after a developer updated the lock file on a Mac. Fix and prevention? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Regenerate the lock file with <code>terraform providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64</code> (the platforms in use) and commit it. Prevent by making that command the documented way to update the lock file, and by checking in CI that all needed platforms' checksums are present.</p></details>
+    </li>
+    <li>
+      <p>After <code>init -upgrade</code>, the plan for the services layer shows thirty unexpected changes. What do you do? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Don't apply. Compare the lock-file diff and the changelog, and look at which attributes change: renamed arguments or changed defaults. Fix the code (or set the old default explicitly), pin back if it isn't clear, plan again until it's empty, and only then proceed layer by layer. Do this alone, in its own pull request.</p></details>
+    </li>
+    <li>
+      <p>Compare staying on Terraform with moving to OpenTofu for a team that uses write-only arguments and wants vendor support. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Terraform offers its own newest features (ephemeral values and write-only arguments from versions 1.10 and 1.11) and a vendor support and hosted-service route; OpenTofu offers an open-source licence and built-in state encryption, with its own feature timeline. For this team the features and support point to Terraform now; re-test periodically and never use both on one state.</p></details>
+    </li>
+    <li>
+      <p>Design the plan for upgrading from provider major version 5 to 6 across two environments and four layers. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Read the upgrade guide; clear deprecation warnings on version 5 in one change; bump the constraint and lock in a branch; plan every directory and read for replacements; fix code; apply staging by layer (network, identity, data, services), one pull request each with the lock diff; bake a week; repeat for production with its own plans and approvals; record the date; keep the old pin available until production is done.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/language/files/dependency-lock">the dependency lock file</a>, <a href="https://developer.hashicorp.com/terraform/language/upgrade-guides">upgrade guides</a> and <a href="https://developer.hashicorp.com/terraform/cli/commands/providers/lock">terraform providers lock</a>.</li>
+    <li><a href="https://opentofu.org/docs/intro/migration/">Migrating to OpenTofu</a>, and the AWS provider's <a href="https://registry.terraform.io/providers/hashicorp/aws/latest/docs/guides/version-6-upgrade">version 6 upgrade guide</a>.</li>
+    <li><a href="https://docs.renovatebot.com/modules/manager/terraform/">Renovate's Terraform manager</a>, for automatic upgrade pull requests.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Terraform for Teams</a></div>
+  <div><span>Next</span><a href="23-self-service.html">23 · Self-service</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 5 · Terraform for Teams</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
