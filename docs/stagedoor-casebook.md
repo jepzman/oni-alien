@@ -384,3 +384,31 @@ platform group:
   By Fri 29 Sep the last ECS services moved: **24 of 25 services on EKS**, all but payments (ECS Fargate by design).
   First monthly platform report: median 18 minutes from request to first staging deploy (two days on ECS), every
   service on the current path version, two exceptions with owners. Maré on-sale 18 days away (Fri 13 Oct).
+
+### Part VI (ch. 22–25), written 2026-12-02
+
+- **Ch. 22 (Tue 3 Oct 2028):** Tiago's first on-call week, day two of policy enforcement. 09:22 page: events
+  (Fans) rollout `ProgressDeadlineExceeded`; new pod in CrashLoopBackOff, exit 2, `invalid value for CACHE_TTL: '5m'
+  (expected seconds)` from a config change that morning; old pods kept serving (`maxUnavailable: 0`). Fixed 09:33
+  (`CACHE_TTL: "300"`). After: config validated at start; on-call runbook's first page = the pod-state chart; an
+  event exporter added to the platform's add-ons.
+- **Ch. 23 (Mon 2 – Wed 4 Oct, Tue 17 Oct 2028):** both clusters on **1.41** (built in March). Upgrade insights flag
+  an old pinned third-party metrics exporter chart (applied by Argo CD) using an API 1.42 no longer serves (not
+  named). Wed 4 Oct: chart updated in staging 09:00 (renamed metrics port broke a dashboard, fixed 10:30); staging
+  control plane 1.42 at 11:00, add-ons by 12:00, nodes by 15:40. Production upgrade moved to **Tue 17 Oct**, after
+  Maré, and done that day. Rule: every version; staging within a month of EKS release, production within two.
+- **Ch. 24 (Thu 5 – Fri 6 Oct 2028):** first cost report for the production cluster, September: **$861** ($787
+  nodes, $73 control plane); $343 idle (mostly memory), each product team using a quarter to a half of its requests.
+  Rules agreed Fri 6 Oct: charge requests; control plane, add-ons and idle as shared lines; pre-scale and the zone
+  spare as "insurance" owned by the platform group. After Maré: right-sizing per team (Venues first), NodePool open
+  to c and m families, multi-arch images then Graviton (batch first), a Savings Plan in January. Report on the 5th.
+- **Ch. 25 (Mon 2 – Fri 20 Oct 2028):** readiness review Mon 2 Oct (team leads, Tiago, the payment service's
+  owner). Plan: admission 1,000 fans/s; checkout **60 pods (20 per zone)** 09:30–12:00 to survive a zone; budgets 0
+  09:30–12:00; freeze Fri 6 Oct to the end of the on-sale. Payment team load test Wed 4 Oct (1,200 checkouts/s); RDS
+  connection pool sized for 60 pods. Tabletop Thu 5 Oct (zone impaired 10:04, gone 10:06): zonal shift not enabled
+  on production (enabled same day); `nodeTaintsPolicy: Honor` missing on the gateway controller (fixed). Zonal shift
+  rehearsed in staging Mon 9 Oct. **Fri 13 Oct**: 60 pods ready 09:34; go at 09:55; 100,000 fans queued by 10:03,
+  200,000 by 10:09; payment provider slow 10:07–10:13 → admission 700/s; checkout errors peaked at 0.08%, all
+  retried; **sold out 10:24**; back to normal size by 12:20. Tue 17 Oct decision review: all three criteria met
+  (two IAM-permission requests in September waited two days: Pod Identity permissions go on the golden path next).
+  Fri 20 Oct: the 24 services' ECS definitions deleted; payments stays on ECS Fargate.
