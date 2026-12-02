@@ -2,7 +2,7 @@
 
 Status as of **2026-11-27**: **Handbook 3 (Linux) complete: 21 chapters and appendices A–E.** Progress and
 briefs: **`docs/HANDOFF-handbook-3-linux.md`**. **Handbook 4 (Kubernetes): complete 2026-12-02 (25 chapters; cluster labs written, not run; EKS
-budget guardrails): `docs/HANDOFF-handbook-4-kubernetes.md`.** Handbooks 5–8 are still outlines. Handbooks 1 (*Networking in the
+budget guardrails): `docs/HANDOFF-handbook-4-kubernetes.md`.** **Handbook 5 (Terraform): outline built and on the shelf as "coming soon" 2026-12-02; no chapters; questions for the owner in `docs/HANDOFF-handbook-5-terraform.md`.** Handbooks 6–8 are still outlines. Handbooks 1 (*Networking in the
 Cloud*) and 2 (*Identity and Access in the Cloud*) are complete.
 
 ### Owner decisions (2026-11-27)
@@ -19,7 +19,7 @@ Cloud*) and 2 (*Identity and Access in the Cloud*) are complete.
 | --- | --- | --- | --- |
 | 3 | Linux for Cloud Engineers | `linux` | full (§3) |
 | 4 | Kubernetes in Practice | `kubernetes` | full; `book.py` + `docs/HANDOFF-handbook-4-kubernetes.md` |
-| 5 | Infrastructure as Code with Terraform | `terraform` | full (§5) |
+| 5 | Infrastructure as Code with Terraform | `terraform` | full; `book.py` + `docs/HANDOFF-handbook-5-terraform.md` |
 | 6 | Running PostgreSQL in Production | `postgres` | full (§6) |
 | 7 | Observability from Scratch | `observability` | sketch (§7) |
 | 8 | CI/CD Pipelines End to End | `ci-cd` | sketch (§7) |
