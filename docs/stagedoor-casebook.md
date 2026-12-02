@@ -348,3 +348,39 @@ platform group:
   updates one at a time, via Karpenter drift; Karpenter budgets 10% normally and 0 from 30 min before to 2 h after
   each on-sale (from the calendar); Spot for batch only. **Maré change freeze: Fri 6 Oct to the end of the on-sale on
   Fri 13 Oct 2028** (only fixes approved by Rafaela and Sasha together).
+
+### Part V (ch. 17–21), written 2026-12-02
+
+- **Ch. 17 (Mon 18 – Fri 22 Sep 2028):** first access review of both clusters. ClusterRoleBinding `trial-diogo`
+  (cluster-admin for Diogo, created in March for the staging trial, copied to production with the trial's setup);
+  Diogo had used it in June to debug a route during the Envoy Gateway migration from the `debug-shell` pod he left in
+  the gateway namespace (ch. 12). By Fri 22 Sep: no ClusterRoleBinding names a person; cluster-wide access via the
+  platform group's IAM Identity Center permission set and an access entry; team namespaces get a RoleBinding for the
+  team's group (developer role in staging; read and logs in production, changes via GitOps); production
+  cluster-admin only as break-glass (ticket + approval, at most 2 h, announced automatically). Quarterly review script
+  (first version by Diogo).
+- **Ch. 18 (Tue 19 – Wed 20 Sep 2028):** Tiago finds two IAM user keys in Secrets: `scan-api` (door) reading a
+  signing key from S3 with `AmazonS3FullAccess`, created in June after the move from ECS; notifications (fans) sending
+  email via SES with a 2027 key; neither rotated, one in a developer's shell history. Wed 20 Sep: both services on
+  Pod Identity (scan-api: read `stagedoor-door-keys/signing/*` only; notifications: SES from one address); keys
+  deactivated; CloudTrail showed no outside use. Template: one service account per service,
+  `automountServiceAccountToken: false` unless needed, a Pod Identity association when calling AWS; secrets via one
+  tag-scoped role (`stagedoor/<namespace>/*`) used by External Secrets; weekly key search; an Organizations policy
+  blocks IAM user access keys in workload accounts.
+- **Ch. 19 (Mon 18 Sep – Mon 2 Oct 2028):** two weeks of policy audit: **142 violations**; three real exceptions
+  (CNI and storage driver in system namespaces; a reporting job needing a writable root filesystem, six-month review).
+  From **Mon 2 Oct 2028**: PSA `restricted` enforced in application namespaces; a CEL policy refusing images without
+  a digest or tag; Kyverno (three replicas across zones) enforcing team labels, memory limits, images only from
+  Stagedoor's ECR, and signatures from the pipeline's KMS key (cosign); the same rules in every pull request's checks.
+- **Ch. 20 (Sep 2028; Wed 20 Sep):** both clusters follow a deployment repository through Argo CD (auto-sync, prune,
+  self-heal). Wed 20 Sep presale at 14:00: KEDA pre-scaled checkout to 40 at 13:30; Argo CD reverted to the 6 in Git;
+  12 minutes of 6↔40; ~2% of the presale's checkout attempts failed. Fix the same afternoon: `replicas` removed from
+  manifests of autoscaled workloads, `ignoreDifferences` on `/spec/replicas`, a CI check. Setup: a directory per
+  service with overlays per environment, an ApplicationSet per cluster, Helm for third-party software with pinned chart
+  versions, promotion to production as a pull request proposed by the pipeline and approved by the owning team;
+  rollback = revert; no product-team credentials can change production directly.
+- **Ch. 21 (Tue 26 – Fri 29 Sep 2028):** `door-sync` (Door team: ticket lists sent to door scanners ahead of time,
+  for venues with no signal) created by `stagedoor new` at 10:05, running in staging at 10:20, admitted first time.
+  By Fri 29 Sep the last ECS services moved: **24 of 25 services on EKS**, all but payments (ECS Fargate by design).
+  First monthly platform report: median 18 minutes from request to first staging deploy (two days on ECS), every
+  service on the current path version, two exceptions with owners. Maré on-sale 18 days away (Fri 13 Oct).

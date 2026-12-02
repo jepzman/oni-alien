@@ -1,6 +1,6 @@
 # Handoff: Handbook 4 · Kubernetes in Practice
 
-Status as of **2026-12-02**: **Parts I–IV (chapters 1–16) and Appendix C written and checked; `next=17`.** Progress: §7;
+Status as of **2026-12-02**: **Parts I–V (chapters 1–21) and Appendix C written and checked; `next=22`.** Parts I–IV are deployed (PRs #58, #59); Part V is committed on the branch, not yet merged. Progress: §7;
 this book's own conventions (owner: "make the better judgment on what fits"): §8. The book is
 registered and on the shelf as "coming soon · 25 chapters planned", with a "next up" badge on Chapter 1. Outline,
 story (§3, team leads named), the two-track lab plan (kind and EKS, §4) and the EKS budget guardrails (§4.2) are
@@ -479,3 +479,38 @@ numbers; metrics-server's `components.yaml` URL and `--kubelet-insecure-tls` on 
 the `keda-hpa-<name>` HPA name; Karpenter v1 field names (`consolidateAfter`, `budgets` with `schedule`/`duration`,
 `expireAfter`, `alias: al2023@latest`) and the pause image; the metrics-server EKS add-on name; t3.medium allocatable
 memory on EKS (~3.4 GiB stated).
+
+### Part V (chapters 17–21): written 2026-12-02
+
+| Ch. | Story (casebook §5) | Lab | Run here? | EKS variant |
+| --- | --- | --- | --- | --- |
+| 17 | 18 Sep access review, `trial-diogo` | `rbaccheck.py`; team role + RoleBinding, `auth can-i --as`, a Secret read through a pod, finding cluster-admin bindings | `rbaccheck.py` **run**; kind steps **written, not run** | access entry + `AmazonEKSViewPolicy` for one namespace with a test role: **written, not run** |
+| 18 | 19 Sep, two IAM user keys in Secrets | `iamcheck.py`; decode a pod's token; `create token --audience`; automount off; search for key-shaped values | `iamcheck.py` **run**; kind steps **written, not run** | S3 bucket, policy, Pod Identity association, allowed and denied reads: **written, not run** |
+| 19 | 18 Sep audit → 2 Oct enforce | `admit.py` + `pods-to-check.yaml`; PSA labels; a CEL ValidatingAdmissionPolicy; Kyverno audit → enforce | `admit.py` **run**; kind steps **written, not run** | same + cosign/KMS signature check (outline, points to Kyverno's docs): **written, not run** |
+| 20 | 20 Sep, Argo CD vs KEDA on replicas | `posters-deploy` base + staging/production/kind overlays; render, diff, admit; the no-selector PDB; Argo CD sync and self-heal | steps 1–4 **run** with kubectl v1.37.3 / Kustomize v5.8.1; Argo CD steps **written, not run** | same with an ECR overlay: **written, not run** |
+| 21 | 26 Sep, `door-sync` in 15 minutes | `newservice.py` end to end (render + admit), a critical service with KEDA; a design exercise (the platform contract) | steps 1–3 **run** | none (design) |
+
+Bugs found by running Part V's labs for real (all fixed and written into the chapters as lessons):
+- **Kustomize doesn't add a selector to a PodDisruptionBudget that has none**: the first `posters-deploy` base
+  rendered a budget selecting no pods (ch. 20 step 4 now reproduces it on purpose).
+- **Kustomize's `labels` with `includeSelectors: true` also rewrites NetworkPolicy peer selectors**: the first
+  `newservice.py` produced a policy that would have blocked all gateway traffic. The template now uses
+  `includeSelectors: false`, `includeTemplates: true` and explicit selectors (ch. 21 explains).
+- Envoy Gateway's proxies run in `envoy-gateway-system`, not the Gateway's namespace: the template's policy allows
+  that namespace.
+- Critical services in the template had a fixed `replicas` in the overlay, contradicting ch. 15 and 20: they now get
+  a KEDA ScaledObject with per-environment minimums and no `replicas`.
+
+Other changes: `scripts/build_handbooks.py` now publishes `lab/` subfolders (`posters-deploy/`); `book.css` lets
+code-block titles wrap (`.code-title span { overflow-wrap: anywhere }`), fixing a 20 px overflow at 375 px caused by
+a long file path (affects every handbook's code titles harmlessly).
+
+Checks run for Part V: 33 printed lab files identical (now including subfolder files); 59 YAML documents sound; ids,
+markers and links resolve; 6 new figures inspected (fixed Figures 18.1 and 20.1); no overflow at 375 px after the
+CSS fix; print clipping 0.
+
+Facts to check on the first real run: EKS access policy names and `--access-scope` syntax; Pod Identity session tag
+names and the `AWS_CONTAINER_CREDENTIALS_FULL_URI` variable; Kyverno's rule-level `validate.failureAction`
+(1.13+) and its webhook name in error messages; PSA's error message format; the ValidatingAdmissionPolicy error
+format; Argo CD install URL and `ignoreDifferences` syntax; Envoy proxies' `app.kubernetes.io/name: envoy` label;
+`kubeadm:cluster-admins` binding on kind; AWS's managed Argo CD capability for EKS.

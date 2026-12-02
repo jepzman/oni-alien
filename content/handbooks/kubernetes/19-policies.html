@@ -1,0 +1,417 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 19. Body only. Generated into 19-policies.html by scripts/gen_lab_appendix.py. -->
+<header class="opener">
+  <p class="eyebrow">Part V · Security and a platform for teams</p>
+  <p class="chno">19</p>
+  <h1>Policies and admission</h1>
+  <p class="promise">RBAC says who may create a pod. It doesn't say what kind of pod: privileged, running as root, pulling <code>:latest</code> from anywhere, with no limits. Admission control is where the cluster checks every object before it's stored, and it's how a platform turns a checklist that people forget into rules the cluster enforces. This chapter covers Pod Security Admission, Kubernetes' own CEL policies, Kyverno, and verifying that images were signed by your own pipeline.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain the path of a request through authentication, authorisation and admission.</li>
+      <li>Apply Pod Security Standards to namespaces, in warn, audit and enforce modes.</li>
+      <li>Write a ValidatingAdmissionPolicy in CEL and a Kyverno policy, and choose between them.</li>
+      <li>Roll out policies safely: audit first, exceptions with reasons, then enforce.</li>
+      <li>Explain image signing and how a cluster can refuse unsigned images.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch2">Chapter 2</a> (images, digests, non-root) and <a href="#ch17">Chapter 17</a> (RBAC).</li>
+      <li>Python 3, the lab cluster and <code>helm</code>.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>45 minutes, a Python model and kind, free; EKS variant in sitting 4</dd>
+      <dt>Provider</dt><dd>any; ECR signatures and AWS Signer noted; Azure Policy and GKE Policy Controller compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p><a href="#ch2">Chapter 2</a>'s image checklist, <a href="#ch4">Chapter 4</a>'s probes, <a href="#ch13">Chapter 13</a>'s limits: by September 2028 the platform group has a page of rules every workload should follow, and a review that checks them when someone remembers to ask. The <code>debug-shell</code> pod of <a href="#ch12">Chapter 12</a> broke most of them at once: host network, privileged, root, an image tagged <code>latest</code> from Docker Hub. On Monday 18 September, Rafaela proposes that from now on the cluster checks, not people, starting with two weeks of reports and no refusals, then enforcement from Monday 2 October, before Maré Festival's change freeze.</p>
+</aside>
+
+<!-- ======================================================== 19.1 -->
+<h2 class="sec" id="s19-1"><span class="n">19.1</span>The path of a request</h2>
+
+<p class="lead">Every write to the API server passes a series of gates before anything is stored:</p>
+
+<figure class="wide" id="fig19-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 200" role="img" aria-labelledby="fig19-1-t fig19-1-d">
+      <title id="fig19-1-t">The path of a write request through the API server</title>
+      <desc id="fig19-1-d">A request, for example kubectl apply of a Deployment, passes in order: authentication, who is this; authorisation with RBAC, may they do this; mutating admission, where built-in and webhook mutators may change the object, for example adding defaults or a sidecar; schema validation; validating admission, where Pod Security Admission, ValidatingAdmissionPolicies in CEL and validating webhooks such as Kyverno may accept or reject the object but not change it; and finally storage in etcd. Any gate can reject the request with a message to the client. A rejected object is never stored, and nothing runs.</desc>
+      <defs><marker id="c19ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="pub" x="10" y="60" width="90" height="60" rx="5"/><text class="t-small" x="20" y="84">kubectl</text><text class="t-small" x="20" y="102">apply</text>
+      <path class="wire" d="M100 90 H116" marker-end="url(#c19ah)"/>
+      <rect class="node" x="120" y="60" width="100" height="60" rx="5"/><text class="t-small" x="130" y="84">authenticate</text><text class="t-small" x="130" y="102">who? (Ch. 17)</text>
+      <path class="wire" d="M220 90 H236" marker-end="url(#c19ah)"/>
+      <rect class="node" x="240" y="60" width="100" height="60" rx="5"/><text class="t-small" x="250" y="84">authorise</text><text class="t-small" x="250" y="102">RBAC</text>
+      <path class="wire" d="M340 90 H356" marker-end="url(#c19ah)"/>
+      <rect class="node" x="360" y="60" width="110" height="60" rx="5"/><text class="t-small" x="370" y="84">mutating</text><text class="t-small" x="370" y="102">admission</text>
+      <path class="wire" d="M470 90 H486" marker-end="url(#c19ah)"/>
+      <rect class="node-accent" x="490" y="40" width="170" height="100" rx="5"/><text class="t-label on-accent" x="502" y="62">validating admission</text><text class="t-small on-accent" x="502" y="84">Pod Security Admission</text><text class="t-small on-accent" x="502" y="102">ValidatingAdmissionPolicy</text><text class="t-small on-accent" x="502" y="120">webhooks (Kyverno)</text>
+      <path class="wire" d="M660 90 H676" marker-end="url(#c19ah)"/>
+      <rect class="ext" x="680" y="60" width="70" height="60" rx="5"/><text class="t-small" x="690" y="94">etcd</text>
+      <text class="t-small" x="10" y="172">Any gate can refuse, with a message. Mutating admission changes the object; validating admission only accepts or rejects it.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 19.1</b> Admission runs after RBAC has said yes, on the object itself. It's the last moment to stop something before it exists.</figcaption>
+</figure>
+
+<p>Admission applies to the objects people write, not only to pods: a Deployment is checked when it's applied, and each pod it creates is checked again when the ReplicaSet creates it. A policy that only looks at Pods therefore stops a bad Deployment's pods, but only after the Deployment has been accepted, which leaves a Deployment that never runs; good policy engines check the pod template in the Deployment too, so the mistake is reported at <code>kubectl apply</code>.</p>
+
+<!-- ======================================================== 19.2 -->
+<h2 class="sec" id="s19-2"><span class="n">19.2</span>Pod Security Standards</h2>
+
+<p>Kubernetes defines three <strong>Pod Security Standards</strong>: <code>privileged</code> (no restrictions), <code>baseline</code> (blocks known escalations: privileged containers, host namespaces, host paths, adding dangerous capabilities) and <code>restricted</code> (baseline plus hardening: must run as non-root, must drop all capabilities, must not allow privilege escalation, must use a seccomp profile). <span class="term">Pod Security Admission</span>, built into the API server, applies them per namespace through labels:</p>
+
+<pre><code>pod-security.kubernetes.io/enforce: restricted     <span class="c"># refuse pods that break it</span>
+pod-security.kubernetes.io/warn: restricted        <span class="c"># accept, but warn the user</span>
+pod-security.kubernetes.io/audit: restricted       <span class="c"># accept, but record it in the audit log</span></code></pre>
+
+<p>It needs no installation and has no knobs beyond the level and version, which is both its strength and its limit: it can't express Stagedoor's own rules (digests, registries, labels, limits). Use it as the floor everywhere, <code>restricted</code> for application namespaces, <code>privileged</code> only for system namespaces that need it (the CNI, storage drivers).</p>
+
+<!-- ======================================================== 19.3 -->
+<h2 class="sec" id="s19-3"><span class="n">19.3</span>Your own rules: CEL policies and Kyverno</h2>
+
+<p>For rules of your own, two families exist:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 19.1 · Policy engines</caption>
+    <thead><tr><th></th><th>ValidatingAdmissionPolicy (built in)</th><th>Kyverno (or OPA Gatekeeper)</th></tr></thead>
+    <tbody>
+      <tr><td>Runs</td><td>inside the API server: nothing to install, no webhook that can be down</td><td>as a controller with an admission webhook</td></tr>
+      <tr><td>Rules written in</td><td>CEL expressions (<code>object.spec.containers.all(c, …)</code>)</td><td>YAML patterns (Kyverno) or Rego (Gatekeeper)</td></tr>
+      <tr><td>Can</td><td>validate; mutating policies are arriving in newer versions</td><td>validate, mutate, <strong>generate</strong> objects (a default NetworkPolicy for every new namespace), <strong>verify image signatures</strong>, report on existing objects</td></tr>
+      <tr><td>Reports</td><td>audit annotations, warnings</td><td>PolicyReports: every existing object checked, not only new ones</td></tr>
+      <tr><td>Fits</td><td>a few simple rules with no dependencies</td><td>a platform's full rulebook, with reports and exceptions</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Many platforms use both: Pod Security Admission as the floor, a few CEL policies for rules that must never depend on a webhook, and Kyverno for the rest. A webhook brings one risk to manage: if it's unreachable and its <code>failurePolicy</code> is <code>Fail</code>, nothing it covers can be created, including the pods that would fix it. Run the policy engine with several replicas spread across zones, exclude <code>kube-system</code> and its own namespace, and watch its health like the API server's.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">A rule that matters belongs in admission, where it's checked every time. Roll it out in audit mode first, fix what the reports show, grant exceptions with reasons, then enforce.</p>
+</div>
+
+<!-- ======================================================== 19.4 -->
+<h2 class="sec" id="s19-4"><span class="n">19.4</span>Rolling policies out</h2>
+
+<ol class="steps">
+  <li><strong>Audit.</strong> Turn the policy on in audit (Kyverno) or warn mode (PSA, CEL bindings with <code>Warn</code> and <code>Audit</code> actions). Nothing is refused; every violation is recorded.</li>
+  <li><strong>Read the reports</strong> with the teams. Most violations are easy fixes (a missing label, a <code>securityContext</code> line); some reveal a real need.</li>
+  <li><strong>Exceptions</strong> for real needs: a narrow, named exemption (Kyverno's <code>PolicyException</code>, a CEL binding that excludes one workload) with an owner, a reason and a review date, kept in Git like everything else.</li>
+  <li><strong>Enforce</strong>, announced with a date, after the reports are clean.</li>
+  <li><strong>Test policies in CI</strong>: run the rules against the rendered manifests before they reach a cluster (Kyverno's CLI, or <code>kubectl apply --dry-run=server</code> against a test cluster), so a pull request fails rather than a deploy (<a href="#ch20">Chapter 20</a>).</li>
+</ol>
+
+<!-- ======================================================== 19.5 -->
+<h2 class="sec" id="s19-5"><span class="n">19.5</span>Signed images</h2>
+
+<p><a href="#ch2">Chapter 2</a> pinned images by digest, so a deployment runs exactly the image it names. Signing answers the next question: was that image built by <em>our</em> pipeline? The pipeline signs each image's digest after building and scanning it, with <strong>cosign</strong> (Sigstore) or <strong>Notation</strong>, using a key it alone can use (an AWS KMS key, or AWS Signer for Notation; keyless signing with the CI system's identity is another option). The signature is stored next to the image in the registry; ECR stores signatures like any other artefact. At admission, a policy (Kyverno's <code>verifyImages</code>, or the Sigstore policy controller) checks that every image in a pod has a valid signature from that key, and can rewrite tags to digests at the same time. An image someone pushed by hand, or pulled from elsewhere, is refused. Software bills of materials and build provenance, attested the same way, are Handbook 8's subject.</p>
+
+<div class="box box-provider">
+  <p class="label">On EKS, AKS and GKE</p>
+  <p>Pod Security Admission and ValidatingAdmissionPolicy are part of Kubernetes on all three. Kyverno and Gatekeeper run on all three; AKS also offers <strong>Azure Policy for Kubernetes</strong> (Gatekeeper underneath, managed from Azure Policy), and GKE <strong>Policy Controller</strong> (Gatekeeper-based) and <strong>Binary Authorization</strong> for image signatures. On EKS, webhooks run as pods the control plane must reach: with the VPC CNI that just works; with an overlay CNI, run the webhook on the host network (<a href="#ch11">Chapter 11</a>).</p>
+</div>
+
+<!-- ======================================================== 19.6 -->
+<h2 class="sec" id="s19-6"><span class="n">19.6</span>Lab: three gates</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 19 · Pod Security Admission, a CEL policy, Kyverno in audit and enforce</p>
+  <p><strong>You'll</strong> check three workloads against the rules with a small model, then on the lab cluster refuse a privileged pod with Pod Security Admission, refuse untagged images with a CEL policy, and roll a Kyverno rule from audit to enforce. <strong>You need</strong> Python 3, <code>admit.py</code> and <code>pods-to-check.yaml</code> from the book's lab folder, the lab cluster and <code>helm</code>. <strong>Cost:</strong> nothing.</p>
+  <p><strong>What was run for this book:</strong> step 1 (the model), output as printed. The cluster steps are <strong>written, not yet run</strong>; their outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The model.</strong> <code>admit.py</code> checks the main points of the <code>restricted</code> standard and four of Stagedoor's own rules:
+<p class="code-title"><span>admit.py</span><span>Python 3.8+</span></p>
+<pre><code><span class="c"># admit.py · Chapter 19: check pod specs against Pod Security "restricted" (main points) and Stagedoor's own rules.</span>
+<span class="c"># Usage: python3 admit.py FILE.yaml   (any Pods, Deployments, StatefulSets, Jobs or CronJobs in the file)</span>
+import sys, yaml
+
+REGISTRY = "111122223333.dkr.ecr.eu-west-1.amazonaws.com/"
+
+
+def pod_spec(obj):
+    spec = obj.get("spec", {})
+    if obj["kind"] == "Pod":
+        return spec
+    if obj["kind"] == "CronJob":
+        return spec["jobTemplate"]["spec"]["template"]["spec"]
+    return spec["template"]["spec"]
+
+
+def problems(obj):
+    spec, found = pod_spec(obj), []
+    pod_sc = spec.get("securityContext", {})
+    if spec.get("hostNetwork") or spec.get("hostPID"):
+        found.append("restricted: shares the node's network or processes")
+    if any("hostPath" in v for v in spec.get("volumes", [])):
+        found.append("restricted: mounts a directory from the node")
+    for c in spec.get("initContainers", []) + spec.get("containers", []):
+        sc, name = c.get("securityContext", {}), c["name"]
+        if not (sc.get("runAsNonRoot") or pod_sc.get("runAsNonRoot")):
+            found.append(f"restricted: {name} may run as root (runAsNonRoot not true)")
+        if sc.get("privileged"):
+            found.append(f"restricted: {name} is privileged")
+        if sc.get("allowPrivilegeEscalation") is not False:
+            found.append(f"restricted: {name} allows privilege escalation")
+        if "ALL" not in sc.get("capabilities", {}).get("drop", []):
+            found.append(f"restricted: {name} doesn't drop all capabilities")
+        if (sc.get("seccompProfile") or pod_sc.get("seccompProfile") or {}).get("type") not in ("RuntimeDefault", "Localhost"):
+            found.append(f"restricted: {name} has no seccomp profile")
+        image = c["image"]
+        if "@sha256:" not in image:
+            found.append(f"stagedoor: {name} image not pinned by digest ({image.rsplit('/', 1)[-1]})")
+        if not image.startswith(REGISTRY):
+            found.append(f"stagedoor: {name} image not from Stagedoor's registry")
+        if "memory" not in c.get("resources", {}).get("limits", {}):
+            found.append(f"stagedoor: {name} has no memory limit")
+    if "team" not in obj["metadata"].get("labels", {}):
+        found.append("stagedoor: no team label")
+    return found
+
+
+WORKLOADS = {"Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"}
+for obj in yaml.safe_load_all(open(sys.argv[1])):
+    if not obj or obj["kind"] not in WORKLOADS:
+        continue                                          <span class="c"># Services, ConfigMaps and the rest have no pods</span>
+    found = problems(obj)
+    print(f"{obj['kind']} {obj['metadata']['name']}: {'admitted' if not found else 'rejected'}")
+    for p in found:
+        print(f"    {p}")</code></pre>
+<p class="code-title"><span>pods-to-check.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># pods-to-check.yaml · Chapter 19: three workloads for admit.py (and, on a cluster, for Kyverno)</span>
+apiVersion: v1
+kind: Pod
+metadata: {name: debug-shell, namespace: gateway}
+spec:
+  hostNetwork: true
+  containers:
+    - name: shell
+      image: nicolaka/netshoot:latest
+      securityContext: {privileged: true}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: posters, namespace: venues, labels: {team: venues}}
+spec:
+  selector: {matchLabels: {app: posters}}
+  template:
+    metadata: {labels: {app: posters}}
+    spec:
+      securityContext: {runAsNonRoot: true}
+      containers:
+        - name: posters
+          image: 111122223333.dkr.ecr.eu-west-1.amazonaws.com/posters:2028.09.3
+          securityContext: {allowPrivilegeEscalation: false}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 256Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: events, namespace: fans, labels: {team: fans}}
+spec:
+  selector: {matchLabels: {app: events}}
+  template:
+    metadata: {labels: {app: events}}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: events
+          image: 111122223333.dkr.ecr.eu-west-1.amazonaws.com/events@sha256:3f1c9a7e5b2d4c6e8a0b1d3f5e7c9a2b4d6f8e0a1c3e5b7d9f2a4c6e8b0d1f3a
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 128Mi}}</code></pre>
+<pre><code>python3 admit.py pods-to-check.yaml</code></pre>
+<pre><code>Pod debug-shell: rejected
+    restricted: shares the node's network or processes
+    restricted: shell may run as root (runAsNonRoot not true)
+    restricted: shell is privileged
+    restricted: shell allows privilege escalation
+    restricted: shell doesn't drop all capabilities
+    restricted: shell has no seccomp profile
+    stagedoor: shell image not pinned by digest (netshoot:latest)
+    stagedoor: shell image not from Stagedoor's registry
+    stagedoor: shell has no memory limit
+    stagedoor: no team label
+Deployment posters: rejected
+    restricted: posters doesn't drop all capabilities
+    restricted: posters has no seccomp profile
+    stagedoor: posters image not pinned by digest (posters:2028.09.3)
+Deployment events: admitted</code></pre>
+  The debug pod breaks ten rules; posters, a careful service, still misses three lines; events passes. That's what Stagedoor's first audit reports looked like: a few disasters, many near misses.</li>
+  <li><strong>Pod Security Admission.</strong> Label a namespace <code>restricted</code> and try the debug pod:
+<pre><code>kubectl create namespace gateway
+kubectl label namespace gateway pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted
+kubectl apply -f pods-to-check.yaml 2&gt;&amp;1 | head -3</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>Error from server (Forbidden): error when creating "pods-to-check.yaml": pods "debug-shell" is forbidden: violates PodSecurity "restricted:latest": host namespaces (hostNetwork=true), privileged (container "shell" must not set securityContext.privileged=true), allowPrivilegeEscalation != false (…), unrestricted capabilities (…), runAsNonRoot != true (…), seccompProfile (…)</code></pre>
+  The other two objects fail for a different reason: their namespaces don't exist yet in this cluster. That's fine: the point is the first line. PSA says exactly which rules broke.</li>
+  <li><strong>A CEL policy: no untagged or <code>latest</code> images.</strong>
+<p class="code-title"><span>no-latest.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># no-latest.yaml · a rule checked inside the API server, with no webhook</span>
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: no-latest}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - {apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods]}
+  validations:
+    - expression: "object.spec.containers.all(c, c.image.contains('@sha256:') || (c.image.contains(':') &amp;&amp; !c.image.endsWith(':latest')))"
+      message: "every image needs a digest, or at least a tag other than latest"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: no-latest}
+spec:
+  policyName: no-latest
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {stagedoor.example/policies: "on"}}</code></pre>
+<pre><code>kubectl apply -f no-latest.yaml
+kubectl create namespace venues; kubectl label namespace venues stagedoor.example/policies=on
+kubectl run a -n venues --image=busybox
+kubectl run b -n venues --image=busybox:latest
+kubectl run c -n venues --image=busybox:1.37 -- sleep 600</code></pre>
+  Expect <code>a</code> and <code>b</code> refused with <code>ValidatingAdmissionPolicy 'no-latest' with binding 'no-latest' denied request: every image needs a digest, or at least a tag other than latest</code>, and <code>c</code> created. (A registry with a port, such as <code>localhost:5000/x</code>, contains a colon too: real policies parse the image name properly.)</li>
+  <li><strong>Kyverno: audit, then enforce.</strong> Install it and add a rule that every Deployment has a <code>team</code> label, in audit mode:
+<pre><code>helm repo add kyverno https://kyverno.github.io/kyverno/
+helm install kyverno kyverno/kyverno -n kyverno --create-namespace
+kubectl wait -n kyverno deployment --all --for=condition=Available --timeout=5m</code></pre>
+<p class="code-title"><span>require-team.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># require-team.yaml · every Deployment says which team owns it</span>
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata: {name: require-team-label}
+spec:
+  background: true                      <span class="c"># also check what already exists, into PolicyReports</span>
+  rules:
+    - name: team-label
+      match:
+        any: [{resources: {kinds: [Deployment], namespaceSelector: {matchLabels: {stagedoor.example/policies: "on"}}}}]
+      validate:
+        failureAction: Audit            <span class="c"># Audit, then Enforce; older Kyverno sets this per policy</span>
+        message: "every Deployment needs a team label"
+        pattern: {metadata: {labels: {team: "?*"}}}</code></pre>
+<pre><code>kubectl apply -f require-team.yaml
+kubectl create deployment unowned -n venues --image=busybox:1.37 -- sleep 600
+sleep 30; kubectl get policyreport -n venues</code></pre>
+  Expect the Deployment to be created (audit refuses nothing) and a PolicyReport in <code>venues</code> with one <code>FAIL</code> for <code>unowned</code>; <code>kubectl get policyreport -n venues -o yaml</code> shows the message. Now enforce: change <code>Audit</code> to <code>Enforce</code>, apply, and try another:
+<pre><code>sed -i.bak 's/failureAction: Audit /failureAction: Enforce/' require-team.yaml &amp;&amp; kubectl apply -f require-team.yaml
+kubectl create deployment unowned2 -n venues --image=busybox:1.37 -- sleep 600</code></pre>
+  Expect it refused: <code>admission webhook "validate.kyverno.svc-fail" denied the request: … every Deployment needs a team label</code>. The existing <code>unowned</code> keeps running: enforcement applies to new and changed objects, which is why the audit came first.</li>
+  <li><strong>Clean up.</strong>
+<pre><code>kubectl delete namespace gateway venues
+kubectl delete -f no-latest.yaml -f require-team.yaml
+helm uninstall kyverno -n kyverno; kubectl delete namespace kyverno</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS: the same gates, and a signature check (written, not yet run)</p>
+  <p>Repeat steps 2–4 on the sitting's cluster. Then sign an image you pushed to ECR in <a href="#ch2">Chapter 2</a>'s EKS box with cosign and a KMS key, and make Kyverno refuse unsigned images in one namespace. A KMS key costs about $1 a month, prorated by the hour; tag it <code>project=hb4-lab</code> (so <code>leftovers.sh</code> lists it) and schedule its deletion at the end of the sitting (AWS waits at least 7 days before deleting a key; KMS's pricing page explains how a key pending deletion is billed). Follow Kyverno's <code>verifyImages</code> documentation for the policy, with <code>imageReferences</code> set to your <code>hb4-lab/*</code> repositories and the key's ARN as <code>kms://…</code>; then expect a pod from the signed digest to start and one from an unsigned image to be refused with <code>image verification failed</code>.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Turn <code>admit.py</code>'s “no team label” rule into a CEL expression and add it to <code>no-latest.yaml</code> as a second validation. (2) Write a Kyverno <code>generate</code> rule that creates <a href="#ch12">Chapter 12</a>'s default-deny NetworkPolicy in every namespace labelled <code>stagedoor.example/policies=on</code>. (3) Write a <code>PolicyException</code> letting one named Deployment in <code>venues</code> skip the team-label rule, with an annotation saying who approved it and until when.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: the checklist became the cluster's job</p>
+  <p>The two weeks of audit, from Monday 18 September, produced 142 violations across both clusters. Most were three missing lines of <code>securityContext</code> or a missing team label, fixed by teams in an afternoon each, or by the platform template (<a href="#ch21">Chapter 21</a>). Three were real needs: the CNI's and the storage driver's pods (system namespaces, <code>privileged</code> by design) and a reporting job that needed a writable root filesystem, which got an exception with an owner and a six-month review.</p>
+  <p>From Monday 2 October 2028, Pod Security Admission enforces <code>restricted</code> in every application namespace; a CEL policy refuses images without a digest or tag, and Kyverno, running three replicas across zones, enforces the rest: team labels, memory limits, images only from Stagedoor's ECR, and signatures from the pipeline's KMS key. The same rules run in every pull request's checks, so a refusal usually happens in CI, not at deploy time. The <code>debug-shell</code> pod of June would now be refused on ten counts at once.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s19-7"><span class="n">19.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 19.2 · Admission symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>A Deployment is accepted but no pods appear</td><td><code>kubectl get events</code>; <code>kubectl describe rs</code></td><td>a policy that checks only Pods refused the ReplicaSet's pods; check templates too</td></tr>
+      <tr><td><code>failed calling webhook … context deadline exceeded</code></td><td>the policy engine's pods and Service</td><td>the webhook is down or unreachable; with <code>failurePolicy: Fail</code>, nothing it covers can be created</td></tr>
+      <tr><td>A policy refuses things it shouldn't</td><td>the policy's match and exclude rules; reports</td><td>it matches system namespaces, or a pattern that's stricter than meant; roll back to audit while fixing</td></tr>
+      <tr><td>Image verification fails for a signed image</td><td>the signature in the registry; the key in the policy</td><td>signed by tag rather than digest, a different key, or the policy can't reach KMS or the registry</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum19">
+  <h2 class="sec" id="sum19"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Writes pass authentication, RBAC, <strong>mutating admission</strong>, schema validation and <strong>validating admission</strong> before being stored.</li>
+    <li><strong>Pod Security Admission</strong> applies the privileged, baseline and restricted standards per namespace, with enforce, warn and audit modes.</li>
+    <li><strong>ValidatingAdmissionPolicies</strong> run CEL rules inside the API server; <strong>Kyverno</strong> validates, mutates, generates, verifies images and reports.</li>
+    <li>Roll out policies in audit first, grant narrow exceptions with owners, then enforce; run the same rules in CI.</li>
+    <li>Sign images in the pipeline and verify signatures at admission, so only your pipeline's images run.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Admission control</dt><dd>The API server's checks on an object after authorisation and before storage, which may change (mutate) or reject (validate) it.</dd>
+    <dt>Pod Security Standards</dt><dd>Kubernetes' three levels of pod hardening: privileged, baseline and restricted.</dd>
+    <dt>Pod Security Admission</dt><dd>The built-in admission controller that applies the Pod Security Standards to namespaces through labels.</dd>
+    <dt>ValidatingAdmissionPolicy</dt><dd>A built-in policy object whose CEL expressions the API server evaluates to accept or reject requests.</dd>
+    <dt>CEL</dt><dd>Common Expression Language: a small, safe expression language used in Kubernetes policies and validation rules.</dd>
+    <dt>Kyverno</dt><dd>A Kubernetes policy engine that validates, mutates and generates resources and verifies image signatures, using YAML policies.</dd>
+    <dt>Image signature</dt><dd>A cryptographic signature over an image's digest, stored in the registry, proving which key (and so which pipeline) produced it.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>In what order are authentication, authorisation, mutating admission and validating admission applied? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Authentication, then authorisation (RBAC), then mutating admission, then schema validation, then validating admission, then storage. Validation comes after mutation so it checks the final object.</p></details>
+    </li>
+    <li>
+      <p>Explain why a policy engine's webhook with <code>failurePolicy: Fail</code> can stop a cluster from recovering, and how to prevent it. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>If the webhook's pods are down or unreachable, every request it covers is refused, possibly including the pods that would bring the webhook back, or system components after a node failure. Prevent it by running the engine with several replicas across zones and a PDB, excluding <code>kube-system</code> and the engine's own namespace from its rules, giving it high priority, keeping must-have rules in built-in CEL policies, and monitoring the webhook like the API server.</p></details>
+    </li>
+    <li>
+      <p>Write the namespace labels that enforce <code>baseline</code> while warning about <code>restricted</code>, to prepare a team for the stricter level. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>pod-security.kubernetes.io/enforce: baseline</code>, <code>pod-security.kubernetes.io/warn: restricted</code> and <code>pod-security.kubernetes.io/audit: restricted</code>. Pods breaking baseline are refused; those breaking only restricted are accepted with a warning to the user and an audit log entry.</p></details>
+    </li>
+    <li>
+      <p>After enforcement starts, <code>kubectl apply</code> of a Deployment succeeds but its rollout never progresses and no new pods exist. What happened? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>A policy that checks Pods (but not Deployment templates) refused the pods the ReplicaSet tried to create; the Deployment was accepted because nothing checked its template. <code>kubectl describe rs</code> or the namespace's events show <code>FailedCreate</code> with the policy's message. Fix the template, and make the policy check workload templates too (Kyverno's auto-generated rules do), so the error appears at apply time.</p></details>
+    </li>
+    <li>
+      <p>Design Stagedoor's admission rules and their rollout before Maré Festival. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>PSA <code>restricted</code> enforced in application namespaces, <code>privileged</code> only in named system ones. CEL policies for rules that must never depend on a webhook (no untagged or <code>latest</code> images, no host namespaces as a second line). Kyverno, highly available and excluding system namespaces, for team labels, memory limits, registry restrictions, image signatures from the pipeline's KMS key, and generating default-deny NetworkPolicies and quotas in new namespaces. Rollout: two weeks in audit with reports shared per team, exceptions as PolicyExceptions with owners and review dates, enforcement announced for a fixed date before the change freeze, and the same rules in CI.</p></details>
+    </li>
+    <li>
+      <p>Compare Pod Security Admission, ValidatingAdmissionPolicy and Kyverno for refusing privileged pods. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>PSA's <code>baseline</code> or <code>restricted</code> level refuses privileged pods with one namespace label, built in, no maintenance, but only per namespace and only its fixed rules. A ValidatingAdmissionPolicy can express it in CEL, built in and webhook-free, with flexible matching, but you write and test the expression. Kyverno can express it as a pattern, with reports on existing pods and exceptions, but depends on a webhook. For privileged pods, PSA is enough; the others earn their place for your own rules.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/">Admission controllers</a>, <a href="https://kubernetes.io/docs/concepts/security/pod-security-standards/">Pod Security Standards</a>, <a href="https://kubernetes.io/docs/concepts/security/pod-security-admission/">Pod Security Admission</a> and <a href="https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/">Validating admission policy</a>.</li>
+    <li><a href="https://kyverno.io/">Kyverno</a> (validate, generate, verifyImages, PolicyExceptions) and <a href="https://docs.sigstore.dev/">Sigstore</a> (cosign).</li>
+    <li>On this shelf: Handbook 3, Chapter 18 (hardening a server) and the Security Patterns notebook.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch20">20 · Packaging and GitOps</a></div>
+</nav>

@@ -1,0 +1,307 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 18. Body only. Generated into 18-workload-identity.html by scripts/gen_lab_appendix.py. -->
+<header class="opener">
+  <p class="eyebrow">Part V · Security and a platform for teams</p>
+  <p class="chno">18</p>
+  <h1>Workload identity and secrets</h1>
+  <p class="promise">Programs need identities too: to call the Kubernetes API, and to call AWS. The worst way to give a pod an AWS identity is an access key in a Secret: long-lived, copyable, and usually far more powerful than needed. This chapter shows how pods prove who they are with service account tokens, how EKS Pod Identity turns that into short-lived AWS credentials for exactly one role, and how one policy can give every service access to only its own secrets.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain service accounts and their tokens: who issues them, for whom, for how long.</li>
+      <li>Give a pod AWS permissions with EKS Pod Identity, and explain how it differs from IRSA.</li>
+      <li>Write one IAM policy that scopes each pod to its own namespace's secrets, using session tags.</li>
+      <li>Find and remove access keys from a cluster.</li>
+      <li>Read the same design on AKS and GKE.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch6">Chapter 6</a> (Secrets and External Secrets) and <a href="#ch17">Chapter 17</a> (RBAC). Handbook 2, Chapters 15 and 16 explain workload identity and IAM roles from the AWS side.</li>
+      <li>Python 3 and the lab cluster.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>35 minutes, a Python model and kind, free; EKS variant with S3 in sitting 4, under $0.01</dd>
+      <dt>Provider</dt><dd>EKS Pod Identity and IRSA; Azure and Google workload identity compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>The access review of <a href="#ch17">Chapter 17</a> had a second half: what can the <em>programs</em> do? On Tuesday 19 September 2028 Tiago searches both clusters for Secrets whose keys look like AWS credentials. He finds two. The door team's <code>scan-api</code> reads a signing key from S3 with an IAM user's access key, created in June “just to get it working” after the move from ECS, whose task roles hadn't come along; the user has <code>AmazonS3FullAccess</code>, every bucket in the account. And the notifications service in <code>fans</code> sends email with another IAM user's key, created in 2027. Neither key had been rotated; one was also in a developer's shell history.</p>
+</aside>
+
+<!-- ======================================================== 18.1 -->
+<h2 class="sec" id="s18-1"><span class="n">18.1</span>Service accounts: identities for pods</h2>
+
+<p class="lead">Every pod runs as a <span class="term">service account</span>, a Kubernetes identity in its namespace (<code>default</code> unless the pod names another). By default the kubelet mounts a token for it into the pod at <code>/var/run/secrets/kubernetes.io/serviceaccount/token</code>, which the pod can present to the API server; RBAC (<a href="#ch17">Chapter 17</a>) decides what that service account may do.</p>
+
+<p>The token is a signed JWT with three properties that make it safer than a password: it's <strong>bound</strong> to the pod (it stops being valid when the pod is deleted), it has an <strong>audience</strong> (who it's meant for: the API server, or another party such as AWS), and it <strong>expires</strong> (about an hour by default; the kubelet replaces it before then). Two habits: give each workload its own service account, so permissions are per workload rather than per namespace; and set <code>automountServiceAccountToken: false</code> for pods that never call the API, which is most application pods. An attacker in a pod that has no token, and no RBAC permissions, gets nothing from the API.</p>
+
+<!-- ======================================================== 18.2 -->
+<h2 class="sec" id="s18-2"><span class="n">18.2</span>From a Kubernetes identity to an AWS one</h2>
+
+<p>A pod that calls AWS (S3, SQS, Secrets Manager, SES) needs AWS credentials. Three ways to get them, from worst to best:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 18.1 · Ways to give a pod AWS credentials</caption>
+    <thead><tr><th>Way</th><th>How</th><th>Problem or benefit</th></tr></thead>
+    <tbody>
+      <tr><td>An access key in a Secret</td><td>an IAM user's long-lived key, as environment variables</td><td>never expires, can be copied anywhere, rarely rotated, usually over-privileged; anyone who can create pods in the namespace has it</td></tr>
+      <tr><td>The node's role</td><td>pods use the EC2 instance's own credentials through the instance metadata service</td><td>every pod on the node gets the same permissions, the node's; block pods from the metadata service (the EKS defaults on new node groups limit it)</td></tr>
+      <tr><td><strong>IRSA</strong> (IAM roles for service accounts)</td><td>the cluster's OIDC issuer is registered with IAM; a service account annotated with a role ARN gets a token AWS accepts with <code>AssumeRoleWithWebIdentity</code></td><td>short-lived, per service account; one OIDC provider per cluster and the role's trust policy names the cluster, so roles are tied to clusters</td></tr>
+      <tr><td><strong>EKS Pod Identity</strong></td><td>an association (cluster, namespace, service account → IAM role), made through the EKS API; an agent on each node exchanges the pod's token for the role's credentials</td><td>short-lived, per service account; no OIDC setup, the role trusts one service principal (<code>pods.eks.amazonaws.com</code>) and works across clusters; credentials carry <strong>session tags</strong></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<figure class="wide" id="fig18-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 210" role="img" aria-labelledby="fig18-1-t fig18-1-d">
+      <title id="fig18-1-t">How EKS Pod Identity gives a pod AWS credentials</title>
+      <desc id="fig18-1-d">A pod in namespace door, running as service account scan-api, uses an AWS SDK. The SDK finds an environment variable pointing at a local credentials endpoint, served by the EKS Pod Identity agent, a DaemonSet on every node. The agent sends the pod's service account token to the EKS Auth API, which checks the token and looks up the association for this cluster, namespace and service account: role stagedoor-scan-api. EKS Auth returns temporary credentials for that role, valid for a few hours, tagged with the cluster name, namespace, service account and pod name. The SDK uses them to call S3; IAM evaluates the role's policies, which can refer to those tags.</desc>
+      <defs><marker id="c18ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="pub" x="10" y="20" width="170" height="80" rx="5"/><text class="t-label" x="22" y="42">pod door/scan-api</text><text class="t-small" x="22" y="62">AWS SDK: default</text><text class="t-small" x="22" y="80">credential chain</text>
+      <path class="wire" d="M180 60 H216" marker-end="url(#c18ah)"/>
+      <rect class="node" x="220" y="20" width="170" height="80" rx="5"/><text class="t-label" x="232" y="42">Pod Identity agent</text><text class="t-small" x="232" y="62">DaemonSet on the node</text><text class="t-small" x="232" y="80">sends the pod's token</text>
+      <path class="wire" d="M390 60 H426" marker-end="url(#c18ah)"/>
+      <rect class="node-accent" x="430" y="20" width="320" height="80" rx="5"/><text class="t-label on-accent" x="442" y="42">EKS Auth: association lookup</text><text class="t-mono on-accent" x="442" y="64">production / door / scan-api</text><text class="t-mono on-accent" x="442" y="84">→ role stagedoor-scan-api</text>
+      <path class="wire" d="M590 100 V124" marker-end="url(#c18ah)"/>
+      <rect class="priv" x="230" y="128" width="520" height="74" rx="5"/><text class="t-label" x="242" y="150">temporary credentials, with session tags</text><text class="t-small" x="242" y="170">eks-cluster-name=production · kubernetes-namespace=door</text><text class="t-small" x="242" y="188">kubernetes-service-account=scan-api · kubernetes-pod-name=…</text>
+      <path class="wire" d="M230 167 C180 167 120 140 100 104" marker-end="url(#c18ah)"/>
+    </svg>
+  </div>
+  <figcaption><b>Figure 18.1</b> The pod never holds a long-lived secret: its Kubernetes token is exchanged for a few hours of one role's permissions, labelled with where the pod runs.</figcaption>
+</figure>
+
+<p>Applications need no changes beyond a current AWS SDK, whose default credential chain finds the agent. Both IRSA and Pod Identity run side by side on a cluster; new work should use Pod Identity, which is what this book's EKS labs have used since <a href="#ch6">Chapter 6</a>.</p>
+
+<!-- ======================================================== 18.3 -->
+<h2 class="sec" id="s18-3"><span class="n">18.3</span>One policy, scoped by tags</h2>
+
+<p>A role per service is the simple pattern: <code>stagedoor-scan-api</code> may read <code>s3://stagedoor-door-keys/signing/*</code>, nothing else. For a permission every service needs in the same shape, such as reading its own secrets from Secrets Manager, Pod Identity's <strong>session tags</strong> allow one role and one policy for all of them, because IAM can substitute the tags into the policy (attribute-based access control, Handbook 2, Chapter 6):</p>
+
+<pre><code>{"Effect": "Allow",
+ "Action": "secretsmanager:GetSecretValue",
+ "Resource": "arn:aws:secretsmanager:eu-west-1:111122223333:secret:stagedoor/${aws:PrincipalTag/kubernetes-namespace}/*"}</code></pre>
+
+<p>A pod in <code>fans</code> gets credentials tagged <code>kubernetes-namespace=fans</code>, so it may read <code>stagedoor/fans/…</code> and nothing in <code>stagedoor/checkout/…</code>. Adding a team adds no IAM work. (The tags come from the cluster, which is the trust boundary: whoever can create service accounts and pods in <code>fans</code> gets <code>fans</code>'s secrets, consistent with <a href="#ch17">Chapter 17</a>'s namespace boundary.)</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">No pod should hold a long-lived AWS key. Give each workload its own service account, and its service account a role, through Pod Identity.</p>
+</div>
+
+<!-- ======================================================== 18.4 -->
+<h2 class="sec" id="s18-4"><span class="n">18.4</span>Secrets, revisited</h2>
+
+<p>With identities in place, <a href="#ch6">Chapter 6</a>'s External Secrets Operator no longer needs the broad read permission its lab used: one ClusterSecretStore per team namespace, each with a role scoped to <code>stagedoor/&lt;team&gt;/*</code> (or one role with the tag-scoped policy above, if ESO runs per namespace). Better still, a service that only needs AWS (S3, SQS, SES) needs no Secret at all: Pod Identity <em>is</em> its credential. Database passwords can go the same way with IAM authentication to RDS, short-lived tokens instead of passwords (Handbook 6).</p>
+
+<div class="box box-provider">
+  <p class="label">On AKS and GKE</p>
+  <p><strong>Azure</strong>: Microsoft Entra Workload ID federates a service account (annotated with a managed identity's client ID) with Entra, like IRSA; pods get Entra tokens for Azure APIs. <strong>Google Cloud</strong>: Workload Identity Federation for GKE lets a Kubernetes service account act as, or be granted roles directly as, a principal in IAM; pods get Google credentials from the GKE metadata server. In all three, the rule is the same: no keys in pods, an identity per workload, permissions on that identity.</p>
+</div>
+
+<!-- ======================================================== 18.5 -->
+<h2 class="sec" id="s18-5"><span class="n">18.5</span>Lab: tokens, and one policy for every namespace</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 18 · Service account tokens, session tags</p>
+  <p><strong>You'll</strong> model the tag-scoped policy against the old access key, then on the lab cluster read a pod's token, issue one for another audience, and switch automounting off. On EKS, a pod reads one S3 object and is refused another. <strong>You need</strong> Python 3, <code>iamcheck.py</code> from the book's lab folder, and the lab cluster. <strong>Cost:</strong> nothing on kind.</p>
+  <p><strong>What was run for this book:</strong> step 1 (the model), output as printed. The cluster steps are <strong>written, not yet run</strong>; their outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The model.</strong> A small IAM evaluator: the access key's policy against the tag-scoped one, for four requests.
+<p class="code-title"><span>iamcheck.py</span><span>Python 3.8+</span></p>
+<pre><code><span class="c"># iamcheck.py · Chapter 18: one IAM policy, scoped per namespace by EKS Pod Identity's session tags.</span>
+<span class="c"># A small model of IAM evaluation: explicit Deny wins, then any matching Allow, otherwise denied.</span>
+from fnmatch import fnmatch
+
+ACCOUNT, REGION = "111122223333", "eu-west-1"
+ARN = f"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:"
+
+<span class="c"># The old way: an access key in a Kubernetes Secret, for an IAM user with a broad managed policy</span>
+OLD_POLICY = [{"Effect": "Allow", "Action": "secretsmanager:*", "Resource": "*"}]
+<span class="c"># The new way: one role for every service; the path is filled in from the pod's own namespace</span>
+NEW_POLICY = [{"Effect": "Allow", "Action": "secretsmanager:GetSecretValue",
+               "Resource": ARN + "stagedoor/${aws:PrincipalTag/kubernetes-namespace}/*"}]
+
+
+def allowed(policy, action, resource, tags):
+    def match(statement):
+        pattern = statement["Resource"]
+        for key, value in tags.items():                      <span class="c"># policy variables, as IAM substitutes them</span>
+            pattern = pattern.replace("${aws:PrincipalTag/" + key + "}", value)
+        return fnmatch(action, statement["Action"]) and fnmatch(resource, pattern)
+    if any(s["Effect"] == "Deny" and match(s) for s in policy):
+        return False
+    return any(s["Effect"] == "Allow" and match(s) for s in policy)
+
+
+def session_tags(namespace, service_account):               <span class="c"># some of the tags Pod Identity attaches</span>
+    return {"eks-cluster-name": "production", "kubernetes-namespace": namespace,
+            "kubernetes-service-account": service_account}
+
+
+REQUESTS = [  <span class="c"># (pod's namespace, service account, the secret it asks for)</span>
+    ("fans", "notifications", "stagedoor/fans/smtp-Xa1b2C"),
+    ("fans", "notifications", "stagedoor/checkout/db-password-Q9w8E7"),
+    ("door", "scan-api", "stagedoor/door/signing-key-Lm3n4P"),
+    ("door", "scan-api", "stagedoor/payments/provider-key-Zz9y8X"),
+]
+print(f"{'pod':&lt;20}{'asks for':&lt;36}{'access key':&gt;12}{'Pod Identity':&gt;14}")
+for ns, sa, secret in REQUESTS:
+    tags = session_tags(ns, sa)
+    old = allowed(OLD_POLICY, "secretsmanager:GetSecretValue", ARN + secret, tags)
+    new = allowed(NEW_POLICY, "secretsmanager:GetSecretValue", ARN + secret, tags)
+    print(f"{ns + '/' + sa:&lt;20}{secret.rsplit('-', 1)[0]:&lt;36}{'yes' if old else '-':&gt;12}{'yes' if new else '-':&gt;14}")</code></pre>
+<pre><code>python3 iamcheck.py</code></pre>
+<pre><code>pod                 asks for                              access key  Pod Identity
+fans/notifications  stagedoor/fans/smtp                          yes           yes
+fans/notifications  stagedoor/checkout/db-password               yes             -
+door/scan-api       stagedoor/door/signing-key                   yes           yes
+door/scan-api       stagedoor/payments/provider-key              yes             -</code></pre>
+  With the key, any pod that has it reads any secret, the payment provider's included. With the tag-scoped role, each pod reads only its own namespace's, from the same single policy.</li>
+  <li><strong>A pod's token.</strong> Run a pod with its own service account and decode the token it was given:
+<pre><code>kubectl create serviceaccount scan-api
+kubectl run tok --image=busybox:1.37 --overrides='{"spec":{"serviceAccountName":"scan-api"}}' -- sleep 3600
+kubectl wait --for=condition=Ready pod/tok
+kubectl exec tok -- cat /var/run/secrets/kubernetes.io/serviceaccount/token | cut -d. -f2 | tr '_-' '/+' | base64 -d 2&gt;/dev/null; echo</code></pre>
+  Expect a JSON document (possibly with a complaint about padding, hence <code>2&gt;/dev/null</code>) containing <code>"aud":["https://kubernetes.default.svc.cluster.local"]</code>, an <code>exp</code> about an hour after <code>iat</code>, the pod's name and UID under <code>kubernetes.io</code>, and <code>"sub":"system:serviceaccount:default:scan-api"</code>: an identity bound to this pod, for the API server, for an hour.</li>
+  <li><strong>A token for someone else.</strong> Issue a short token with another audience, as Pod Identity's agent and IRSA do for AWS:
+<pre><code>kubectl create token scan-api --audience=pods.eks.amazonaws.com --duration=10m | cut -d. -f2 | tr '_-' '/+' | base64 -d 2&gt;/dev/null; echo</code></pre>
+  Expect <code>"aud":["pods.eks.amazonaws.com"]</code> and an expiry ten minutes away. The API server would refuse this token, because it isn't the audience; only the party named would accept it.</li>
+  <li><strong>No token for pods that don't need one.</strong>
+<pre><code>kubectl patch serviceaccount scan-api -p '{"automountServiceAccountToken": false}'
+kubectl delete pod tok
+kubectl run tok --image=busybox:1.37 --overrides='{"spec":{"serviceAccountName":"scan-api"}}' -- sleep 3600
+kubectl wait --for=condition=Ready pod/tok
+kubectl exec tok -- ls /var/run/secrets/kubernetes.io/serviceaccount/</code></pre>
+  Expect <code>ls: /var/run/secrets/kubernetes.io/serviceaccount/: No such file or directory</code>. A pod can still ask for one explicitly (<code>automountServiceAccountToken: true</code> in its spec) when it needs it.</li>
+  <li><strong>Find keys in a cluster.</strong> Look for Secrets with AWS-key-shaped values, as Tiago did:
+<pre><code>kubectl create secret generic legacy-aws -n default --from-literal=AWS_ACCESS_KEY_ID=AKIAEXAMPLE7EXAMPLE7 --from-literal=AWS_SECRET_ACCESS_KEY=not-a-real-key
+kubectl get secrets -A -o json | python3 -c "
+import sys, json, base64
+for s in json.load(sys.stdin)['items']:
+    for k, v in (s.get('data') or {}).items():
+        if base64.b64decode(v).startswith((b'AKIA', b'ASIA')):
+            print(s['metadata']['namespace'] + '/' + s['metadata']['name'], k)"</code></pre>
+  Expect <code>default/legacy-aws AWS_ACCESS_KEY_ID</code>. (<code>AKIA</code> starts long-lived keys, <code>ASIA</code> temporary ones; a temporary one stored in a Secret is just as wrong.) On a real cluster, also search environment variables in pod specs and the images themselves.</li>
+  <li><strong>Clean up.</strong>
+<pre><code>kubectl delete pod tok; kubectl delete serviceaccount scan-api; kubectl delete secret legacy-aws</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS: one object allowed, one refused (written, not yet run)</p>
+  <p>Create a bucket with two objects, a role that may read only one, and a Pod Identity association for a service account. An empty bucket and two tiny objects cost nothing to speak of; <code>lab-down.sh</code> deletes buckets named <code>hb4-lab-…</code>.</p>
+<pre><code>ACCOUNT=$(aws sts get-caller-identity --query Account --output text); B=hb4-lab-$ACCOUNT
+aws s3 mb s3://$B --region eu-west-1
+echo signing-key | aws s3 cp - s3://$B/door/signing-key.txt
+echo provider-key | aws s3 cp - s3://$B/payments/provider-key.txt
+cat &gt; read-door.json &lt;&lt;EOF
+{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::$B/door/*"}]}
+EOF
+aws iam create-policy --policy-name hb4-lab-read-door --policy-document file://read-door.json
+kubectl create namespace door; kubectl create serviceaccount scan-api -n door
+eksctl create podidentityassociation --cluster hb4-lab --namespace door --service-account-name scan-api \
+  --permission-policy-arns arn:aws:iam::$ACCOUNT:policy/hb4-lab-read-door
+kubectl run aws -n door --image=public.ecr.aws/aws-cli/aws-cli:latest --restart=Never \
+  --overrides='{"spec":{"serviceAccountName":"scan-api"}}' --command -- sh -c \
+  "aws s3 cp s3://$B/door/signing-key.txt -; aws s3 cp s3://$B/payments/provider-key.txt - || echo refused"
+sleep 20; kubectl logs aws -n door</code></pre>
+  <p>Expect <code>signing-key</code>, then an <code>AccessDenied</code> error and <code>refused</code>. <code>kubectl exec</code> isn't needed to see the credentials' origin: <code>kubectl get pod aws -n door -o yaml</code> shows the environment variables the Pod Identity webhook added (<code>AWS_CONTAINER_CREDENTIALS_FULL_URI</code> and a token file). (The <code>:latest</code> tag here is for brevity; <a href="#ch19">Chapter 19</a>'s policies would refuse it.) Clean up with <code>kubectl delete namespace door</code>; <code>lab-down.sh</code> deletes the bucket and the <code>hb4-lab-read-door</code> policy.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Extend <code>iamcheck.py</code> with an explicit <code>Deny</code> for <code>stagedoor/payments/*</code> and check that it wins even over an <code>Allow *</code>. (2) Compare a pod's token with a token from <code>kubectl create token</code> without <code>--audience</code>: what differs? (3) On EKS, list associations with <code>aws eks list-pod-identity-associations --cluster-name hb4-lab</code> and find the ones Chapters 6, 8 and 9 created.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: no keys in the clusters</p>
+  <p>Both keys were deactivated on Wednesday 20 September 2028, after their services had moved: <code>scan-api</code> to a Pod Identity association with a role that may read only <code>stagedoor-door-keys/signing/*</code>, notifications to one that may send email through SES from one address. The developer's shell history was cleaned, and CloudTrail showed no use of either key from outside AWS.</p>
+  <p>Every service in the platform's template now gets its own service account with <code>automountServiceAccountToken: false</code> unless it calls the Kubernetes API, and a Pod Identity association when it calls AWS. Secrets come from one tag-scoped role (<code>stagedoor/&lt;namespace&gt;/*</code>) used by External Secrets. A weekly job searches both clusters for AWS-key-shaped values in Secrets and pod specs; it has found none since. An AWS Organizations policy now refuses to create access keys for IAM users in Stagedoor's workload accounts (Handbook 2, Chapter 20).</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s18-6"><span class="n">18.6</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 18.2 · Workload identity symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>AWS calls use the node's role, or fail with “no credentials”</td><td><code>kubectl get pod -o yaml</code> (the <code>AWS_CONTAINER_CREDENTIALS_FULL_URI</code> variable)</td><td>no association for this namespace and service account, the pod started before the association existed (restart it), or the agent add-on isn't installed</td></tr>
+      <tr><td><code>AccessDenied</code> with Pod Identity</td><td>CloudTrail's event for the call; the role's policies</td><td>the policy doesn't allow the action or resource, or a tag-scoped policy and a namespace that don't match</td></tr>
+      <tr><td>An old SDK ignores Pod Identity</td><td>the SDK's version</td><td>SDK versions from before Pod Identity don't know its credential source; upgrade</td></tr>
+      <tr><td><code>Unauthorized</code> from the API server for an in-cluster client</td><td>the token's <code>aud</code> and <code>exp</code></td><td>a token for another audience, an expired token read once at start, or automounting turned off</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum18">
+  <h2 class="sec" id="sum18"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Pods run as <strong>service accounts</strong>; their tokens are bound to the pod, have an audience and expire. One service account per workload; no automounted token when not needed.</li>
+    <li>Never put AWS access keys in pods. <strong>EKS Pod Identity</strong> exchanges the pod's token for short-lived credentials of one IAM role; IRSA is the older OIDC-based way.</li>
+    <li>Pod Identity's <strong>session tags</strong> let one policy scope every pod to its own namespace's resources.</li>
+    <li>With identities, many Secrets disappear; the rest come from a secrets manager through narrowly scoped roles.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Service account</dt><dd>A Kubernetes identity for pods in a namespace, used to authenticate to the API server and, through federation, to other systems.</dd>
+    <dt>Bound service account token</dt><dd>A short-lived token issued for a pod, with an audience and an expiry, valid only while the pod exists.</dd>
+    <dt>IRSA</dt><dd>IAM roles for service accounts: EKS's OIDC-based way for pods to assume IAM roles with their service account tokens.</dd>
+    <dt>EKS Pod Identity</dt><dd>EKS's association-based way to give pods a service account's IAM role, through a node agent and the EKS Auth API.</dd>
+    <dt>Session tags</dt><dd>Key–value tags attached to temporary AWS credentials, which IAM policies can refer to; Pod Identity adds the cluster, namespace and service account.</dd>
+    <dt>Attribute-based access control</dt><dd>Granting access by matching attributes (tags) of the caller and the resource, rather than listing each resource.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Name three properties of a pod's projected service account token that make it safer than a password. <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>It's bound to the pod (invalid once the pod is deleted), it has an audience (only the named recipient accepts it), and it expires (about an hour, refreshed by the kubelet). It's also issued per pod automatically, so nothing long-lived is stored.</p></details>
+    </li>
+    <li>
+      <p>Explain why “anyone who can create pods in the namespace” is the real audience of an access key stored in a Secret there. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Any pod in the namespace can mount the Secret (Chapter 17), so anyone allowed to create pods there can read the key, and the key works from anywhere, for as long as it exists. With Pod Identity the same people can run pods as the service account and use its role too, but only from inside the cluster, with credentials that expire within hours and can be traced to a pod.</p></details>
+    </li>
+    <li>
+      <p>Write the IAM policy statement that lets each pod read only the SQS queue named after its namespace, <code>stagedoor-&lt;namespace&gt;-jobs</code>, using Pod Identity's tags. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>{"Effect": "Allow", "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], "Resource": "arn:aws:sqs:eu-west-1:&lt;account&gt;:stagedoor-${aws:PrincipalTag/kubernetes-namespace}-jobs"}</code>, on a role associated with each consumer's service account.</p></details>
+    </li>
+    <li>
+      <p>After you create a Pod Identity association, a running pod still gets <code>AccessDenied</code> as the node's role. Why, and what do you do? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The Pod Identity webhook adds the credential environment variables when a pod is created; a pod that started before the association exists doesn't have them and falls back to the node's role through the instance metadata. Restart the pod (a rollout restart for a Deployment) and check its spec shows <code>AWS_CONTAINER_CREDENTIALS_FULL_URI</code>. Also make sure pods can't reach the node's metadata service (hop limit 1, or blocked) so the fallback can't happen silently.</p></details>
+    </li>
+    <li>
+      <p>Design AWS access for Stagedoor's services on two clusters. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>One service account per workload, no automounted token unless the API is needed. Pod Identity associations per service account to roles named per service, with least-privilege policies (specific buckets, queues, SES identities); one shared role with a tag-scoped policy for secrets under <code>stagedoor/&lt;namespace&gt;/*</code>, used by External Secrets. The same roles associated in staging and production clusters where appropriate (Pod Identity works across clusters), with policy conditions on <code>eks-cluster-name</code> where production data must stay in production. No IAM user keys (blocked by an Organizations policy), the node role minimal and the metadata service unreachable from pods, CloudTrail reviewed for unusual use.</p></details>
+    </li>
+    <li>
+      <p>Compare IRSA and EKS Pod Identity. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>IRSA: needs an IAM OIDC provider per cluster, a role trust policy naming the cluster's issuer and the service account, and an annotation on the service account; SDKs use <code>AssumeRoleWithWebIdentity</code>; works on any Kubernetes with a public OIDC issuer. Pod Identity: an EKS API association, an agent add-on, a role trusting <code>pods.eks.amazonaws.com</code> that can be reused across clusters without editing its trust policy, and session tags for ABAC; EKS only. For new work on EKS, Pod Identity is simpler.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/concepts/security/service-accounts/">Service accounts</a> and <a href="https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/">Managing service accounts</a>.</li>
+    <li>Amazon EKS: <a href="https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html">EKS Pod Identity</a>, its <a href="https://docs.aws.amazon.com/eks/latest/userguide/pod-id-abac.html">session tags</a>, and <a href="https://docs.aws.amazon.com/eks/latest/userguide/iam-roles-for-service-accounts.html">IRSA</a>.</li>
+    <li>On this shelf: Handbook 2, Chapters 6 (access models, ABAC), 15 (identities for workloads), 16 (Kubernetes and workload identity) and 18 (secrets and encryption keys).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch19">19 · Policies and admission</a></div>
+</nav>

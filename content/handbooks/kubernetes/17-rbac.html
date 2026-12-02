@@ -1,0 +1,377 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 17. Body only. Generated into 17-rbac.html by scripts/gen_lab_appendix.py. -->
+<header class="opener">
+  <p class="eyebrow">Part V · Security and a platform for teams</p>
+  <p class="chno">17</p>
+  <h1>RBAC and namespaces per team</h1>
+  <p class="promise">A cluster several teams share needs answers to “who may do what, where?”. Kubernetes answers with RBAC: roles that list permitted actions, and bindings that give roles to people and programs, per namespace or for the whole cluster. This chapter explains how requests are authenticated on EKS, how RBAC decides, the permissions that are more powerful than they look, and the namespace-per-team pattern that turns all of Part IV's settings into something a team receives on day one.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain how an AWS identity becomes a Kubernetes user and groups on EKS, with access entries.</li>
+      <li>Write Roles, ClusterRoles and bindings, and check them with <code>kubectl auth can-i</code>.</li>
+      <li>Recognise permissions that lead to more (creating pods, exec, bind, impersonate).</li>
+      <li>Design a namespace per team with its permissions, quotas and policies.</li>
+      <li>Set up break-glass access that's rare, temporary and recorded.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch3">Chapter 3</a> (the API server, kubeconfig) and <a href="#ch6">Chapter 6</a> (Secrets). Handbook 2, Chapters 1, 12 and 14 cover identities, single sign-on and break-glass on AWS.</li>
+      <li>Python 3 and the lab cluster.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>35 minutes, a Python model and kind, free; EKS variant in sitting 4</dd>
+      <dt>Provider</dt><dd>EKS access entries; AKS with Entra ID and GKE with Google identities compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>In June, <a href="#ch12">Chapter 12</a> found a <code>debug-shell</code> pod in the gateway namespace that nobody owned. In September 2028, preparing access for Maré Festival, the platform group runs its first access review of both clusters, on Monday 18 September. Tiago lists every ClusterRoleBinding to <code>cluster-admin</code>. Besides the platform group, there's one more: <code>trial-diogo</code>, created in March during the EKS trial so Diogo Ramos could try things on staging, later copied to production with the rest of the trial's setup. Diogo had used it in June to debug a route during the Envoy Gateway migration, from a pod he started in the gateway namespace and forgot.</p>
+  <p>Nobody had done anything wrong on purpose. The binding simply outlived its reason, with full control of production attached.</p>
+</aside>
+
+<!-- ======================================================== 17.1 -->
+<h2 class="sec" id="s17-1"><span class="n">17.1</span>Who is asking: authentication on EKS</h2>
+
+<p class="lead">Every request to the API server is first <strong>authenticated</strong>: who is this? Kubernetes has no user database. It trusts something else to say who you are and which <strong>groups</strong> you belong to, and then <strong>authorises</strong> the request with RBAC (<a href="#s17-2">Section 17.2</a>). Programs inside the cluster authenticate with service account tokens (<a href="#ch18">Chapter 18</a>).</p>
+
+<p>On EKS, people and pipelines authenticate with their AWS identity. <code>kubectl</code>, through the context <code>aws eks update-kubeconfig</code> wrote, gets a short-lived token signed with your AWS credentials; EKS checks it with IAM and looks up the IAM role or user in the cluster's <span class="term">access entries</span>. An access entry maps an IAM principal to a Kubernetes username and groups, and can attach EKS <strong>access policies</strong> (AWS-managed permission sets such as <code>AmazonEKSClusterAdminPolicy</code>, <code>AmazonEKSAdminPolicy</code>, <code>AmazonEKSEditPolicy</code> and <code>AmazonEKSViewPolicy</code>) to the whole cluster or to chosen namespaces. Access entries replace the older <code>aws-auth</code> ConfigMap, a single file of mappings that was easy to break and impossible to audit through AWS's tools.</p>
+
+<p>The neat consequence: if people reach AWS through IAM Identity Center with permission sets per job (Handbook 2, Chapter 12), each permission set's role maps to a Kubernetes group, and joining or leaving a team in the identity provider changes cluster access with nothing to edit in the cluster.</p>
+
+<!-- ======================================================== 17.2 -->
+<h2 class="sec" id="s17-2"><span class="n">17.2</span>What they may do: RBAC</h2>
+
+<p><span class="term">RBAC</span> (role-based access control) uses four kinds of object:</p>
+
+<figure class="wide" id="fig17-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 230" role="img" aria-labelledby="fig17-1-t fig17-1-d">
+      <title id="fig17-1-t">Roles, bindings and subjects</title>
+      <desc id="fig17-1-d">Left, subjects: a user, a group such as fans-team mapped from an IAM role, and a service account. Middle, bindings: a RoleBinding in namespace fans gives the group fans-team the role team-developer, valid only in fans; a ClusterRoleBinding gives the group platform the ClusterRole cluster-admin everywhere. Right, roles: a Role or ClusterRole is a list of rules, each a set of verbs such as get, list, create and delete on a set of resources such as pods, deployments and secrets, in API groups. A RoleBinding may also refer to a ClusterRole, which then applies only within the binding's namespace: the usual way to reuse one role definition in many namespaces. Permissions only add up; there are no deny rules.</desc>
+      <defs><marker id="c17ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <text class="t-title" x="10" y="22">Subjects</text>
+      <rect class="pub" x="10" y="34" width="170" height="40" rx="5"/><text class="t-small" x="22" y="58">group fans-team (from IAM)</text>
+      <rect class="pub" x="10" y="84" width="170" height="40" rx="5"/><text class="t-small" x="22" y="108">group platform (from IAM)</text>
+      <rect class="pub" x="10" y="134" width="170" height="40" rx="5"/><text class="t-small" x="22" y="158">ServiceAccount (Ch. 18)</text>
+      <text class="t-title" x="230" y="22">Bindings</text>
+      <rect class="node-accent" x="230" y="34" width="250" height="40" rx="5"/><text class="t-small on-accent" x="242" y="58">RoleBinding in fans: valid only there</text>
+      <rect class="node" x="230" y="84" width="250" height="40" rx="5"/><text class="t-small" x="242" y="108">ClusterRoleBinding: everywhere</text>
+      <path class="wire" d="M180 54 H226" marker-end="url(#c17ah)"/><path class="wire" d="M180 104 H226" marker-end="url(#c17ah)"/>
+      <text class="t-title" x="530" y="22">Roles</text>
+      <rect class="node" x="530" y="34" width="220" height="40" rx="5"/><text class="t-small" x="542" y="58">ClusterRole team-developer</text>
+      <rect class="node" x="530" y="84" width="220" height="40" rx="5"/><text class="t-small" x="542" y="108">ClusterRole cluster-admin</text>
+      <path class="wire" d="M480 54 H526" marker-end="url(#c17ah)"/><path class="wire" d="M480 104 H526" marker-end="url(#c17ah)"/>
+      <rect class="priv" x="530" y="134" width="220" height="80" rx="5"/><text class="t-small" x="542" y="154">a rule: verbs × resources</text><text class="t-mono" x="542" y="176">[get list create delete]</text><text class="t-mono" x="542" y="196">[pods deployments …]</text>
+      <text class="t-small" x="230" y="160">A RoleBinding may use a ClusterRole:</text><text class="t-small" x="230" y="178">one definition, granted per namespace.</text><text class="t-small" x="230" y="204">Permissions only add up: no deny.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 17.1</b> A role says what; a binding says to whom and where. Define team roles once as ClusterRoles, and grant them per namespace with RoleBindings.</figcaption>
+</figure>
+
+<ul>
+  <li>A <strong>Role</strong> (namespaced) or <strong>ClusterRole</strong> (cluster-wide) lists <em>rules</em>: verbs (<code>get</code>, <code>list</code>, <code>watch</code>, <code>create</code>, <code>update</code>, <code>patch</code>, <code>delete</code>) on resources (<code>pods</code>, <code>deployments</code>, and subresources such as <code>pods/log</code> and <code>pods/exec</code>) in API groups.</li>
+  <li>A <strong>RoleBinding</strong> grants a role to subjects (users, groups, service accounts) within one namespace; a <strong>ClusterRoleBinding</strong> grants it everywhere, and for cluster-scoped resources such as nodes and namespaces.</li>
+</ul>
+
+<p>Like network policies (<a href="#ch12">Chapter 12</a>), RBAC only adds: a request is allowed if any binding of the user or any of their groups allows it, and nothing can take a permission away. Kubernetes ships ClusterRoles to build on: <code>view</code> (read most things, not Secrets), <code>edit</code> (change most things in a namespace, including reading Secrets), <code>admin</code> (edit plus managing the namespace's roles and bindings) and <code>cluster-admin</code> (everything). <code>kubectl auth can-i</code> asks the API server whether a request would be allowed, for yourself or, with <code>--as</code> and <code>--as-group</code>, for someone else.</p>
+
+<!-- ======================================================== 17.3 -->
+<h2 class="sec" id="s17-3"><span class="n">17.3</span>Permissions that are bigger than they look</h2>
+
+<p>Some permissions grant more than their names say, because of what they let you do next:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 17.1 · Permissions that lead to more</caption>
+    <thead><tr><th>Permission</th><th>Leads to</th></tr></thead>
+    <tbody>
+      <tr><td><code>create pods</code> (or Deployments, Jobs…) in a namespace</td><td>every Secret in that namespace (mount it), and every service account's permissions there (run as it): the lab's “via pod”</td></tr>
+      <tr><td><code>create pods/exec</code></td><td>a shell in running pods, with their files, Secrets and identity</td></tr>
+      <tr><td><code>get secrets</code> or <code>list secrets</code></td><td>the values, and with them often database or cloud access</td></tr>
+      <tr><td><code>bind</code>, <code>escalate</code> on roles; <code>create rolebindings</code></td><td>granting yourself more (normally Kubernetes stops you granting what you don't have; these verbs lift that)</td></tr>
+      <tr><td><code>impersonate</code></td><td>acting as any user or group</td></tr>
+      <tr><td><code>create pods</code> with privileged settings or host paths</td><td>the node, and everything on it, unless admission policies stop it (<a href="#ch19">Chapter 19</a>)</td></tr>
+      <tr><td><code>*</code> on <code>*</code></td><td>all of the above</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">In Kubernetes, the namespace is the security boundary: whoever can create pods in a namespace can use everything in it. Put things that need different people in different namespaces.</p>
+</div>
+
+<!-- ======================================================== 17.4 -->
+<h2 class="sec" id="s17-4"><span class="n">17.4</span>A namespace per team</h2>
+
+<p>Combining Parts II–IV, a team's namespace is a package the platform creates, not an empty name:</p>
+
+<ol class="steps">
+  <li><strong>The namespace</strong>, labelled with its team and its Pod Security level (<a href="#ch19">Chapter 19</a>).</li>
+  <li><strong>A RoleBinding</strong> giving the team's group a developer role there (deploy, read logs, manage ConfigMaps, run jobs), and <code>view</code> elsewhere. Production may give developers less: read, logs, and changes only through GitOps (<a href="#ch20">Chapter 20</a>).</li>
+  <li><strong>A ResourceQuota and LimitRange</strong> (<a href="#ch13">Chapter 13</a>).</li>
+  <li><strong>A default-deny NetworkPolicy</strong> (<a href="#ch12">Chapter 12</a>) and the label that lets it attach routes to the Gateway (<a href="#ch10">Chapter 10</a>).</li>
+  <li><strong>Service accounts and their AWS identities</strong> (<a href="#ch18">Chapter 18</a>) and the External Secrets store for its paths (<a href="#ch6">Chapter 6</a>).</li>
+</ol>
+
+<p>Created by the platform from one template, every team gets the same safe starting point; created by hand, every namespace becomes its own exception. And the platform group itself works through the same mechanism, with a ClusterRoleBinding to a group, not to people by name.</p>
+
+<!-- ======================================================== 17.5 -->
+<h2 class="sec" id="s17-5"><span class="n">17.5</span>Break-glass, and finding what drifted</h2>
+
+<p>Production needs an emergency door: someone must be able to fix the cluster at 03:00 when GitOps or the identity provider is broken. Make it a separate IAM role with cluster-admin access, assumed only through a just-in-time request with a reason and an expiry (Handbook 2, Chapter 14), logged by CloudTrail and by the cluster's audit log, and reviewed after every use. Nobody holds it day to day.</p>
+
+<p>Access drifts the way Diogo's did: a binding made for a reason that ended. Review it on a schedule. The questions are always the same: who is bound to <code>cluster-admin</code>, and why? Which bindings name people rather than groups? Which service accounts can create pods or read Secrets cluster-wide? Tools such as <code>kubectl auth can-i --list</code>, <code>rbac-tool</code> or <code>kubectl-who-can</code> answer them; the lab does it with plain queries.</p>
+
+<div class="box box-provider">
+  <p class="label">On AKS and GKE</p>
+  <p><strong>AKS</strong> integrates Microsoft Entra ID: users and groups from Entra authenticate with <code>kubelogin</code>, and you can authorise with Kubernetes RBAC on Entra groups or with Azure RBAC role assignments on the cluster. <strong>GKE</strong> authenticates Google identities; IAM roles grant broad cluster access, Kubernetes RBAC grants the fine-grained rest, and Google Groups can be bound directly (Google Groups for RBAC). In all three, the pattern is the same: groups from the identity provider, bound to roles per namespace.</p>
+</div>
+
+<!-- ======================================================== 17.6 -->
+<h2 class="sec" id="s17-6"><span class="n">17.6</span>Lab: who can do what</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 17 · Roles, bindings, can-i, the path through a pod</p>
+  <p><strong>You'll</strong> model Stagedoor's bindings before and after the review, then on the lab cluster give a team a role in its namespace, check it with <code>kubectl auth can-i</code>, read a Secret the team “can't read”, and find every <code>cluster-admin</code> binding. <strong>You need</strong> Python 3, <code>rbaccheck.py</code> from the book's lab folder, and the lab cluster (you're its administrator, so you can impersonate). <strong>Cost:</strong> nothing.</p>
+  <p><strong>What was run for this book:</strong> step 1 (the model), output as printed. The cluster steps are <strong>written, not yet run</strong>; their outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The model.</strong>
+<p class="code-title"><span>rbaccheck.py</span><span>Python 3.8+</span></p>
+<pre><code><span class="c"># rbaccheck.py · Chapter 17: who may do what, from Roles and bindings, like `kubectl auth can-i` for many people at once.</span>
+<span class="c"># RBAC only adds permissions: a request is allowed if any binding of the person (or their group) allows it.</span>
+RULES = {   <span class="c"># role: list of (verbs, resources); "*" means all</span>
+    "view": [({"get", "list", "watch"}, {"pods", "pods/log", "services", "deployments", "configmaps", "events"})],
+    "team-developer": [({"get", "list", "watch", "create", "update", "patch", "delete"},
+                        {"pods", "services", "deployments", "configmaps", "jobs", "httproutes"}),
+                       ({"get"}, {"pods/log"}), ({"create"}, {"pods/exec"})],
+    "cluster-admin": [({"*"}, {"*"})],
+}
+BINDINGS = [   <span class="c"># (subject, role, namespace or "*" for a ClusterRoleBinding)</span>
+    ("group:everyone", "view", "*"),
+    ("group:fans-team", "team-developer", "fans"),
+    ("group:platform", "cluster-admin", "*"),
+    ("user:diogo", "cluster-admin", "*"),          <span class="c"># left over from the EKS trial in March</span>
+]
+MEMBERS = {"diogo": ["group:everyone", "group:fans-team"], "tiago": ["group:everyone", "group:platform"],
+           "auditor": ["group:everyone"]}
+
+
+def can(person, verb, resource, ns, bindings):
+    subjects = {f"user:{person}", *MEMBERS[person]}
+    for subject, role, where in bindings:
+        if subject in subjects and where in ("*", ns):
+            if any(("*" in verbs or verb in verbs) and ("*" in res or resource in res) for verbs, res in RULES[role]):
+                return True
+    return False
+
+
+QUESTIONS = [("get", "secrets", "checkout"), ("create", "pods", "gateway"), ("create", "pods", "fans"),
+             ("get", "secrets", "fans"), ("create", "pods/exec", "door"), ("delete", "namespaces", "*")]
+
+
+def table(title, bindings):
+    print(title)
+    print(f"  {'question':&lt;34}" + "".join(f"{p:&gt;10}" for p in MEMBERS))
+    for verb, res, ns in QUESTIONS:
+        row = []
+        for person in MEMBERS:
+            if can(person, verb, res, ns, bindings):
+                row.append("yes")
+            elif res == "secrets" and can(person, "create", "pods", ns, bindings):
+                row.append("via pod")        <span class="c"># can't read it, but can mount it in a pod they create</span>
+            else:
+                row.append("-")
+        print(f"  {verb + ' ' + res + ' in ' + ns:&lt;34}" + "".join(f"{r:&gt;10}" for r in row))
+
+
+table("with the trial's leftover binding:", BINDINGS)
+print()
+table("after removing user:diogo's cluster-admin:", [b for b in BINDINGS if b[0] != "user:diogo"])</code></pre>
+<pre><code>python3 rbaccheck.py</code></pre>
+<pre><code>with the trial's leftover binding:
+  question                               diogo     tiago   auditor
+  get secrets in checkout                  yes       yes         -
+  create pods in gateway                   yes       yes         -
+  create pods in fans                      yes       yes         -
+  get secrets in fans                      yes       yes         -
+  create pods/exec in door                 yes       yes         -
+  delete namespaces in *                   yes       yes         -
+
+after removing user:diogo's cluster-admin:
+  question                               diogo     tiago   auditor
+  get secrets in checkout                    -       yes         -
+  create pods in gateway                     -       yes         -
+  create pods in fans                      yes       yes         -
+  get secrets in fans                  via pod       yes         -
+  create pods/exec in door                   -       yes         -
+  delete namespaces in *                     -       yes         -</code></pre>
+  With the leftover binding, Diogo's team role is irrelevant: <code>cluster-admin</code> answers every question. Without it, he can work in <code>fans</code> and nowhere else, and the one subtle line remains: he can't <code>get</code> Secrets in <code>fans</code>, yet can reach them through any pod he creates there. That's by design: the namespace is the boundary.</li>
+  <li><strong>A team role, granted in one namespace.</strong>
+<p class="code-title"><span>team-access.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># team-access.yaml · one role definition for every team, granted per namespace</span>
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: team-developer}
+rules:
+  - apiGroups: ["", "apps", "batch"]
+    resources: [pods, services, configmaps, deployments, jobs, cronjobs]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: fans, labels: {team: fans}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: fans-team-developer, namespace: fans}
+subjects: [{kind: Group, name: fans-team, apiGroup: rbac.authorization.k8s.io}]
+roleRef: {kind: ClusterRole, name: team-developer, apiGroup: rbac.authorization.k8s.io}</code></pre>
+<pre><code>kubectl apply -f team-access.yaml
+kubectl create namespace checkout
+for q in "create deployments -n fans" "get secrets -n fans" "create deployments -n checkout" "delete namespace fans"; do
+  printf '%-34s %s\n' "$q" "$(kubectl auth can-i $q --as=diogo --as-group=fans-team)"
+done</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>create deployments -n fans         yes
+get secrets -n fans                no
+create deployments -n checkout     no
+delete namespace fans              no</code></pre>
+  <code>kubectl auth can-i --list -n fans --as=diogo --as-group=fans-team</code> shows the whole picture for that namespace.</li>
+  <li><strong>Through a pod: the Secret he “can't read”.</strong> Create a Secret as administrator, then, as Diogo, a pod that mounts it:
+<pre><code>kubectl create secret generic smtp -n fans --from-literal=password=samoa-peixe-2027
+kubectl get secret smtp -n fans --as=diogo --as-group=fans-team
+kubectl run reader -n fans --image=busybox:1.37 --as=diogo --as-group=fans-team \
+  --overrides='{"spec":{"containers":[{"name":"reader","image":"busybox:1.37","command":["cat","/s/password"],"volumeMounts":[{"name":"s","mountPath":"/s"}]}],"volumes":[{"name":"s","secret":{"secretName":"smtp"}}]}}' \
+  --restart=Never
+sleep 5; kubectl logs reader -n fans --as=diogo --as-group=fans-team; echo</code></pre>
+  Expect the <code>get</code> to be refused (<code>Error from server (Forbidden): secrets "smtp" is forbidden: User "diogo" cannot get resource "secrets"…</code>) and the pod's log to print <code>samoa-peixe-2027</code>. The role never mentioned Secrets; creating pods was enough. Keep secrets a team shouldn't see out of its namespace.</li>
+  <li><strong>Find every <code>cluster-admin</code> binding.</strong> Add a leftover like Stagedoor's, then look for it:
+<pre><code>kubectl create clusterrolebinding trial-diogo --clusterrole=cluster-admin --user=diogo
+kubectl get clusterrolebindings -o jsonpath='{range .items[?(@.roleRef.name=="cluster-admin")]}{.metadata.name}{"\t"}{.subjects[*].kind}/{.subjects[*].name}{"\n"}{end}'</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>cluster-admin	Group/system:masters
+kubeadm:cluster-admins	Group/kubeadm:cluster-admins
+trial-diogo	User/diogo</code></pre>
+  The first two are the cluster's own (kind's administrator certificate is in <code>system:masters</code>, a group no RBAC can restrict: one more reason to keep certificates like that out of everyday use). The third names a person. Delete it: <code>kubectl delete clusterrolebinding trial-diogo</code>, and check <code>kubectl auth can-i delete namespaces --as=diogo</code> says <code>no</code>.</li>
+  <li><strong>Clean up.</strong>
+<pre><code>kubectl delete namespace fans checkout
+kubectl delete clusterrole team-developer</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS: access entries (written, not yet run)</p>
+  <p>This starts sitting 4 (Part V): <code>./lab-up.sh 3</code>. Create an IAM role that only your account can assume, give it read-only access to one namespace through an access entry, and use it:</p>
+<pre><code>ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+aws iam create-role --role-name hb4-lab-viewer --tags Key=project,Value=hb4-lab --assume-role-policy-document \
+  "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::$ACCOUNT:root\"},\"Action\":\"sts:AssumeRole\"}]}"
+aws eks create-access-entry --cluster-name hb4-lab --principal-arn arn:aws:iam::$ACCOUNT:role/hb4-lab-viewer
+aws eks associate-access-policy --cluster-name hb4-lab --principal-arn arn:aws:iam::$ACCOUNT:role/hb4-lab-viewer \
+  --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy --access-scope type=namespace,namespaces=fans
+aws eks update-kubeconfig --name hb4-lab --alias viewer --role-arn arn:aws:iam::$ACCOUNT:role/hb4-lab-viewer
+kubectl --context viewer get pods -n fans
+kubectl --context viewer get pods -n kube-system
+aws eks list-access-entries --cluster-name hb4-lab</code></pre>
+  <p>Expect the first <code>get pods</code> to work (an empty list is fine) and the second to be forbidden; the access entries list shows your own role (added by eksctl as the cluster's creator) and the viewer. Note that <code>update-kubeconfig</code> switched your current context to <code>viewer</code> (<a href="#ch3">Chapter 3</a>): switch back with <code>kubectl config use-context hb4-lab</code>. The access entry goes with the cluster; delete the role yourself at the end of the sitting: <code>aws iam delete-role --role-name hb4-lab-viewer</code>.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Give the fans team <code>pods/exec</code> in its namespace and decide whether production should allow it. (2) Write an aggregated ClusterRole (<code>aggregationRule</code>) so that permissions for new custom resources, such as HTTPRoutes, join <code>team-developer</code> automatically when their ClusterRoles carry a label. (3) Turn on the control plane's audit log on EKS (<a href="#ch22">Chapter 22</a>) and find your own <code>kubectl get secret</code> in it.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: groups, namespaces, and a door for emergencies</p>
+  <p>The review ended on Friday 22 September 2028 with three changes. No ClusterRoleBinding names a person: <code>trial-diogo</code> was deleted, and cluster-wide access belongs to the platform group's IAM Identity Center permission set, mapped by an access entry. Each team's namespaces are created by the platform's template with a RoleBinding for the team's group: in staging the developer role; in production read access and logs, with changes going through GitOps (<a href="#ch20">Chapter 20</a>). Production's <code>cluster-admin</code> exists only as a break-glass role, assumed with a ticket and an approval for at most two hours, with its use announced in the platform channel automatically.</p>
+  <p>The review runs again every quarter, from a script that lists every binding to <code>cluster-admin</code>, every binding that names a user, and every service account that can create pods outside its namespace. Diogo, who had nearly forgotten the binding existed, wrote the script's first version.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s17-7"><span class="n">17.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 17.2 · Access symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td><code>Forbidden: User "…" cannot …</code></td><td><code>kubectl auth can-i &lt;verb&gt; &lt;resource&gt; -n &lt;ns&gt;</code>; <code>kubectl auth whoami</code></td><td>no binding for that verb, resource or namespace; or you're not who you think (wrong context or role)</td></tr>
+      <tr><td><code>You must be logged in to the server (Unauthorized)</code> on EKS</td><td><code>aws sts get-caller-identity</code>; <code>aws eks list-access-entries</code></td><td>no access entry for your IAM role, expired AWS credentials, or the wrong profile</td></tr>
+      <tr><td>A team can do too much</td><td><code>kubectl auth can-i --list --as=… --as-group=…</code></td><td>a forgotten ClusterRoleBinding, <code>edit</code> or <code>admin</code> where less was meant, or bindings on groups people inherit</td></tr>
+      <tr><td>A role change has no effect</td><td>the binding's <code>roleRef</code></td><td>bound to a different role than the one you edited; a RoleBinding in another namespace</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum17">
+  <h2 class="sec" id="sum17"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Requests are <strong>authenticated</strong>, then <strong>authorised</strong>. On EKS, IAM identities map to Kubernetes users and groups through <strong>access entries</strong>.</li>
+    <li><strong>Roles/ClusterRoles</strong> list verbs on resources; <strong>RoleBindings/ClusterRoleBindings</strong> grant them to subjects, per namespace or everywhere. Permissions only add up.</li>
+    <li>Creating pods, exec, reading Secrets, bind, escalate and impersonate lead to more: the namespace is the boundary.</li>
+    <li>Give each team a namespace package: RoleBinding to its group, quota and limits, default-deny policy, gateway label, identities.</li>
+    <li>No bindings to people; break-glass is temporary, approved and recorded; review access on a schedule.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Access entry</dt><dd>On EKS, a mapping from an IAM principal to a Kubernetes username and groups, optionally with EKS access policies.</dd>
+    <dt>RBAC</dt><dd>Role-based access control: Kubernetes' authorisation through roles and the bindings that grant them.</dd>
+    <dt>Role</dt><dd>A namespaced list of permitted verbs on resources; a ClusterRole is the same, cluster-wide.</dd>
+    <dt>RoleBinding</dt><dd>An object granting a Role or ClusterRole to users, groups or service accounts within one namespace; a ClusterRoleBinding grants it cluster-wide.</dd>
+    <dt>Impersonation</dt><dd>Making a request as another user or group, with <code>--as</code> and <code>--as-group</code>, if RBAC allows the <code>impersonate</code> verb.</dd>
+    <dt>Break-glass access</dt><dd>An emergency path to high privileges, used rarely, granted temporarily, and recorded.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What's the difference between a RoleBinding to a ClusterRole and a ClusterRoleBinding to the same ClusterRole? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>A RoleBinding grants the ClusterRole's permissions only within the binding's namespace; a ClusterRoleBinding grants them in every namespace and for cluster-scoped resources. Using a RoleBinding to a ClusterRole is how one role definition is reused per namespace.</p></details>
+    </li>
+    <li>
+      <p>Explain why a role that allows creating Deployments but not reading Secrets still gives access to the namespace's Secrets. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A Deployment creates pods, and a pod can mount any Secret in its namespace as a file or environment variable, or run as any service account there. The pod (run with the user's chosen command) can then print or send the values. Kubernetes checks the user's permission to create the Deployment, not to read what its pods mount. So Secrets a team shouldn't see belong in another namespace.</p></details>
+    </li>
+    <li>
+      <p>Write the access entry commands that give an IAM role read-only access to namespaces <code>door</code> and <code>fans</code> on an EKS cluster. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>aws eks create-access-entry --cluster-name &lt;c&gt; --principal-arn &lt;role-arn&gt;</code>, then <code>aws eks associate-access-policy --cluster-name &lt;c&gt; --principal-arn &lt;role-arn&gt; --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSViewPolicy --access-scope type=namespace,namespaces=door,fans</code>. Alternatively, map the role to a Kubernetes group in the access entry (<code>--kubernetes-groups</code>) and bind <code>view</code> to that group with RoleBindings.</p></details>
+    </li>
+    <li>
+      <p>A developer gets <code>Forbidden</code> listing pods in their team's production namespace, but it works in staging. What do you check? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Which identity they use in production (<code>kubectl auth whoami</code>, the context's IAM role), whether that role has an access entry on the production cluster and which groups or access policies it maps to, and whether a RoleBinding in the production namespace grants that group <code>list pods</code> (<code>kubectl auth can-i list pods -n &lt;ns&gt; --as … --as-group …</code>). Production often deliberately grants less; the fix may be adding read access, not copying staging's.</p></details>
+    </li>
+    <li>
+      <p>Design access to Stagedoor's production cluster for four product teams, the platform group, auditors and emergencies. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>IAM Identity Center permission sets per job, each mapped by an access entry to a Kubernetes group. Product teams: RoleBindings in their own namespaces to a read-only-plus-logs role (changes via GitOps), <code>view</code> nowhere else. Platform: a ClusterRoleBinding to an admin role for the group, with day-to-day changes also through GitOps. Auditors: <code>view</code> cluster-wide without Secrets. Emergencies: a break-glass role mapped to <code>cluster-admin</code>, assumed just-in-time with approval and expiry, logged and announced. No bindings to individual users; quarterly reviews; audit logging on.</p></details>
+    </li>
+    <li>
+      <p>Compare the old <code>aws-auth</code> ConfigMap with EKS access entries. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p><code>aws-auth</code> is one ConfigMap inside the cluster mapping IAM principals to users and groups: a typo can lock everyone out, it's edited with <code>kubectl</code> (so you need cluster access to fix cluster access), and AWS's tools can't see or audit it. Access entries are an EKS API resource: managed with the AWS CLI, Terraform or CloudFormation, visible in CloudTrail, scoped with AWS-managed access policies or mapped to groups, and fixable from outside the cluster. Access entries are the current way.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/reference/access-authn-authz/rbac/">Using RBAC authorization</a> and <a href="https://kubernetes.io/docs/concepts/security/rbac-good-practices/">RBAC good practices</a> (including privilege escalation paths).</li>
+    <li>Amazon EKS: <a href="https://docs.aws.amazon.com/eks/latest/userguide/access-entries.html">Grant IAM users access to Kubernetes with EKS access entries</a>.</li>
+    <li>On this shelf: Handbook 2, Chapters 12 (single sign-on), 14 (privileged access and break-glass) and 16 (Kubernetes and workload identity).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch18">18 · Workload identity and secrets</a></div>
+</nav>
