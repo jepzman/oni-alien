@@ -550,3 +550,19 @@ managers; Pip's speech bubble). All twelve Act I entries now have a plate and a 
   never the whole world.”
 - **All eight Acts (96 entries, 96 plates) are complete.** Possible next steps: the Extras (section 8), a printable
   edition, or a series epilogue page.
+
+## 26. Credit Vampire Junji Ito plate & Act II entry polish (2 Dec 2026)
+
+- Branch: `credit-vampire-junji-ito` (from `origin/main`, PR/merge pending — **not merged**).
+- **Raster plate support (`scripts/grimoire.py`, `public/assets/grimoire.css`):**
+  - `plate()` and `render_act()` now check `plate_image` (and optional `plate_alt`), rendering `<img src="../art/<file>">` while keeping `content/darkside/art/<slug>.svg` as the default path.
+  - `grimoire.build()` copies referenced `plate_image` files from `content/darkside/art/` to `public/darkside/art/`.
+  - Added `.plate img` and `.card-art img` rules in `grimoire.css` (which updated the `grimoire.css?v=` hash across `public/darkside/`).
+- **Credit Vampire illustration & edits:**
+  - Added monochrome Junji Ito–style ink illustration `content/darkside/art/credit-vampire.jpg` (built to `public/darkside/art/credit-vampire.jpg`); original `content/darkside/art/credit-vampire.svg` is preserved in the repo.
+  - `content/darkside/act-2.py`: replaced `"PER MY LAST EMAIL"` on the sigil ring with `"WE'RE ONE TEAM ✠ GREAT WORK TEAM ✠ I'LL TAKE IT FROM HERE ✠"`, added shared team channel guidance to *The Dawn Ward*, and added view/comment links with edit history + exported chart subtitles to *The Name-Carving Rite*.
+  - `content/darkside/story-act-2.py`: updated sighting copy (*"not in the speaker notes, not even in the file properties"*), renamed *"Weekly Deeds Scroll"* to a clickable link to `../act-4/book-of-deeds.html` (*Book of Deeds*), linked `../act-3/credit-taking-crown.html` and `../act-3/escape-portal.html` in the **Hell** difficulty panel, and clarified the *Rehearsal* intro.
+- **Verification & open notes:**
+  - Rebuilt with `python scripts/build_notes.py` (all 8 Acts generated cleanly) and verified locally on `http://localhost:8080/darkside/act-2/credit-vampire.html` and `act-2/index.html` in both **Candlelight** and **Parchment** modes, including Nightmare/Hell tab links.
+  - Minor visual note: `.plate figcaption` currently overlays the bottom of Plate I (`PIP_Q3_FORECAST_v4` USB tag, laptop bottom, and mug edge); if you want the full bottom edge uncovered, consider making `.plate figcaption` static (below the image) for `plate_image` plates.
+  - Windows CRLF note: commit `52d15dd5` also includes Windows CRLF asset-hash updates on `public/vendor-2/` and `public/vendor-6/`; re-running `python3 scripts/build_notes.py` on Linux/CI will re-stamp standard LF asset hashes before deploying.
