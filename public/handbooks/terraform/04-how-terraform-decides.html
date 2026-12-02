@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>How Terraform decides · Infrastructure as Code with Terraform</title>
+<meta name="description" content="The dependency graph, the difference between update in place and replace, and the lifecycle rules that change what Terraform is allowed to do.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 5</a> · <a href="index.html">Infrastructure as Code with Terraform</a></span><span>Part I · Chapter 4</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part I · Foundations</p>
+  <p class="chno">4</p>
+  <h1>How Terraform decides</h1>
+  <p class="promise">Terraform never executes your files from top to bottom. It builds a graph of what depends on what, compares your configuration with the state and the real world, and decides, for each resource, to leave it, change it, replace it or remove it. This chapter explains that decision, the difference between changing something and replacing it (which is the difference between nothing happening and an outage), and the four <code>lifecycle</code> settings that let you overrule the default.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain how implicit and explicit dependencies build the graph, and what runs in parallel.</li>
+      <li>Say, for a given change, whether Terraform will update in place or replace, and find out why from the plan.</li>
+      <li>Use <code>create_before_destroy</code>, <code>prevent_destroy</code>, <code>ignore_changes</code> and <code>replace_triggered_by</code> for the jobs they were made for.</li>
+      <li>Read <code>terraform graph</code> output and use <code>depends_on</code> for the dependencies Terraform can't see.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="02-first-configuration.html">Chapter 2</a>: the plan's symbols and “forces replacement”.</li>
+      <li><a href="03-language.html">Chapter 3</a>: references and <code>for_each</code>.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>35 minutes, free, no account</dd>
+      <dt>Provider</dt><dd>local and built-in; AWS in the examples</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 2 March 2027 Tiago is asked to rename a security group in staging, because its name still says <code>test</code>. It is a one-line change. The plan shows <code>-/+</code> and says “forces replacement”, which he has learned to read, but the group is attached to the staging web servers, and he assumes Terraform will cope. It doesn't. Terraform tries to destroy the old group first, AWS refuses because servers are still using it, the apply sits for fifteen minutes in <code>Still destroying…</code> and then fails with <code>DependencyViolation</code>. Staging is fine: nothing was removed. It's a small failure with a clear lesson, and Rafaela turns it into one: “Always ask what happens <em>to the things attached to it</em>.”</p>
+</aside>
+
+<!-- ======================================================== 4.1 -->
+<h2 class="sec" id="s4-1"><span class="n">4.1</span>The dependency graph</h2>
+
+<p class="lead">Terraform reads every <code>.tf</code> file, finds every reference between blocks, and builds a <span class="term">dependency graph</span>: resources are the points and “needs the value of” the lines between them. Terraform walks that graph, creating or changing a resource only after everything it refers to is done, and doing independent resources at the same time (ten at once, by default, controlled by <code>-parallelism=N</code>).</p>
+
+<figure class="wide" id="fig4-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 250" role="img" aria-labelledby="fig4-1-t fig4-1-d">
+      <title id="fig4-1-t">A dependency graph and the order Terraform works in</title>
+      <desc id="fig4-1-d">Five boxes. A VPC at the left has two arrows leaving it, to a subnet and a security group. The subnet and the security group both have arrows to a web server on the right. A separate box, a Route 53 zone, has no arrows and sits below. Three columns are labelled wave one, wave two and wave three: the VPC and the DNS zone are made first in parallel; then the subnet and the security group in parallel; then the server. For destroy the order is the reverse.</desc>
+      <defs><marker id="c4ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <text class="t-small t-accent" x="40" y="20">wave 1</text><text class="t-small t-accent" x="300" y="20">wave 2</text><text class="t-small t-accent" x="560" y="20">wave 3</text>
+      <rect class="node-accent" x="30" y="40" width="150" height="50" rx="5"/><text class="t-label on-accent" x="44" y="62">aws_vpc.main</text><text class="t-small on-accent" x="44" y="80">no dependencies</text>
+      <rect class="node" x="290" y="30" width="170" height="44" rx="5"/><text class="t-label" x="304" y="57">aws_subnet.app["a"]</text>
+      <rect class="node" x="290" y="96" width="170" height="44" rx="5"/><text class="t-label" x="304" y="123">aws_security_group.web</text>
+      <rect class="pub" x="550" y="62" width="170" height="50" rx="5"/><text class="t-label" x="564" y="84">aws_instance.web</text><text class="t-small" x="564" y="102">needs both</text>
+      <path class="wire" d="M180 58 L288 52" marker-end="url(#c4ah)"/><path class="wire" d="M180 74 L288 114" marker-end="url(#c4ah)"/>
+      <path class="wire" d="M460 52 L548 80" marker-end="url(#c4ah)"/><path class="wire" d="M460 118 L548 96" marker-end="url(#c4ah)"/>
+      <rect class="ext" x="30" y="170" width="170" height="44" rx="5"/><text class="t-label" x="44" y="197">aws_route53_zone.main</text>
+      <text class="t-small" x="230" y="190">no links: made at the same time as the VPC, and not affected when the VPC changes</text>
+      <text class="t-small" x="30" y="240">Create walks left to right; destroy walks right to left, so the server goes before the group it uses.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 4.1</b> Order comes from references, and everything with no path between it can run in parallel.</figcaption>
+</figure>
+
+<p>Two kinds of dependency feed the graph:</p>
+
+<ul>
+  <li><strong>Implicit</strong>, from a reference. <code>vpc_id = aws_vpc.main.id</code> makes the subnet depend on the VPC. This is almost always what you want, and costs nothing to write.</li>
+  <li><strong>Explicit</strong>, from <code>depends_on = [ … ]</code>, for a dependency Terraform can't see because no value passes between the two. The classic case is permissions: an application resource that <em>needs</em> an IAM policy to exist before it starts, but uses none of the policy's attributes.</li>
+</ul>
+
+<pre><code>resource "aws_iam_role_policy" "reports" { … }
+
+resource "aws_ecs_service" "reports" {
+  …
+  depends_on = [aws_iam_role_policy.reports]   <span class="c"># start only after the policy exists</span>
+}</code></pre>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: <code>depends_on</code> is a blunt tool</p>
+  <p>Anything that <code>depends_on</code> a resource, rather than referring to one of its attributes, is replanned whenever that resource has any change at all, and unknown values spread through it. Use it only for hidden dependencies, comment why, and prefer a real reference. Never use it as a way to “make things run in order” when a reference would do.</p>
+</div>
+
+<p>You can look at the graph yourself: <code>terraform graph</code> prints it in Graphviz's DOT format, and <code>terraform graph | dot -Tsvg &gt; graph.svg</code> draws it if Graphviz is installed. In day-to-day work you rarely need to; when a plan shows an unexpected change or an unexpected order, reading the graph is how you find out why.</p>
+
+<!-- ======================================================== 4.2 -->
+<h2 class="sec" id="s4-2"><span class="n">4.2</span>How a plan is made</h2>
+
+<p>When you run <code>plan</code>, Terraform compares <em>three</em> things, not two:</p>
+
+<ol class="steps">
+  <li><strong>Refresh.</strong> For each resource in the state, it asks the provider to read the real object and updates its in-memory picture of the state. This is how it notices changes made outside Terraform (drift, <a href="index.html#ch21">Chapter 21</a>). It doesn't write the state at this point.</li>
+  <li><strong>Compare.</strong> It evaluates your configuration, in graph order, and compares each resource's desired arguments with the refreshed state.</li>
+  <li><strong>Decide.</strong> For each resource, the provider answers “what must change to get from this to that?” and Terraform records one of: <em>no change</em>, <em>create</em>, <em>update in place</em>, <em>replace</em> or <em>destroy</em>.</li>
+</ol>
+
+<figure class="wide" id="fig4-2">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 250" role="img" aria-labelledby="fig4-2-t fig4-2-d">
+      <title id="fig4-2-t">Configuration, state and reality, compared</title>
+      <desc id="fig4-2-d">Three boxes in a row: the configuration (what you want), the state (what Terraform believes it made) and reality (what the provider says exists now). Arrows from reality to state are labelled refresh. Arrows from the configuration and the refreshed state into a diamond are labelled compare. From the diamond five outcomes are listed: no change, create, update in place, replace, destroy.</desc>
+      <defs><marker id="c4bh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="ext" x="10" y="20" width="160" height="60" rx="5"/><text class="t-label" x="24" y="46">Configuration</text><text class="t-small" x="24" y="64">what you want</text>
+      <rect class="node" x="10" y="150" width="160" height="60" rx="5"/><text class="t-label" x="24" y="176">State</text><text class="t-small" x="24" y="194">what Terraform recorded</text>
+      <rect class="priv" x="250" y="150" width="160" height="60" rx="5"/><text class="t-label" x="264" y="176">Reality</text><text class="t-small" x="264" y="194">what exists right now</text>
+      <path class="wire" d="M250 180 H172" marker-end="url(#c4bh)"/><text class="t-small t-accent" x="188" y="172">refresh</text>
+      <path class="wire" d="M170 50 H300 V100" marker-end="url(#c4bh)"/><path class="wire" d="M90 150 V120 H260 L300 120" marker-end="url(#c4bh)"/>
+      <rect class="node-accent" x="250" y="100" width="100" height="30" rx="4"/><text class="t-small on-accent" x="262" y="120">compare</text>
+      <path class="wire" d="M350 115 H430" marker-end="url(#c4bh)"/>
+      <rect class="node" x="434" y="22" width="316" height="190" rx="5"/>
+      <text class="t-label" x="450" y="48">The decision, per resource</text>
+      <text class="t-small" x="450" y="76">no change · matches, leave it alone</text>
+      <text class="t-small" x="450" y="100">+ create · in the config, not in the state</text>
+      <text class="t-small" x="450" y="124">~ update in place · an argument that can change</text>
+      <text class="t-small t-warn" x="450" y="148">-/+ replace · an argument that can't change</text>
+      <text class="t-small t-warn" x="450" y="172">- destroy · in the state, gone from the config</text>
+      <text class="t-small" x="450" y="198">The provider decides what forces replacement.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 4.2</b> A plan is the answer to three questions: what do I want, what do I think I made, and what is really there?</figcaption>
+</figure>
+
+<p><strong>Who decides whether a change is an update or a replacement?</strong> Not Terraform, and not you: the <em>provider</em>, resource by resource, from what the underlying API allows. An S3 bucket's tags can be edited; its name cannot. An EC2 instance's tags can be edited; its AMI can't (the instance would have to be a different instance). A database's <code>engine_version</code> may upgrade in place, while its <code>identifier</code> or (on some resources) its subnet group may force a new one. The plan marks every such argument <code># forces replacement</code>. <strong>There's no way to know without reading the plan, or the provider's documentation</strong>, which is why the plan is the contract and why Chapter <a href="index.html#ch19">19</a> exists.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Update in place changes an object. Replace destroys it and makes a different one with the same name. Whatever depended on the first one's identity (an address, an attachment, its data) must survive that.</p>
+</div>
+
+<!-- ======================================================== 4.3 -->
+<h2 class="sec" id="s4-3"><span class="n">4.3</span>Replacing safely: <code>create_before_destroy</code></h2>
+
+<p>By default a replacement destroys the old object <em>first</em>, then creates the new one. That leaves a gap, and fails entirely if something still uses the old object (the 2 March incident). <span class="term">create_before_destroy</span> reverses the order: the new object is created, dependants are moved onto it (because they refer to it), and only then is the old one destroyed.</p>
+
+<p class="code-title"><span>security.tf</span><span>HCL, AWS</span></p>
+<pre><code>resource "aws_security_group" "web" {
+  name_prefix = "stagedoor-staging-web-"     <span class="c"># not name: two groups can't share a name</span>
+  vpc_id      = aws_vpc.main.id
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}</code></pre>
+
+<p>Two conditions make it work. The two objects must be able to <strong>exist at the same time</strong>, so the thing that forces replacement can't be a unique name: <code>name_prefix</code> lets AWS add a random suffix, so the new group gets a new name. And <code>create_before_destroy</code> is <strong>contagious</strong>: if a resource has it, everything it depends on is treated as having it too, since the old copy of a dependency can't go while the old copy of this resource still uses it. Terraform adds that to the plan for you; you only need to put it on the resource that gets replaced.</p>
+
+<aside class="side"><b>When not to</b>Don't use <code>create_before_destroy</code> where two copies can't coexist: a resource with a fixed unique name (an S3 bucket), or a database you'd then have two of, paying for both and splitting the data.</aside>
+
+<!-- ======================================================== 4.4 -->
+<h2 class="sec" id="s4-4"><span class="n">4.4</span>The other lifecycle rules</h2>
+
+<p>The <code>lifecycle</code> block changes Terraform's defaults for one resource. There are four settings worth knowing now, and two checks (<code>precondition</code> and <code>postcondition</code>) that Chapter <a href="index.html#ch15">15</a> covers.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 4.1 · The lifecycle settings</caption>
+    <thead><tr><th>Setting</th><th>Does</th><th>Use for</th><th>Danger</th></tr></thead>
+    <tbody>
+      <tr><td><code>create_before_destroy</code></td><td>makes the new object first, destroys the old after</td><td>things that can't be offline during replacement: certificates, security groups, launch templates</td><td>fails if the two can't coexist; costs double briefly</td></tr>
+      <tr><td><code>prevent_destroy</code></td><td>makes any plan that would destroy the resource fail with an error</td><td>databases, DNS zones, state buckets: anything you can't recreate</td><td>only protects while the block is in the configuration (see below)</td></tr>
+      <tr><td><code>ignore_changes</code></td><td>ignores listed arguments when comparing</td><td>values that something else manages: an autoscaler's <code>desired_count</code>, tags added by a cost tool</td><td>hides real drift; every entry is a place where code and reality may differ for good</td></tr>
+      <tr><td><code>replace_triggered_by</code></td><td>replaces this resource when another resource (or its attribute) changes</td><td>a resource that must be rebuilt when something it doesn't reference changes</td><td>surprising replacements; use rarely, and comment why</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: <code>prevent_destroy</code> is a seatbelt, not a lock</p>
+  <p><code>prevent_destroy = true</code> stops a plan that would destroy the resource <em>because of the configuration</em>: <code>terraform destroy</code>, a replacement, or an argument change that forces one. But if you delete the whole resource block, the setting goes with it, and the plan happily destroys. Two other protections cover that gap: the platform's own (an RDS database's <code>deletion_protection</code>, on in Chapter <a href="index.html#ch19">19</a>) and review rules that flag any <code>-</code> in a plan for protected resources (Chapter <a href="index.html#ch16">16</a>).</p>
+</div>
+
+<p><code>ignore_changes</code> deserves a concrete example, because it's the setting most often added to make an error go away. An ECS service's <code>desired_count</code> is set in code, but an autoscaler changes it at run time. Without <code>ignore_changes = [desired_count]</code>, every plan would try to put the count back to what the code says, and every apply during a busy on-sale would fight the autoscaler. With it, Terraform sets the count once, at creation, and leaves it alone. That's a good use: a named attribute, owned by another system, with a comment saying so. A bad use is <code>ignore_changes = all</code> to silence a noisy plan.</p>
+
+<!-- ======================================================== 4.5 -->
+<h2 class="sec" id="s4-5"><span class="n">4.5</span>Lab: reading decisions</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 4 · Update, replace, and the four lifecycle settings</p>
+  <p><strong>You'll</strong> see one resource that updates in place and replaces depending on which argument you change, flip the order of a replacement, trip <code>prevent_destroy</code>, and use <code>ignore_changes</code>. <strong>You need</strong> Terraform 1.10+. No providers beyond the built-in <code>terraform_data</code> resource and <code>local</code>. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>Written, not yet run for this book.</strong> Outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>One resource, two kinds of change.</strong> In a new directory <code>lab4</code>, create <code>main.tf</code> (and a <code>versions.tf</code> requiring Terraform <code>&gt;= 1.10</code> and <code>hashicorp/local</code>):
+<p class="code-title"><span>main.tf</span><span>HCL</span></p>
+<pre><code>variable "release"  { default = "2027.03.1" }
+variable "channel"  { default = "stable" }
+
+<span class="c"># terraform_data is built in: no provider needed. `input` can change in place;</span>
+<span class="c"># `triggers_replace` forces a new instance when its value changes.</span>
+resource "terraform_data" "deploy" {
+  input            = var.release
+  triggers_replace = var.channel
+}</code></pre>
+<pre><code>terraform init &amp;&amp; terraform apply -auto-approve
+terraform plan -var release=2027.03.2
+terraform plan -var channel=beta</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>  # terraform_data.deploy will be updated in-place
+  ~ resource "terraform_data" "deploy" {
+      ~ input  = "2027.03.1" -&gt; "2027.03.2"
+        id     = "…"
+    }
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+  # terraform_data.deploy must be replaced
+-/+ resource "terraform_data" "deploy" {
+      ~ id               = "…" -&gt; (known after apply)
+      ~ triggers_replace = "stable" -&gt; "beta" # forces replacement
+    }
+Plan: 1 to add, 0 to change, 1 to destroy.</code></pre>
+  The same resource gave <code>~</code> for one argument and <code>-/+</code> for the other. Neither you nor Terraform chose that; the resource's definition did. Say aloud which of your real resources would behave this way (a bucket's tags vs its name; a database's size vs its identifier).</li>
+  <li><strong>The order of replacement.</strong> Add a second resource whose filename is the thing that changes:
+<pre><code>variable "venue" { default = "lisbon" }
+
+resource "local_file" "poster" {
+  filename = "${path.module}/out/${var.venue}.txt"
+  content  = "poster\n"
+}</code></pre>
+<pre><code>terraform apply -auto-approve
+terraform apply -auto-approve -var venue=porto</code></pre>
+<p class="code-title"><span>Expected output (the order is what matters)</span><span>not from a recorded run</span></p>
+<pre><code>local_file.poster: Destroying... [id=…]
+local_file.poster: Destruction complete after 0s
+local_file.poster: Creating...
+local_file.poster: Creation complete after 0s [id=…]</code></pre>
+  Destroy, then create. Now add <code>lifecycle { create_before_destroy = true }</code> to <code>local_file.poster</code> and change the venue again (<code>-var venue=faro</code>). Expect <em>Creating</em> first, then <em>Destroying</em>: both files exist for an instant. If these were a load balancer's listener or a certificate, that is the difference between a gap and no gap.</li>
+  <li><strong>Trip the seatbelt.</strong> Add <code>prevent_destroy = true</code> to the same <code>lifecycle</code> block, then run:
+<pre><code>terraform apply -auto-approve -var venue=faro2</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>Error: Instance cannot be destroyed
+
+  on main.tf line 14:
+  14: resource "local_file" "poster" {
+
+Resource local_file.poster has lifecycle.prevent_destroy set, but the plan
+calls for this resource to be destroyed. To avoid this error and continue
+with the plan, either disable lifecycle.prevent_destroy or reduce the scope
+of the plan using the -target option.</code></pre>
+  The error comes at <em>plan</em> time, before anything was changed: that's the whole value. Also try <code>terraform destroy</code>: the same error. Note the suggestion to disable the setting. That is the decision a human should have to make deliberately, in a pull request, with a reason.</li>
+  <li><strong>See where the seatbelt stops.</strong> Delete the entire <code>resource "local_file" "poster"</code> block and plan. Expect a plan that destroys the file with no error: the protection lived in the block you removed. Put the block back.</li>
+  <li><strong><code>ignore_changes</code>.</strong> Change the first resource to:
+<pre><code>resource "terraform_data" "deploy" {
+  input            = var.release
+  triggers_replace = var.channel
+
+  lifecycle {
+    ignore_changes = [input]       <span class="c"># something else owns this value from now on</span>
+  }
+}</code></pre>
+<pre><code>terraform plan -var release=2027.03.9</code></pre>
+  Expect <code>No changes.</code> even though the variable differs from what's recorded. Now think about what you've given up: if someone <em>should</em> be updating <code>input</code> through Terraform, nothing will tell them it hasn't happened.</li>
+  <li><strong>The graph.</strong> Run <code>terraform graph</code> and find the line linking <code>local_file.poster</code> (or any resource with a reference) to what it depends on. With Graphviz installed: <code>terraform graph | dot -Tsvg &gt; graph.svg</code>.</li>
+  <li><strong>Clean up.</strong> Remove <code>prevent_destroy</code> (it would block the clean-up) and run:
+<pre><code>terraform destroy -auto-approve
+cd .. &amp;&amp; rm -rf lab4</code></pre></li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Use <code>replace_triggered_by = [terraform_data.deploy]</code> on <code>local_file.poster</code>, change <code>release</code>, and see the file replaced for a reason unrelated to its own arguments. (2) Run <code>terraform plan -parallelism=1</code> against a configuration with many files and compare the ordering of the log. (3) Add <code>depends_on</code> between the two resources and check what it changes in the graph.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: the rename, done safely</p>
+  <p>Tiago rewrites the security group with <code>name_prefix</code> and <code>create_before_destroy</code>, and checks the plan before applying: <code>-/+</code> with a new name, and a note that the web servers' network interfaces will be updated to use the new group. On apply, AWS creates the new group, moves the attachments, and removes the old one in about forty seconds, with no gap in staging traffic. He adds a line to the pull-request template that stays for the rest of the project: <em>“For every <code>-/+</code> or <code>-</code> in this plan: what depends on it, and what happens to that?”</em></p>
+  <p>Rafaela adds the other half of the lesson to the style guide: any security group that other resources use gets <code>name_prefix</code> and <code>create_before_destroy</code> from the beginning, because the first rename comes sooner than anyone plans.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s4-6"><span class="n">4.6</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 4.2 · Decision problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Apply hangs on <code>Still destroying…</code> then <code>DependencyViolation</code></td><td>what still uses the object (<code>aws ec2 describe-network-interfaces</code>)</td><td>replacement destroys first while something is attached; use <code>create_before_destroy</code> or detach first</td></tr>
+      <tr><td><code>Error: Cycle: …</code></td><td>the resources named in the message</td><td>A refers to B and B refers to A; usually two security groups referencing each other (use separate rule resources)</td></tr>
+      <tr><td>A resource is replaced and you didn't expect it</td><td>search the plan for <code>forces replacement</code></td><td>an argument changed that the provider can't update in place; maybe an upgrade changed a default (<a href="index.html#ch19">Chapter 19</a>)</td></tr>
+      <tr><td>Plan shows changes every run for an argument you didn't touch</td><td>the diff: <code>~ x = "a" -&gt; "b"</code></td><td>something else writes it (an autoscaler, a console edit): <code>ignore_changes</code> or fix the other writer</td></tr>
+      <tr><td><code>Instance cannot be destroyed</code></td><td>the <code>lifecycle</code> block</td><td><code>prevent_destroy</code> is doing its job; decide if the destroy is truly wanted</td></tr>
+      <tr><td>Everything depending on one resource is replanned</td><td><code>depends_on</code> usage</td><td>an explicit dependency on a whole resource; refer to an attribute instead</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum4">
+  <h2 class="sec" id="sum4"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Terraform builds a <strong>dependency graph</strong> from references (implicit) and <code>depends_on</code> (explicit); independent resources run in parallel, destroys run in reverse.</li>
+    <li>A plan <strong>refreshes</strong> real objects, <strong>compares</strong> them with the configuration and <strong>decides</strong> per resource: no change, create, update in place, replace or destroy.</li>
+    <li>The <strong>provider</strong> decides which arguments can change in place; the plan marks the rest <code># forces replacement</code>. Read it every time.</li>
+    <li><code>create_before_destroy</code> avoids gaps and dependency failures when replacing, if the two objects can coexist (use <code>name_prefix</code>).</li>
+    <li><code>prevent_destroy</code> stops a plan that would destroy a resource; it doesn't survive deleting the block.</li>
+    <li><code>ignore_changes</code> is for attributes another system owns; <code>replace_triggered_by</code> is a rarely needed lever.</li>
+    <li><code>depends_on</code> is for dependencies Terraform can't see; a reference is better when there is one.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Dependency graph</dt><dd>The map of which resources need which others, built from references and <code>depends_on</code>, that decides the order and parallelism of work.</dd>
+    <dt>Implicit dependency</dt><dd>A dependency Terraform infers because one block refers to another's attribute.</dd>
+    <dt>Explicit dependency</dt><dd>A dependency declared with <code>depends_on</code> for cases where no value passes between the resources.</dd>
+    <dt>Refresh</dt><dd>Reading the real objects during a plan to update Terraform's picture of the state.</dd>
+    <dt>Update in place</dt><dd>Changing an existing object's settings without recreating it.</dd>
+    <dt>Replace</dt><dd>Destroying an object and creating a new one, because a changed argument can't be updated in place.</dd>
+    <dt>Lifecycle block</dt><dd>A block inside a resource that changes Terraform's default handling of it.</dd>
+    <dt>create_before_destroy</dt><dd>A lifecycle setting that creates the replacement before destroying the original.</dd>
+    <dt>prevent_destroy</dt><dd>A lifecycle setting that makes any plan which would destroy the resource fail.</dd>
+    <dt>ignore_changes</dt><dd>A lifecycle setting that tells Terraform not to treat changes to listed arguments as differences.</dd>
+    <dt>Parallelism</dt><dd>How many resource operations Terraform runs at once (ten by default).</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Two resources have no reference between them. In what order does Terraform create them? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>No fixed order: with no path between them in the graph, Terraform may create them at the same time (up to its parallelism limit).</p></details>
+    </li>
+    <li>
+      <p>Who decides that changing an argument forces replacement, and how do you find out before applying? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The provider, from what the platform's API allows for that argument. You find out from the plan (<code># forces replacement</code> beside the argument) and from the resource's documentation.</p></details>
+    </li>
+    <li>
+      <p>A security group with a fixed <code>name</code> is attached to servers, and its name changes. Why does <code>create_before_destroy</code> alone not fix the replacement, and what does? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The new group would need the same name as the old, which AWS forbids while both exist. Use <code>name_prefix</code> so each version gets a distinct generated name, plus <code>create_before_destroy</code> so servers are attached to the new group before the old one is removed.</p></details>
+    </li>
+    <li>
+      <p>You added <code>prevent_destroy</code> to the production database. A colleague deletes the whole <code>resource</code> block in a pull request and the plan runs without error. Why, and what else should protect the database? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The setting is part of the block; deleting the block removes it, so Terraform sees a plain destroy. Add the platform's own deletion protection (for example RDS <code>deletion_protection</code> and a final snapshot) and a review or policy rule that flags destroys of protected resource types.</p></details>
+    </li>
+    <li>
+      <p>When is <code>ignore_changes</code> a good idea and when is it a smell? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Good: a specific attribute that another system legitimately owns after creation (an autoscaler's desired count), with a comment. Smell: <code>ignore_changes = all</code>, or ignoring an attribute to hide a recurring diff whose cause you haven't found; it turns the code into a description that's partly false.</p></details>
+    </li>
+    <li>
+      <p>Design the lifecycle settings for (a) a TLS certificate used by a load balancer, (b) the production database, (c) an autoscaled service's instance count. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>(a) <code>create_before_destroy = true</code>, so the listener always has a certificate. (b) <code>prevent_destroy = true</code> plus the platform's deletion protection and a final snapshot; no <code>create_before_destroy</code> (you don't want two). (c) <code>ignore_changes = [desired_count]</code> with a comment naming the autoscaler.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/language/meta-arguments/lifecycle">the lifecycle meta-argument</a>, <a href="https://developer.hashicorp.com/terraform/cli/commands/graph">terraform graph</a> and <a href="https://developer.hashicorp.com/terraform/internals/graph">how the graph is walked</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Infrastructure as Code with Terraform</a></div>
+  <div><span>Next</span><a href="05-state.html">5 · What state is and why it matters</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 5 · Infrastructure as Code with Terraform</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

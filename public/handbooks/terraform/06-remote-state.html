@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Remote state and locking · Infrastructure as Code with Terraform</title>
+<meta name="description" content="Moving state to a shared backend with locking, and the afternoon when two applies ran at the same time.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 5</a> · <a href="index.html">Infrastructure as Code with Terraform</a></span><span>Part II · Chapter 6</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · State</p>
+  <p class="chno">6</p>
+  <h1>Remote state and locking</h1>
+  <p class="promise">A state file on one laptop works until a second person exists. This chapter moves state to a shared, versioned, encrypted backend; shows how to create the bucket that holds Terraform's state with Terraform itself, which sounds circular and isn't; explains what a lock is and what it protects against; and tells what to do on the afternoon when two applies ran at once and the state lost track of half of what they'd made.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Configure the S3 backend with encryption and locking, and say why its settings can't use variables.</li>
+      <li>Bootstrap a state bucket with Terraform and migrate local state into it.</li>
+      <li>Choose how to lay out state keys and buckets across environments and accounts.</li>
+      <li>Explain what a state lock does, read a lock error, and know when <code>force-unlock</code> is right (rarely).</li>
+      <li>Recover a lost or overwritten state from bucket versions.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="05-state.html">Chapter 5</a>: what state is, its serial and its secrets.</li>
+      <li>For the S3 steps: an AWS account and the CLI signed in (<a href="appendix-c-lab-setup.html">Appendix C</a>).</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>35 minutes; local part free; optional S3 part well under $0.01</dd>
+      <dt>Provider</dt><dd>AWS, with Azure and Google Cloud compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Thursday 11 March 2027, in a hurry after the password scare, Rafaela moves the state into an S3 bucket in the staging account: <code>stagedoor-staging-tfstate</code>, with encryption on. Her notes say “add locking” and the line has a question mark beside it. On Monday 15 March, at 14:05, Tiago applies a change that adds a DNS record to staging. At 14:06, Rafaela, who hasn't seen his message in the team chat, applies a change to the bucket policy. Both runs read the same state, both finish within a minute of each other, and the second one to write wins.</p>
+  <p>The next plan, at 14:20, wants to create the DNS record Tiago just made (<code>already exists</code>), and a monitoring alarm that Rafaela's apply created on the way is missing from the state too. The state wasn't corrupted in the sense of being unreadable. It was <em>overwritten</em>: a perfectly valid state that no longer knows about three things that exist. The afternoon goes on recovering them. It's the cheapest lesson in the book, and still takes three hours.</p>
+</aside>
+
+<!-- ======================================================== 6.1 -->
+<h2 class="sec" id="s6-1"><span class="n">6.1</span>Why state must be remote</h2>
+
+<p class="lead">A <span class="term">remote backend</span> stores state in a shared service instead of a file on one disk. The point isn't convenience. Four properties of local state are unacceptable for a team, and a good backend fixes each.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 6.1 · What a backend must provide</caption>
+    <thead><tr><th>Need</th><th>Local file</th><th>A good remote backend</th></tr></thead>
+    <tbody>
+      <tr><td><strong>One truth</strong></td><td>each laptop has its own</td><td>everyone, and the pipeline, read and write the same state</td></tr>
+      <tr><td><strong>Locking</strong></td><td>only against two runs on the same machine</td><td>a lock held for the whole run: the second run waits or fails</td></tr>
+      <tr><td><strong>Durability and history</strong></td><td>lost with the disk; one <code>.backup</code> file</td><td>stored redundantly; every version kept, so you can go back</td></tr>
+      <tr><td><strong>Access control and encryption</strong></td><td>whoever can read the disk or the repository</td><td>read and write limited by role; encrypted at rest and in transit; access logged</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>On AWS the standard answer is an <strong>S3 bucket</strong> with versioning and encryption turned on. It has no server to run, costs a few cents a month, and since Terraform 1.10 it can do the locking itself.</p>
+
+<!-- ======================================================== 6.2 -->
+<h2 class="sec" id="s6-2"><span class="n">6.2</span>The S3 backend</h2>
+
+<p>The backend is configured inside the <code>terraform</code> block:</p>
+
+<p class="code-title"><span>backend.tf</span><span>HCL, AWS</span></p>
+<pre><code>terraform {
+  backend "s3" {
+    bucket       = "stagedoor-staging-tfstate"
+    key          = "network/terraform.tfstate"     <span class="c"># the object's path inside the bucket</span>
+    region       = "eu-west-1"
+    encrypt      = true                            <span class="c"># server-side encryption of the state object</span>
+    use_lockfile = true                            <span class="c"># locking with a .tflock object (Terraform 1.10+)</span>
+  }
+}</code></pre>
+
+<p>Three details matter.</p>
+
+<ul>
+  <li><strong><code>key</code> is the state's name.</strong> One bucket holds many states, one per key. The layout of keys is how you separate environments and layers (<a href="#s6-4">6.4</a>).</li>
+  <li><strong>Backend settings can't use variables or references.</strong> Terraform needs the backend before it can evaluate anything else, so values must be literals. When the same code is used for several environments, leave values out and pass them at <code>init</code>: <code>terraform init -backend-config="key=staging/network.tfstate"</code>, or a file of settings with <code>-backend-config=staging.s3.tfbackend</code>. This is called <span class="term">partial configuration</span>.</li>
+  <li><strong>Locking.</strong> With <code>use_lockfile = true</code> Terraform writes a second object, <code>network/terraform.tfstate.tflock</code>, using S3's conditional write so that only one run can create it, and deletes it when the run ends. Before 1.10, S3 locking needed a DynamoDB table (<code>dynamodb_table = "…"</code>); that option still works but is deprecated, and OpenTofu supports <code>use_lockfile</code> from 1.10.</li>
+</ul>
+
+<p>The bucket itself needs care, because the state it holds is a secret (<a href="05-state.html">Chapter 5</a>):</p>
+
+<ol class="steps">
+  <li><strong>Versioning on.</strong> Every write keeps the previous version, which is what makes the recovery in <a href="#s6-6">6.6</a> possible. Add a lifecycle rule to expire old versions after, say, 90 days so the history doesn't grow for ever.</li>
+  <li><strong>Default encryption on</strong>, preferably with a KMS key whose policy names who may decrypt (an extra gate on who can read state), and a bucket policy that rejects requests not made over TLS.</li>
+  <li><strong>Public access blocked</strong> at the bucket level, always.</li>
+  <li><strong>Access by role, narrowly.</strong> The pipeline's role gets read and write on its own keys; humans get read access only where they need it, and almost never to production's state.</li>
+  <li><strong>Protected from deletion.</strong> <code>prevent_destroy</code> in the code, and a bucket policy denying <code>s3:DeleteBucket</code> and deletion of object versions to everyone but a break-glass role.</li>
+</ol>
+
+<!-- ======================================================== 6.3 -->
+<h2 class="sec" id="s6-3"><span class="n">6.3</span>Bootstrapping: the bucket that holds its own state</h2>
+
+<p>The bucket for Terraform's state has to exist before Terraform can store state in it, and you'd like it created by Terraform. There's no paradox, only an order:</p>
+
+<figure class="wide" id="fig6-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 210" role="img" aria-labelledby="fig6-1-t fig6-1-d">
+      <title id="fig6-1-t">Bootstrapping a state bucket in three steps</title>
+      <desc id="fig6-1-d">Three boxes in a row joined by arrows. Step one: write the bucket's configuration with no backend block and run apply; the state is a local file. Step two: add a backend block that names the new bucket. Step three: run terraform init with the migrate-state option; Terraform copies the local state into the bucket and asks for confirmation. After this the local file can be deleted, and the bucket is managed by a state that lives inside it.</desc>
+      <defs><marker id="c6ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="ext" x="10" y="30" width="220" height="110" rx="5"/><text class="t-label" x="24" y="56">1 · Create it</text><text class="t-small" x="24" y="78">bucket configuration,</text><text class="t-small" x="24" y="96">no backend block;</text><text class="t-small" x="24" y="114">apply with local state</text>
+      <path class="wire" d="M230 85 H270" marker-end="url(#c6ah)"/>
+      <rect class="node" x="274" y="30" width="220" height="110" rx="5"/><text class="t-label" x="288" y="56">2 · Point at it</text><text class="t-small" x="288" y="78">add backend "s3" naming</text><text class="t-small" x="288" y="96">that same bucket</text><text class="t-small" x="288" y="114">(in the same configuration)</text>
+      <path class="wire" d="M494 85 H534" marker-end="url(#c6ah)"/>
+      <rect class="node-accent" x="538" y="30" width="212" height="110" rx="5"/><text class="t-label on-accent" x="552" y="56">3 · Migrate</text><text class="t-small on-accent" x="552" y="78">terraform init</text><text class="t-small on-accent" x="552" y="96">-migrate-state: local state</text><text class="t-small on-accent" x="552" y="114">is copied into the bucket</text>
+      <text class="t-small" x="10" y="176">After step 3, keep the bucket's configuration in its own small project, rarely changed, with prevent_destroy.</text>
+      <text class="t-small" x="10" y="196">Take a copy of the local state first: terraform state pull &gt; backup.json.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 6.1</b> Create with local state, point at the result, migrate. After that the bucket's state lives in the bucket it describes.</figcaption>
+</figure>
+
+<p>The bootstrap configuration is small. Everything in it is one of the five protections above:</p>
+
+<p class="code-title"><span>bootstrap/main.tf</span><span>HCL, AWS</span></p>
+<pre><code>resource "aws_s3_bucket" "tfstate" {
+  bucket = "stagedoor-staging-tfstate"
+
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_s3_bucket_versioning" "tfstate" {
+  bucket = aws_s3_bucket.tfstate.id
+  versioning_configuration { status = "Enabled" }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "tfstate" {
+  bucket = aws_s3_bucket.tfstate.id
+  rule {
+    apply_server_side_encryption_by_default { sse_algorithm = "aws:kms" }   <span class="c"># or "AES256"</span>
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "tfstate" {
+  bucket                  = aws_s3_bucket.tfstate.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "tfstate" {
+  bucket = aws_s3_bucket.tfstate.id
+  rule {
+    id     = "expire-old-state-versions"
+    status = "Enabled"
+    filter {}
+    noncurrent_version_expiration { noncurrent_days = 90 }
+  }
+}</code></pre>
+
+<p>Then add the <code>backend "s3"</code> block from section 6.2 to this same directory and run:</p>
+
+<pre><code>terraform state pull &gt; ../bootstrap-backup.json     <span class="c"># a copy first</span>
+terraform init -migrate-state                         <span class="c"># answer "yes" to copy the state</span></code></pre>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: <code>-migrate-state</code> versus <code>-reconfigure</code></p>
+  <p><code>init -migrate-state</code> copies your existing state to the new backend. <code>init -reconfigure</code> switches to the new backend and <em>doesn't</em> copy anything, so Terraform starts from an empty state there and plans to create everything. Use the second only when you mean to start fresh, for instance after the backend's address changed but the state is already in place.</p>
+</div>
+
+<!-- ======================================================== 6.4 -->
+<h2 class="sec" id="s6-4"><span class="n">6.4</span>Layout: buckets, keys and accounts</h2>
+
+<p>Two questions decide how state is laid out, and the answers matter more than the syntax.</p>
+
+<p><strong>One bucket per account, or one for the organisation?</strong> A single bucket in a shared account is easy to find and to back up, but the pipeline for <em>staging</em> then needs permission on a bucket that also holds <em>production's</em> state, and a bucket policy has to keep them apart. A bucket per account (<code>stagedoor-staging-tfstate</code> in staging, <code>stagedoor-prod-tfstate</code> in production) means the staging pipeline can't read production's secrets at all, because it has no route to them. Stagedoor chose one per account, accepting a small bootstrapping cost twice.</p>
+
+<p><strong>How is the key space divided?</strong> The key is a path, and the convention that has worked for most teams is <em>layer</em>, then <em>component</em>: <code>network/terraform.tfstate</code>, <code>data/terraform.tfstate</code>, <code>services/checkout/terraform.tfstate</code>. Each is a separate state, which is a separate blast radius (<a href="index.html#ch24">Chapter 24</a>): a mistake in <code>services/checkout</code> can't touch the network. Never use workspaces to separate <em>environments</em> that differ in account or risk; Chapter <a href="index.html#ch12">12</a> explains.</p>
+
+<aside class="side"><b>Reading across states</b>One configuration can read another's outputs with the <code>terraform_remote_state</code> data source. It gives the reader access to the other state's outputs <em>and</em>, on S3, to the whole file, secrets included. Chapter <a href="index.html#ch24">24</a> prefers publishing the few values others need in a parameter store instead.</aside>
+
+<!-- ======================================================== 6.5 -->
+<h2 class="sec" id="s6-5"><span class="n">6.5</span>Locking</h2>
+
+<p>A <span class="term">state lock</span> prevents two runs from changing the same state at the same time. Any command that can write state (<code>apply</code>, <code>destroy</code>, <code>state mv</code>, <code>import</code>) takes the lock first and releases it at the end; a second run that finds the lock held fails at once with a message saying who has it:</p>
+
+<p class="code-title"><span>A lock error (abridged)</span><span>Terraform output</span></p>
+<pre><code>Error: Error acquiring the state lock
+
+Lock Info:
+  ID:        6f1c2c1a-…
+  Path:      stagedoor-staging-tfstate/network/terraform.tfstate
+  Operation: OperationTypeApply
+  Who:       tiago@laptop
+  Version:   1.10.5
+  Created:   2027-03-15 14:05:12 +0000 UTC</code></pre>
+
+<p>That message is the lock working. Read it, find <em>Who</em>, and ask them. Three rules go with it:</p>
+
+<ul>
+  <li><strong>Don't disable locking</strong> (<code>-lock=false</code>) to get past the error. That is how the 15 March afternoon happens.</li>
+  <li><strong>Wait, don't fail</strong>, in pipelines: <code>-lock-timeout=10m</code> makes a run wait for the lock instead of failing at once, which is right when two pipeline runs overlap.</li>
+  <li><strong><code>terraform force-unlock &lt;ID&gt;</code> is for a lock left behind by a crash</strong>: a laptop that went to sleep, a pipeline runner that was killed. Before using it, confirm the run really is dead (ask, check the pipeline). Unlocking a live run recreates the exact problem locking prevents.</li>
+</ul>
+
+<p>What locking does <em>not</em> do: it doesn't make the second run wait its turn automatically (unless you set <code>-lock-timeout</code>), and it doesn't stop someone applying a stale <em>plan</em> after a state change; saved plans have their own check for that (<a href="02-first-configuration.html">Chapter 2</a>).</p>
+
+<!-- ======================================================== 6.6 -->
+<h2 class="sec" id="s6-6"><span class="n">6.6</span>Recovering state</h2>
+
+<p>When something has gone wrong with state in a versioned bucket, the previous states are still there. The recovery method is always the same shape:</p>
+
+<ol class="steps">
+  <li><strong>Stop.</strong> Tell everyone not to apply. If any run is still going, let it finish or kill it, then check the lock.</li>
+  <li><strong>Find the last good version.</strong> List the object's versions and their times:
+<pre><code>aws s3api list-object-versions --bucket stagedoor-staging-tfstate \
+  --prefix network/terraform.tfstate \
+  --query 'Versions[].{Id:VersionId,Modified:LastModified,Size:Size}'</code></pre></li>
+  <li><strong>Download candidates and compare</strong> (<code>aws s3api get-object --version-id …</code>). Check each one's <code>serial</code> and which resources it lists.</li>
+  <li><strong>Decide what's missing.</strong> If the newest state is valid but lacks resources created by an overwritten run (the 15 March case), don't roll back: <em>import the missing objects</em> into the current state (<a href="07-import.html">Chapter 7</a>). Rolling back loses the records of everything created since the old version, which makes more orphans.</li>
+  <li><strong>If the state is truly bad</strong> (empty, wrong, from another lineage), push a good version with <code>terraform state push good.json</code>. Terraform refuses to push a state whose serial is lower than the current one, or whose lineage differs, unless you add <code>-force</code>: read the message before forcing.</li>
+  <li><strong>Plan, and expect no changes.</strong> The recovery is finished only when <code>terraform plan</code> says so.</li>
+</ol>
+
+<p>Then find out how it happened and close that route: turn locking on, remove <code>-lock=false</code> from any script that has it, and look at who could write to the bucket.</p>
+
+<!-- ======================================================== 6.7 -->
+<h2 class="sec" id="s6-7"><span class="n">6.7</span>Across providers</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 6.2 · The same job on the other platforms</caption>
+    <thead><tr><th>Platform</th><th>Backend</th><th>Locking</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>AWS</td><td><code>s3</code></td><td>lock object (<code>use_lockfile</code>, 1.10+); older: DynamoDB table</td><td>versioning and encryption are bucket settings you turn on</td></tr>
+      <tr><td>Azure</td><td><code>azurerm</code> (a Blob container)</td><td>a blob lease, built in</td><td>enable blob versioning and soft delete; authenticate with Entra ID, not account keys</td></tr>
+      <tr><td>Google Cloud</td><td><code>gcs</code></td><td>built in, via object generation checks</td><td>enable object versioning on the bucket</td></tr>
+      <tr><td>Any</td><td>HCP Terraform (HashiCorp's service) and other hosted tools</td><td>built in</td><td>also run plans and applies for you; pricing and licensing apply</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== 6.8 -->
+<h2 class="sec" id="s6-8"><span class="n">6.8</span>Lab: a lock, then a remote backend</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 6 · Two terminals, then a bucket</p>
+  <p><strong>You'll</strong> hold a lock in one terminal and hit it from another (free, local), then, optionally, bootstrap a state bucket in AWS and migrate state into it. <strong>You need</strong> Terraform 1.10+ and two terminals; for part B an AWS account and signed-in CLI. <strong>Cost:</strong> part A nothing; part B a few thousandths of a dollar. <strong>Clean-up:</strong> the last step of each part.</p>
+  <p><strong>Written, not yet run for this book.</strong> Outputs are marked <em>Expected output</em>; the lock message's exact text varies by backend and version.</p>
+</div>
+
+<h3>Part A · The lock (local, free)</h3>
+
+<ol class="steps">
+  <li><strong>A slow apply.</strong> In a new directory <code>lab6a</code>:
+<p class="code-title"><span>main.tf</span><span>HCL</span></p>
+<pre><code>resource "terraform_data" "slow" {
+  provisioner "local-exec" {
+    command = "sleep 45"          <span class="c"># stands in for an apply that takes a while</span>
+  }
+}</code></pre>
+<pre><code>terraform init
+terraform apply -auto-approve      <span class="c"># terminal 1: leave it running</span></code></pre></li>
+  <li><strong>Collide.</strong> In terminal 2, in the same directory, while it sleeps:
+<pre><code>terraform plan</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>Error: Error acquiring the state lock
+
+Error message: resource temporarily unavailable
+Lock Info:
+  ID:        0b3b0f0e-…
+  Path:      terraform.tfstate
+  Operation: OperationTypeApply
+  Who:       you@host
+  Version:   1.10.5
+  Created:   2027-03-15 14:05:12 +0000 UTC</code></pre>
+  Everything in <a href="#s6-5">6.5</a>'s message is here: who, when, doing what. The second run did nothing.</li>
+  <li><strong>Wait for the lock.</strong> Run the slow apply again in terminal 1 (<code>terraform apply -auto-approve -replace=terraform_data.slow</code>), and in terminal 2 straight away:
+<pre><code>terraform plan -lock-timeout=60s</code></pre>
+  Expect terminal 2 to print <code>Acquiring state lock. This may take a few moments...</code> and then, when terminal 1 finishes, to carry on with its plan. That's what a pipeline wants.</li>
+  <li><strong>See the lock's footprint.</strong> While an apply runs, look for the file <code>.terraform.tfstate.lock.info</code> in the directory (local backend). It disappears when the apply ends.</li>
+  <li><strong>Clean up.</strong> <code>terraform destroy -auto-approve</code>, then <code>cd .. &amp;&amp; rm -rf lab6a</code>.</li>
+</ol>
+
+<h3>Part B · The bucket (AWS, optional)</h3>
+
+<ol class="steps">
+  <li><strong>Create the bucket with local state.</strong> Use the bootstrap configuration from section 6.3 with a bucket name of your own (S3 names are global), in a directory <code>lab6b</code>, plus <code>provider "aws" { region = "eu-west-1" }</code> and a <code>versions.tf</code> requiring <code>hashicorp/aws</code> <code>~&gt; 6.0</code>. For this lab only, add <code>force_destroy = true</code> to the bucket and <strong>leave out <code>prevent_destroy</code></strong>, so the clean-up works. Then <code>terraform init &amp;&amp; terraform apply</code>.
+  Expect <code>Plan: 5 to add</code> (the bucket and four settings: versioning, encryption, public access block, lifecycle rule).</li>
+  <li><strong>Point at it and migrate.</strong> Add the <code>backend "s3"</code> block with your bucket name and <code>key = "lab6b/terraform.tfstate"</code>, then:
+<pre><code>terraform state pull &gt; ../lab6b-backup.json
+terraform init -migrate-state</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>Initializing the backend...
+Do you want to copy existing state to the new backend?
+  Pre-existing state was found while migrating the previous "local" backend to the
+  newly configured "s3" backend. No existing state was found in the newly
+  configured "s3" backend. Do you want to copy this state to the new "s3"
+  backend? Enter "yes" to copy and "no" to start with an empty state.
+
+  Enter a value: yes
+
+Successfully configured the backend "s3"!</code></pre>
+  Then <code>terraform plan</code> should say <code>No changes</code>. Delete the local <code>terraform.tfstate</code> (it now only misleads), and run <code>aws s3 ls s3://&lt;your bucket&gt;/lab6b/</code> to see the state object.</li>
+  <li><strong>Watch a lock appear.</strong> Add a <code>terraform_data</code> with <code>sleep 40</code> as in part A, apply it, and in a second terminal run <code>aws s3 ls s3://&lt;your bucket&gt;/lab6b/</code>: there's a <code>terraform.tfstate.tflock</code> object while the run is going, and none afterwards.</li>
+  <li><strong>Break it on purpose: roll back to an old version.</strong> List the state object's versions (the command in <a href="#s6-6">6.6</a>), download the oldest to <code>old.json</code>, then try <code>terraform state push old.json</code>. Expect a refusal, because its serial is lower than the current one. That's the check that would have caught a careless restore.</li>
+  <li><strong>Clean up.</strong> Move state back so the bucket can be deleted: remove the <code>backend</code> block, run <code>terraform init -migrate-state</code> and answer <code>yes</code>, then <code>terraform destroy</code>. Because the bucket is versioned, <code>force_destroy = true</code> is what lets Terraform remove every version first. Then <code>rm -rf lab6b ../lab6b-backup.json</code>.</li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Add <code>-backend-config</code> to <code>init</code> and move the bucket and key out of the code. (2) Write the bucket policy that denies requests not made over TLS. (3) Add the <code>terraform_remote_state</code> data source to a second project and read an output from the first; then think about what it can also read.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: the repair, and the rules after it</p>
+  <p>Rafaela and Tiago spend the afternoon of 15 March as Section 6.6 describes. They stop applies (Tiago posts in the channel; Sasha, who was about to apply, waits), download the last four versions of the state, and see that the newest is intact but lacks the DNS record and the alarm. They don't roll back. They import both, plan, and get <code>No changes</code> at 17:20. Locking goes on that evening with one line, <code>use_lockfile = true</code>, which the first Thursday's notes had marked “later”.</p>
+  <p>Three rules follow. Every backend has locking before it has a second user. Nobody uses <code>-lock=false</code>, and <code>grep</code> in CI makes sure. And applies from laptops stop: a pipeline run is the only thing allowed to change production, which is <a href="index.html#ch14">Chapter 14</a>.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s6-9"><span class="n">6.9</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 6.3 · Backend and lock problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td><code>Error acquiring the state lock</code></td><td>the <em>Who</em> and <em>Created</em> in the message</td><td>another run is active, or a crashed run left the lock: ask, then <code>force-unlock</code> only if it's dead</td></tr>
+      <tr><td><code>Backend configuration changed</code></td><td>the diff in <code>backend.tf</code></td><td>run <code>init -migrate-state</code> (to copy) or <code>-reconfigure</code> (to start empty)</td></tr>
+      <tr><td><code>Variables not allowed</code> in a backend block</td><td>the block</td><td>backend values must be literals; use <code>-backend-config</code></td></tr>
+      <tr><td><code>AccessDenied</code> / <code>NoSuchBucket</code> on init</td><td><code>aws sts get-caller-identity</code>, the bucket name and region</td><td>wrong account or role, bucket in another region, or no permission on the key</td></tr>
+      <tr><td>Plan wants to create everything after changing the key</td><td>whether a state exists at the new key</td><td>the key changed without moving the object; copy it or <code>init -migrate-state</code></td></tr>
+      <tr><td>State bucket can't be destroyed</td><td>versioning and <code>prevent_destroy</code></td><td>versions remain (use <code>force_destroy</code> in labs only) or protection did its job</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum6">
+  <h2 class="sec" id="sum6"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A team needs <strong>one truth, locking, history and access control</strong> for state: a remote backend gives all four. On AWS: an S3 bucket with <strong>versioning</strong>, <strong>encryption</strong>, <strong>blocked public access</strong> and <code>use_lockfile = true</code>.</li>
+    <li>Backend settings must be literals; use <strong>partial configuration</strong> (<code>-backend-config</code>) for several environments.</li>
+    <li><strong>Bootstrap</strong>: create the bucket with local state, add the backend block, then <code>init -migrate-state</code> after taking a copy.</li>
+    <li>Lay state out as one bucket per account and one key per layer or component: every state is a blast radius.</li>
+    <li>A <strong>lock</strong> stops concurrent writes. Read its message; never <code>-lock=false</code>; use <code>-lock-timeout</code> in pipelines; <code>force-unlock</code> only for a dead run.</li>
+    <li><strong>Recover</strong> from versions: stop, find the last good, prefer importing what's missing over rolling back, and finish with a plan that says no changes.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Remote backend</dt><dd>A shared service where Terraform stores state, such as an S3 bucket.</dd>
+    <dt>State lock</dt><dd>A mutual-exclusion record held while a run may write state, so two runs can't change it at once.</dd>
+    <dt>Partial configuration</dt><dd>Leaving some backend settings out of the code and supplying them at <code>init</code> with <code>-backend-config</code>.</dd>
+    <dt>Bootstrap</dt><dd>Creating the storage for Terraform's state, with Terraform, using local state first and then migrating it.</dd>
+    <dt>Migrate state</dt><dd>Copying existing state to a newly configured backend with <code>init -migrate-state</code>.</dd>
+    <dt>State key</dt><dd>The path of a state object inside a bucket, which names the state.</dd>
+    <dt>force-unlock</dt><dd>A command that removes a lock left by a run that is no longer active.</dd>
+    <dt>Object versioning</dt><dd>A bucket setting that keeps every previous version of an object, which makes old states recoverable.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Name four things a remote backend gives that a local state file doesn't. <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>One shared state for everyone and the pipeline; locking against concurrent runs; durability and version history; encryption and access control by role.</p></details>
+    </li>
+    <li>
+      <p>Why can't a backend block say <code>bucket = var.bucket</code>? How do you handle two environments with different buckets? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Terraform needs the backend before it evaluates variables or anything else, so values must be literal. Leave them out (partial configuration) and give them at <code>init</code> with <code>-backend-config</code> or a backend config file per environment.</p></details>
+    </li>
+    <li>
+      <p>You change the backend's <code>key</code> and run <code>terraform init</code>. What choices does Terraform give, and which would you pick to keep the state? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>It reports the backend changed and asks you to run <code>init -migrate-state</code> (copy the existing state to the new location) or <code>init -reconfigure</code> (use the new location with no copy, starting empty). To keep the state, use <code>-migrate-state</code>.</p></details>
+    </li>
+    <li>
+      <p>Two applies ran at once with no locking and the later write won. The next plan shows resources that exist as “to be created”. Why, and why is rolling back to the older state the wrong fix? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The winning write replaced the state with a copy that never recorded what the other run created. Rolling back to an older version loses even more records (everything made since), producing more orphans. The right fix is to import the missing objects into the current state and confirm with a plan that shows no changes.</p></details>
+    </li>
+    <li>
+      <p>Compare one shared state bucket for the whole company with one per account. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>One bucket: simpler to find, back up and audit, but each pipeline needs access to a bucket that also holds other environments' state (secrets included), controlled by policy alone. A bucket per account: a pipeline in staging can't reach production's state at all, limiting the damage of a compromise, at the cost of bootstrapping and maintaining several buckets.</p></details>
+    </li>
+    <li>
+      <p>A runner was killed during an apply and the next run reports the state is locked. Describe how to decide whether <code>force-unlock</code> is safe. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Read the lock's <em>Who</em>, <em>Created</em> and <em>Operation</em>; check the pipeline (or person) really has no run active and the runner is gone; check the state object's last modification time isn't changing. Only then run <code>terraform force-unlock &lt;ID&gt;</code>, and plan straight afterwards, since the killed apply may have left changes the state doesn't record (<code>-refresh-only</code> helps).</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/language/backend/s3">the S3 backend</a>, <a href="https://developer.hashicorp.com/terraform/language/state/locking">state locking</a> and <a href="https://developer.hashicorp.com/terraform/cli/commands/init">terraform init</a> (<code>-migrate-state</code>, <code>-reconfigure</code>).</li>
+    <li>On this shelf: the Data &amp; Database Patterns notebook (optimistic locking is the same idea at a smaller scale), and Handbook 2's chapter on encryption keys.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Infrastructure as Code with Terraform</a></div>
+  <div><span>Next</span><a href="07-import.html">7 · Importing what already exists</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 5 · Infrastructure as Code with Terraform</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

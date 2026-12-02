@@ -1,10 +1,9 @@
 # Handoff: Handbook 5 · Infrastructure as Code with Terraform
 
-Status as of **2026-12-02**: **outline only; no chapter written.** `content/handbooks/terraform/book.py` has the 25
-chapters, six parts and appendices A–E (drafted from `docs/HANDOFF-handbooks-next.md` §5, with summaries and topics
-per chapter); the book is registered in `BOOKS`, has its cover (`.book--hb5`, rust `#4A2A1C` with a copper band
-`#E08A4F`), a contents page ("being written", chapter 1 badged "next up") and a "coming soon · 25 chapters planned"
-shelf card. **Writing waits for the owner's answers in §1**, as for Handbooks 3 and 4.
+Status as of **2026-12-02**: **Parts I and II written: chapters 1–8 and Appendix C (lab setup); D and E are generated.**
+`next=9` in `book.py`. The book is on the shelf with eight chapters. The owner's decisions (§1) are in. **Every lab is
+written, not run** until an AWS account is available (to-do). Remaining: Parts III–VI (chapters 9–25) and Appendices
+A and B.
 
 Read first: `docs/HANDOFF-handbooks.md` §1–2 (what a handbook is, voice, building blocks, look),
 `docs/HANDOFF-handbooks-next.md` §0 (mechanics) and §5 (where this outline came from),
@@ -50,9 +49,8 @@ Read first: `docs/HANDOFF-handbooks.md` §1–2 (what a handbook is, voice, buil
 - Handbook 3, ch. 21 ends with servers rebuilt from a checklist and script "ready for the move to AWS (Handbook 5)",
   with the same baseline "as Terraform and images". The `door-5` Ubuntu 24.04 host is where that story stops.
 - Each Handbook 3 firewall rule "becomes a security group too (Handbook 5)".
-- **Tiago Neves** joins the platform group only on **Mon 6 Mar 2028** (Handbook 4). In 2027 he is a developer who
-  pairs with Rafaela on the Terraform. **Check this reads naturally** (the plan's "Tiago pairing" must say he's on
-  loan from the Checkout team, not on the platform team).
+- **Tiago Neves** joins the platform group only on **Mon 6 Mar 2028** (Handbook 4). In 2027 he is a developer on the **venue tools team** (Handbook 4 has him "still on the Venues team" in Feb 2028)
+  who spends one day a week with Rafaela on the Terraform. Written that way in Part I.
 
 **Proposed episodes** (dates are proposals; weekdays checked with Python; exact times when writing each chapter):
 
@@ -130,9 +128,34 @@ never present it as tested.** Handbook 1's untested Terraform labs should be val
   for public IPs, and AWS account IDs like `111122223333`.
 - No other story's characters appear.
 
+## 5b. Parts I and II as written (2026-12-02)
+
+Episodes as built are in `docs/stagedoor-casebook.md` §6. Differences from the plan in §3: ch. 3 and 6 have a lab
+that uses only local files or the built-in `terraform_data` (no cloud); ch. 4's episode is a security group rename
+(plan: same); ch. 5 is dated Wed 10 Mar and ch. 6 spans Thu 11 – Mon 15 Mar; ch. 7's Route 53 zone and bucket come
+from Leonor's December experiments; ch. 8's modules are `network`, `dns`, `storage`.
+
+| Ch. | Lab | Run? |
+| --- | --- | --- |
+| 2 | two files, plan symbols, saved plan, deleted state; optional AWS bucket | written, not run |
+| 3 | `terraform console` with `cidrsubnet`; `count` vs `for_each` on local files | written, not run (the `cidrsubnet` values were checked by hand) |
+| 4 | `terraform_data` update vs replace; `create_before_destroy`, `prevent_destroy`, `ignore_changes` | written, not run |
+| 5 | `random_password` in state; `state list/show/rm/pull` | written, not run |
+| 6 | a local lock from two terminals; optional S3 bootstrap, migrate, lock object, old-version push | written, not run |
+| 7 | import a PostgreSQL role and database (`cyrilgdn/postgresql`) from a Docker Postgres; optional S3 bucket | written, not run; **check the provider's argument names and the first plan's diffs** |
+| 8 | rename, `moved` into a module, `count` to `for_each`, `removed` | written, not run |
+
+Things to check on the first real run: the provider versions in the labs (`local ~> 2.5`, `random ~> 3.6`, `aws ~> 6.0`,
+`postgresql ~> 1.25`) and the exact wording of plan output and errors; the lock error text on the local backend; whether
+a moves-only plan exits 0 or 2 with `-detailed-exitcode` (ch. 8 says it varies); `terraform_data` with `ignore_changes
+= [input]` (ch. 4 step 5); the `removed` block's plan wording; `-generate-config-out` on a Route 53 zone (ch. 7).
+
+Checks done: unique ids, aria-labelledby and marker references, no unresolved links, balanced tags (a small script,
+not kept); all pages at 375 and 1280 px in light and dark with no horizontal overflow; `all.html` printed with no
+clipped code; figures looked at (Figures 1.2, 3.1, 4.2, 5.1, 6.1, 8.1). Not done: no PDF render (done by the deploy).
+
 ## 6. Next steps
 
-1. Owner says start (§1).
-2. Create `docs/stagedoor-casebook.md` §6 for this book.
-3. Write Part I (ch. 1–4), run the §0 checks from `docs/HANDOFF-handbooks-next.md`, add `handbooks/terraform` to
-   `pdf-build.json`, push. Then Parts II–VI in order, each with its checks.
+1. Part III (ch. 9–12), when the owner says start, with the same checks; then Parts IV–VI in order.
+2. Appendices A (cheat sheet) and B (tools compared) after the chapters they summarise.
+3. When an AWS account exists: run the labs, replace expected outputs with real ones, and validate Handbook 1's Terraform labs.

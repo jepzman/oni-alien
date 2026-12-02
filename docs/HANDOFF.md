@@ -11,7 +11,7 @@ Read in this order:
    - Handbook 2 (Identity and Access in the Cloud; complete: 25 chapters + appendices A–E): `docs/HANDOFF-handbook-2-identity.md`
    - Next handbooks (3 Linux, 4 Kubernetes, 5 Terraform, 6 PostgreSQL, then 7–8; story Stagedoor, `docs/stagedoor-casebook.md`): `docs/HANDOFF-handbooks-next.md`
    - Handbook 4 · Kubernetes in Practice: complete (25 chapters, labs written; models run, cluster labs not yet run), `docs/HANDOFF-handbook-4-kubernetes.md`
-   - Handbook 5 · Infrastructure as Code with Terraform: outline and shelf placeholder only (no chapters; Terraform not installed, labs written-not-run until an AWS account exists), `docs/HANDOFF-handbook-5-terraform.md`
+   - Handbook 5 · Infrastructure as Code with Terraform: Parts I–II written (ch. 1–8 and Appendix C; Terraform not installed, labs written-not-run until an AWS account exists), `docs/HANDOFF-handbook-5-terraform.md`
    - Handbook 3 · Linux for Cloud Engineers (complete: 21 chapters, appendices A–E): `docs/HANDOFF-handbook-3-linux.md`
    - Book 1 (Ana, architect): `docs/HANDOFF-solution-architect.md`
    - Book 2 (Grace, product owner): `docs/HANDOFF-product-owner.md`
