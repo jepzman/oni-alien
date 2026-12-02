@@ -37,7 +37,7 @@ happens to his hope. Learn from it.</p>""",
     entries=[
         # ------------------------------------------------------------------ 1
         dict(
-            slug="credit-vampire", plate_caption="The all-hands, 4 March, 10:02. The model took Pip eleven evenings. The slide took Dorian four seconds.", ring="PER MY LAST EMAIL ✠ GREAT WORK TEAM ✠ I'LL TAKE IT FROM HERE ✠", scrawl="don't send him the file", flagship=True,
+            slug="credit-vampire", plate_image="credit-vampire.jpg", plate_alt="A monochrome Junji Ito-style horror manga illustration of Dorian V. looming behind a dark boardroom table underlit by a laptop beside a WORLD'S BEST TEAM PLAYER mug, wearing a METROVOLT DORIAN V. badge, holding a PIP_Q3_FORECAST_v4 USB tag with an elongated pinky-raised hand, and casting a bat-winged tendril shadow across the Q3 LOAD FORECAST - Dorian's model projector screen.", plate_caption="The all-hands, 4 March, 10:02. The model took Pip eleven evenings. The slide took Dorian four seconds.", ring="WE'RE ONE TEAM ✠ GREAT WORK TEAM ✠ I'LL TAKE IT FROM HERE ✠", scrawl="don't send him the file", flagship=True,
             name="The Credit Vampire", sigil="☾",
             epithet="Feeds on your work by night. Presents it by day.",
             threat=4, habitat="steering committees, all-hands slides, any email that starts “great work team”",
@@ -51,9 +51,9 @@ happens to his hope. Learn from it.</p>""",
                 "Your name has quietly vanished from version 3 of the deck.",
             ],
             counters=[
-                ("The Dawn Ward", "Announce the work before they can present it. A short note to your manager and the people who will use it, the moment it is done.",
+                ("The Dawn Ward", "Announce the work before they can present it. A short note to your manager and the people who will use it—or a two-line post in the shared team channel—the moment it is done.",
                  "“Quick heads-up before Thursday: the Q3 load forecast is finished. Happy to walk anyone through how I built it.”"),
-                ("The Name-Carving Rite", "Put your name in the artefact itself: the cover slide, the file name, the footer, the model's first tab. Vampires hate file names.",
+                ("The Name-Carving Rite", "Put your name in the artefact itself: the cover slide, the file name, the footer, the exported chart subtitle, or a shared link with edit history instead of an unattached copy. Vampires hate file names and version logs.",
                  "<code>Q3-load-forecast_Pip_v4.xlsx</code> · “Prepared by Pip, Grid Planning”"),
                 ("The Invitation Hex", "Ask to present the part you built. Frame it as saving them effort, which it is.",
                  "“Could I take the five minutes on the model? It'll save you questions on the details.”"),

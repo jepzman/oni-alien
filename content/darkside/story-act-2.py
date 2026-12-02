@@ -21,7 +21,7 @@ people.” Pip, flattered, sent it. Dorian replied with a thumbs-up and the word
 <p class="beat"><span>Tuesday 4 March · 10:02 · the atrium all-hands</span></p>
 <p>Four hundred people, one big screen. Slide 7: <i>“Q3 forecast: Dorian's model.”</i> Dorian spoke beautifully
 about “a fresh approach to air-conditioning load in new-build housing”. The fresh approach was Pip's. Pip's name
-appeared nowhere: not in the title, not in the footer, not even in the font. Lord Varnish called it “exactly
+appeared nowhere: not in the title, not in the footer, not in the speaker notes, not even in the file properties. Lord Varnish called it “exactly
 the kind of initiative we need”. Dorian looked humble. Pip clapped, because everyone was clapping, then went to
 the bathroom on floor 9 and stared at the hand dryer for some time.</p>
 <p class="beat"><span>Tuesday 4 March · 14:30</span></p>
@@ -64,19 +64,19 @@ you're not in.</p>
                 know=["It's the second or third time.", "You're never invited to the meetings where your work appears.",
                       "Others have quietly told you the same thing happened to them."],
                 do=["Cast the Dawn Ward every single time: your name and your manager in daylight before the work travels.",
-                    "Keep the Weekly Deeds Scroll so your manager knows what you built.",
+                    'Keep <a href="../act-4/book-of-deeds.html">the Book of Deeds</a> so your manager knows what you built.',
                     "Ask to present the part you built (the Invitation Hex).",
                     "Raise the pattern calmly with your manager, with dates, not adjectives."],
                 avoid="Confronting them in public, or recruiting the others into a whisper campaign.",
                 next="If your manager rewards it or does it too, you're at Hell."),
             hell=dict(
-                who="The Feeder, protected. Or worse: it's your own manager (see Act III, the Credit-Taking Crown).",
+                who='The Feeder, protected. Or worse: it\'s your own manager (see Act III, <a href="../act-3/credit-taking-crown.html">the Credit-Taking Crown</a>).',
                 know=["The culture rewards it: presenters rise, builders don't.", "Your manager is the Vampire, or protects one.",
                       "Your work has disappeared from your review."],
                 do=["Keep a private, dated record of what you built and where it went.",
                     "Build a direct relationship with your skip-level and with the people who use your work.",
                     "Put your name in every artefact, every time, without comment.",
-                    "Decide how long you're willing to feed it (Act III, the Escape Portal)."],
+                    'Decide how long you\'re willing to feed it (<a href="../act-3/escape-portal.html">Act III, the Escape Portal</a>).'],
                 avoid="Sabotage, or going quiet. Both make you smaller; neither makes them smaller.",
                 next="If it's affecting your pay or promotion, raise it formally with HR, with your record."),
         ),
@@ -104,7 +104,7 @@ you're not in.</p>
         ),
         rehearsal=dict(
             title="Scene: Tuesday, 09:12. Pip's desk. Dorian arrives with two coffees.",
-            intro="The counter-spells, said out loud. Read it once, then practise it with a friend. The words matter less than the calm.",
+            intro="Tuesday 09:12, replayed—this time with the counter-spells, said out loud. Read it once, then practise it with a friend. The words matter less than the calm.",
             lines=[
                 ("Dorian", "I hear you've built something special. Send it over? I'll take it from here."),
                 ("", "Pip takes the coffee. Smiles. Does not open his laptop."),

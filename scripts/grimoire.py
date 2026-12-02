@@ -92,6 +92,11 @@ ART = Path(__file__).resolve().parent.parent / "content" / "darkside" / "art"
 
 
 def plate(e, no):
+    if e.get("plate_image"):
+        alt = esc(e.get("plate_alt") or e.get("plate_caption") or e["name"])
+        cap = e.get("plate_caption", "")
+        return (f'<figure class="plate"><img src="../art/{esc(e["plate_image"])}" alt="{alt}">'
+                f'<figcaption><b>Plate {no}</b>{cap}</figcaption></figure>')
     f = ART / f"{e['slug']}.svg"
     if not f.exists():
         return ""
@@ -323,6 +328,8 @@ def render_entry(act, i, e):
 # ---------------------------------------------------------------- an Act's contents
 def render_act(act):
     def thumb(e):
+        if e.get("plate_image"):
+            return f'<span class="card-art" aria-hidden="true"><img src="../art/{esc(e["plate_image"])}" alt=""></span>'
         f = ART / f"{e['slug']}.svg"
         if f.exists():
             return f'<span class="card-art" aria-hidden="true">{f.read_text(encoding="utf-8")}</span>'
@@ -397,6 +404,14 @@ def build(asset):
     ASSET = asset
     acts = {no: a for no in range(1, 9) if (a := load_act(no))}
     PUBLIC.mkdir(parents=True, exist_ok=True)
+    art_out = PUBLIC / "art"
+    art_out.mkdir(exist_ok=True)
+    for act in acts.values():
+        for e in act["entries"]:
+            if e.get("plate_image"):
+                src = ART / e["plate_image"]
+                if src.exists():
+                    (art_out / e["plate_image"]).write_bytes(src.read_bytes())
     (PUBLIC / "index.html").write_text(render_series(acts), encoding="utf-8")
     for no, act in acts.items():
         out = PUBLIC / f"act-{no}"
