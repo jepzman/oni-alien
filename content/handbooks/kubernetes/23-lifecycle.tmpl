@@ -1,0 +1,319 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 23. Body only. Generated into 23-lifecycle.html by scripts/gen_lab_appendix.py. -->
+<header class="opener">
+  <p class="eyebrow">Part VI · Running it</p>
+  <p class="chno">23</p>
+  <h1>Cluster lifecycle</h1>
+  <p class="promise">A cluster isn't built once. Kubernetes ships a new minor version about every four months and supports each for a little over a year, so a cluster you don't upgrade drifts out of support, then into a more expensive kind of support, then into an upgrade it didn't choose. This chapter makes upgrades routine: what changes between versions, how to find what would break before it does, the order that keeps services up, and when it's simpler to build a new cluster than to change the old one.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain Kubernetes' release cycle, EKS's support windows and the version-skew rules.</li>
+      <li>Find manifests that use API versions an upgrade removes, before the upgrade.</li>
+      <li>Upgrade in the right order: control plane, add-ons, then nodes.</li>
+      <li>Choose between upgrading in place and moving to a new cluster.</li>
+      <li>Decide how many clusters to run, and keep them reproducible as code.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch16">Chapter 16</a> (disruption budgets, which every node upgrade depends on) and <a href="#ch20">Chapter 20</a> (Helm and GitOps).</li>
+      <li>Python 3 with PyYAML; kind for the cluster steps.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes on kind, free; EKS variant a real upgrade, about $0.50</dd>
+      <dt>Provider</dt><dd>EKS, with AKS and GKE compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>Both clusters run Kubernetes 1.41, built in March. On Monday 2 October 2028 Rafaela puts the upgrade to 1.42 on the plan: staging on Wednesday 4 October, production in the window that week, before the Maré change freeze starts on Friday. The decision record of <a href="#ch1">Chapter 1</a> promised a cluster “on a version in standard support”, and she wants upgrades to be a thing the platform group does every four months without discussion, not once a year with a project plan.</p>
+  <p>On Tuesday Tiago runs the checks. The EKS console's upgrade insights show one failure: something in the cluster is still asking for an API version that 1.42 no longer serves.</p>
+</aside>
+
+<!-- ======================================================== 23.1 -->
+<h2 class="sec" id="s23-1"><span class="n">23.1</span>Versions, support and skew</h2>
+
+<p class="lead">Kubernetes releases a <span class="term">minor version</span> (1.41, 1.42) about three times a year, with patch releases (1.42.3) for fixes in between. The project supports the three most recent minor versions with patches, which works out to a little over a year for each. Managed services add their own window on top:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 23.1 · A version's life on EKS</caption>
+    <thead><tr><th>Phase</th><th>How long</th><th>Control plane price</th><th>What happens</th></tr></thead>
+    <tbody>
+      <tr><td>Standard support</td><td>14 months from EKS's release of the version</td><td>$0.10 an hour</td><td>patches applied by AWS; the normal state</td></tr>
+      <tr><td>Extended support</td><td>12 months more</td><td>$0.60 an hour</td><td>security patches continue; six times the price, on purpose</td></tr>
+      <tr><td>End of extended support</td><td>&mdash;</td><td>&mdash;</td><td>AWS upgrades the control plane for you, at a time it chooses</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Two rules bound how fast you can move. EKS upgrades the control plane <strong>one minor version at a time</strong>, so a cluster two versions behind needs two upgrades. And the <span class="term">version skew policy</span> says which components may differ: kubelets may be <strong>up to three minor versions older</strong> than the API server, never newer; <code>kubectl</code> works within one version either side. That's why the order is control plane first, nodes after: for the length of the upgrade, nodes are one version behind, which is allowed.</p>
+
+<p>The arithmetic that makes upgrades a habit: with a new version every four months and fourteen months of standard support, you can skip at most two versions in a row before you're out of standard support. Stagedoor's rule is simpler: upgrade every version, staging within a month of EKS releasing it, production within two.</p>
+
+<!-- ======================================================== 23.2 -->
+<h2 class="sec" id="s23-2"><span class="n">23.2</span>Deprecated and removed APIs</h2>
+
+<p>Most of a minor version's changes are additions. The ones that break things are <strong>API removals</strong>: a beta version of an API (<code>policy/v1beta1</code> for PodDisruptionBudgets, <code>batch/v1beta1</code> for CronJobs) is deprecated when its stable replacement arrives and removed a few releases later. Kubernetes' deprecation policy promises that a stable (<code>v1</code>) API is never removed within Kubernetes 1.x, and that a beta API stays at least nine months or three releases after its deprecation. Since 1.24, new beta APIs are also off by default, so fewer clusters come to depend on them.</p>
+
+<p>The surprising part is <em>what</em> breaks. Objects already stored in the cluster are fine: the API server stores each kind once and converts it to whichever version a client asks for, so a PodDisruptionBudget created as <code>v1beta1</code> years ago is still there after <code>v1beta1</code> is removed, readable as <code>policy/v1</code>. What breaks is every client that still <em>asks</em> for the removed version:</p>
+
+<ul>
+  <li>Manifests in Git and charts pinned to old versions: the next sync or <code>helm upgrade</code> fails with <em>no matches for kind … in version …</em>.</li>
+  <li>Controllers and operators built against old client libraries: they fail to list or watch, often quietly.</li>
+  <li>Scripts and dashboards that call the API directly.</li>
+</ul>
+
+<p>Four ways to find them before the upgrade, best used together:</p>
+<ul>
+  <li><strong>Render and check what you deploy.</strong> <code>helm template</code> every chart at its pinned version, <code>kubectl kustomize</code> every overlay, and compare the API versions against the target version's removals; tools such as Pluto and kube-no-trouble do it with a maintained list, and the lab's <code>apicheck.py</code> does it in fifty lines.</li>
+  <li><strong>Ask the cluster who still calls them.</strong> The API server counts requests to deprecated APIs in the <code>apiserver_requested_deprecated_apis</code> metric and sends a warning header that <code>kubectl</code> prints. On EKS, <strong>upgrade insights</strong> read the audit trail for you and list deprecated API calls with the client that made them.</li>
+  <li><strong>Read the release notes</strong> for the target version and for each add-on: the removals are listed in a section of their own.</li>
+  <li><strong>Upgrade staging first</strong> and run the deployment pipeline against it. The checks above miss things; staging, used for real, misses less.</li>
+</ul>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">An API removal doesn't break what's in the cluster; it breaks whatever still asks for the old version. Find the askers, in Git, in charts and in controllers, before the upgrade, because the control plane can't be downgraded after it.</p>
+</div>
+
+<!-- ======================================================== 23.3 -->
+<h2 class="sec" id="s23-3"><span class="n">23.3</span>The order of an upgrade</h2>
+
+<figure class="wide" id="fig23-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 240" role="img" aria-labelledby="fig23-1-t fig23-1-d">
+      <title id="fig23-1-t">An in-place upgrade, in order</title>
+      <desc id="fig23-1-d">Five steps from left to right. One, prepare: release notes, removed APIs in rendered manifests and upgrade insights, add-on compatibility, budgets on every multi-replica service. Two, control plane: one minor version, managed by EKS, about ten to fifteen minutes, the API stays available, and there's no way back. Three, add-ons: the EKS managed ones such as VPC CNI, CoreDNS, kube-proxy and the Pod Identity agent, then the ones you installed, such as Karpenter, KEDA, Argo CD, Kyverno and Envoy Gateway, each to a version that supports the new Kubernetes version. Four, nodes: new node images at the new version, replaced gradually, respecting disruption budgets, by Karpenter drift or a managed node group update. Five, verify: the pipeline deploys, the dashboards are normal, and the old version is recorded as gone. Staging goes through all five before production starts.</desc>
+      <defs><marker id="c23ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="node" x="6" y="20" width="136" height="180" rx="5"/><text class="t-label" x="16" y="42">1 prepare</text><text class="t-small" x="16" y="66">release notes</text><text class="t-small" x="16" y="84">removed APIs:</text><text class="t-small" x="16" y="100">rendered manifests,</text><text class="t-small" x="16" y="116">upgrade insights</text><text class="t-small" x="16" y="134">add-on versions</text><text class="t-small" x="16" y="152">budgets in place</text>
+      <path class="wire" d="M142 110 H158" marker-end="url(#c23ah)"/>
+      <rect class="node-accent" x="160" y="20" width="136" height="180" rx="5"/><text class="t-label on-accent" x="170" y="42">2 control plane</text><text class="t-small on-accent" x="170" y="66">one minor version</text><text class="t-small on-accent" x="170" y="84">run by EKS,</text><text class="t-small on-accent" x="170" y="100">10–15 minutes,</text><text class="t-small on-accent" x="170" y="116">API stays up</text><text class="t-small on-accent" x="170" y="152">no way back</text>
+      <path class="wire" d="M296 110 H312" marker-end="url(#c23ah)"/>
+      <rect class="node" x="314" y="20" width="136" height="180" rx="5"/><text class="t-label" x="324" y="42">3 add-ons</text><text class="t-small" x="324" y="66">EKS managed:</text><text class="t-small" x="324" y="84">VPC CNI, CoreDNS,</text><text class="t-small" x="324" y="100">kube-proxy, agents</text><text class="t-small" x="324" y="124">yours: Karpenter,</text><text class="t-small" x="324" y="140">KEDA, Argo CD,</text><text class="t-small" x="324" y="156">Kyverno, gateway</text>
+      <path class="wire" d="M450 110 H466" marker-end="url(#c23ah)"/>
+      <rect class="node" x="468" y="20" width="136" height="180" rx="5"/><text class="t-label" x="478" y="42">4 nodes</text><text class="t-small" x="478" y="66">new node images</text><text class="t-small" x="478" y="84">replaced gradually</text><text class="t-small" x="478" y="100">within budgets</text><text class="t-small" x="478" y="124">Karpenter drift or</text><text class="t-small" x="478" y="140">node group update</text>
+      <path class="wire" d="M604 110 H620" marker-end="url(#c23ah)"/>
+      <rect class="node" x="622" y="20" width="132" height="180" rx="5"/><text class="t-label" x="632" y="42">5 verify</text><text class="t-small" x="632" y="66">pipeline deploys</text><text class="t-small" x="632" y="84">dashboards normal</text><text class="t-small" x="632" y="100">record the version</text>
+      <text class="t-small" x="380" y="226" text-anchor="middle">staging through all five steps first; production after it has run for a while</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 23.1</b> Control plane before nodes, because nodes may lag behind it but never lead it. Only step 2 can't be undone.</figcaption>
+</figure>
+
+<p>Step by step, on EKS:</p>
+<ol>
+  <li><strong>Control plane.</strong> <code>eksctl upgrade cluster</code>, Terraform's <code>version</code>, or the console. EKS replaces the API servers one at a time behind the endpoint, so the API stays available, with the occasional dropped watch that well-written controllers retry. There is no downgrade: if something is badly wrong afterwards, the way back is a new cluster at the old version.</li>
+  <li><strong>Add-ons.</strong> Each EKS managed add-on has versions per Kubernetes version (<code>aws eks describe-addon-versions</code>); update them to the default or latest for the new version. For add-ons you installed with Helm, check each project's compatibility table: Karpenter, KEDA, Argo CD, Kyverno and the gateway all publish one, and some must be upgraded <em>before</em> the control plane. In a GitOps setup (<a href="#ch20">Chapter 20</a>) that's a pull request per add-on, through staging.</li>
+  <li><strong>Nodes.</strong> New nodes need a node image built for the new version. With Karpenter, the EC2NodeClass selects images by an alias such as <code>al2023@latest</code> or a pinned version; when the selected image changes, Karpenter marks existing nodes as <em>drifted</em> and replaces them, within the NodePool's disruption budgets and the pods' PDBs (<a href="#ch16">Chapter 16</a>). A managed node group does the same with its own surge settings. Either way, it's <a href="#ch16">Chapter 16</a>'s drain, a node at a time, which is why the budgets came first.</li>
+</ol>
+
+<p>On a small cluster the whole thing takes an hour or two, most of it waiting for nodes. On a large one, the nodes take most of a day, and that's fine: the skew policy allows it.</p>
+
+<!-- ======================================================== 23.4 -->
+<h2 class="sec" id="s23-4"><span class="n">23.4</span>In place, or a new cluster</h2>
+
+<p>The alternative to upgrading a cluster is replacing it: build a new cluster at the new version, deploy everything to it, move traffic across, and delete the old one. It's called a <span class="term">blue/green cluster</span> upgrade, like a blue/green deployment one level up.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 23.2 · In-place versus blue/green cluster upgrades</caption>
+    <thead><tr><th></th><th>In place</th><th>Blue/green clusters</th></tr></thead>
+    <tbody>
+      <tr><td>Way back</td><td>none for the control plane; nodes and add-ons can be rolled back</td><td>move traffic back to the old cluster, until it's deleted</td></tr>
+      <tr><td>Can skip versions</td><td>no, one minor at a time</td><td>yes: the new cluster starts at any supported version</td></tr>
+      <tr><td>Needs</td><td>disruption budgets, compatible add-ons</td><td>everything as code, traffic you can shift (DNS weights, the gateway in front), state outside the cluster</td></tr>
+      <tr><td>Cost</td><td>none extra</td><td>two clusters for the length of the move</td></tr>
+      <tr><td>Hard parts</td><td>add-on ordering, long node rotations</td><td>persistent volumes, IP allow-lists elsewhere that name the old cluster, in-flight jobs</td></tr>
+      <tr><td>Best for</td><td>routine, every version</td><td>big jumps, risky changes (a new CNI, a new account or VPC), proving the cluster can be rebuilt</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Most teams upgrade in place as routine and keep blue/green for the changes in-place can't do. Being <em>able</em> to build a new cluster matters even if you rarely do: it's the same ability that recovers from a cluster lost to a bad change, a deleted account or a region.</p>
+
+<p><strong>Clusters as code.</strong> That ability comes from having nothing in the cluster that isn't in Git. The cluster, its node pools and IAM in Terraform (or eksctl files, as this book's lab uses); add-ons and services through Argo CD from the deployment repository (<a href="#ch20">Chapter 20</a>); secrets in Secrets Manager, fetched by External Secrets (<a href="#ch6">Chapter 6</a>); data outside the cluster on RDS and S3 (<a href="#ch8">Chapter 8</a>). Test it once a year by building a staging cluster from nothing and timing how long it takes to serve traffic.</p>
+
+<!-- ======================================================== 23.5 -->
+<h2 class="sec" id="s23-5"><span class="n">23.5</span>One cluster or many</h2>
+
+<p>Each cluster has a fixed cost (the control plane fee, a set of add-ons, an upgrade every four months) and a blast radius (a bad change to the cluster reaches everything in it). The common reasons for another cluster:</p>
+<ul>
+  <li><strong>Environments.</strong> Staging separate from production, so a cluster-level change can be tried somewhere real first. Nearly everyone does this.</li>
+  <li><strong>Regions.</strong> A cluster doesn't span regions; serving from two needs two.</li>
+  <li><strong>Hard isolation.</strong> Workloads that mustn't share a control plane or nodes with others: other customers' code, regulated data, Stagedoor's payment service (which is why it stays on ECS Fargate, <a href="#ch1">Chapter 1</a>).</li>
+  <li><strong>Scale or very different needs.</strong> GPU training next to a web shop; a cluster near the limits of a single control plane.</li>
+</ul>
+<p>The reasons that usually <em>aren't</em> enough: one cluster per team (namespaces, RBAC, quotas and policies of Part V do that job), or per service. Many small clusters multiply upgrades and add-ons; that's work the platform group of three can't absorb. Stagedoor runs two, staging and production, in one region, eu-west-1.</p>
+
+<div class="box box-provider">
+  <p class="label">On AKS and GKE</p>
+  <p>Both release the same Kubernetes versions on their own schedules and support each for about a year, with paid long-term support options (AKS's LTS for selected versions, on the Premium tier; GKE's extended channel). Both offer <strong>automatic upgrades</strong>: GKE through release channels (Rapid, Regular, Stable) with maintenance windows and exclusions, AKS through auto-upgrade channels and planned maintenance windows. EKS can upgrade node images automatically (Auto Mode, or Karpenter with a floating image alias) but leaves control-plane upgrades to you until extended support ends. GKE also flags deprecated API use and pauses automatic upgrades when it finds it; AKS shows deprecated API use in its diagnostics and can stop an upgrade that would break it.</p>
+</div>
+
+<!-- ======================================================== 23.6 -->
+<h2 class="sec" id="s23-6"><span class="n">23.6</span>Lab: find what an upgrade breaks, then upgrade</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 23 · Removed APIs, and a blue/green cluster on kind</p>
+  <p><strong>You'll</strong> check a third-party chart's rendered manifests against three target versions and see which would fail where, fix them, then move a workload from a cluster at an older version to a new one, the blue/green way, which is how kind clusters are “upgraded”. On EKS, you'll do a real in-place upgrade. <strong>You need</strong> Python 3 with PyYAML, <code>apicheck.py</code> and <code>old-chart.yaml</code> from the lab folder, kind and <code>kubectl</code>. <strong>Cost:</strong> nothing on kind; about $0.50 on EKS.</p>
+  <p><strong>What was run for this book:</strong> steps 1–2, outputs as printed. Steps 3–4 and the EKS variant are <strong>written, not run</strong> (kind couldn't start a cluster where this book was written, <a href="#appC">Appendix C</a>).</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The checker.</strong> A table of real removals from Kubernetes' deprecation guide, and a loop over rendered manifests:
+<p class="code-title"><span>apicheck.py</span><span>Python 3.8+, PyYAML</span></p>
+{{FILE:apicheck.py}}
+  And what <code>helm template</code> printed for an old, pinned version of a third-party chart:
+<p class="code-title"><span>old-chart.yaml</span><span>YAML</span></p>
+{{FILE:old-chart.yaml}}</li>
+  <li><strong>Three targets.</strong>
+<pre><code>python3 apicheck.py 1.23 old-chart.yaml
+python3 apicheck.py 1.25 old-chart.yaml; echo "exit $?"</code></pre>
+<pre><code>ok       Deployment/metrics-exporter                apps/v1
+ok       Service/metrics-exporter                   v1
+ok       HorizontalPodAutoscaler/metrics-exporter   autoscaling/v2beta2 (removed in 1.26, later)
+soon     PodDisruptionBudget/metrics-exporter       policy/v1beta1 is removed in 1.25: plan the move to policy/v1
+soon     CronJob/metrics-exporter-cleanup           batch/v1beta1 is removed in 1.25: plan the move to batch/v1
+ok       Ingress/metrics-exporter                   networking.k8s.io/v1
+
+Nothing removed by 1.23.</code></pre>
+<pre><code>ok       Deployment/metrics-exporter                apps/v1
+ok       Service/metrics-exporter                   v1
+soon     HorizontalPodAutoscaler/metrics-exporter   autoscaling/v2beta2 is removed in 1.26: plan the move to autoscaling/v2
+REMOVED  PodDisruptionBudget/metrics-exporter       policy/v1beta1 is gone in 1.25: use policy/v1
+REMOVED  CronJob/metrics-exporter-cleanup           batch/v1beta1 is gone in 1.25: use batch/v1
+ok       Ingress/metrics-exporter                   networking.k8s.io/v1
+
+2 object(s) would fail to apply on 1.25.
+exit 1</code></pre>
+  At 1.23 this chart works and gives two warnings two versions ahead; at 1.25 two of its objects would fail to apply, and the exit code lets a CI job stop the upgrade's pull request. The fix is rarely editing the rendered YAML: it's moving to a chart version that uses the new APIs, which is a change of its own to test (defaults, value names and ports change between chart versions too). For your own manifests, the <code>kubectl convert</code> plugin rewrites old versions to new ones. Before using the table for a real upgrade, add the target version's removals from its release notes.</li>
+  <li><strong>Blue: a cluster at an older version.</strong> kind clusters can't be upgraded in place; each node is a container from a <code>kindest/node</code> image of one version. Pick the image for the minor version before your kind's default from the kind release notes (they list the image and digest for each), then:
+<pre><code>kind create cluster --name blue --image kindest/node:vOLDER
+kubectl --context kind-blue create deployment hello --image=registry.k8s.io/pause:3.10 --replicas=3
+kubectl --context kind-blue get nodes</code></pre>
+  Expect one node at the older version.</li>
+  <li><strong>Green, and the move.</strong> A new cluster at kind's default version, the same manifests, then check and delete the old one:
+<pre><code>kind create cluster --name green
+kubectl --context kind-blue get deployment hello -o yaml \
+  | kubectl --context kind-green apply -f -
+kubectl --context kind-green rollout status deployment hello
+kubectl --context kind-green get nodes
+kind delete cluster --name blue</code></pre>
+  The <code>apply</code> warns about or refuses some server-set fields (<code>resourceVersion</code>, <code>uid</code>) and works for the rest; that's why real blue/green moves come from Git, not from the old cluster. With Argo CD (<a href="#ch20">Chapter 20</a>), adding the new cluster to the ApplicationSet does this step for every service at once. Delete <code>green</code> when done.</li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS (written, not yet run)</p>
+  <p>A real in-place upgrade needs a cluster one version below the newest, which is why sitting 5 started at <code>1.OLD</code> (<a href="#ch22">Chapter 22</a>'s EKS box). To choose it, list the versions and pick the newest but one that is still in <em>standard</em> support (in extended support the control plane costs $0.60 an hour, not $0.10). If you started at the default version, <code>./lab-down.sh</code> and start again at the older one, about 20 minutes and $0.10 more. Then:</p>
+<pre><code>aws eks describe-cluster-versions --query 'clusterVersions[].[clusterVersion,versionStatus]' --output text
+kubectl version                                        # Server Version: v1.OLD...
+aws eks list-insights --cluster-name hb4-lab --region eu-west-1 \
+  --query 'insights[].[name,insightStatus.status]' --output text
+eksctl upgrade cluster --name hb4-lab --region eu-west-1 --version 1.NEW --approve        # 10-15 minutes
+for a in vpc-cni coredns kube-proxy eks-pod-identity-agent; do
+  v=$(aws eks describe-addon-versions --addon-name "$a" --kubernetes-version 1.NEW \
+      --query 'addons[0].addonVersions[0].addonVersion' --output text)
+  aws eks update-addon --cluster-name hb4-lab --region eu-west-1 --addon-name "$a" --addon-version "$v"
+done
+eksctl upgrade nodegroup --cluster hb4-lab --region eu-west-1 --name lab --kubernetes-version 1.NEW
+kubectl get nodes</code></pre>
+  <p>Expect the insights to pass (the lab cluster runs nothing old), the control plane upgrade to take ten to fifteen minutes with <code>kubectl</code> working throughout, and the node group to replace both nodes one at a time, ending with both at the new version. About an hour of the sitting, $0.50 of it. Keep the cluster for <a href="#ch24">Chapter 24</a>.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Run <code>apicheck.py</code> over every chart and overlay in <a href="#ch20">Chapter 20</a>'s deployment repository from a CI job, failing on <code>REMOVED</code> for the next version. (2) Read the release notes of the newest Kubernetes version and add its removals to the table, or note that there are none. (3) Write the upgrade runbook for Stagedoor's production cluster: the order, who approves each step, what's checked between steps, and the stopping rule.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: staging on Wednesday, production after Maré</p>
+  <p>The insight named the client: Argo CD, applying an old pinned version of a third-party metrics exporter's chart that nobody had touched since March. Rendering every chart through Tiago's check found the same object and nothing else. On Wednesday 4 October at 09:00 the chart moved to a current version in staging; its new release had renamed the metrics port, which broke one dashboard, found and fixed by 10:30. Staging's control plane went to 1.42 at 11:00, add-ons by 12:00, and Karpenter had replaced every node by 15:40, inside the budgets of <a href="#ch16">Chapter 16</a>. The pipeline deployed all twenty-four services to it before the end of the day.</p>
+  <p>Then Rafaela and Sasha moved the production upgrade to <strong>Tuesday 17 October</strong>, after Maré. Nothing was wrong; the point of the change freeze is that the week before the biggest on-sale in the company's history isn't the week to find out. Production 1.41 has months of standard support left. The upgrade happened on the 17th, as planned, without anyone noticing, which is the goal.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s23-7"><span class="n">23.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 23.3 · Upgrade symptoms, first questions, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First question</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Sync or <code>helm upgrade</code> fails: <em>no matches for kind … in version …</em></td><td>which API version does the manifest use?</td><td>a removed API in Git or a pinned chart; move to a chart version or manifest using the stable API</td></tr>
+      <tr><td>Node upgrade stuck for hours</td><td>which node is draining, and which pod won't leave?</td><td>a PDB that allows no disruption (<a href="#ch16">Chapter 16</a>), a single-replica service with a budget, or a pod with a long grace period</td></tr>
+      <tr><td>A controller stops working after the upgrade</td><td>is its version compatible with the new Kubernetes version?</td><td>an add-on not upgraded first, or built against a removed API</td></tr>
+      <tr><td>The control plane bill jumped sixfold</td><td>which version is the cluster on?</td><td>the version entered extended support ($0.60 an hour); upgrade</td></tr>
+      <tr><td>Pods fail on new nodes only</td><td>what differs between the node images?</td><td>a new kernel, container runtime or cgroup behaviour; compare in staging, pin the image until fixed</td></tr>
+      <tr><td><code>eksctl upgrade cluster</code> refuses</td><td>how many versions is the jump?</td><td>more than one minor version at once; upgrade one at a time</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum23">
+  <h2 class="sec" id="sum23"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Kubernetes ships a minor version about every four months; EKS gives each 14 months of standard support, then 12 of extended support at six times the price.</li>
+    <li>Upgrade the control plane one minor version at a time, then add-ons, then nodes; kubelets may lag the API server by up to three versions, never lead it.</li>
+    <li>API removals break whatever still <em>asks</em> for the old version, not stored objects: check rendered manifests, upgrade insights and release notes, and upgrade staging first.</li>
+    <li>Upgrade in place as routine; use blue/green clusters for big jumps and risky changes, and keep everything as code so a cluster can always be rebuilt.</li>
+    <li>Run as few clusters as the reasons demand: environments, regions and hard isolation, not one per team.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Minor version</dt><dd>A Kubernetes release such as 1.42, published about three times a year, which can add, deprecate and remove APIs.</dd>
+    <dt>Version skew policy</dt><dd>Kubernetes' rules for which component versions may run together: kubelets up to three minor versions older than the API server, never newer.</dd>
+    <dt>Extended support</dt><dd>EKS's paid period after standard support, with security patches at a higher control-plane price.</dd>
+    <dt>Upgrade insights</dt><dd>EKS checks that report issues for the next version, including deprecated API calls and the clients making them.</dd>
+    <dt>Blue/green cluster upgrade</dt><dd>Moving workloads to a new cluster at the new version and retiring the old one, instead of upgrading in place.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why can't nodes be upgraded before the control plane? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>The version skew policy allows kubelets to be older than the API server (up to three minor versions) but never newer; a kubelet ahead of the API server may use APIs or behaviour the server doesn't have.</p></details>
+    </li>
+    <li>
+      <p>A PodDisruptionBudget was created as <code>policy/v1beta1</code> in 2021. Explain what happens to it when the cluster is upgraded to 1.25. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Nothing happens to the object: the API server stores it once and serves it as <code>policy/v1</code>, so it keeps working. What fails is any client that still sends or requests <code>policy/v1beta1</code>, such as the manifest in Git or a chart that created it: the next apply gets <em>no matches for kind PodDisruptionBudget in version policy/v1beta1</em>.</p></details>
+    </li>
+    <li>
+      <p>Your EKS cluster is on a version entering extended support next month, two versions behind the newest. Plan the upgrade. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Two in-place upgrades, one minor version each (EKS won't skip), each through staging first: check removed APIs for both target versions, upgrade add-ons that must move first, control plane, add-ons, nodes, verify, then repeat for the second version. Alternatively, build a new cluster at the newest version and move to it (blue/green), which skips the intermediate version and is worth it if the in-place path needs many add-on changes anyway.</p></details>
+    </li>
+    <li>
+      <p>The node phase of an upgrade has been stuck for two hours. Where do you look? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Which node is being drained and which pods remain on it (<code>kubectl get pods -A --field-selector spec.nodeName=NODE</code>), then the PDBs covering those pods (<code>kubectl get pdb -A</code>: any with <code>ALLOWED DISRUPTIONS 0</code>?), and Karpenter's or the node group's events. Usual causes: a budget that can never allow an eviction, such as <code>minAvailable</code> equal to the replica count or a single replica with <code>maxUnavailable: 0</code>, unhealthy pods counted against the budget, or a long termination grace period.</p></details>
+    </li>
+    <li>
+      <p>Design Stagedoor's upgrade routine for the year. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Every minor version, staging within a month of EKS releasing it and production within two, never inside an on-sale freeze. A checklist per upgrade: release notes, rendered-manifest API check in CI, upgrade insights, add-on compatibility, budgets. Order: add-ons that must lead, control plane, managed add-ons, other add-ons, nodes via Karpenter drift. A named owner, a change ticket and an announcement; a yearly rebuild of staging from nothing to prove clusters as code. A dashboard showing each cluster's version and support end date.</p></details>
+    </li>
+    <li>
+      <p>Compare in-place and blue/green upgrades for a cluster that also needs a new VPC. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>In place can't change the VPC of an EKS cluster, so a new VPC needs a new cluster anyway: blue/green is the only option, and the version upgrade can come with it at no extra cost. It needs everything in Git, traffic that can shift (DNS weights or the load balancer in front), state outside the cluster, and allow-lists updated for the new addresses. In-place stays the right choice for routine version upgrades with nothing else changing.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes: <a href="https://kubernetes.io/releases/version-skew-policy/">Version skew policy</a> and the <a href="https://kubernetes.io/docs/reference/using-api/deprecation-guide/">Deprecated API migration guide</a>.</li>
+    <li>Amazon EKS: <a href="https://docs.aws.amazon.com/eks/latest/userguide/kubernetes-versions.html">Kubernetes versions and support</a>, and <a href="https://docs.aws.amazon.com/eks/latest/best-practices/cluster-upgrades.html">cluster upgrade best practices</a>.</li>
+    <li>Karpenter: <a href="https://karpenter.sh/docs/concepts/disruption/">Disruption</a> (drift and budgets).</li>
+    <li>On this shelf: Handbook 5, Infrastructure as Code with Terraform (clusters, node pools and IAM as code).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch24">24 · Cost</a></div>
+</nav>

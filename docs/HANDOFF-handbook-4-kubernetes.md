@@ -1,8 +1,8 @@
 # Handoff: Handbook 4 · Kubernetes in Practice
 
-Status as of **2026-12-02**: **Parts I–IV (chapters 1–16) and Appendix C written and checked; `next=17`.** Progress: §7;
+Status as of **2026-12-02**: **complete: all 25 chapters and Appendices A–E written and checked; `next` removed from `book.py`.** Parts I–IV deployed with PRs #58 and #59; Parts V–VI and Appendices A–B deployed together after them. Progress: §7;
 this book's own conventions (owner: "make the better judgment on what fits"): §8. The book is
-registered and on the shelf as "coming soon · 25 chapters planned", with a "next up" badge on Chapter 1. Outline,
+on the shelf, complete. Outline,
 story (§3, team leads named), the two-track lab plan (kind and EKS, §4) and the EKS budget guardrails (§4.2) are
 approved. **Every lab is written, not run** (§4.3) until the owner runs them on their own machine. The story moves into
 `docs/stagedoor-casebook.md` §5 when Part I is written.
@@ -294,7 +294,7 @@ DevOps notebook (blue-green, canary, autoscaling, GitOps) for ch. 5, 15 and 20.
 
 ## 6. Next steps
 
-Owner said start (2026-12-01); Part I done (§7). Remaining:
+Owner said start (2026-12-01); all six parts done (§7). Remaining:
 
 1. ~~Copy the story into the casebook~~ (done with Part I).
 2. ~~Write Part I (ch. 1–3)~~ done. Then Part II (ch. 4–8) with labs marked as in §4.3; run the page checks in `docs/HANDOFF-handbooks-next.md` §0
@@ -479,3 +479,69 @@ numbers; metrics-server's `components.yaml` URL and `--kubelet-insecure-tls` on 
 the `keda-hpa-<name>` HPA name; Karpenter v1 field names (`consolidateAfter`, `budgets` with `schedule`/`duration`,
 `expireAfter`, `alias: al2023@latest`) and the pause image; the metrics-server EKS add-on name; t3.medium allocatable
 memory on EKS (~3.4 GiB stated).
+
+### Part V (chapters 17–21): written 2026-12-02
+
+| Ch. | Story (casebook §5) | Lab | Run here? | EKS variant |
+| --- | --- | --- | --- | --- |
+| 17 | 18 Sep access review, `trial-diogo` | `rbaccheck.py`; team role + RoleBinding, `auth can-i --as`, a Secret read through a pod, finding cluster-admin bindings | `rbaccheck.py` **run**; kind steps **written, not run** | access entry + `AmazonEKSViewPolicy` for one namespace with a test role: **written, not run** |
+| 18 | 19 Sep, two IAM user keys in Secrets | `iamcheck.py`; decode a pod's token; `create token --audience`; automount off; search for key-shaped values | `iamcheck.py` **run**; kind steps **written, not run** | S3 bucket, policy, Pod Identity association, allowed and denied reads: **written, not run** |
+| 19 | 18 Sep audit → 2 Oct enforce | `admit.py` + `pods-to-check.yaml`; PSA labels; a CEL ValidatingAdmissionPolicy; Kyverno audit → enforce | `admit.py` **run**; kind steps **written, not run** | same + cosign/KMS signature check (outline, points to Kyverno's docs): **written, not run** |
+| 20 | 20 Sep, Argo CD vs KEDA on replicas | `posters-deploy` base + staging/production/kind overlays; render, diff, admit; the no-selector PDB; Argo CD sync and self-heal | steps 1–4 **run** with kubectl v1.37.3 / Kustomize v5.8.1; Argo CD steps **written, not run** | same with an ECR overlay: **written, not run** |
+| 21 | 26 Sep, `door-sync` in 15 minutes | `newservice.py` end to end (render + admit), a critical service with KEDA; a design exercise (the platform contract) | steps 1–3 **run** | none (design) |
+
+Bugs found by running Part V's labs for real (all fixed and written into the chapters as lessons):
+- **Kustomize doesn't add a selector to a PodDisruptionBudget that has none**: the first `posters-deploy` base
+  rendered a budget selecting no pods (ch. 20 step 4 now reproduces it on purpose).
+- **Kustomize's `labels` with `includeSelectors: true` also rewrites NetworkPolicy peer selectors**: the first
+  `newservice.py` produced a policy that would have blocked all gateway traffic. The template now uses
+  `includeSelectors: false`, `includeTemplates: true` and explicit selectors (ch. 21 explains).
+- Envoy Gateway's proxies run in `envoy-gateway-system`, not the Gateway's namespace: the template's policy allows
+  that namespace.
+- Critical services in the template had a fixed `replicas` in the overlay, contradicting ch. 15 and 20: they now get
+  a KEDA ScaledObject with per-environment minimums and no `replicas`.
+
+Other changes: `scripts/build_handbooks.py` now publishes `lab/` subfolders (`posters-deploy/`); `book.css` lets
+code-block titles wrap (`.code-title span { overflow-wrap: anywhere }`), fixing a 20 px overflow at 375 px caused by
+a long file path (affects every handbook's code titles harmlessly).
+
+Checks run for Part V: 33 printed lab files identical (now including subfolder files); 59 YAML documents sound; ids,
+markers and links resolve; 6 new figures inspected (fixed Figures 18.1 and 20.1); no overflow at 375 px after the
+CSS fix; print clipping 0.
+
+Facts to check on the first real run: EKS access policy names and `--access-scope` syntax; Pod Identity session tag
+names and the `AWS_CONTAINER_CREDENTIALS_FULL_URI` variable; Kyverno's rule-level `validate.failureAction`
+(1.13+) and its webhook name in error messages; PSA's error message format; the ValidatingAdmissionPolicy error
+format; Argo CD install URL and `ignoreDifferences` syntax; Envoy proxies' `app.kubernetes.io/name: envoy` label;
+`kubeadm:cluster-admins` binding on kind; AWS's managed Argo CD capability for EKS.
+
+### Part VI (chapters 22–25) and Appendices A–B: written 2026-12-02 — the book is complete
+
+| Ch. | Story (casebook §5) | Lab | Run here? | EKS variant |
+| --- | --- | --- | --- | --- |
+| 22 | Tue 3 Oct, events crash loop (`CACHE_TTL: 5m`), 11 minutes | `podcheck.py` + `broken-pods.json` (triage by pod state); four broken deployments; ephemeral container into distroless; a debug copy | `podcheck.py` **run**; kind steps **written, not run** | sitting 5 starts at `1.OLD` (`./lab-up.sh 4`); audit log on for minutes, a Logs Insights query: **written, not run** |
+| 23 | Tue 3 Oct insight, Wed 4 Oct staging 1.41→1.42; production moved to Tue 17 Oct | `apicheck.py` + `old-chart.yaml` (real removals 1.16–1.32) at 1.23/1.25; blue/green kind clusters | `apicheck.py` **run**; kind steps **written, not run** | a real in-place upgrade: insights, control plane, four managed add-ons, node group: **written, not run** |
+| 24 | Thu 5 Oct first cost report, $861 | `costcalc.py` (requests vs p95 use, idle split CPU/memory, right-sized, Graviton); requests vs `kubectl top`; per-namespace sum | `costcalc.py` **run**; kind steps **written, not run** | same on t3.medium; a Cost Explorer query by service ($0.01): **written, not run** |
+| 25 | Mon 2 Oct review, Thu 5 Oct tabletop, Fri 13 Oct on-sale, Tue 17 Oct decision review | `capacity.py` (pods/nodes with and without a zone spare); `zoneloss.yaml` (Honor vs Ignore after `docker stop lab-worker2`); a tabletop | `capacity.py` **run**; kind steps **written, not run** | ARC zonal shift on the cluster, then `lab-down.sh` + `leftovers.sh`, the track's last clean-up: **written, not run** |
+
+Appendix A (kubectl and manifest cheat sheet, eight tables by question) and Appendix B (EKS/AKS/GKE translation,
+four tables) are plain pages. `book.py` no longer has `next`: the shelf shows the book as complete.
+
+Decisions made while writing Part VI:
+- **Batch was already on Spot** (canon ch. 14–15), so ch. 24's levers are right-sizing, node shape (idle is mostly
+  memory: m5 has 4 GiB per vCPU, services ask for about 1) and Graviton; `costcalc.py` keeps batch on Spot in every
+  scenario. Spot and Graviton prices are labelled assumptions (35% and 80% of on-demand).
+- The 1.42 API removal in ch. 23's story is deliberately **unnamed** (a future version); the lab's table holds only real
+  removals. Sitting 5 starts one version below the newest so ch. 23's upgrade needs no second cluster.
+- Maré plan: admission 1,000 fans/s (canon: one checkout pod per 25 fans/s → 40), run 60 (20 per zone) to survive a
+  zone at full rate: 24 vs 18 `m5.large`, $0.64/hour more. Payment slowdown 10:07–10:13 handled by lowering admission
+  to 700/s; sold out 10:24. Zonal shift wasn't enabled on production until the tabletop found it.
+
+Checks run for Part VI: 39 printed lab files identical; 67 YAML documents sound; ids, markers and links resolve;
+5 new figures inspected at 1280 px light and dark (none needed fixing); no overflow at 375 px; print clipping 0.
+
+Facts to check on the first real run: `kubectl debug --profile=restricted` with a non-root image under PSA restricted;
+`gcr.io/distroless/python3-debian12:nonroot` having `python3` on its path; eksctl `utils update-cluster-logging`
+flags; `aws eks describe-cluster-versions` field `versionStatus`; `list-insights` field names; `eksctl upgrade
+nodegroup --kubernetes-version`; EKS zonal shift config flag and the `arc-zonal-shift` resource identifier for a
+cluster; node eviction timing on kind after `docker stop`; terminating pods excluded from spread counts.
