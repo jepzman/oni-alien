@@ -1,6 +1,6 @@
 # Outlines: Deep dive 16 · Multitenancy and Deep dive 17 · Kafka, the log underneath
 
-Status **2026-12-02**: outlines approved. **Dive 16 (Multitenancy) is written and registered** (31-minute read; lab run on PostgreSQL 16.15, with experiments trimmed to five). Dive 17 (Kafka) is next.
+Status **2026-12-02**: outlines approved. **Dive 16 (Multitenancy) is written and registered** (31-minute read; lab run on PostgreSQL 16.15, with experiments trimmed to five). **Dive 17 (Kafka, the Log Underneath) is written and registered** (32-minute read; lab on a real 3-node KRaft cluster, Kafka 4.1.2). Changes from the outline: chapter 10 prints the cluster scripts and the exercise answers are shorter; the Kafka lab experiments live in chapters 2–7, not only in chapter 10; the `acks=1` experiment was dropped because the high watermark made its result unclear, so drill 1 is explained, not run.
 Format, chapter template, helpers and the 30-minute length rule (about 5,800–6,200 words) are in
 `docs/HANDOFF-deep-dives.md`. Both dives follow it: 10 chapters, gist box per chapter, 4–6 failure-drill cards
 (`Timeline → Tempting mistake → Why → What saves you → Rule`), a checkpoint of 2 questions per chapter, a lab and a
