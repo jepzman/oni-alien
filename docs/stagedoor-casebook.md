@@ -534,3 +534,8 @@ the platform group only on Mon 6 Mar 2028, Handbook 4).
   bucket deleted), recovery drill (Mon 6 Dec, 22 minutes), change freeze Mon 6 – Mon 13 Dec enforced by the apply
   job; the on-sale on **Fri 10 Dec 2027** (Handbook 4, chapter 1): the infrastructure held; the six slow minutes
   were scaling, which Handbook 4 tells.
+
+## 7. Handbook 7 · Running PostgreSQL in Production (2023–2028)
+
+Outline and plan: `docs/HANDOFF-handbook-7-postgres.md`. No chapters written yet; add each chapter's facts here as it is written.
+Already canon from other books: see section 3 of that handoff.
