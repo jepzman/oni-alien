@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>A database you can reason about · Running PostgreSQL in Production</title>
+<meta name="description" content="The processes, memory and files behind one query, and MVCC in a single picture.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 7</a> · <a href="index.html">Running PostgreSQL in Production</a></span><span>Part I · Chapter 1</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part I · How PostgreSQL works</p>
+  <p class="chno">1</p>
+  <h1>A database you can reason about</h1>
+  <p class="promise">PostgreSQL is easier to run once you can picture it. This chapter follows one query through the processes, the memory and the files, then shows the idea that explains most of PostgreSQL's behaviour: every update writes a new version of a row and leaves the old one behind. You'll create a database cluster of your own and look at those row versions with your own eyes.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Name the processes PostgreSQL runs and say what each one is for.</li><li>Explain what shared buffers and the write-ahead log do, and why a commit does not write the table.</li><li>Find a table's file on disk and say what a page, a tuple and a <code>ctid</code> are.</li><li>Explain MVCC: why readers do not block writers, and where dead rows come from.</li><li>Create, start and stop a scratch cluster with <code>initdb</code> and <code>pg_ctl</code>.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li>Basic SQL: <code>SELECT</code>, <code>INSERT</code>, <code>UPDATE</code>.</li><li>A Linux or macOS shell with PostgreSQL 16 installed (<a href="index.html#appC">Appendix C</a>).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>none: this is the engine itself; managed services run the same one</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Thursday 12 March 2026. Tiago Neves has been at Stagedoor for six weeks and has used the database every day through the app's ORM, without ever looking at it. Sasha Petrova, who owns the ticketing schema, decides that is the wrong way round. "You can't fix what you can't picture," she says, and draws a box on the whiteboard for <code>door-1</code>, the single server Leonor rented in 2023, where PostgreSQL 13 has been running the whole company ever since. Her first rule is the one this chapter is built on: <em>before you tune anything, know what the database does when you press enter.</em></p>
+</aside>
+
+<h2 class="sec" id="s1-1"><span class="n">1.1</span>What a PostgreSQL server is made of</h2>
+<p class="lead">When people say "the database" they usually mean three different things at once: the <strong>programs</strong> that run, the <strong>memory</strong> they share, and the <strong>files</strong> on disk. Keeping the three apart answers most of the questions this book will ask.</p>
+
+<p>A running PostgreSQL installation is called a <span class="term">cluster</span>. The word has nothing to do with several servers: a cluster is <em>one</em> server process tree managing one <strong>data directory</strong>, which can hold many databases. (When you want several servers working together, the book says "replicas" or "a fleet".)</p>
+
+<p>At the head of the tree is the <span class="term">postmaster</span>, the first process, which listens for connections. For every client that connects it starts a new process, called a <span class="term">backend</span>, that serves that client until it disconnects. This <em>one process per connection</em> design is simple and robust, and it is the reason connection counts matter so much (<a href="index.html#ch11">Chapter 11</a>).</p>
+
+<figure class="wide" id="fig1-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 380" role="img" aria-labelledby="fig1-1-t fig1-1-d">
+      <title id="fig1-1-t">The parts of a PostgreSQL server</title>
+      <desc id="fig1-1-d">Clients on the left connect to the postmaster, which starts one backend per client. Backends and background processes share a memory area containing shared buffers and WAL buffers. Shared buffers are written to table files in the data directory; WAL buffers are written to the write-ahead log files.</desc>
+      <defs>
+        <marker id="c1ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker>
+        <marker id="c1ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker>
+      </defs>
+      <rect class="ext" x="10" y="40" width="110" height="46" rx="6"/>
+      <text class="t-label" x="65" y="68" text-anchor="middle">App (client)</text>
+      <rect class="ext" x="10" y="150" width="110" height="46" rx="6"/>
+      <text class="t-label" x="65" y="178" text-anchor="middle">psql (client)</text>
+      <rect class="pub" x="190" y="95" width="120" height="46" rx="6"/>
+      <text class="t-label" x="250" y="123" text-anchor="middle">postmaster</text>
+      <rect class="priv" x="190" y="30" width="120" height="40" rx="6"/>
+      <text class="t-small" x="250" y="55" text-anchor="middle">backend (for app)</text>
+      <rect class="priv" x="190" y="165" width="120" height="40" rx="6"/>
+      <text class="t-small" x="250" y="190" text-anchor="middle">backend (for psql)</text>
+      <path class="wire" d="M120 63H188" marker-end="url(#c1ah1)"/>
+      <path class="wire" d="M120 173H188" marker-end="url(#c1ah1)"/>
+      <path class="wire-dash" d="M250 95V72" marker-end="url(#c1ah2)"/>
+      <path class="wire-dash" d="M250 141V163" marker-end="url(#c1ah2)"/>
+
+      <rect class="region" x="350" y="20" width="400" height="200" rx="8"/>
+      <text class="t-title" x="364" y="42">Shared memory</text>
+      <rect class="node" x="368" y="56" width="230" height="64" rx="6"/>
+      <text class="t-label" x="483" y="82" text-anchor="middle">shared buffers</text>
+      <text class="t-small" x="483" y="102" text-anchor="middle">cached 8 kB pages of tables and indexes</text>
+      <rect class="node" x="612" y="56" width="124" height="64" rx="6"/>
+      <text class="t-label" x="674" y="82" text-anchor="middle">WAL buffers</text>
+      <text class="t-small" x="674" y="102" text-anchor="middle">recent changes</text>
+      <rect class="priv" x="404" y="138" width="312" height="64" rx="6"/>
+      <text class="t-label" x="560" y="160" text-anchor="middle">background processes</text>
+      <text class="t-small" x="560" y="178" text-anchor="middle">checkpointer · background writer</text>
+      <text class="t-small" x="560" y="193" text-anchor="middle">WAL writer · autovacuum</text>
+      <path class="wire" d="M310 50H366" marker-end="url(#c1ah1)"/>
+      <path class="wire" d="M310 185H366" marker-end="url(#c1ah1)"/>
+
+      <rect class="region" x="350" y="260" width="400" height="110" rx="8"/>
+      <text class="t-title" x="364" y="282">Files in the data directory</text>
+      <rect class="pub" x="368" y="296" width="230" height="56" rx="6"/>
+      <text class="t-label" x="483" y="320" text-anchor="middle">base/ · table and index files</text>
+      <text class="t-small" x="483" y="340" text-anchor="middle">written later, in the background</text>
+      <rect class="pub" x="612" y="296" width="124" height="56" rx="6"/>
+      <text class="t-label" x="674" y="320" text-anchor="middle">pg_wal/</text>
+      <text class="t-small" x="674" y="340" text-anchor="middle">written at commit</text>
+      <path class="wire-dash" d="M386 120V294" marker-end="url(#c1ah1)"/>
+      <path class="wire-accent" d="M726 120V294" marker-end="url(#c1ah1)"/>
+    </svg>
+  </div>
+  <figcaption>Figure 1.1 · One client, one backend. All of them share one memory area; only the write-ahead log has to reach the disk before a commit returns.</figcaption>
+</figure>
+
+<p>Figure 1.1 has four ideas in it.</p>
+<ol>
+<li><strong>The backend does your work.</strong> It parses the query, plans it (<a href="05-query-plans.html">Chapter 5</a>), runs it, and sends back the rows.</li>
+<li><strong>Shared buffers are a cache.</strong> Tables and indexes live in files made of 8 kB blocks called <span class="term">pages</span>. A backend never edits a file directly: it reads the page it needs into <span class="term">shared buffers</span>, changes it there, and leaves it marked "dirty". A page is written to its file later, not when you commit.</li>
+<li><strong>The write-ahead log makes that safe.</strong> Before it changes a page, a backend writes a description of the change to the <span class="term">write-ahead log</span> (WAL). A commit returns once the WAL record for it has reached the disk. If the server crashes, it replays the WAL on start and recovers every committed change. A single sequential write at commit is far cheaper than updating scattered table pages, and it is also the stream that replication and point-in-time recovery are built from (<a href="index.html#ch13">Chapters 13</a> to <a href="index.html#ch15">15</a>).</li>
+<li><strong>Background processes tidy up.</strong> The <span class="term">checkpointer</span> periodically writes all dirty pages to their files so recovery has less WAL to replay. The background writer trickles pages out between checkpoints. The WAL writer flushes the log. The <span class="term">autovacuum</span> launcher starts workers that clean up dead rows (<a href="index.html#ch10">Chapter 10</a>).</li>
+</ol>
+
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>A commit writes the <em>log</em>, not the table. The table's files catch up later. That is why PostgreSQL can acknowledge a commit in a millisecond, why a crash loses nothing that was committed, and why the settings for memory, WAL and checkpoints (<a href="index.html#ch12">Chapter 12</a>) decide how smooth it all feels.</p>
+</div>
+
+<h2 class="sec" id="s1-2"><span class="n">1.2</span>What the files look like</h2>
+<p>The data directory (<code>PGDATA</code>) is an ordinary directory. You'll create one in the lab, but its layout is the same everywhere, on a laptop or on <code>door-1</code>:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 1.1 · The data directory, by what you need to know</caption>
+<thead><tr><th>Path</th><th>What it holds</th><th>What to remember</th></tr></thead>
+<tbody>
+<tr><td><code>base/</code></td><td>one folder per database (named by its OID), with one file per table or index</td><td>this is your data; it is what a backup must capture</td></tr>
+<tr><td><code>pg_wal/</code></td><td>the write-ahead log, in 16 MB segment files</td><td>if it fills the disk, the server stops; never delete files here by hand</td></tr>
+<tr><td><code>global/</code></td><td>cluster-wide catalogs: roles, the list of databases</td><td>part of every backup</td></tr>
+<tr><td><code>pg_xact/</code></td><td>whether each transaction committed or aborted</td><td>what makes MVCC (below) work</td></tr>
+<tr><td><code>postgresql.conf</code>, <code>pg_hba.conf</code></td><td>settings, and who may connect from where</td><td>chapters <a href="index.html#ch12">12</a> and <a href="index.html#ch16">16</a></td></tr>
+<tr><td><code>postmaster.pid</code></td><td>the postmaster's process id, while it runs</td><td>"is the server up?" starts here</td></tr>
+</tbody>
+</table>
+</div>
+<p>Inside <code>base/</code>, a table is one file (or several, past 1 GB) of 8 kB pages. Each page holds <span class="term">tuples</span>, which is PostgreSQL's word for the stored versions of rows. A tuple's address is its <span class="term"><code>ctid</code></span>: the page number and the position inside the page, written <code>(0,3)</code> for page 0, position 3. You'll see these addresses in the lab.</p>
+
+<h2 class="sec" id="s1-3"><span class="n">1.3</span>MVCC: a row is a list of versions</h2>
+<p class="lead">Suppose one fan is reading the seat map while another is buying a seat. In many databases the reader would wait for the writer, or see half a change. PostgreSQL does neither, and the way it avoids both explains a great deal of what you will see later.</p>
+<p>The technique is called <span class="term">MVCC</span>, multi-version concurrency control. The rule is simple: <strong>PostgreSQL never changes a row in place. An <code>UPDATE</code> writes a new version of the row and marks the old version as replaced.</strong> Every version carries two numbers written by the transactions that touched it:</p>
+<ul>
+<li><code>xmin</code>: the id of the transaction that created this version.</li>
+<li><code>xmax</code>: the id of the transaction that deleted or replaced it (0 while it is still current).</li>
+</ul>
+<p>Each query works from a <span class="term">snapshot</span>: a note of which transactions had committed when it started. For each version it meets, it asks "was <code>xmin</code> committed and visible to me, and has <code>xmax</code> not yet been?" Old versions stay on the page while anyone's snapshot might still need them. That gives three properties you'll rely on throughout the book:</p>
+<ol>
+<li><strong>Readers never block writers, and writers never block readers.</strong> They look at different versions.</li>
+<li><strong>Every query sees a consistent picture</strong> of the data as of its snapshot, even if it runs for an hour.</li>
+<li><strong>Updates and deletes leave dead tuples behind.</strong> A version that no snapshot can see any more is garbage, and it takes space until something cleans it up. That something is <span class="term">vacuum</span> (<a href="index.html#ch10">Chapter 10</a>). Tables that are updated heavily, such as Stagedoor's seat holds, grow dead rows quickly; that is where <span class="term">bloat</span> comes from.</li>
+</ol>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: an open transaction holds the garbage</p>
+<p>Vacuum can only remove a dead version when no snapshot can still see it. A transaction left open for hours, say by an analyst's query tool, keeps every dead row created since it began. "Long-running transactions" will be on the monitoring checklist in <a href="index.html#ch22">Chapter 22</a> for exactly this reason.</p>
+</div>
+
+<h2 class="sec" id="s1-4"><span class="n">1.4</span>Lab: your own cluster, and a row's versions</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 1 · A scratch cluster and the life of an updated row</p>
+<p><strong>You'll</strong> create and start a private PostgreSQL cluster, look at its processes and files, then update a row and read the old and new versions straight from the page. <strong>You need</strong> PostgreSQL 16 (<a href="index.html#appC">Appendix C</a>) and a shell; the server must not run as <code>root</code>. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> stop the server and delete <code>~/pglab</code>.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. Output shown is from that run; process ids, transaction numbers and file numbers will differ on your machine. Paths are shortened to <code>~/pglab</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Create the cluster and start it.</strong> We use port 5433 so it can't clash with a PostgreSQL you may already have, and a socket in <code>/tmp</code>:
+<pre><code>export PATH=/usr/lib/postgresql/16/bin:$PATH      # where your install keeps initdb, pg_ctl, psql
+export PGDATA=~/pglab/data PGPORT=5433 PGHOST=/tmp PGDATABASE=stagedoor
+
+initdb -D $PGDATA --auth=trust                  # makes the data directory
+pg_ctl -D $PGDATA -o "-k /tmp" -l ~/pglab/server.log -w start
+createdb stagedoor</code></pre>
+  <p><code>--auth=trust</code> lets anyone on this machine connect without a password, which is fine for a scratch cluster on a laptop and nowhere else (<a href="index.html#ch16">Chapter 16</a>). Make a <code>lab</code> folder in <code>~/pglab</code> and save the scripts below there.</p></li>
+  <li><strong>Look at the processes.</strong> <code>ps -o pid,args -u $USER | grep postgres</code>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>  696 /usr/lib/postgresql/16/bin/postgres -k /tmp
+  697 postgres: checkpointer 
+  698 postgres: background writer 
+  700 postgres: walwriter 
+  701 postgres: autovacuum launcher 
+  702 postgres: logical replication launcher </code></pre>
+  The postmaster is the first line; the rest are the background processes from Figure 1.1. There are no backends yet, because nobody is connected.</li>
+  <li><strong>Look at the files.</strong> <code>ls $PGDATA</code>
+<pre><code>PG_VERSION
+base
+global
+pg_commit_ts
+pg_dynshmem
+pg_hba.conf
+pg_ident.conf
+pg_logical
+pg_multixact
+pg_notify
+pg_replslot
+pg_serial
+pg_snapshots
+pg_stat
+pg_stat_tmp
+pg_subtrans
+pg_tblspc
+pg_twophase
+pg_wal
+pg_xact
+postgresql.auto.conf
+postgresql.conf
+postmaster.opts
+postmaster.pid</code></pre>
+  Every name in Table 1.1 is there.</li>
+  <li><strong>Make a table, update a row, read the versions.</strong> Save as <code>lab/ch01.sql</code> and run <code>psql -f lab/ch01.sql</code>:
+<pre><code>CREATE EXTENSION IF NOT EXISTS pageinspect;
+DROP TABLE IF EXISTS seats_demo;
+CREATE TABLE seats_demo (id int PRIMARY KEY, label text, status text);
+INSERT INTO seats_demo VALUES (1, 'A1', 'free'), (2, 'A2', 'free');
+
+SELECT pg_backend_pid() AS my_backend, pg_relation_filepath('seats_demo') AS file;
+SELECT ctid, xmin, xmax, * FROM seats_demo ORDER BY id;
+
+UPDATE seats_demo SET status = 'sold' WHERE id = 1;
+SELECT ctid, xmin, xmax, * FROM seats_demo ORDER BY id;
+
+-- every row version on page 0, including the dead one
+SELECT lp, t_xmin, t_xmax, t_ctid FROM heap_page_items(get_raw_page('seats_demo', 0));</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>CREATE EXTENSION
+DROP TABLE
+CREATE TABLE
+INSERT 0 2
+ my_backend |       file       
+------------+------------------
+       1007 | base/16384/17689
+(1 row)
+
+ ctid  | xmin | xmax | id | label | status 
+-------+------+------+----+-------+--------
+ (0,1) |  975 |    0 |  1 | A1    | free
+ (0,2) |  975 |    0 |  2 | A2    | free
+(2 rows)
+
+UPDATE 1
+ ctid  | xmin | xmax | id | label | status 
+-------+------+------+----+-------+--------
+ (0,3) |  976 |    0 |  1 | A1    | sold
+ (0,2) |  975 |    0 |  2 | A2    | free
+(2 rows)
+
+ lp | t_xmin | t_xmax | t_ctid 
+----+--------+--------+--------
+  1 |    975 |    976 | (0,3)
+  2 |    975 |      0 | (0,2)
+  3 |    976 |      0 | (0,3)
+(3 rows)</code></pre></li>
+  <li><strong>Read it.</strong> Transaction <code>975</code> inserted both rows, so both have <code>xmin = 975</code>, and the table lives in file <code>base/16384/17689</code> (database 16384, table file 17689). After the <code>UPDATE</code> the seat A1 you see has a new <code>ctid</code>, <code>(0,3)</code>, and <code>xmin = 976</code>. The old version has not gone. <code>heap_page_items</code> shows the page itself: position 1 is the old A1, with <code>t_xmax = 976</code> (replaced by transaction 976, and pointing to <code>(0,3)</code>); position 3 is the new one. A single-row update in a two-row table made a three-row page. That is MVCC.</li>
+  <li><strong>Vacuum it and look at the file.</strong> Save as <code>lab/ch01b.sql</code>, then run <code>psql -f lab/ch01b.sql</code> while a second terminal runs <code>psql -c "select pg_sleep(30)"</code>, and look at the processes again:
+<pre><code>VACUUM seats_demo;
+SELECT lp, lp_flags, t_xmin, t_xmax FROM heap_page_items(get_raw_page('seats_demo', 0));</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run: the file size, then the vacuumed page, then <code>ps</code> while a session was open</span></p>
+<pre><code>8192 bytes
+VACUUM
+ lp | lp_flags | t_xmin | t_xmax 
+----+----------+--------+--------
+  1 |        2 |        |       
+  2 |        1 |    975 |      0
+  3 |        1 |    976 |      0
+(3 rows)
+
+ 1019 postgres: postgres stagedoor [local] SELECT</code></pre>
+  <p>The table is one 8,192-byte page. After <code>VACUUM</code>, position 1 no longer holds the old data: <code>lp_flags = 2</code> means it is now a small <em>redirect</em> to the live version. (When an update changes no indexed column and the new version fits on the same page, PostgreSQL chains the versions on the page; this is a <span class="term">heap-only tuple</span> update, and it keeps indexes from growing. Chapter 10 returns to it.) The last line is the <strong>backend</strong>: <code>postgres: postgres stagedoor [local] SELECT</code>, a whole process serving one connection, named after its user, database and what it is doing.</p></li>
+  <li><strong>Break it on purpose.</strong> Start a transaction in one terminal (<code>BEGIN; SELECT count(*) FROM seats_demo;</code>) and leave it open. In another, update seat A2 a few times and run <code>VACUUM VERBOSE seats_demo</code>. Read the line about dead row versions that "cannot be removed yet". That is the open transaction holding the garbage, as described in Section 1.3.</li>
+  <li><strong>Stop the server cleanly.</strong> <code>pg_ctl -D $PGDATA -m fast stop</code>. "Fast" disconnects clients and writes a checkpoint; it is the normal way to stop. (Starting again after a clean stop is instant. After a crash, the server replays the WAL first, which you will see in <a href="index.html#ch14">Chapter 14</a>.)</li>
+</ol>
+
+<h2 class="sec" id="s1-5"><span class="n">1.5</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On managed PostgreSQL</p>
+<p>Amazon RDS, Azure Database for PostgreSQL and Google Cloud SQL run exactly this engine: the same processes, the same pages, the same MVCC. What they remove is your access to the machine: there is no <code>PGDATA</code> to <code>ls</code> and no shell, only SQL and the provider's settings page. Aurora and AlloyDB keep the PostgreSQL front end but replace how pages and the WAL are stored (<a href="index.html#ch21">Chapter 21</a>), so some parts of this chapter, such as writing pages from shared buffers, work differently under the hood while behaving the same from SQL.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: the whiteboard, afterwards</p>
+<p>Tiago spends the afternoon on a scratch cluster on his laptop, on port 5433 so it cannot be mistaken for anything real, and brings Sasha the page dump of his updated seat. "So that's why the seat-holds table is always bigger than it should be," he says. It is. Every hold that is taken, refreshed and released leaves two or three dead versions, and <code>door-1</code>'s vacuum has been running behind since a long report last month. They don't fix it that day. Sasha writes the first line of the team's database page in the wiki instead: <em>"A row is a list of versions. If a table is big and shrinks nothing, ask who is holding the garbage."</em> And she notes, for later, that <code>door-1</code> runs PostgreSQL 13, whose community support ended in November 2025.</p>
+</aside>
+
+<h2 class="sec" id="s1-6"><span class="n">1.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 1.2 · How the engine gets misunderstood</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Thinking a commit writes the table</td><td>surprise at WAL volume and at "why is disk busy after commit stopped"</td><td>remember: commit writes the log; the checkpointer writes the tables</td></tr>
+<tr><td>Deleting old files from <code>pg_wal</code> to free space</td><td>the server cannot recover and may refuse to start</td><td>find out why WAL is piling up (archiving, a stuck replica, <a href="index.html#ch24">Chapter 24</a>) and fix that</td></tr>
+<tr><td>Copying <code>PGDATA</code> while the server runs, as a backup</td><td>an inconsistent copy that may not start</td><td>use a proper base backup (<a href="index.html#ch13">Chapter 13</a>)</td></tr>
+<tr><td>Expecting <code>DELETE</code> to give back disk space</td><td>the file stays the same size; dead rows wait for vacuum</td><td>understand vacuum and bloat (<a href="index.html#ch10">Chapter 10</a>)</td></tr>
+<tr><td>Leaving transactions open "just in case"</td><td>vacuum cannot clean anything newer than that snapshot</td><td>keep transactions short; alert on long ones</td></tr>
+<tr><td>Running a throwaway cluster with <code>trust</code> authentication on a shared machine</td><td>anyone on the box can read it</td><td>use <code>scram-sha-256</code> everywhere real, and a private socket directory</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum1">
+  <h2 class="sec" id="sum1"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A <strong>cluster</strong> is one PostgreSQL server managing one data directory. The <strong>postmaster</strong> starts one <strong>backend</strong> process per connection.</li>
+    <li>Tables and indexes are files of 8 kB <strong>pages</strong>. Backends work on pages in <strong>shared buffers</strong>; dirty pages reach their files later, written by the checkpointer and background writer.</li>
+    <li>The <strong>write-ahead log</strong> records every change before it is applied. A commit returns once its WAL record is on disk; recovery, replication and point-in-time recovery all replay WAL.</li>
+    <li><strong>MVCC</strong>: an <code>UPDATE</code> writes a new row version and marks the old one replaced. Each version has <code>xmin</code> and <code>xmax</code>; each query reads a <strong>snapshot</strong>.</li>
+    <li>Readers and writers do not block each other, but updates and deletes leave <strong>dead tuples</strong> that <strong>vacuum</strong> must remove. An open transaction keeps them alive.</li>
+    <li>A tuple's address is its <code>ctid</code> (page, position). <code>pageinspect</code> lets you read pages directly in a lab.</li>
+    <li>Managed services run the same engine and hide the machine; Aurora and AlloyDB change the storage layer underneath.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Cluster</dt><dd>One PostgreSQL server (a process tree) managing one data directory that holds one or more databases.</dd>
+    <dt>Postmaster</dt><dd>The first PostgreSQL process; it listens for connections and starts a backend for each.</dd>
+    <dt>Backend</dt><dd>The process that serves one client connection.</dd>
+    <dt>Page</dt><dd>An 8 kB block, the unit PostgreSQL reads and writes in table and index files.</dd>
+    <dt>Tuple</dt><dd>One stored version of a row inside a page.</dd>
+    <dt>ctid</dt><dd>A tuple's physical address: page number and position, such as (0,3).</dd>
+    <dt>Shared buffers</dt><dd>The shared memory cache of pages that all backends read and modify.</dd>
+    <dt>Write-ahead log (WAL)</dt><dd>The sequential log of changes, written before the pages change, used for recovery and replication.</dd>
+    <dt>Checkpointer</dt><dd>The background process that periodically writes all dirty pages to their files.</dd>
+    <dt>MVCC</dt><dd>Multi-version concurrency control: updates write new row versions so readers and writers do not block each other.</dd>
+    <dt>Snapshot</dt><dd>A query's record of which transactions were committed when it started, which decides which row versions it sees.</dd>
+    <dt>Dead tuple</dt><dd>A row version that no snapshot can see any more, waiting for vacuum.</dd>
+    <dt>Vacuum</dt><dd>The process that removes dead tuples and makes their space reusable.</dd>
+    <dt>Bloat</dt><dd>Space taken by dead tuples and empty pages that make a table or index larger than its live data needs.</dd>
+    <dt>Heap-only tuple</dt><dd>A new row version stored on the same page as the old one and chained to it, used when no indexed column changed.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why can PostgreSQL acknowledge a commit before the changed table pages are on disk? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Because the change is already recorded in the write-ahead log, and a commit returns once that log record is flushed. After a crash the server replays the WAL and rebuilds the changed pages. Writing the log is one sequential write; writing scattered table pages is deferred to the checkpointer.</p></details>
+    </li>
+    <li>
+      <p>You run <code>UPDATE seats SET status = 'sold' WHERE id = 1</code> once. How many versions of that row exist on the page afterwards, and which has <code>xmax</code> set? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Two: the old version (with <code>xmax</code> set to the updating transaction's id) and the new one (with <code>xmax = 0</code>). The old one stays until vacuum removes it, once no snapshot can see it.</p></details>
+    </li>
+    <li>
+      <p>What does the postmaster do when a client connects, and why does that matter for a busy application? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>It starts a new backend process for that connection. Each connection therefore costs a process and its memory, so thousands of connections are expensive, which is why poolers exist (Chapter 11).</p></details>
+    </li>
+    <li>
+      <p>A reporting tool leaves a transaction open all night. What is the effect on a busy table, and why? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Dead row versions created since that transaction's snapshot cannot be removed, because the old transaction might still need to see them. The table bloats and may slow down, and the space is not reused until the transaction ends and vacuum runs.</p></details>
+    </li>
+    <li>
+      <p>A colleague deletes 60% of a table's rows and is surprised the file did not shrink. What happened and what reclaims the space? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The deleted rows are dead tuples, still in the file. Vacuum makes their space reusable for new rows in the same table, but does not normally return it to the operating system; a table rewrite (such as <code>VACUUM FULL</code> or a tool like pg_repack) does, at a cost covered in Chapter 10.</p></details>
+    </li>
+    <li>
+      <p>Which parts of Figure 1.1 does a managed service such as RDS hide from you, and which stay visible? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>The machine, the shell and the data directory are hidden: you cannot list <code>PGDATA</code> or run <code>ps</code>. The SQL interface, the views such as <code>pg_stat_activity</code>, and the engine's behaviour (MVCC, vacuum, WAL concepts) stay the same.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/mvcc-intro.html">MVCC introduction</a>, <a href="https://www.postgresql.org/docs/16/storage-page-layout.html">database page layout</a>, <a href="https://www.postgresql.org/docs/16/wal-intro.html">WAL introduction</a> and <a href="https://www.postgresql.org/docs/16/pageinspect.html">pageinspect</a>.</li>
+    <li>Chapter 2 builds on MVCC to show what two concurrent transactions can and cannot see.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Running PostgreSQL in Production</a></div>
+  <div><span>Next</span><a href="02-transactions-and-isolation.html">2 · Transactions and isolation</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 7 · Running PostgreSQL in Production</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

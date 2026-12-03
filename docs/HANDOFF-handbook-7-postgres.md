@@ -1,6 +1,6 @@
 # Handoff: Handbook 7 · Running PostgreSQL in Production
 
-Status as of **2026-12-03**: **book registered, outline in `book.py`, no chapters written.** The shelf card reads "coming soon · 25 chapters planned".
+Status as of **2026-12-03**: **Parts I and II written (chapters 1–8).** Parts III–VI and appendices A–C are not written (`next=9` in `book.py`). The owner decided Aurora gets one section of chapter 21.
 Read first: `docs/HANDOFF-handbooks.md` §1–2 (voice, building blocks, look) and `docs/HANDOFF-handbooks-next.md` §0 (mechanics) and §6 (the original outline).
 
 ## 1. Decisions
@@ -11,7 +11,7 @@ Read first: `docs/HANDOFF-handbooks.md` §1–2 (voice, building blocks, look) a
 | 2 | 25 chapters in six parts, appendices A–C by hand, D and E generated | as in the outline |
 | 3 | Story: **Stagedoor**, spanning 2023–2028, chapters move forward in time (`docs/stagedoor-casebook.md`, section 7 to be added as chapters are written) | decided |
 | 4 | Labs: real PostgreSQL 16 in a scratch cluster (`initdb`, `pg_ctl`, `pgbench`), all free | checked: 16.15 here |
-| 5 | Aurora: one section of ch. 21, not a chapter | proposed, confirm |
+| 5 | Aurora: one section of ch. 21, not a chapter | decided 2026-12-03 |
 | 6 | Cover plum `#3D1F3A`, band `#D47FC0` (`.book--hb7`) | done |
 
 ## 2. Where things are
@@ -45,4 +45,11 @@ product limits and prices checked against current docs with a "checked on" date 
 ## 6. Progress
 
 1. [x] Outline, registration, cover, shelf card (2026-12-03).
-2. [ ] Part I (ch. 1–4) · [ ] Part II · [ ] Part III · [ ] Part IV · [ ] Part V · [ ] Part VI · [ ] Appendices A–C
+2. [x] Part I (ch. 1–4) and Part II (ch. 5–8) written 2026-12-03. Every lab ran for real on PostgreSQL 16.15 (4-core cloud container, scratch cluster as the `postgres` user, port 5433, in `/var/tmp/pglab`); outputs in the chapters are pasted from those runs by `docs/postgres-lab/build.py`, which expands `{{sql:file}}` and `{{out:file}}` markers from the lab scripts, so printed scripts are byte-identical to the ones run. The Part II sample data (~1 M tickets) needs `lab/ch05_load.sql`. Order of the capture script: `capture.sh c1 … c8`. Checks done: unique ids, aria targets, markers, no dangling links, no horizontal overflow at 1280 and 375 px in light and dark, print emulation of `all.html`.
+3. [ ] Part III (ch. 9–12) · [ ] Part IV (ch. 13–16) · [ ] Part V (ch. 17–21) · [ ] Part VI (ch. 22–25) · [ ] Appendices A–C
+
+## 7. Notes for the next session
+
+- Lab scripts and the capture and build helpers are in `docs/postgres-lab/`. They expect `/var/tmp/pglab/{lab,out,book}`; copy them back. The cluster has `shared_preload_libraries = 'pg_stat_statements'` and the Part II data; `random_page_cost` is still at the default 4.0 (chapter 12 changes it, as chapter 7 promises).
+- Forward promises made in chapters 1–8: ch. 9 (lock queue, `lock_timeout`), ch. 10 (HOT updates, bloat on `seat_holds`, wraparound), ch. 11 (pooling; N+1 connection time), ch. 12 (`random_page_cost`, `work_mem`, WAL settings), ch. 15 (replica for reports, closing the chapter 8 gap), ch. 16 (row-level security, report role), ch. 17 (the timestamptz migration online, `CREATE INDEX CONCURRENTLY` in context, schema v1 to v2), ch. 21 (Aurora section), Appendix A (catalog queries from chapters 6 and 7), Appendix C (lab setup).
+- Honest gaps: the N+1 round-trip table in ch. 7 (Table 7.3) is arithmetic, not a measurement over a network. Ch. 3's story invents nothing about Spain beyond the casebook; check ch. 17 against it. Schema v2's two known gaps (ch. 4) can be closed with composite foreign keys in the capstone.

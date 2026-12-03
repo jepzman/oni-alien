@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Transactions and isolation · Running PostgreSQL in Production</title>
+<meta name="description" content="How two requests sold the same seat, and the ways to make that impossible.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 7</a> · <a href="index.html">Running PostgreSQL in Production</a></span><span>Part I · Chapter 2</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part I · How PostgreSQL works</p>
+  <p class="chno">2</p>
+  <h1>Transactions and isolation</h1>
+  <p class="promise">Two fans bought the same seat. Nothing was broken: the code did exactly what it said. This chapter explains why two correct requests can add up to a wrong answer, what PostgreSQL's isolation levels promise, and the three tools that actually prevent the bug: constraints, row locks and the right way to retry.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain atomicity and isolation in terms of what a second session can see.</li><li>Say what <code>READ COMMITTED</code> and <code>REPEATABLE READ</code> guarantee, and what <code>SERIALIZABLE</code> adds.</li><li>Recognise a check-then-act race and fix it with a constraint instead of an <code>IF</code>.</li><li>Use <code>SELECT … FOR UPDATE</code> and <code>SKIP LOCKED</code> to hand out work or seats safely.</li><li>Handle a serialization failure by retrying the whole transaction.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="01-database-you-can-reason-about.html">Chapter 1</a> (MVCC and snapshots).</li><li>The scratch cluster from Lab 1, running.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, run for real; two sessions at once</dd>
+      <dt>Provider</dt><dd>none; the behaviour is the same on every managed service</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Friday 24 April 2026, 10:00. The on-sale for Quinta Dourada at Teatro Aliança in Coimbra (fictional) opens, and 411 tickets go in nine minutes. Everything looks fine. On Saturday 9 May, at the venue door, the scanner shows a red "already scanned" for a fan in row C, seat 14, and a second fan stands behind them holding a ticket for the same seat. Joana Matos, who ran a box office for eight years, knows what she is looking at: a double sell. Sasha pulls the two orders. They are <strong>31 milliseconds apart</strong>. Each request had asked the database "is C14 free?", been told yes, and then inserted a ticket.</p>
+</aside>
+
+<h2 class="sec" id="s2-1"><span class="n">2.1</span>What a transaction promises</h2>
+<p class="lead">A <span class="term">transaction</span> is a group of statements that PostgreSQL treats as one unit: either all of it happens or none of it does, and, to a certain degree, nobody sees it half-done. The classic summary is <strong>ACID</strong>. Two of its letters matter most here.</p>
+<ul>
+<li><strong>Atomicity</strong>: when a transaction commits, all its changes are visible; if it fails or rolls back, none are. A crash in the middle leaves no half-written order. (This comes from the write-ahead log of <a href="01-database-you-can-reason-about.html">Chapter 1</a>.)</li>
+<li><strong>Isolation</strong>: how much one transaction can see of another's work while both are running. This is the letter that is <em>not</em> all-or-nothing. It has levels, and the level decides which bugs are possible.</li>
+</ul>
+<p>(<strong>Consistency</strong> means constraints hold after every commit; <strong>durability</strong> means a committed change survives a crash. PostgreSQL gives you both by default.)</p>
+<p>Every statement runs inside a transaction. Outside <code>BEGIN … COMMIT</code> each statement is its own transaction, committed automatically. An ORM usually opens one for each request or each "unit of work", so you may be running transactions without writing the word.</p>
+
+<h2 class="sec" id="s2-2"><span class="n">2.2</span>The two requests that sold seat A1 twice</h2>
+<p>Here is the shape of Stagedoor's 2026 bug, reduced to its core. Each purchase request does two things: it <strong>checks</strong> whether the seat is free, and, if so, it <strong>inserts</strong> the ticket. In between, the application does other work (calling the payment provider, say). Figure 2.1 shows two requests interleaved in time.</p>
+
+<figure class="wide" id="fig2-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 270" role="img" aria-labelledby="fig2-1-t fig2-1-d">
+      <title id="fig2-1-t">Two requests checking the same seat</title>
+      <desc id="fig2-1-d">Two horizontal timelines for requests from Ana and Bruno. Both check at the same moment and both see that seat A1 is free. Ana inserts the ticket, then Bruno inserts a ticket for the same seat. The database now holds two tickets for A1.</desc>
+      <defs>
+        <marker id="c2ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker>
+      </defs>
+      <text class="t-title" x="10" y="26">Time →</text>
+      <text class="t-label" x="10" y="78">Ana's request</text>
+      <text class="t-label" x="10" y="168">Bruno's request</text>
+      <path class="wire" d="M120 74H740" marker-end="url(#c2ah1)"/>
+      <path class="wire" d="M120 164H740" marker-end="url(#c2ah1)"/>
+      <rect class="pub" x="150" y="48" width="150" height="40" rx="6" transform="translate(0,-4)"/>
+      <text class="t-small" x="225" y="70" text-anchor="middle">check: A1 free? yes</text>
+      <rect class="pub" x="170" y="140" width="150" height="40" rx="6" transform="translate(0,-4)"/>
+      <text class="t-small" x="245" y="162" text-anchor="middle">check: A1 free? yes</text>
+      <rect class="priv" x="360" y="48" width="130" height="40" rx="6" transform="translate(0,-4)"/>
+      <text class="t-small" x="425" y="70" text-anchor="middle">other work…</text>
+      <rect class="priv" x="380" y="140" width="130" height="40" rx="6" transform="translate(0,-4)"/>
+      <text class="t-small" x="445" y="162" text-anchor="middle">other work…</text>
+      <rect class="node-accent" x="560" y="48" width="130" height="40" rx="6" transform="translate(0,-4)"/>
+      <text class="t-small on-accent" x="625" y="70" text-anchor="middle">insert ticket A1</text>
+      <rect class="node-accent" x="580" y="140" width="130" height="40" rx="6" transform="translate(0,-4)"/>
+      <text class="t-small on-accent" x="645" y="162" text-anchor="middle">insert ticket A1</text>
+      <text class="t-label t-warn" x="380" y="236" text-anchor="middle">Both checks ran before either insert: two tickets for one seat</text>
+    </svg>
+  </div>
+  <figcaption>Figure 2.1 · A check-then-act race. Each request was correct on its own.</figcaption>
+</figure>
+
+<p>This is a <span class="term">race condition</span>: the outcome depends on timing. Notice that neither request did anything unusual, and that PostgreSQL did exactly what it promises. Under the default isolation level each statement sees all committed data at the moment it starts, and at the moment of both checks, nothing was committed. The mistake is in the design: the rule "one ticket per seat" lived in the application, in a check that the database could not see as a rule.</p>
+
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 2 · Selling a seat twice, then not</p>
+<p><strong>You'll</strong> reproduce the double sell with two sessions, make it impossible with a constraint, hand out seats safely with <code>FOR UPDATE SKIP LOCKED</code>, and compare isolation levels. <strong>You need</strong> the scratch cluster from Lab 1. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> none; the tables are tiny.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. The two sessions race, so which buyer wins can differ each time you run it; the pattern will not. The sessions are started by a small shell script and use <code>pg_sleep</code> to make the gap in Figure 2.1 wide enough to see (in production it is milliseconds, and it happens anyway).</p>
+</div>
+<ol class="steps">
+  <li><strong>The table, with no protection.</strong> <code>lab/ch02_setup.sql</code>:
+<pre><code>DROP TABLE IF EXISTS seat_sales;
+CREATE TABLE seat_sales (
+  event_id int  NOT NULL,
+  seat     text NOT NULL,
+  buyer    text NOT NULL,
+  sold_at  timestamptz NOT NULL DEFAULT now()
+);</code></pre></li>
+  <li><strong>The buggy purchase.</strong> <code>lab/ch02_naive.sql</code> checks, waits a second, then inserts. The buyer's name arrives as a session setting, so one script serves both sessions:
+<pre><code>-- check, think for a second, then insert: the shape of the 2026 bug
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM seat_sales WHERE event_id = 1 AND seat = 'A1') THEN
+    PERFORM pg_sleep(1);   -- the app doing other work between the check and the insert
+    INSERT INTO seat_sales (event_id, seat, buyer) VALUES (1, 'A1', current_setting('lab.buyer'));
+    RAISE NOTICE '% got seat A1', current_setting('lab.buyer');
+  ELSE
+    RAISE NOTICE '% was told: sold out', current_setting('lab.buyer');
+  END IF;
+END $$;</code></pre></li>
+  <li><strong>Start two sessions at the same moment.</strong> <code>lab/ch02_run.sh</code>:
+<pre><code>#!/bin/bash
+# usage: ch02_run.sh &lt;script.sql&gt;   starts Ana and Bruno at the same moment
+for who in Ana Bruno; do
+  PGOPTIONS="-c lab.buyer=$who" psql -q -f "$1" 2&gt;&amp;1 | sed "s/^/[$who] /" &amp;
+done
+wait</code></pre>
+  Run <code>psql -q -f lab/ch02_setup.sql; bash lab/ch02_run.sh lab/ch02_naive.sql</code> and then look at the table:
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>[Ana] NOTICE:  Ana got seat A1
+[Bruno] NOTICE:  Bruno got seat A1
+ event_id | seat | buyer 
+----------+------+-------
+        1 | A1   | Ana
+        1 | A1   | Bruno
+(2 rows)</code></pre>
+  <p>Both buyers were told they got A1, and there are two rows. That is the bug.</p></li>
+  <li><strong>Why you can't just add the rule now.</strong> You'd like to add <code>UNIQUE (event_id, seat)</code> and be done. Try it on a table that already has a double sell (<code>lab/ch02_addcon.sql</code>):
+<pre><code>DROP TABLE IF EXISTS seat_sales_naive;
+CREATE TABLE seat_sales_naive (event_id int NOT NULL, seat text NOT NULL, buyer text NOT NULL);
+INSERT INTO seat_sales_naive VALUES (1, 'A1', 'Ana'), (1, 'A1', 'Bruno'), (1, 'A2', 'Carla');
+ALTER TABLE seat_sales_naive ADD CONSTRAINT naive_one_buyer_per_seat UNIQUE (event_id, seat);
+SELECT event_id, seat, count(*) AS buyers FROM seat_sales_naive GROUP BY event_id, seat HAVING count(*) &gt; 1;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>DROP TABLE
+CREATE TABLE
+INSERT 0 3
+psql:lab/ch02_addcon.sql:4: ERROR:  could not create unique index "naive_one_buyer_per_seat"
+DETAIL:  Key (event_id, seat)=(1, A1) is duplicated.
+ event_id | seat | buyers 
+----------+------+--------
+        1 | A1   |      2
+(1 row)</code></pre>
+  <p>A constraint refuses to exist while the data already breaks it. You must find and resolve the duplicates first (the last query finds them); at Stagedoor that meant refunding one buyer per seat, by hand, before the constraint could go in.</p></li>
+  <li><strong>The fix: let the database enforce the rule.</strong> Empty the table, add the constraint, and change the purchase to simply try the insert (<code>lab/ch02_fix.sql</code> and <code>lab/ch02_safe.sql</code>):
+<pre><code>DELETE FROM seat_sales;
+ALTER TABLE seat_sales ADD CONSTRAINT one_buyer_per_seat UNIQUE (event_id, seat);</code></pre>
+<pre><code>-- no check first: just try, and let the constraint decide
+INSERT INTO seat_sales (event_id, seat, buyer)
+VALUES (1, 'A1', current_setting('lab.buyer'))
+ON CONFLICT (event_id, seat) DO NOTHING
+RETURNING buyer || ' got seat A1' AS result;</code></pre>
+  <p><code>ON CONFLICT DO NOTHING</code> turns "that seat is taken" into an empty result instead of an error, and <code>RETURNING</code> gives a row only to the buyer who got it. Run both sessions again:</p>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>[Bruno]       result       
+[Bruno] -------------------
+[Bruno]  Bruno got seat A1
+[Bruno] (1 row)
+[Bruno] 
+[Ana]  result 
+[Ana] --------
+[Ana] (0 rows)
+[Ana] 
+ event_id | seat | buyer 
+----------+------+-------
+        1 | A1   | Bruno
+(1 row)</code></pre>
+  <p>Exactly one buyer got the seat, and the other received no rows, which the application reads as "sold out". The two requests still raced; the constraint made losing the race harmless.</p></li>
+  <li><strong>Handing out seats: wait, or skip.</strong> Seat holds work differently: a buyer wants <em>any</em> free seat, not a particular one. First the version that locks the row with <code>FOR UPDATE</code> (<code>lab/ch02_holds_setup.sql</code> and <code>lab/ch02_claim_wait.sql</code>):
+<pre><code>DROP TABLE IF EXISTS seat_holds;
+CREATE TABLE seat_holds (
+  seat    text PRIMARY KEY,
+  held_by text
+);
+INSERT INTO seat_holds (seat) VALUES ('B1'), ('B2'), ('B3');</code></pre>
+<pre><code>BEGIN;
+SELECT seat FROM seat_holds WHERE held_by IS NULL ORDER BY seat LIMIT 1 FOR UPDATE \gset
+SELECT current_setting('lab.buyer') || ' claims ' || :'seat' AS claim;
+SELECT pg_sleep(2);                -- the app takes two seconds to build the order
+UPDATE seat_holds SET held_by = current_setting('lab.buyer') WHERE seat = :'seat';
+COMMIT;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run: the second session waits for the first</span></p>
+<pre><code>[Ana] Ana claims B1
+[Ana] 
+[Ana] took 2.0 s
+[Bruno] Bruno claims B2
+[Bruno] 
+[Bruno] took 4.0 s
+ seat | held_by 
+------+---------
+ B1   | Ana
+ B2   | Bruno
+ B3   | 
+(3 rows)</code></pre>
+  <p>Correct: no seat was given twice. But Bruno took four seconds, because he waited for Ana's lock to be released, then looked again and found B1 taken. Now add <code>SKIP LOCKED</code> (<code>lab/ch02_claim_skip.sql</code> is the same script with <code>FOR UPDATE SKIP LOCKED</code> on the lock line):</p>
+<p class="code-title"><span>Output</span><span>from a real run: both finish together</span></p>
+<pre><code>[Ana] Ana claims B2
+[Ana] 
+[Bruno] Bruno claims B1
+[Bruno] 
+[Bruno] took 2.0 s
+[Ana] took 2.0 s
+ seat | held_by 
+------+---------
+ B1   | Bruno
+ B2   | Ana
+ B3   | 
+(3 rows)</code></pre>
+  <p>Each session took two seconds and they got different seats. <code>SKIP LOCKED</code> means "if another transaction has this row locked, move to the next one". It is the standard tool for work queues and seat allocation, because contention no longer turns into waiting.</p></li>
+  <li><strong>Isolation levels.</strong> Two sessions each take one place from an event's capacity. <code>lab/ch02_cap_setup.sql</code> and <code>lab/ch02_cap.sql</code> (the level is passed in as <code>:iso</code>) and the runner <code>lab/ch02_run_iso.sh</code>:
+<pre><code>DROP TABLE IF EXISTS capacity;
+CREATE TABLE capacity (event_id int PRIMARY KEY, remaining int NOT NULL CHECK (remaining &gt;= 0));
+INSERT INTO capacity VALUES (1, 10);</code></pre>
+<pre><code>BEGIN ISOLATION LEVEL :iso;
+SELECT remaining FROM capacity WHERE event_id = 1;
+SELECT pg_sleep(1);
+UPDATE capacity SET remaining = remaining - 1 WHERE event_id = 1;
+COMMIT;</code></pre>
+<pre><code>#!/bin/bash
+for who in Ana Bruno; do
+  psql -qAt -v iso="$1" -f lab/ch02_cap.sql 2&gt;&amp;1 | tr '\n' ' ' | sed "s/^/[$who] /; s/\$/\n/" &amp;
+done
+wait</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run, once per isolation level</span></p>
+<pre><code>== READ COMMITTED
+[Bruno] 10  
+[Ana] 10  
+remaining: 8
+== REPEATABLE READ
+[Ana] 10  
+[Bruno] 10  psql:lab/ch02_cap.sql:4: ERROR:  could not serialize access due to concurrent update 
+remaining: 9</code></pre></li>
+  <li><strong>Read it.</strong> At <code>READ COMMITTED</code> both decrements succeeded and the count is 8, which is correct, because <code>remaining = remaining - 1</code> is calculated inside one statement from the latest committed value. At <code>REPEATABLE READ</code> the second session was refused: <em>could not serialize access due to concurrent update</em>, and the count is 9 (one buyer's change). PostgreSQL will not let a transaction update a row that changed after its snapshot was taken, because that could silently overwrite work it never saw. The application must <strong>retry the whole transaction</strong>.</li>
+</ol>
+
+<h2 class="sec" id="s2-3"><span class="n">2.3</span>The isolation levels</h2>
+<p>The SQL standard names four levels; PostgreSQL implements three of them, because its fourth (<code>READ UNCOMMITTED</code>) behaves like <code>READ COMMITTED</code>.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 2.1 · What each level guarantees in PostgreSQL</caption>
+<thead><tr><th>Level</th><th>What a query sees</th><th>What can still go wrong</th><th>Cost</th></tr></thead>
+<tbody>
+<tr><td><code>READ COMMITTED</code> (default)</td><td>everything committed when <em>each statement</em> starts</td><td>two statements in one transaction can disagree; check-then-act races</td><td>lowest; no retries needed for conflicts</td></tr>
+<tr><td><code>REPEATABLE READ</code></td><td>one snapshot, taken at the first statement, for the whole transaction</td><td>write skew (below); an update to a row someone else changed fails and must be retried</td><td>you must handle serialization failures</td></tr>
+<tr><td><code>SERIALIZABLE</code></td><td>behaves as if transactions ran one at a time</td><td>nothing, but any transaction may be aborted to keep it so</td><td>more bookkeeping; <em>every</em> write transaction needs retry logic</td></tr>
+</tbody>
+</table>
+</div>
+<p>A <span class="term">lost update</span> is two transactions reading a value, each computing a new one and writing it, so one overwrites the other. <code>remaining = remaining - 1</code> inside a single <code>UPDATE</code> avoids it at the default level because the database does the arithmetic on the row it has locked. Reading the value into the application, subtracting there and writing it back does not.</p>
+<p><span class="term">Write skew</span> is subtler: two transactions each read an overlapping set of rows, each decides something is safe, and each writes a <em>different</em> row. Example: a rule "at least one door scanner must be on duty", and two staff each go off duty after seeing the other on. Neither wrote the same row, so no row conflict is detected, yet the rule is broken. <code>REPEATABLE READ</code> allows it; <code>SERIALIZABLE</code> detects and refuses it.</p>
+
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>Prefer to <strong>let the database enforce the rule</strong>. A unique, foreign-key or exclusion constraint is checked against all committed and in-flight data, whatever the isolation level and however many app servers there are. An <code>IF</code> in application code can only see what its own transaction sees. Reach for a higher isolation level only for rules a constraint cannot express.</p>
+</div>
+
+<h2 class="sec" id="s2-4"><span class="n">2.4</span>A decision guide</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 2.2 · Which tool for which rule</caption>
+<thead><tr><th>Rule</th><th>Use</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>"At most one ticket per seat per event"</td><td>a <code>UNIQUE</code> constraint (a partial one if cancelled rows must stay, <a href="04-schema-design.html">Chapter 4</a>) and <code>ON CONFLICT</code></td><td>fastest and impossible to bypass</td></tr>
+<tr><td>"Never sell more than the capacity"</td><td>an atomic <code>UPDATE … SET remaining = remaining - 1 WHERE remaining &gt; 0</code>, check the row count; or a <code>CHECK (remaining &gt;= 0)</code></td><td>one statement, no gap between check and act</td></tr>
+<tr><td>"Give this worker any free seat or job"</td><td><code>SELECT … FOR UPDATE SKIP LOCKED</code></td><td>no waiting, no double hand-out</td></tr>
+<tr><td>"Read, think, write one particular row"</td><td><code>SELECT … FOR UPDATE</code> on that row, or a version column (optimistic locking)</td><td>holds the row so nobody changes it under you</td></tr>
+<tr><td>A rule over several rows that no constraint can express</td><td><code>SERIALIZABLE</code> with retries</td><td>the database detects the dangerous interleavings</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s2-5"><span class="n">2.5</span>Retrying correctly</h2>
+<p>At <code>REPEATABLE READ</code> and <code>SERIALIZABLE</code>, and after a deadlock (<a href="index.html#ch9">Chapter 9</a>), PostgreSQL may abort a transaction with a <strong>serialization failure</strong> (SQLSTATE <code>40001</code>) or a <strong>deadlock</strong> error (<code>40P01</code>). These are not bugs; they are the contract. The rules for the code that handles them:</p>
+<ol class="steps">
+<li><strong>Retry the whole transaction</strong>, from <code>BEGIN</code>, not just the statement that failed. The earlier statements' results may no longer be true.</li>
+<li><strong>Do not repeat side effects.</strong> If the transaction sent an email or charged a card, a retry will do it again. Do those things <em>after</em> the commit, or make them idempotent.</li>
+<li><strong>Cap the retries</strong> (three is usual) and add a small random delay, so two conflicting requests do not collide forever.</li>
+<li><strong>Count them.</strong> A few retries are normal; a rising number says your transactions are too long or too many rows are contended (<a href="index.html#ch22">Chapter 22</a>).</li>
+</ol>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: three changes, in this order</p>
+<p>Monday 11 May 2026. Sasha and Tiago refund one of the two buyers for each of the nine double-sold seats they find (the query in step 4 found them), then ship three changes. <strong>One:</strong> a partial unique index on tickets, so a seat has at most one live ticket; the purchase endpoint now inserts first and maps the conflict to "that seat has just been taken". <strong>Two:</strong> seat holds are handed out with <code>FOR UPDATE SKIP LOCKED</code>, so a rush of buyers for "any seat in this section" no longer queues. <strong>Three:</strong> the app wraps every purchase in a retry loop that only retries serialization failures and deadlocks, three times, with a random delay of up to 50 ms. There was a fourth idea, to make every request <code>SERIALIZABLE</code>, and Sasha rejects it: "A constraint is a rule the database enforces. A higher isolation level is a rule I'd have to remember to test." Joana's only question is whether it can happen again. Sasha: "Not that way."</p>
+</aside>
+
+<h2 class="sec" id="s2-6"><span class="n">2.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 2.3 · Concurrency mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Checking in the app, then inserting</td><td>the double sell</td><td>constraint plus <code>ON CONFLICT</code></td></tr>
+<tr><td>Reading a number into the app, changing it, writing it back</td><td>lost updates</td><td>do the arithmetic in the <code>UPDATE</code>, or lock the row</td></tr>
+<tr><td>Using <code>SERIALIZABLE</code> everywhere "to be safe" with no retry loop</td><td>random errors under load</td><td>use it only where needed, and always retry</td></tr>
+<tr><td>Retrying one statement of a failed transaction</td><td>decisions made on stale reads</td><td>retry from <code>BEGIN</code></td></tr>
+<tr><td>Holding a transaction open while calling a payment provider</td><td>locks held for seconds; vacuum held back (<a href="01-database-you-can-reason-about.html">Chapter 1</a>)</td><td>keep transactions short; do slow work outside them</td></tr>
+<tr><td>Using <code>FOR UPDATE</code> without <code>SKIP LOCKED</code> for a queue</td><td>workers serialise behind one another</td><td>add <code>SKIP LOCKED</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum2">
+  <h2 class="sec" id="sum2"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A <strong>transaction</strong> is all-or-nothing (atomicity); <strong>isolation</strong> decides what concurrent transactions can see of each other, and has levels.</li>
+    <li>The default, <code>READ COMMITTED</code>, gives each statement a fresh view, so a <strong>check-then-act</strong> sequence can race. Two correct requests can produce a wrong result.</li>
+    <li>The fix is a <strong>constraint</strong> that the database enforces, plus <code>INSERT … ON CONFLICT</code>. A constraint cannot be added while the data already breaks it, so clean up first.</li>
+    <li><code>SELECT … FOR UPDATE</code> locks rows; adding <code>SKIP LOCKED</code> makes workers take different rows instead of queuing.</li>
+    <li><code>REPEATABLE READ</code> uses one snapshot per transaction and refuses updates to rows changed since; <code>SERIALIZABLE</code> also catches <strong>write skew</strong>. Both require <strong>retrying the whole transaction</strong> on error <code>40001</code>.</li>
+    <li>Keep transactions short, and keep slow external calls out of them.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Transaction</dt><dd>A group of statements that commit or roll back together.</dd>
+    <dt>Isolation level</dt><dd>The setting that decides how much one transaction can see of others' concurrent work.</dd>
+    <dt>Race condition</dt><dd>A bug whose outcome depends on the timing of concurrent operations.</dd>
+    <dt>Lost update</dt><dd>Two transactions read a value and both write back a result computed from it, so one change is overwritten.</dd>
+    <dt>Write skew</dt><dd>Two transactions each read overlapping rows and write different rows, together breaking a rule neither broke alone.</dd>
+    <dt>Row lock</dt><dd>A lock on a row taken by <code>SELECT … FOR UPDATE</code> or by updating it; others wait to change it.</dd>
+    <dt>SKIP LOCKED</dt><dd>A clause that makes a locking <code>SELECT</code> ignore rows other transactions have locked.</dd>
+    <dt>Serialization failure</dt><dd>An error (SQLSTATE 40001) telling you to retry the whole transaction.</dd>
+    <dt>Idempotent</dt><dd>Safe to do more than once with the same effect as doing it once.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why did the application's check <code>IF seat is free</code> not prevent the double sell, although PostgreSQL behaved correctly? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>At <code>READ COMMITTED</code> each statement sees what has been committed when it starts. Both requests checked before either inserted, so both saw "free". The rule existed only as application code, so the database had no way to refuse the second insert.</p></details>
+    </li>
+    <li>
+      <p>Write the single statement that sells one of the remaining places for event 1 and tells you whether it worked. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>UPDATE capacity SET remaining = remaining - 1 WHERE event_id = 1 AND remaining &gt; 0;</code> then check that one row was updated. Zero rows means sold out. There is no gap between check and change.</p></details>
+    </li>
+    <li>
+      <p>What is the difference between <code>FOR UPDATE</code> and <code>FOR UPDATE SKIP LOCKED</code> when ten workers each want "any free seat"? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>With plain <code>FOR UPDATE</code> they queue: each waits for the previous one's lock, then continues. With <code>SKIP LOCKED</code> each takes a different unlocked row immediately, so they run in parallel.</p></details>
+    </li>
+    <li>
+      <p>A <code>REPEATABLE READ</code> transaction fails with "could not serialize access due to concurrent update". What should the code do? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Roll back and run the whole transaction again from <code>BEGIN</code>, a limited number of times with a small random delay, ensuring that side effects such as emails or payments are not repeated. Count the retries.</p></details>
+    </li>
+    <li>
+      <p>You try to add a unique constraint and get "could not create unique index … is duplicated". What does it mean and what must you do? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The existing data already violates the rule. Find the duplicates with a <code>GROUP BY … HAVING count(*) &gt; 1</code> query, decide which rows are right (a business decision), fix the data, then add the constraint.</p></details>
+    </li>
+    <li>
+      <p>Give an example of a rule that <code>SERIALIZABLE</code> can enforce and a unique constraint cannot. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>"At least one scanner must stay on duty": two staff each see the other on duty and each go off, writing different rows. No constraint covers it; serializable isolation detects the dangerous pattern and aborts one transaction.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/transaction-iso.html">transaction isolation</a>, <a href="https://www.postgresql.org/docs/16/explicit-locking.html">explicit locking</a> and <a href="https://www.postgresql.org/docs/16/sql-insert.html">INSERT … ON CONFLICT</a>.</li>
+    <li>The Data patterns notebook has a short note on optimistic locking, which is the version-column alternative in Table 2.2.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="01-database-you-can-reason-about.html">1 · A database you can reason about</a></div>
+  <div><span>Next</span><a href="03-types-and-constraints.html">3 · Data types and constraints that do your validation</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 7 · Running PostgreSQL in Production</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Schema design for an application that will grow · Running PostgreSQL in Production</title>
+<meta name="description" content="Normalisation, the tables Stagedoor needed, and the shortcuts that cost later.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 7</a> · <a href="index.html">Running PostgreSQL in Production</a></span><span>Part I · Chapter 4</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part I · How PostgreSQL works</p>
+  <p class="chno">4</p>
+  <h1>Schema design for an application that will grow</h1>
+  <p class="promise">A schema is the hardest part of a database to change, because everything else depends on it. This chapter gives you a way to design one: model the facts once, give every table a key and every relationship a constraint, keep history without breaking uniqueness, and know which shortcuts will cost you later. We build Stagedoor's version 2 schema, and run it.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Normalise a table to third normal form and say when to stop.</li><li>Choose primary keys, name tables and columns, and decide between natural and surrogate keys.</li><li>Model a purchase flow (seats, holds, orders, tickets) with constraints that match the business rules.</li><li>Keep cancelled records without blocking new ones, using a partial unique index.</li><li>Say what an ORM's model leaves out of your schema.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="02-transactions-and-isolation.html">Chapters 2</a> and <a href="03-types-and-constraints.html">3</a> (races, types, constraints).</li><li>The scratch cluster from Lab 1.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes, run for real</dd>
+      <dt>Provider</dt><dd>none; schema design is the same on every managed service</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 8 March 2027. Leonor's 2023 schema was written in a weekend, and it shows. Tickets have a <code>seat</code> column that holds text like <code>"A-12"</code>, and the same text is typed into the orders table, the scan log and the posters. A cancelled ticket is deleted, so refunds cannot be traced. A "hold" is a ticket with a flag and a time. With Spain launching and the AWS move planned, Sasha gets two weeks to design <strong>version 2</strong>, and she asks Tiago to draw it on the whiteboard first. Her condition: every business rule that a table can enforce, it must enforce.</p>
+</aside>
+
+<h2 class="sec" id="s4-1"><span class="n">4.1</span>Start from the facts</h2>
+<p class="lead">The best schemas come from a list of plain sentences about the business, not from the screens of the app. Sasha's list for Stagedoor began like this:</p>
+<ul>
+<li>A <strong>venue</strong> has seats, arranged in sections and rows.</li>
+<li>A venue hosts <strong>events</strong>; an event has a start time and goes on sale at a time before that.</li>
+<li>A <strong>fan</strong> places an <strong>order</strong> for an event. An order contains <strong>tickets</strong>.</li>
+<li>A ticket is for <strong>one seat at one event</strong>, and a seat can have <strong>at most one live ticket</strong> per event.</li>
+<li>A fan can <strong>hold</strong> a seat for a few minutes while paying.</li>
+<li>A cancelled ticket stays on record, and the seat can be sold again.</li>
+</ul>
+<p>Each noun becomes a table; each "has", "places" or "is for" becomes a foreign key; each "at most one" becomes a unique constraint. Figure 4.1 shows the result.</p>
+
+<figure class="wide" id="fig4-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 330" role="img" aria-labelledby="fig4-1-t fig4-1-d">
+      <title id="fig4-1-t">Stagedoor schema, version 2</title>
+      <desc id="fig4-1-d">Seven tables. Venues have many seats and many events. Fans place orders; each order belongs to one event and contains tickets. Each ticket is for one event and one seat. Seat holds link an event, a seat and a fan.</desc>
+      <defs>
+        <marker id="c4ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker>
+      </defs>
+      <rect class="pub" x="20" y="20" width="110" height="44" rx="6"/><text class="t-label" x="75" y="47" text-anchor="middle">venues</text>
+      <rect class="pub" x="20" y="130" width="110" height="44" rx="6"/><text class="t-label" x="75" y="157" text-anchor="middle">seats</text>
+      <rect class="pub" x="200" y="20" width="110" height="44" rx="6"/><text class="t-label" x="255" y="47" text-anchor="middle">events</text>
+      <rect class="pub" x="200" y="240" width="110" height="44" rx="6"/><text class="t-label" x="255" y="267" text-anchor="middle">fans</text>
+      <rect class="pub" x="400" y="130" width="110" height="44" rx="6"/><text class="t-label" x="455" y="157" text-anchor="middle">orders</text>
+      <rect class="node-accent" x="600" y="130" width="130" height="44" rx="6"/><text class="t-label on-accent" x="665" y="157" text-anchor="middle">tickets</text>
+      <rect class="priv" x="400" y="240" width="110" height="44" rx="6"/><text class="t-label" x="455" y="267" text-anchor="middle">seat_holds</text>
+
+      <path class="wire" d="M75 64V128" marker-end="url(#c4ah1)"/>
+      <text class="t-small" x="82" y="100">has</text>
+      <path class="wire" d="M130 42H198" marker-end="url(#c4ah1)"/>
+      <text class="t-small" x="164" y="36" text-anchor="middle">hosts</text>
+      <path class="wire" d="M310 42C380 42 420 100 440 128" marker-end="url(#c4ah1)"/>
+      <text class="t-small" x="405" y="80">for</text>
+      <path class="wire" d="M255 240C255 200 380 180 398 160" marker-end="url(#c4ah1)"/>
+      <text class="t-small" x="300" y="206">places</text>
+      <path class="wire" d="M510 152H598" marker-end="url(#c4ah1)"/>
+      <text class="t-small" x="553" y="146" text-anchor="middle">contains</text>
+      <path class="wire-dash" d="M130 152C300 120 540 90 600 134" marker-end="url(#c4ah1)"/>
+      <text class="t-small" x="330" y="112">is on a seat</text>
+      <path class="wire-dash" d="M310 262H398" marker-end="url(#c4ah1)"/>
+      <path class="wire-dash" d="M130 160C140 220 340 300 400 272" marker-end="url(#c4ah1)"/>
+      <text class="t-small" x="530" y="262">also references events; key is (event, seat)</text>
+    </svg>
+  </div>
+  <figcaption>Figure 4.1 · Version 2 of the ticketing schema. An arrow points at the table that holds the foreign key, so it reads as a sentence: a venue <em>has</em> seats.</figcaption>
+</figure>
+
+<h2 class="sec" id="s4-2"><span class="n">4.2</span>Normalisation in one page</h2>
+<p><span class="term">Normalisation</span> means storing each fact in exactly one place, so that changing it needs one update and cannot leave two copies that disagree. Three rules get you almost all of the benefit:</p>
+<ol>
+<li><strong>First normal form: one value per column, no repeating groups.</strong> A column <code>seats = 'A1,A2,A3'</code> breaks it. You cannot index it, constrain it or join on it. Make a table with a row per seat.</li>
+<li><strong>Second normal form: every column depends on the <em>whole</em> key.</strong> If the key is (<code>order_id</code>, <code>seat_id</code>) and the table also stores the fan's name, that depends on the order alone, so it belongs in the orders table or the fans table.</li>
+<li><strong>Third normal form: columns depend on the key and on <em>nothing else</em>.</strong> If a ticket stores both <code>venue_id</code> and <code>venue_city</code>, the city depends on the venue, not on the ticket, so it belongs in <code>venues</code>.</li>
+</ol>
+<p>Stop there. Going further is rarely needed, and <strong>denormalising on purpose</strong>, copying a value to save a join, is a legitimate optimisation <em>after</em> you have measured and when you have decided who keeps the copy up to date. The sin is doing it by accident. Note that <code>orders.total</code> in the schema below is a copy: it could be computed from the tickets, but an order's total is a fact at the moment of purchase (prices change, tickets are cancelled), so storing it is correct, not a shortcut.</p>
+
+<h2 class="sec" id="s4-3"><span class="n">4.3</span>Keys and names</h2>
+<ul>
+<li><strong>Every table has a primary key.</strong> Without one, you cannot reliably refer to a row, replicate it logically (<a href="index.html#ch15">Chapter 15</a>), or deduplicate it.</li>
+<li><strong>Surrogate or natural?</strong> A <span class="term">surrogate key</span> is a generated id with no meaning (<code>bigint GENERATED ALWAYS AS IDENTITY</code>). A <span class="term">natural key</span> comes from the data, like an email address or a seat's section, row and number. Use a surrogate as the primary key, because natural keys change (people change email) and are bulky in every foreign key, <strong>and add a unique constraint on the natural key</strong> so duplicates are still impossible. That is what <code>seats</code> does below: <code>id</code> is the key and <code>UNIQUE (venue_id, section, row_label, number)</code> is the rule.</li>
+<li><strong>Use <code>bigint</code> for tables that can grow.</strong> Changing an <code>int</code> key to <code>bigint</code> later means rewriting the table and every table that references it. The schema below uses <code>int</code> for venues, seats and events, which cannot reach two billion rows, and <code>bigint</code> for fans, orders and tickets, which could.</li>
+<li><strong>Naming:</strong> plural, lower-case, underscore names for tables (<code>seat_holds</code>), singular for columns (<code>starts_at</code>), <code>*_id</code> for foreign keys, <code>*_at</code> for timestamps. Quoted mixed-case names ("Seats") force quotes in every query forever.</li>
+</ul>
+
+<h2 class="sec" id="s4-4"><span class="n">4.4</span>The schema</h2>
+<p>Here is the whole of version 2. Read it with the sentences from Section 4.1 beside you: every sentence is a table, a foreign key or a constraint.</p>
+<pre><code>-- Stagedoor's ticketing schema, version 2 (the one Sasha designs in chapter 4)
+DROP TABLE IF EXISTS tickets, seat_holds, orders, seats, events, fans, venues CASCADE;
+
+CREATE TABLE venues (
+  id        int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name      text NOT NULL,
+  city      text NOT NULL,
+  country   char(2) NOT NULL CHECK (country ~ '^[A-Z]{2}$'),
+  capacity  int  NOT NULL CHECK (capacity &gt; 0)
+);
+
+CREATE TABLE seats (
+  id        int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  venue_id  int  NOT NULL REFERENCES venues(id),
+  section   text NOT NULL,
+  row_label text NOT NULL,
+  number    int  NOT NULL CHECK (number &gt; 0),
+  UNIQUE (venue_id, section, row_label, number)
+);
+
+CREATE TABLE events (
+  id         int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  venue_id   int  NOT NULL REFERENCES venues(id),
+  title      text NOT NULL,
+  starts_at  timestamptz NOT NULL,
+  on_sale_at timestamptz NOT NULL,
+  status     text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','on_sale','sold_out','done','cancelled')),
+  CHECK (on_sale_at &lt; starts_at)
+);
+
+CREATE TABLE fans (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  email      text NOT NULL,
+  name       text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX fans_email_unique ON fans (lower(email));
+
+CREATE TABLE orders (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  fan_id     bigint NOT NULL REFERENCES fans(id),
+  event_id   int    NOT NULL REFERENCES events(id),
+  status     text   NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','refunded','failed')),
+  total      numeric(10,2) NOT NULL CHECK (total &gt;= 0),
+  currency   char(3) NOT NULL DEFAULT 'EUR',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE tickets (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  order_id   bigint NOT NULL REFERENCES orders(id),
+  event_id   int    NOT NULL REFERENCES events(id),
+  seat_id    int    NOT NULL REFERENCES seats(id),
+  price      numeric(8,2) NOT NULL CHECK (price &gt;= 0),
+  status     text   NOT NULL DEFAULT 'valid' CHECK (status IN ('valid','cancelled','scanned')),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+-- one live ticket per seat per event; cancelled tickets stay as history and free the seat
+CREATE UNIQUE INDEX one_live_ticket_per_seat ON tickets (event_id, seat_id) WHERE status &lt;&gt; 'cancelled';
+
+CREATE TABLE seat_holds (
+  event_id   int    NOT NULL REFERENCES events(id),
+  seat_id    int    NOT NULL REFERENCES seats(id),
+  fan_id     bigint NOT NULL REFERENCES fans(id),
+  expires_at timestamptz NOT NULL,
+  PRIMARY KEY (event_id, seat_id)
+);</code></pre>
+<p>Four decisions are worth a closer look.</p>
+<h3>History without blocking: the partial unique index</h3>
+<p>The ticket rule is "at most one <em>live</em> ticket per seat per event", and a cancelled ticket must stay on record. A plain <code>UNIQUE (event_id, seat_id)</code> would forbid selling a seat again after a cancellation. Deleting cancelled tickets would lose history. The answer is a <span class="term">partial unique index</span>: <code>UNIQUE … WHERE status &lt;&gt; 'cancelled'</code>. It applies the uniqueness only to the live rows. The same idea fits any "soft delete": keep the row, mark its state, and scope uniqueness to the rows that count.</p>
+<h3>A hold is its own table</h3>
+<p>In 2023 a hold was a ticket with a flag. Holds are short-lived, rewritten constantly and have a different life from tickets, so they are a separate table with <code>(event_id, seat_id)</code> as the primary key: a seat can be held by at most one fan. Because it is rewritten so often, this table bloats; <a href="index.html#ch10">Chapter 10</a> returns to it.</p>
+<h3>Email uniqueness ignores case</h3>
+<p><code>CREATE UNIQUE INDEX fans_email_unique ON fans (lower(email))</code> is an <em>expression index</em>: it makes "ANA@example.org" and "ana@example.org" the same fan. A plain <code>UNIQUE (email)</code> would let both in.</p>
+<h3>Rules that span two columns</h3>
+<p><code>CHECK (on_sale_at &lt; starts_at)</code> is a table-level check using two columns of one row. It is one of the few cross-column rules a check can do; rules across <em>rows</em> need the tools of <a href="02-transactions-and-isolation.html">Chapter 2</a>.</p>
+
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 4 · Build version 2 and try to break it</p>
+<p><strong>You'll</strong> create the schema above in your scratch cluster, load a venue with six seats, and test the rules: a double sale, a resale after cancellation, a duplicate email in different capitals, and an event that goes on sale after it starts. <strong>You need</strong> the scratch cluster, and the schema saved as <code>lab/schema.sql</code>. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> none; Part II reloads the same schema with a lot more data.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. Warning: the script drops and recreates these tables.</p>
+</div>
+<ol class="steps">
+  <li><strong>The test script</strong> (<code>lab/ch04.sql</code>); run <code>psql -q -f lab/ch04.sql</code>:
+<pre><code>\i lab/schema.sql
+
+INSERT INTO venues (name, city, country, capacity) VALUES ('Sala Ribeira', 'Porto', 'PT', 6);
+INSERT INTO seats (venue_id, section, row_label, number)
+  SELECT 1, 'floor', 'A', n FROM generate_series(1, 6) AS n;
+INSERT INTO events (venue_id, title, starts_at, on_sale_at, status)
+  VALUES (1, 'Os Lumes', '2027-05-14 21:00+01', '2027-02-05 10:00+00', 'on_sale');
+INSERT INTO fans (email, name) VALUES ('ana@example.org', 'Ana'), ('bruno@example.org', 'Bruno');
+INSERT INTO orders (fan_id, event_id, status, total) VALUES (1, 1, 'paid', 25.00), (2, 1, 'paid', 25.00);
+
+\echo --- Ana buys seat 1
+INSERT INTO tickets (order_id, event_id, seat_id, price) VALUES (1, 1, 1, 25.00);
+\echo --- Bruno tries the same seat
+INSERT INTO tickets (order_id, event_id, seat_id, price) VALUES (2, 1, 1, 25.00);
+\echo --- Ana cancels; Bruno can now buy it, and the history stays
+UPDATE tickets SET status = 'cancelled' WHERE id = 1;
+INSERT INTO tickets (order_id, event_id, seat_id, price) VALUES (2, 1, 1, 25.00);
+SELECT id, order_id, seat_id, status FROM tickets ORDER BY id;
+
+\echo --- a second Ana with different capitals
+INSERT INTO fans (email, name) VALUES ('ANA@example.org', 'Ana again');
+\echo --- an event that goes on sale after it starts
+INSERT INTO events (venue_id, title, starts_at, on_sale_at) VALUES (1, 'Backwards', '2027-01-01 20:00+00', '2027-02-01 10:00+00');
+
+\d tickets</code></pre></li>
+  <li><strong>The output</strong> (the <code>NOTICE</code> lines about tables that do not exist yet are left out):
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>--- Ana buys seat 1
+--- Bruno tries the same seat
+ERROR:  duplicate key value violates unique constraint "one_live_ticket_per_seat"
+DETAIL:  Key (event_id, seat_id)=(1, 1) already exists.
+--- Ana cancels; Bruno can now buy it, and the history stays
+ id | order_id | seat_id |  status   
+----+----------+---------+-----------
+  1 |        1 |       1 | cancelled
+  3 |        2 |       1 | valid
+(2 rows)
+
+--- a second Ana with different capitals
+ERROR:  duplicate key value violates unique constraint "fans_email_unique"
+DETAIL:  Key (lower(email))=(ana@example.org) already exists.
+--- an event that goes on sale after it starts
+ERROR:  new row for relation "events" violates check constraint "events_check"
+DETAIL:  Failing row contains (2, 1, Backwards, 2027-01-01 20:00:00+00, 2027-02-01 10:00:00+00, draft).
+                                   Table "public.tickets"
+   Column   |           Type           | Collation | Nullable |           Default            
+------------+--------------------------+-----------+----------+------------------------------
+ id         | bigint                   |           | not null | generated always as identity
+ order_id   | bigint                   |           | not null | 
+ event_id   | integer                  |           | not null | 
+ seat_id    | integer                  |           | not null | 
+ price      | numeric(8,2)             |           | not null | 
+ status     | text                     |           | not null | 'valid'::text
+ created_at | timestamp with time zone |           | not null | now()
+Indexes:
+    "tickets_pkey" PRIMARY KEY, btree (id)
+    "one_live_ticket_per_seat" UNIQUE, btree (event_id, seat_id) WHERE status &lt;&gt; 'cancelled'::text
+Check constraints:
+    "tickets_price_check" CHECK (price &gt;= 0::numeric)
+    "tickets_status_check" CHECK (status = ANY (ARRAY['valid'::text, 'cancelled'::text, 'scanned'::text]))
+Foreign-key constraints:
+    "tickets_event_id_fkey" FOREIGN KEY (event_id) REFERENCES events(id)
+    "tickets_order_id_fkey" FOREIGN KEY (order_id) REFERENCES orders(id)
+    "tickets_seat_id_fkey" FOREIGN KEY (seat_id) REFERENCES seats(id)</code></pre></li>
+  <li><strong>Read it.</strong> Bruno could not buy seat 1 while Ana held a live ticket; after she cancelled, he could, and <code>tickets</code> shows both rows, the cancelled one as history. The ticket ids are 1 and 3: the refused insert used id 2, the same gap as in Chapter 3. The second Ana was refused although only the capitals differed, and the backwards event failed. Look at the last error: <code>events_check</code> is the name PostgreSQL invented, and says nothing about what broke. In your own schemas, write <code>CONSTRAINT on_sale_before_start CHECK (…)</code>.</li>
+  <li><strong>Break it on purpose.</strong> Try to delete a venue that has seats. Which constraint stops you? Now try to insert a ticket for a seat that belongs to a <em>different venue</em> than the event. Does the schema stop that? (It does not. The answer is a composite foreign key, or a trigger; this is a real gap in version 2, and the capstone returns to it.)</li>
+</ol>
+
+<h2 class="sec" id="s4-5"><span class="n">4.5</span>Designing for growth</h2>
+<p>You can't predict how an application will grow, but a handful of habits keep the schema from setting in concrete.</p>
+<ul>
+<li><strong>Put the rule in the schema, the policy in the app.</strong> "A seat has at most one live ticket" is a rule. "Holds last eight minutes" is a policy that will change; store the expiry per hold, not a constant in the database.</li>
+<li><strong>Separate current state from history.</strong> A status column on <code>tickets</code> and a never-deleted row is enough for many tables. When you need <em>who changed what and when</em>, use an append-only history or audit table instead of overwriting.</li>
+<li><strong>Multi-tenancy.</strong> Stagedoor's tenants are venues. The simplest design, one database with a <code>venue_id</code> column on every tenant-owned table, is easy to operate and is what the schema uses. Its risk is a missing <code>WHERE venue_id = …</code> showing one venue another's data; <a href="index.html#ch16">Chapter 16</a> shows row-level security, which makes the database apply that filter. A schema per tenant or a database per tenant isolates better but multiplies the migrations and connections (<a href="index.html#ch17">Chapter 17</a>, <a href="index.html#ch20">Chapter 20</a>).</li>
+<li><strong>Plan for the big tables.</strong> <code>tickets</code> will get large. Choose a key and a time column that could one day partition it (<a href="index.html#ch19">Chapter 19</a>); the cost of choosing well now is nothing.</li>
+<li><strong>Prefer additive change.</strong> Adding a nullable column is easy and safe; renaming or retyping one touches every client (<a href="index.html#ch17">Chapter 17</a>).</li>
+</ul>
+
+<h2 class="sec" id="s4-6"><span class="n">4.6</span>What the ORM hides</h2>
+<p>Most of Stagedoor's code reaches the database through an ORM, a library that maps tables to objects. It is a good tool, with blind spots that matter for schema design:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 4.1 · What an ORM's model usually leaves out</caption>
+<thead><tr><th>The model says</th><th>The database may lack</th><th>Check</th></tr></thead>
+<tbody>
+<tr><td>a field is required, unique, or in a set</td><td>the matching <code>NOT NULL</code>, <code>UNIQUE</code> or <code>CHECK</code> (validation lives in the app only)</td><td>compare the model to <code>\d table</code> in psql</td></tr>
+<tr><td>a relation to another model</td><td>a real foreign key, or an index on it</td><td>look for <code>FOREIGN KEY</code> and an index on each child column</td></tr>
+<tr><td><code>save()</code> a whole object</td><td>nothing: it writes every column, so two writers overwrite each other (a lost update, <a href="02-transactions-and-isolation.html">Chapter 2</a>)</td><td>update only the columns that changed, or use a version column</td></tr>
+<tr><td>a loop that touches <code>order.tickets</code></td><td>nothing: one query per order (N+1)</td><td><a href="07-slow-queries.html">Chapter 7</a></td></tr>
+<tr><td>auto-generated migrations</td><td>awareness of locks and table rewrites</td><td><a href="index.html#ch17">Chapter 17</a>: read the SQL a migration will run</td></tr>
+</tbody>
+</table>
+</div>
+<p>The habit: <strong>treat the schema as the source of truth, and make the model match it</strong>, not the other way round. Run <code>\d tickets</code> after every migration. What you see there is what protects the data.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: version 2 on the whiteboard</p>
+<p>Friday 19 March 2027. Tiago's drawing has seven boxes and a lot of arrows, and Sasha asks him to explain, for each arrow, which constraint enforces it. He finds two arrows with nothing behind them: tickets can name a seat from a different venue than their event, and holds can name a seat from the wrong venue too. They write both down in the design as <em>known gaps</em> with an owner and a date, rather than pretending the schema is finished. Leonor reads it and asks only whether version 2 can be loaded from version 1 without downtime. "Not in one night," says Sasha. "Chapter 17." The schema in this chapter is the one the rest of the book uses.</p>
+</aside>
+
+<h2 class="sec" id="s4-7"><span class="n">4.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 4.2 · Schema design: mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Comma-separated lists in a column</td><td>no indexing, no integrity, painful queries</td><td>a child table with one row per value</td></tr>
+<tr><td>Deleting rows you will need to explain</td><td>no history, no refund trail</td><td>keep rows with a status; scope uniqueness with a partial index</td></tr>
+<tr><td>Plain <code>UNIQUE</code> on a table with soft deletes</td><td>a cancelled row blocks a legitimate new one</td><td>partial unique index <code>WHERE status &lt;&gt; 'cancelled'</code></td></tr>
+<tr><td>No foreign keys "for speed"</td><td>orphan rows; wrong joins</td><td>keep them; index the child column</td></tr>
+<tr><td><code>int</code> primary keys on tables that can grow</td><td>a painful rewrite years later</td><td><code>bigint</code></td></tr>
+<tr><td>Copying a value everywhere with no owner</td><td>copies drift apart</td><td>store once, or name who updates the copy</td></tr>
+<tr><td>Trusting the ORM to define the schema</td><td>missing constraints and indexes</td><td>review <code>\d</code> output after each migration</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum4">
+  <h2 class="sec" id="sum4"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Design from plain <strong>sentences about the business</strong>: nouns become tables, relationships become foreign keys, "at most one" becomes a unique constraint.</li>
+    <li><strong>Normalise</strong> to third normal form: one value per column, whole-key dependence, no dependence on non-key columns. Denormalise only on purpose, after measuring.</li>
+    <li>Use <strong>surrogate primary keys</strong> (<code>bigint</code> identity for big tables) <em>and</em> a unique constraint on the natural key.</li>
+    <li>A <strong>partial unique index</strong> keeps history and still forbids duplicates among live rows.</li>
+    <li>Short-lived, constantly rewritten data, like seat holds, gets its own table.</li>
+    <li>An ORM's model does not guarantee constraints or indexes exist: compare it with <code>\d</code> and treat the schema as the source of truth.</li>
+    <li>Write <strong>known gaps</strong> down with an owner, rather than leaving them for production to find.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Normalisation</dt><dd>Storing each fact in one place so it cannot disagree with itself.</dd>
+    <dt>Surrogate key</dt><dd>A generated identifier with no business meaning, used as a primary key.</dd>
+    <dt>Natural key</dt><dd>A key made of real data, such as an email address or a seat's section, row and number.</dd>
+    <dt>Partial index</dt><dd>An index built only on the rows that satisfy a condition.</dd>
+    <dt>Partial unique index</dt><dd>A unique index that applies only to rows matching a condition, such as live tickets.</dd>
+    <dt>Soft delete</dt><dd>Marking a row as no longer active instead of deleting it.</dd>
+    <dt>Denormalisation</dt><dd>Deliberately storing a copy of a fact to avoid a join, with a rule for who keeps it correct.</dd>
+    <dt>Multi-tenancy</dt><dd>Serving many customers (tenants) from one system, with their data kept apart.</dd>
+    <dt>ORM</dt><dd>Object-relational mapper: a library that maps tables to objects in application code.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>A <code>tickets</code> table stores <code>venue_id</code> and <code>venue_city</code> next to <code>seat_id</code>. Which normal form does it break, and what is the fix? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Third normal form: the city depends on the venue, not on the ticket. Keep the city only in <code>venues</code> and join to it.</p></details>
+    </li>
+    <li>
+      <p>Why does the schema have both <code>id</code> and <code>UNIQUE (venue_id, section, row_label, number)</code> on <code>seats</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The surrogate <code>id</code> is a small, stable key for foreign keys. The unique constraint on the natural key stops two rows from describing the same physical seat.</p></details>
+    </li>
+    <li>
+      <p>Write the index that lets a seat be re-sold after its ticket is cancelled, and say why a plain <code>UNIQUE</code> would not. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>CREATE UNIQUE INDEX one_live_ticket_per_seat ON tickets (event_id, seat_id) WHERE status &lt;&gt; 'cancelled';</code>. A plain unique constraint would also count the cancelled row and block the new ticket.</p></details>
+    </li>
+    <li>
+      <p>Why is seat hold data kept in its own table rather than as columns on <code>tickets</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Holds are short-lived and rewritten constantly, with a different lifecycle and key, so mixing them into tickets would bloat the table that must stay clean and make the uniqueness rules muddier.</p></details>
+    </li>
+    <li>
+      <p>An ORM model marks <code>email</code> as unique, but <code>\d fans</code> shows no unique index. What are the risks, and what do you do? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Uniqueness is only checked in the app, so concurrent requests or other clients can insert duplicates. Add the index (<code>lower(email)</code> if case should not matter), after cleaning any existing duplicates.</p></details>
+    </li>
+    <li>
+      <p>When is it right to store a value that could be computed, such as an order's total? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>When it is a fact at a moment in time that must not change when its inputs do (prices change, tickets are cancelled), or when measured performance requires it and you have named what keeps it correct.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/ddl.html">data definition</a> and <a href="https://www.postgresql.org/docs/16/indexes-partial.html">partial indexes</a>.</li>
+    <li>The Data patterns notebook has notes on the same ideas from the application side.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="03-types-and-constraints.html">3 · Data types and constraints that do your validation</a></div>
+  <div><span>Next</span><a href="05-query-plans.html">5 · Reading a query plan</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 7 · Running PostgreSQL in Production</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

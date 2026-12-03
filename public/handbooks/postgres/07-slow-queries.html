@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Fixing slow queries · Running PostgreSQL in Production</title>
+<meta name="description" content="Finding them, then fixing the cause.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 7</a> · <a href="index.html">Running PostgreSQL in Production</a></span><span>Part II · Chapter 7</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Queries and indexes</p>
+  <p class="chno">7</p>
+  <h1>Fixing slow queries</h1>
+  <p class="promise">You can't tune what you can't find, and the query you suspect is rarely the one costing the most. This chapter shows how to ask PostgreSQL which statements use the most time, how to read that list, and what to do about the usual suspects: the missing index, the stale statistic, the ORM that asks a question once per row, and the plan that is wrong because a setting was written for another decade's disks.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Turn on <code>pg_stat_statements</code> and find the queries with the largest total cost.</li><li>Choose between sorting by total time, mean time and calls, and say why total time comes first.</li><li>Log slow statements and their plans with <code>log_min_duration_statement</code> and <code>auto_explain</code>.</li><li>Recognise an N+1 pattern and judge whether it is worth fixing.</li><li>Work through a slow query in a fixed order, from statistics to rewrite.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="05-query-plans.html">Chapters 5</a> and <a href="06-indexes.html">6</a>, and the Lab 5 data.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, run for real; one server restart</dd>
+      <dt>Provider</dt><dd>RDS, Aurora, Azure and Cloud SQL all offer <code>pg_stat_statements</code> and a dashboard on top of it</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Tuesday 18 May 2027. Inês Carvalho, who has just joined to lead the Venues team from a bank's payments group, wants one thing fixed first: the venue dashboard, where a venue manager sees each of their events with its ticket count, takes four seconds to load for venues with a long history. Tiago has read the ORM's debug log and found the cause at once: 25 queries per page load, one for the events and one per event for its tickets. He writes a version that does it in one join, with the ORM's "prefetch" feature, and is pleased. Sasha asks him to prove it with numbers before it ships. "Which one did the database spend more time on yesterday?" He doesn't know where to look.</p>
+</aside>
+
+<h2 class="sec" id="s7-1"><span class="n">7.1</span>Finding the queries that matter</h2>
+<p class="lead">A query that takes two seconds, run once a day, costs two seconds a day. A query that takes three milliseconds, run a thousand times a second, costs three seconds of every second. Only one of them is a problem, and it is not the one that looks slow.</p>
+<p>The tool that answers "where does the time go?" is the <span class="term"><code>pg_stat_statements</code></span> extension, which ships with PostgreSQL. It keeps one row for every distinct statement, with the constants replaced by parameters (<code>$1</code>, <code>$2</code>), and counts how often it ran, how long it took in total, how many rows it returned and how many pages it touched.</p>
+<p>It has to be loaded when the server starts, so enabling it takes a restart (on a managed service, a parameter change and a restart or failover window):</p>
+<pre><code># postgresql.conf
+shared_preload_libraries = 'pg_stat_statements'
+
+-- then, once per database
+CREATE EXTENSION pg_stat_statements;</code></pre>
+<p>The columns you'll use most:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 7.1 · The useful columns of <code>pg_stat_statements</code></caption>
+<thead><tr><th>Column</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>calls</code></td><td>how many times the statement ran</td></tr>
+<tr><td><code>total_exec_time</code>, <code>mean_exec_time</code></td><td>milliseconds in total, and per call</td></tr>
+<tr><td><code>rows</code></td><td>rows returned or affected, in total</td></tr>
+<tr><td><code>shared_blks_hit</code>, <code>shared_blks_read</code></td><td>pages found in memory, and pages read in, in total</td></tr>
+<tr><td><code>stddev_exec_time</code>, <code>max_exec_time</code></td><td>how much it varies: a high spread means it sometimes runs far slower than average</td></tr>
+<tr><td><code>query</code></td><td>the normalised statement text</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>Which way to sort</h3>
+<div class="table-wrap">
+<table>
+<caption>Table 7.2 · Sorting the list</caption>
+<thead><tr><th>Sort by</th><th>Finds</th><th>Use it to</th></tr></thead>
+<tbody>
+<tr><td><code>total_exec_time</code> (start here)</td><td>the statements that cost the server the most overall</td><td>decide what to fix first: the biggest share of the load</td></tr>
+<tr><td><code>mean_exec_time</code></td><td>the slowest individual statements</td><td>find the page a user waits on</td></tr>
+<tr><td><code>calls</code></td><td>the chattiest statements</td><td>spot N+1 patterns and hot loops</td></tr>
+<tr><td><code>shared_blks_read</code></td><td>the heaviest readers from outside the cache</td><td>find what churns the cache</td></tr>
+<tr><td><code>stddev_exec_time</code></td><td>statements that vary wildly</td><td>find plan flips and lock waits</td></tr>
+</tbody>
+</table>
+</div>
+<aside class="side"><p><strong>Reset deliberately.</strong> <code>SELECT pg_stat_statements_reset()</code> clears the counters. Do it before an experiment, but not casually in production: you lose the history that tells you what changed.</p></aside>
+
+<h2 class="sec" id="s7-2"><span class="n">7.2</span>Logging the slow ones, with their plans</h2>
+<p><code>pg_stat_statements</code> tells you <em>which</em> statements; it does not show a plan. Two settings fill that in:</p>
+<ul>
+<li><code>log_min_duration_statement = 500</code> writes any statement slower than 500 ms to the server log, with its duration. (Set it high enough not to flood the log: on an on-sale, a low value can itself cause an outage.)</li>
+<li><code>auto_explain</code> (<code>shared_preload_libraries = 'pg_stat_statements,auto_explain'</code>, <code>auto_explain.log_min_duration = 500</code>) writes the <em>plan</em> of those slow statements too. With <code>auto_explain.log_analyze</code> it records actual rows, at some cost to every query, so turn that on briefly. It catches the plan as it was at the moment of the slow run, which a later manual <code>EXPLAIN</code> may not reproduce.</li>
+</ul>
+
+<h2 class="sec" id="s7-3"><span class="n">7.3</span>A fixed order for a slow query</h2>
+<p>When one statement is on top of the list, work through this order; each step is cheap and each rules out a class of cause:</p>
+<ol class="steps">
+<li><strong>Is it really slow, and how often?</strong> Total time and calls (the list above).</li>
+<li><strong>Read the plan with <code>EXPLAIN (ANALYZE, BUFFERS)</code></strong> on realistic data and realistic parameters (<a href="05-query-plans.html">Chapter 5</a>).</li>
+<li><strong>Check the estimates.</strong> A tenfold gap between estimated and actual rows: run <code>ANALYZE</code>; consider extended statistics (Chapter 5).</li>
+<li><strong>Look for a missing index</strong>: a sequential scan that discards most of its rows (<a href="06-indexes.html">Chapter 6</a>).</li>
+<li><strong>Check the planner's costs against your hardware.</strong> The default <code>random_page_cost</code> is 4.0, written when a random read cost four times a sequential one on spinning disks. On SSDs and cloud volumes the true ratio is close to 1, and a value like 1.1 stops the planner avoiding index scans that are in fact cheap (<a href="index.html#ch12">Chapter 12</a>; the lab shows it).</li>
+<li><strong>Rewrite the query</strong>: fetch fewer columns, cut a join, replace a correlated subquery with a join, push a filter earlier.</li>
+<li><strong>Change the access pattern</strong>: batch, cache, precompute (<a href="08-pagination-counting-reporting.html">Chapter 8</a>).</li>
+</ol>
+
+<h2 class="sec" id="s7-4"><span class="n">7.4</span>The N+1 query</h2>
+<p>The pattern Tiago found: <strong>one</strong> query to fetch a list, then <strong>N</strong> more, one per item, for related data. An ORM produces it quietly: loop over venues' events, and for each event read <code>event.tickets.count()</code>, and each access issues its own <code>SELECT</code>. In <code>pg_stat_statements</code> it shows up as a statement with a huge <code>calls</code> count and a tiny mean time.</p>
+<p>Why it hurts: each query pays a <strong>round trip</strong>, the time for the request to cross the network and the answer to return, plus a little parsing and planning. On a database on the same machine that is a few hundredths of a millisecond; across a network to RDS in the same data centre it is typically 0.5 to 1 millisecond; from another availability zone or region it is more. Table 7.3 shows the arithmetic for a page that makes 25 queries.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 7.3 · What 25 round trips cost (arithmetic, not a measurement)</caption>
+<thead><tr><th>Round-trip time to the database</th><th>25 queries</th><th>1 query</th></tr></thead>
+<tbody>
+<tr><td>0.03 ms (same machine; measured in the lab, below)</td><td>0.8 ms</td><td>0.03 ms</td></tr>
+<tr><td>0.5 ms (same availability zone)</td><td>12.5 ms</td><td>0.5 ms</td></tr>
+<tr><td>1 ms (another zone)</td><td>25 ms</td><td>1 ms</td></tr>
+<tr><td>20 ms (another region)</td><td>500 ms</td><td>20 ms</td></tr>
+</tbody>
+</table>
+</div>
+<p>So N+1 is a problem of <em>latency multiplied by N</em>, and of connection time held (<a href="index.html#ch11">Chapter 11</a>), not of database CPU. Whether it matters depends on N and on the distance. A fix, when needed, is one query that fetches everything at once (a join, or an <code>IN (…)</code> list, or the ORM's <code>prefetch</code> / <code>eager loading</code> option). But a fix is only a fix if the new query is fast, which the lab shows is not automatic.</p>
+
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 7 · The query that looked like the problem</p>
+<p><strong>You'll</strong> turn on <code>pg_stat_statements</code>, load-test the N+1 version of the venue dashboard against the one-join version with <code>pgbench</code>, and read the result from the statistics view. <strong>You need</strong> the Lab 5 data with Lab 6's indexes, and permission to restart your scratch cluster. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> none.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15, on a 4-core cloud container, with one client for five seconds per script. The throughput numbers will differ on your machine; the ratios should not.</p>
+</div>
+<ol class="steps">
+  <li><strong>Enable the extension.</strong> Add the line to the end of <code>postgresql.conf</code> and restart:
+<pre><code>echo "shared_preload_libraries = 'pg_stat_statements'" &gt;&gt; $PGDATA/postgresql.conf
+pg_ctl -D $PGDATA -o "-k /tmp" -l ~/pglab/server.log -w restart</code></pre></li>
+  <li><strong>The two versions of the dashboard,</strong> as <code>pgbench</code> scripts. <code>\set</code> lines pick a random venue. First the N+1 version (<code>lab/nplus1.sql</code>): one query for the venue's 24 events, then one count per event:
+<pre><code>\set v random(1, 50)
+\set base (:v - 1) * 24 + 1
+SELECT id, title FROM events WHERE venue_id = :v ORDER BY id;
+SELECT count(*) FROM tickets WHERE event_id = :base + 0;
+SELECT count(*) FROM tickets WHERE event_id = :base + 1;
+SELECT count(*) FROM tickets WHERE event_id = :base + 2;
+SELECT count(*) FROM tickets WHERE event_id = :base + 3;
+SELECT count(*) FROM tickets WHERE event_id = :base + 4;
+SELECT count(*) FROM tickets WHERE event_id = :base + 5;
+SELECT count(*) FROM tickets WHERE event_id = :base + 6;
+SELECT count(*) FROM tickets WHERE event_id = :base + 7;
+SELECT count(*) FROM tickets WHERE event_id = :base + 8;
+SELECT count(*) FROM tickets WHERE event_id = :base + 9;
+SELECT count(*) FROM tickets WHERE event_id = :base + 10;
+SELECT count(*) FROM tickets WHERE event_id = :base + 11;
+SELECT count(*) FROM tickets WHERE event_id = :base + 12;
+SELECT count(*) FROM tickets WHERE event_id = :base + 13;
+SELECT count(*) FROM tickets WHERE event_id = :base + 14;
+SELECT count(*) FROM tickets WHERE event_id = :base + 15;
+SELECT count(*) FROM tickets WHERE event_id = :base + 16;
+SELECT count(*) FROM tickets WHERE event_id = :base + 17;
+SELECT count(*) FROM tickets WHERE event_id = :base + 18;
+SELECT count(*) FROM tickets WHERE event_id = :base + 19;
+SELECT count(*) FROM tickets WHERE event_id = :base + 20;
+SELECT count(*) FROM tickets WHERE event_id = :base + 21;
+SELECT count(*) FROM tickets WHERE event_id = :base + 22;
+SELECT count(*) FROM tickets WHERE event_id = :base + 23;</code></pre>
+  Then the one-join version (<code>lab/joined.sql</code>), which is what Tiago's prefetch produces:
+<pre><code>\set v random(1, 50)
+SELECT e.id, e.title, count(t.id) AS tickets
+FROM events e LEFT JOIN tickets t ON t.event_id = e.id
+WHERE e.venue_id = :v
+GROUP BY e.id, e.title ORDER BY e.id;</code></pre></li>
+  <li><strong>Run both and ask the statistics</strong> (<code>lab/ch07.sh</code>):
+<pre><code>psql -qc "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
+psql -qc "SELECT pg_stat_statements_reset()" &gt;/dev/null
+for f in nplus1 joined; do
+  echo "== $f"
+  pgbench -n -c 1 -T 5 -f lab/$f.sql | grep -E "tps|latency average"
+done
+psql -c "SELECT calls, round(mean_exec_time::numeric, 3) AS mean_ms, round(total_exec_time::numeric) AS total_ms,
+                left(regexp_replace(query, '\s+', ' ', 'g'), 58) AS query
+         FROM pg_stat_statements
+         WHERE query ILIKE '%tickets%'
+         ORDER BY total_exec_time DESC LIMIT 3"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== nplus1
+latency average = 2.327 ms
+tps = 429.686453 (without initial connection time)
+== joined
+latency average = 53.551 ms
+tps = 18.673687 (without initial connection time)
+ calls | mean_ms | total_ms |                           query                            
+-------+---------+----------+------------------------------------------------------------
+    94 |  52.966 |     4979 | SELECT e.id, e.title, count(t.id) AS tickets FROM events e
+ 51552 |   0.031 |     1599 | SELECT count(*) FROM tickets WHERE event_id = $1 + $2
+(2 rows)</code></pre></li>
+  <li><strong>Read it.</strong> This is not the result Tiago expected. The <strong>25-query version took 2.3 ms per page</strong> (about 430 pages a second), and the <strong>one-join version took 53.6 ms</strong> (about 19 a second): the "fix" was <strong>twenty-three times slower</strong>. The statistics view says the same from the other side. Sorted by total time, the join comes first: 94 calls at an average of 53 ms is 4,979 ms. The 51,552 count queries, at 0.031 ms each, add up to only 1,599 ms. The chatty statement is cheap per call (0.031 ms is also our round trip on a local socket), and the clever one is expensive.</li>
+  <li><strong>Find out why</strong> with the plan for one venue (<code>lab/ch07b.sql</code>), after telling the planner that this machine's disk makes random reads cheap:
+<pre><code>SET random_page_cost = 1.1;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT e.id, e.title, count(t.id) AS tickets
+FROM events e LEFT JOIN tickets t ON t.event_id = e.id
+WHERE e.venue_id = 7
+GROUP BY e.id, e.title ORDER BY e.id;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>SET
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ GroupAggregate (actual rows=24 loops=1)
+   Group Key: e.id
+   -&gt;  Nested Loop Left Join (actual rows=20399 loops=1)
+         -&gt;  Index Scan using events_pkey on events e (actual rows=24 loops=1)
+               Filter: (venue_id = 7)
+               Rows Removed by Filter: 1176
+         -&gt;  Bitmap Heap Scan on tickets t (actual rows=850 loops=24)
+               Recheck Cond: (event_id = e.id)
+               Heap Blocks: exact=381
+               -&gt;  Bitmap Index Scan on tickets_event_all_idx (actual rows=850 loops=24)
+                     Index Cond: (event_id = e.id)
+(11 rows)</code></pre></li>
+  <li><strong>Read it.</strong> With <code>random_page_cost = 1.1</code> the planner chooses a <code>Nested Loop Left Join</code>: it finds the 24 events and probes the tickets index for each, 850 rows at a time. With the default of 4.0 it chose a hash join that scans all 1,019,157 tickets to find 20,399 of them, which is where the 53 ms went. Run again as a benchmark with that setting (<code>PGOPTIONS="-c random_page_cost=1.1" pgbench …</code>), the one-join version takes <strong>2.4 ms per page</strong>, the same as the 25 queries, on a local socket. The setting turned a 53 ms query into a 2.4 ms one, and N+1 was never the problem on this machine.</li>
+  <li><strong>What the N+1 would cost on a network.</strong> Using Table 7.3: at 0.5 ms round trip the 25 queries add about 12 ms; at 1 ms, 25 ms. The join stays one round trip. So on RDS the single query <em>is</em> better, once its plan is right.</li>
+  <li><strong>Break it on purpose.</strong> Reset the statistics and run <code>joined.sql</code> with five clients (<code>-c 5</code>). What happens to the mean time per page? Then run it with <code>random_page_cost = 1.1</code> and compare.</li>
+</ol>
+
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p><strong>Measure before you fix, and measure after.</strong> Sort by total time, not by how bad something looks. A "fix" can be worse than the problem, and the real culprit, here a cost setting written for spinning disks, may not be in the query at all.</p>
+</div>
+
+<h2 class="sec" id="s7-5"><span class="n">7.5</span>Other usual suspects</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 7.4 · Common causes and where to look</caption>
+<thead><tr><th>Symptom</th><th>Likely cause</th><th>Look at</th></tr></thead>
+<tbody>
+<tr><td>Sequential scan removing nearly all rows</td><td>missing index, or an expression the index does not match</td><td>Chapter 6</td></tr>
+<tr><td>Estimates off by 10× or more</td><td>stale statistics, correlated columns, skew</td><td>Chapter 5: <code>ANALYZE</code>, <code>CREATE STATISTICS</code></td></tr>
+<tr><td>Hundreds of thousands of calls, each tiny</td><td>N+1, a chatty loop</td><td>this chapter; batch or eager-load</td></tr>
+<tr><td><code>Sort Method: external merge  Disk</code> or hash <code>Batches: &gt; 1</code></td><td><code>work_mem</code> too small for this query</td><td>Chapter 12: raise it for one role, not globally</td></tr>
+<tr><td>Fast alone, slow under load</td><td>locks, connection exhaustion, CPU saturation</td><td>chapters 9 and 11</td></tr>
+<tr><td>Suddenly slow after a deploy or a restart</td><td>a plan changed; the cache is cold; a statistic changed</td><td>compare plans; <code>auto_explain</code></td></tr>
+<tr><td>Slow <code>OFFSET</code> pages, slow <code>count(*)</code></td><td>the work grows with the table</td><td>Chapter 8</td></tr>
+<tr><td>Large result sent to the app</td><td>fetching columns and rows nobody uses</td><td>select only what you need; paginate</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: the result Tiago did not expect</p>
+<p>Tiago reads the table out loud and goes quiet for a moment. "My version is twenty times slower." Sasha: "On this database. Why?" He finds it in the plan: the hash join over a million tickets. "The cost setting says random reads are four times dearer than sequential ones." <code>door-4</code> is on SSD. They test <code>random_page_cost = 1.1</code> in a single session, the page drops to 2.4 ms, and Sasha has it changed for the whole cluster during the next maintenance window; Chapter 12 explains why that is safe and how to roll it back. <em>Then</em> Tiago's single-query version ships, because the application will be on RDS before long (<a href="index.html#ch21">Chapter 21</a>) and 25 round trips will matter there. Inês's four-second dashboard loads in a few hundred milliseconds. The rule that goes on the wiki: <em>sort by total time; prove the fix with the same numbers.</em></p>
+</aside>
+
+<h2 class="sec" id="s7-6"><span class="n">7.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 7.5 · Query-tuning mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Fixing the query that looks worst, not the one that costs most</td><td>effort spent on a statement that barely matters</td><td>sort <code>pg_stat_statements</code> by total time first</td></tr>
+<tr><td>Shipping a "fix" without measuring it</td><td>an N+1 replaced by a slower join</td><td>benchmark before and after, with the same data and parameters</td></tr>
+<tr><td>Tuning on a tiny dev database</td><td>plans differ completely from production</td><td>test on production-sized data</td></tr>
+<tr><td>Raising <code>work_mem</code> globally to fix one query</td><td>every connection can use that much, per sort node; out-of-memory kills</td><td>raise it for one role or one session</td></tr>
+<tr><td>Leaving <code>log_min_duration_statement</code> at 0 in production</td><td>log floods, disk and CPU burned</td><td>set a threshold such as 500 ms</td></tr>
+<tr><td>Never resetting or reviewing the statistics</td><td>last year's workload hides this year's problem</td><td>review the top ten each week; reset around an experiment</td></tr>
+<tr><td>Forgetting the extension needs a restart</td><td>"the view doesn't exist" on the day of the incident</td><td>enable it before you need it</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum7">
+  <h2 class="sec" id="sum7"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong><code>pg_stat_statements</code></strong> records calls, total and mean time, rows and page reads per normalised statement. It needs <code>shared_preload_libraries</code> and a restart.</li>
+    <li><strong>Sort by total time first</strong>: it is the share of the server's work. Sort by mean time to find the slow page, by calls to find chatty loops.</li>
+    <li>Log slow statements with <code>log_min_duration_statement</code>, and their plans with <code>auto_explain</code>.</li>
+    <li>Work in order: how often, plan, estimates, indexes, cost settings, rewrite, change the access pattern.</li>
+    <li>An <strong>N+1</strong> pattern costs round-trip latency times N. On a local socket it can be cheap; across a network it adds up. Measure it with <code>calls</code>.</li>
+    <li>A "fix" can be worse: the one-join version was 23 times slower until <code>random_page_cost</code> was set for SSDs.</li>
+    <li>Prove every change with the same measurement before and after.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>pg_stat_statements</dt><dd>An extension that keeps cumulative statistics for each distinct normalised statement.</dd>
+    <dt>auto_explain</dt><dd>An extension that logs the plans of statements slower than a threshold.</dd>
+    <dt>N+1 query</dt><dd>One query for a list plus one more for each item, often produced by an ORM.</dd>
+    <dt>Round trip</dt><dd>The time for a request to reach the database and its answer to come back.</dd>
+    <dt>Eager loading</dt><dd>An ORM feature that fetches related rows in advance, with a join or a second query, to avoid N+1.</dd>
+    <dt>random_page_cost</dt><dd>The planner's relative cost of a random page read, 4.0 by default and close to 1 on SSDs.</dd>
+    <dt>pgbench</dt><dd>PostgreSQL's built-in load generator, which can run custom scripts.</dd>
+    <dt>Normalised statement</dt><dd>A statement with its constants replaced by parameters, so that all calls of the same shape are counted together.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Statement A takes 2 s and runs 10 times a day. Statement B takes 4 ms and runs 200 times a second. Which costs the server more, and which sort of <code>pg_stat_statements</code> shows it? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>A uses 20 s a day; B uses 0.8 s every second, about 69,000 s a day. B costs far more. Sorting by <code>total_exec_time</code> shows it.</p></details>
+    </li>
+    <li>
+      <p>Why can an N+1 pattern be harmless on a laptop and painful in production? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Each query pays a round trip. On the same machine that is a few hundredths of a millisecond; across a network it is about 0.5 to 1 ms or more, and the cost is multiplied by N.</p></details>
+    </li>
+    <li>
+      <p>You replace 25 queries with one join and the page gets slower. What do you check first? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>The plan of the new query with <code>EXPLAIN (ANALYZE, BUFFERS)</code>: whether it scans a huge table, whether estimates are right, and whether cost settings such as <code>random_page_cost</code> suit the hardware.</p></details>
+    </li>
+    <li>
+      <p>Why is raising <code>work_mem</code> globally a risky way to fix one slow sort? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p><code>work_mem</code> is a limit per sort or hash node per query, not per server, so many connections each using several nodes can multiply the memory use and cause out-of-memory kills (as in Handbook 3's incident). Set it for one role or session.</p></details>
+    </li>
+    <li>
+      <p>What does <code>auto_explain</code> give you that <code>pg_stat_statements</code> does not? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>The plan of a specific slow execution, logged at the time it happened. <code>pg_stat_statements</code> tells you which statements cost the most but has no plan.</p></details>
+    </li>
+    <li>
+      <p>What are two precautions before resetting <code>pg_stat_statements</code> in production? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Save the current top statements (or export them to your monitoring), because the reset erases the history of what has been slow; and do it deliberately at a known time so you know what the next window of counters represents.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/pgstatstatements.html">pg_stat_statements</a>, <a href="https://www.postgresql.org/docs/16/auto-explain.html">auto_explain</a> and <a href="https://www.postgresql.org/docs/16/pgbench.html">pgbench</a>.</li>
+    <li><a href="index.html#ch12">Chapter 12</a> covers <code>random_page_cost</code> and <code>work_mem</code>; <a href="index.html#ch22">Chapter 22</a> puts this top-ten list into monitoring.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="06-indexes.html">6 · Indexes</a></div>
+  <div><span>Next</span><a href="08-pagination-counting-reporting.html">8 · Pagination, counting and reporting queries</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 7 · Running PostgreSQL in Production</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

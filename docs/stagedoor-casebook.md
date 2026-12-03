@@ -535,7 +535,36 @@ the platform group only on Mon 6 Mar 2028, Handbook 4).
   job; the on-sale on **Fri 10 Dec 2027** (Handbook 4, chapter 1): the infrastructure held; the six slow minutes
   were scaling, which Handbook 4 tells.
 
-## 7. Handbook 7 · Running PostgreSQL in Production (2023–2028)
+## 7. Handbook 7 · Running PostgreSQL in Production (2026–2028)
 
-Outline and plan: `docs/HANDOFF-handbook-7-postgres.md`. No chapters written yet; add each chapter's facts here as it is written.
-Already canon from other books: see section 3 of that handoff.
+Outline and plan: `docs/HANDOFF-handbook-7-postgres.md`. Facts below are canon once a chapter is written. Already canon from other
+books: see section 3 of that handoff. Lab scripts: `docs/postgres-lab/`. Dates are checked against a calendar.
+
+### Parts I–II (ch. 1–8), written 2026-12-03
+
+- **Ch. 1 (Thu 12 Mar 2026):** Sasha starts Tiago's database education on a whiteboard; `door-1` runs PostgreSQL 13 (community support ended
+  Nov 2025). Tiago runs a scratch cluster on his laptop on port 5433. The seat-holds table is bigger than it should be: vacuum behind since a
+  long report the month before. Wiki line: *a row is a list of versions; if a table is big and shrinks nothing, ask who is holding the garbage.*
+- **Ch. 2 (Fri 24 Apr 2026, 10:00 on-sale; found Sat 9 May):** Quinta Dourada at Teatro Aliança, Coimbra (fictional): 411 tickets in nine
+  minutes. At the door on 9 May two fans hold row C, seat 14; the two orders are 31 ms apart (check-then-insert in the app, no constraint). Mon 11 May:
+  nine double-sold seats found, one buyer per seat refunded, then three changes: a partial unique index (one live ticket per seat per event) with
+  insert-first and a "seat just taken" message; seat holds with `FOR UPDATE SKIP LOCKED`; a retry loop for serialization failures and deadlocks only
+  (three tries, 0–50 ms random delay). Sasha rejects `SERIALIZABLE` everywhere: *a constraint is a rule the database enforces.*
+- **Ch. 3 (Wed 17 Feb 2027, Spain launch weeks away):** Tiago (venue tools team) sees opening night at Sala Cobre, Madrid (fictional) shown as
+  doors 20:00 instead of 21:00: `starts_at` was a `timestamp` and the Lisbon-time app read it as Lisbon time. The 2023 venues table also allowed
+  capacity 0 and a CSV import left `country = 'Portugal'`. Fri 19 Feb: one migration (timestamptz, `venues.timezone`, two CHECKs). Wiki: *if it's a
+  rule of the business, it belongs in the schema, with a name.* Ch. 17 tells how the type change was done online.
+- **Ch. 4 (Mon 8 Mar 2027, two weeks; whiteboard review Fri 19 Mar):** schema version 2 (venues, seats, events, fans, orders, tickets, seat_holds;
+  `docs/postgres-lab/schema.sql`). Two known gaps written down: a ticket or hold can name a seat from a different venue than its event.
+- **Ch. 5 (Tue 4 May 2027):** Diogo Ramos (Fans lead) reports the "My tickets" page collapsing during on-sales. The query takes 160 ms on staging,
+  reads 19,050 pages for four rows; Sasha: 300 page loads a second means 48 cores. Team habit: a pull request that touches a query shows its plan.
+- **Ch. 6 (Thu 6 May 2027):** the two indexes (0.08 ms, 26 pages). Measured write cost: 100,000 inserts about 17 times slower with five indexes than
+  with none (50 ms against 850). Staging had one unread index and one duplicate. Rule: every new index goes in with the plan that needs it; every
+  quarter someone reads `pg_stat_user_indexes`.
+- **Ch. 7 (Tue 18 May 2027):** Inês Carvalho (just joined, Venues lead): the venue dashboard takes four seconds; the ORM issues 25 queries. Tiago's
+  one-join version was 23 times slower (53.6 ms against 2.3 ms) because `door-4` still has `random_page_cost = 4.0`; at 1.1 the join takes 2.4 ms.
+  Sasha changes it cluster-wide in the next maintenance window; Tiago's join ships because the app will be on RDS (round trips cost more there).
+  Rule: *sort by total time; prove the fix with the same numbers.*
+- **Ch. 8 (Wed 9 Jun 2027; fixes Fri 11 Jun):** venue orders list moves from OFFSET to keyset on `(created_at, id)`; the dashboard header ("12,408,331
+  tickets sold") reads the planner's estimate hourly; the settlement report becomes materialized view `daily_sales`, refreshed concurrently at 04:00
+  Lisbon time from a role with a 5-minute timeout and 64 MB `work_mem`. Reports still run on the primary: a gap closed in ch. 15.

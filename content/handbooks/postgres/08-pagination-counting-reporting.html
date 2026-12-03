@@ -1,0 +1,321 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 8. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part II · Queries and indexes</p>
+  <p class="chno">8</p>
+  <h1>Pagination, counting and reporting queries</h1>
+  <p class="promise">Three kinds of query look harmless and get slower every month: "show me page 4,000", "how many are there?" and "give me last quarter's totals". They share a cause (the work grows with the table, not with the answer) and a cure (do less work per request, or do it once and reuse it). This chapter shows each problem on a million rows, with the numbers, and the standard fix for each.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain why <code>OFFSET</code> pagination slows down on deep pages, and replace it with keyset pagination.</li><li>Explain why <code>count(*)</code> is slow in PostgreSQL and choose between an exact count, an estimate and a stored count.</li><li>Write a report with <code>GROUP BY</code> and window functions.</li><li>Create and refresh a materialized view without blocking readers.</li><li>Keep report queries from harming the transactional workload.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch6">Chapter 6</a> (indexes and index-only scans), and the Lab 5 data.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes, run for real</dd>
+      <dt>Provider</dt><dd>read replicas for reports differ by provider; Chapters 15 and 21 cover them</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Wednesday 9 June 2027. Inês Carvalho brings Tiago three complaints from venue managers, in the order they arrived. The orders list in the venue tools, which pages through every order a venue has ever had, "is fast for the first pages and gets slower and slower; page 400 takes several seconds". The dashboard header shows "12,408,331 tickets sold" and takes a second and a half to render. And the monthly settlement report, the one that once got <code>door-1</code>'s database killed by the operating system's out-of-memory killer (Handbook 3, chapter 10), is back on the analysts' wish list because they want it daily. "Three symptoms," says Sasha. "One underlying fact: <em>all three do work proportional to the size of the table.</em>"</p>
+</aside>
+
+<h2 class="sec" id="s8-1"><span class="n">8.1</span>Pagination: why page 40,000 is slow</h2>
+<p class="lead">The textbook way to page through results is <code>LIMIT 25 OFFSET 1000000</code>. It reads naturally and every ORM offers it. It also has a hidden cost: PostgreSQL cannot jump to row one million. It must produce a million rows in order and throw them away, then return the next 25.</p>
+<p>The cost therefore grows with the page number: page 1 reads 25 rows, page 400 reads 10,000, page 40,000 reads a million. The sort order must also be <em>stable</em>. If the order is by <code>created_at</code> and two rows share a timestamp, the database may return them in a different order on the next call, so a fan can see an order twice or never.</p>
+<p>The fix is <span class="term">keyset pagination</span> (also called seek or cursor pagination). Instead of "skip N rows", say "give me the rows after the last one you showed":</p>
+<pre><code>SELECT id, created_at FROM orders
+WHERE (created_at, id) &gt; ('2025-06-01 00:00+00', 0)     -- the last row of the previous page
+ORDER BY created_at, id
+LIMIT 25;</code></pre>
+<p>Three details make it work. The sort has a <strong>unique tie-breaker</strong> (<code>id</code> after <code>created_at</code>), so the order is total. The comparison is a <strong>row comparison</strong> (<code>(a, b) &gt; (x, y)</code>), which PostgreSQL can answer from an index on <code>(created_at, id)</code>. And the page's last row's values are passed back to the client as an opaque <strong>cursor</strong>. The cost is now a single index lookup plus 25 rows, whatever the depth.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 8.1 · OFFSET against keyset</caption>
+<thead><tr><th></th><th><code>OFFSET</code></th><th>Keyset</th></tr></thead>
+<tbody>
+<tr><td>Cost of page <em>n</em></td><td>grows with <em>n</em></td><td>constant</td></tr>
+<tr><td>Rows added or removed between requests</td><td>rows shift: duplicates or gaps</td><td>stable: continues from the last seen row</td></tr>
+<tr><td>Jump to page 400</td><td>yes</td><td>no: only next and previous</td></tr>
+<tr><td>"Page 3 of 812" display</td><td>needs a count</td><td>not natural</td></tr>
+<tr><td>Needs a matching index</td><td>helps, not required</td><td>required, with a unique tie-breaker</td></tr>
+<tr><td>Best for</td><td>small result sets, admin screens</td><td>feeds, large lists, APIs, exports</td></tr>
+</tbody>
+</table>
+</div>
+<p>The limitation is real: you cannot offer "go to page 400". For large lists that is usually a good trade, since nobody wants page 400 of anything; they want search or a filter.</p>
+
+<h2 class="sec" id="s8-2"><span class="n">8.2</span>Counting: why <code>count(*)</code> is slow</h2>
+<p>A fan's tickets list shows "3 tickets". The dashboard shows "12,408,331 tickets sold". The first is trivial, the second is slow, and the reason goes back to Chapter 1: <strong>PostgreSQL has no stored row count for a table.</strong> Because of MVCC, the number of rows depends on <em>which transaction is asking</em>: each version must be checked against the asker's snapshot. The only exact way to count is to visit every row (or index entry) and test its visibility.</p>
+<p>So <code>count(*)</code> costs time proportional to the table, and an index-only scan helps only by making each row cheaper to read. The options, from exact to cheap:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 8.2 · Ways to get a count</caption>
+<thead><tr><th>Method</th><th>Exact?</th><th>Cost</th><th>Use when</th></tr></thead>
+<tbody>
+<tr><td><code>SELECT count(*) FROM t WHERE …</code></td><td>yes</td><td>grows with the rows matched (a million rows: tens to hundreds of ms)</td><td>the filtered set is small, or the number really must be exact</td></tr>
+<tr><td>The planner's estimate: <code>pg_class.reltuples</code>, or the <code>rows=</code> of <code>EXPLAIN</code></td><td>approximate; as fresh as the last autovacuum or <code>ANALYZE</code></td><td>instant</td><td>a dashboard says "about 1.0 million"</td></tr>
+<tr><td>Cap the count: <code>SELECT count(*) FROM (SELECT 1 FROM t WHERE … LIMIT 1001) s</code></td><td>exact up to the cap</td><td>bounded</td><td>the UI says "1,000+" past a limit</td></tr>
+<tr><td>A counter you maintain (a small table or a materialized view)</td><td>as exact as your updates</td><td>cheap read; a write cost on every change, and contention on one hot row</td><td>a number shown on every page of a busy product</td></tr>
+<tr><td>A periodic aggregate (materialized view, Section 8.4)</td><td>as of the last refresh</td><td>cheap read</td><td>"sold so far today" is fine if it is a few minutes old</td></tr>
+</tbody>
+</table>
+</div>
+<p>The question to ask the product owner is not "how do I count faster?" but <strong>"does this number need to be exact, and how fresh?"</strong> A header that reads "12.4 million tickets sold" does not need to be exact to the ticket. A refund total does.</p>
+
+<h2 class="sec" id="s8-3"><span class="n">8.3</span>Reporting queries</h2>
+<p>A reporting query reads a lot of rows, groups them and summarises. The tools:</p>
+<ul>
+<li><strong><code>GROUP BY</code> with aggregates</strong> (<code>count</code>, <code>sum</code>, <code>avg</code>) for totals.</li>
+<li><strong>Window functions</strong> for running totals, rankings and comparisons between rows, without collapsing them: <code>sum(…) OVER (PARTITION BY venue ORDER BY date)</code> gives a running total <em>per venue</em>. They run after <code>GROUP BY</code>, so they can sum an aggregate, as the lab shows.</li>
+<li><strong>Common table expressions</strong> (<code>WITH</code>) to name steps. Since PostgreSQL 12 a simple CTE is inlined into the query, so it costs nothing to use them for readability.</li>
+<li><strong><code>FILTER</code></strong> for several conditional counts in one pass: <code>count(*) FILTER (WHERE status = 'cancelled')</code>.</li>
+</ul>
+<p>A report that scans millions of rows is slow by nature, and the answer is not usually a faster query but <strong>doing it less often, or not on the main database</strong>:</p>
+
+<h2 class="sec" id="s8-4"><span class="n">8.4</span>Materialized views: compute once, read many times</h2>
+<p>A <span class="term">materialized view</span> stores the <em>result</em> of a query as a table. Reading it is as fast as reading any small table; the data is as old as the last <code>REFRESH</code>. A plain view, by contrast, is only a saved query and recomputes every time.</p>
+<pre><code>CREATE MATERIALIZED VIEW daily_sales AS
+  SELECT e.venue_id, t.created_at::date AS day, count(*) AS tickets, sum(t.price) AS revenue
+  FROM tickets t JOIN events e ON e.id = t.event_id
+  WHERE t.status &lt;&gt; 'cancelled'
+  GROUP BY e.venue_id, t.created_at::date;
+
+CREATE UNIQUE INDEX daily_sales_pk ON daily_sales (venue_id, day);
+
+REFRESH MATERIALIZED VIEW CONCURRENTLY daily_sales;</code></pre>
+<p>Two points matter in production. A plain <code>REFRESH</code> takes a lock that blocks readers for the duration. <strong><code>REFRESH … CONCURRENTLY</code> does not block readers</strong>: it builds the new result and swaps in the difference, but it <em>requires a unique index</em> on the view and costs more time and temporary space. And a refresh recomputes the <em>whole</em> query: for very large tables, a hand-built summary table updated incrementally, such as one row per venue per day updated by a nightly job, scales better, at the cost of writing that job.</p>
+
+<h2 class="sec" id="s8-5"><span class="n">8.5</span>Keeping reports from hurting everyone else</h2>
+<p>A big report can use all the memory, I/O or locks that checkout needs, as Handbook 3's out-of-memory kill showed. Four layers of protection, from cheap to complete:</p>
+<ol class="steps">
+<li><strong>A separate role</strong> for reports, with its own limits: <code>ALTER ROLE report SET statement_timeout = '5min'; ALTER ROLE report SET work_mem = '64MB';</code>. The limits follow the role into every session it opens (<a href="#ch16">Chapter 16</a>).</li>
+<li><strong>Off-peak scheduling:</strong> never during an on-sale. The materialized-view refresh above is such a job.</li>
+<li><strong>A read replica</strong> that reports run against, so they cannot affect the primary at all (<a href="#ch15">Chapter 15</a>). Replicas have their own caveats: a long query on a replica can conflict with the changes it is replaying.</li>
+<li><strong>A separate analytical store</strong> for heavy and growing workloads, fed from the database (the pipeline books on this shelf). The tools in this chapter delay the day you need it; they don't remove it.</li>
+</ol>
+
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 8 · Deep pages, counts and a materialized view</p>
+<p><strong>You'll</strong> compare an <code>OFFSET</code> page against its keyset equivalent on a million orders, count rows three ways, run a window-function report, and build and refresh a materialized view. <strong>You need</strong> the Lab 5 data. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> <code>DROP MATERIALIZED VIEW daily_sales;</code> if you wish.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. Timings come from a 4-core container and will differ on your machine; the buffer counts and the ratios should not. The output is from a second run, with the cache already warm, so there are no disk reads in it.</p>
+</div>
+<ol class="steps">
+  <li><strong>OFFSET against keyset</strong> (<code>lab/ch08.sql</code>); the index on <code>(created_at, id)</code> is what both rely on. <code>psql -f lab/ch08.sql</code>:
+<pre><code>SET max_parallel_workers_per_gather = 0;
+\timing on
+\echo === 1. OFFSET: the 40,001st page of 25 rows
+CREATE INDEX IF NOT EXISTS orders_created_id_idx ON orders (created_at, id);
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, SUMMARY OFF)
+SELECT id, created_at FROM orders ORDER BY created_at, id OFFSET 1000000 LIMIT 25;
+
+\echo === 2. keyset: "the 25 after the last one you showed"
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, SUMMARY OFF)
+SELECT id, created_at FROM orders
+WHERE (created_at, id) &gt; ('2025-06-01 00:00+00', 0)
+ORDER BY created_at, id LIMIT 25;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>SET
+Timing is on.
+=== 1. OFFSET: the 40,001st page of 25 rows
+CREATE INDEX
+                                                  QUERY PLAN                                                  
+--------------------------------------------------------------------------------------------------------------
+ Limit (actual time=100.171..100.175 rows=25 loops=1)
+   Buffers: shared hit=3835
+   -&gt;  Index Only Scan using orders_created_id_idx on orders (actual time=0.026..71.949 rows=1000025 loops=1)
+         Heap Fetches: 0
+         Buffers: shared hit=3835
+ Planning:
+   Buffers: shared hit=143
+(7 rows)
+
+=== 2. keyset: "the 25 after the last one you showed"
+                                               QUERY PLAN                                               
+--------------------------------------------------------------------------------------------------------
+ Limit (actual time=0.010..0.013 rows=25 loops=1)
+   Buffers: shared hit=4
+   -&gt;  Index Only Scan using orders_created_id_idx on orders (actual time=0.010..0.011 rows=25 loops=1)
+         Index Cond: (ROW(created_at, id) &gt; ROW('2025-06-01 00:00:00+00'::timestamp with time zone, 0))
+         Heap Fetches: 0
+         Buffers: shared hit=4
+ Planning:
+   Buffers: shared hit=15
+(8 rows)</code></pre></li>
+  <li><strong>Read it.</strong> Both queries used the same index. The <code>OFFSET</code> one had to step through <strong>1,000,025</strong> index entries (<code>rows=1000025</code> on the inner node) to return 25 of them: about <strong>100 ms and 3,835 buffers</strong>. The keyset query stepped through exactly 25 and touched <strong>4 buffers in about 0.013 ms</strong>: roughly eight thousand times faster, and the gap would keep widening as the page number rises, while the keyset cost stays flat. (Both are fast here because the index fits in memory; on a cold cache the <code>OFFSET</code> page also reads thousands of pages from disk.)</li>
+  <li><strong>Counts, a report and a materialized view</strong> (<code>lab/ch08b.sql</code>):
+<pre><code>SET max_parallel_workers_per_gather = 0;
+\echo === 3. counting
+EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF) SELECT count(*) FROM tickets;
+SELECT reltuples::bigint AS estimated_rows FROM pg_class WHERE relname = 'tickets';
+SELECT count(*) AS exact_rows FROM tickets;
+
+\echo === 4. a report: sold per event with a running total per venue
+SELECT v.name, e.title, e.starts_at::date AS day, count(*) AS sold,
+       sum(count(*)) OVER (PARTITION BY v.id ORDER BY e.starts_at) AS venue_running_total
+FROM tickets t
+JOIN events e ON e.id = t.event_id
+JOIN venues v ON v.id = e.venue_id
+WHERE v.id = 7 AND t.status &lt;&gt; 'cancelled'
+GROUP BY v.id, v.name, e.id, e.title, e.starts_at
+ORDER BY e.starts_at
+LIMIT 4;
+
+\echo === 5. a materialized view: compute once, read many times
+CREATE MATERIALIZED VIEW daily_sales AS
+  SELECT e.venue_id, t.created_at::date AS day, count(*) AS tickets, sum(t.price) AS revenue
+  FROM tickets t JOIN events e ON e.id = t.event_id
+  WHERE t.status &lt;&gt; 'cancelled'
+  GROUP BY e.venue_id, t.created_at::date;
+CREATE UNIQUE INDEX daily_sales_pk ON daily_sales (venue_id, day);
+SELECT count(*) AS rows_in_view FROM daily_sales;
+\timing on
+SELECT sum(revenue) FROM daily_sales WHERE venue_id = 7;
+REFRESH MATERIALIZED VIEW CONCURRENTLY daily_sales;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>SET
+=== 3. counting
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Aggregate (actual time=84.097..84.099 rows=1 loops=1)
+   -&gt;  Index Only Scan using tickets_event_all_idx on tickets (actual time=0.030..49.083 rows=1019157 loops=1)
+         Heap Fetches: 0
+(3 rows)
+
+ estimated_rows 
+----------------
+        1019157
+(1 row)
+
+ exact_rows 
+------------
+    1019157
+(1 row)
+
+=== 4. a report: sold per event with a running total per venue
+  name   |  title   |    day     | sold | venue_running_total 
+---------+----------+------------+------+---------------------
+ Venue 7 | Show 7-0 | 2025-01-17 |  825 |                 825
+ Venue 7 | Show 7-1 | 2025-01-29 |  838 |                1663
+ Venue 7 | Show 7-2 | 2025-02-10 |  803 |                2466
+ Venue 7 | Show 7-3 | 2025-02-22 |  834 |                3300
+(4 rows)
+
+=== 5. a materialized view: compute once, read many times
+ rows_in_view 
+--------------
+        16346
+(1 row)
+
+Timing is on.
+    sum    
+-----------
+ 495075.00
+(1 row)
+
+Time: 0.273 ms
+REFRESH MATERIALIZED VIEW
+Time: 379.325 ms</code></pre></li>
+  <li><strong>Read it.</strong> (3) The exact <code>count(*)</code> used an index-only scan over all 1,019,157 entries and took about <strong>87 ms</strong>; at ten times the table it would take roughly ten times as long. The estimate from <code>pg_class.reltuples</code> is the same number here because the table was analysed when it was loaded, and it returns instantly. (4) The window function added a running total per venue on top of the grouped counts: 825, then 825 + 838 = 1,663, then 2,466. (5) The materialized view holds 16,346 rows. Reading one venue's total from it took <strong>0.4 ms</strong>; rebuilding it with <code>REFRESH MATERIALIZED VIEW CONCURRENTLY</code> took <strong>378 ms</strong> and did not block readers. Computing the same total from <code>tickets</code> would take a join over a million rows, on every page load.</li>
+  <li><strong>Break it on purpose.</strong> Insert 10,000 new tickets, query <code>reltuples</code> again, then run <code>ANALYZE tickets</code> and look once more. How stale was the estimate, and when would autovacuum have fixed it for you? Then refresh the view without <code>CONCURRENTLY</code> in one terminal while a second reads from it, and watch the reader wait.</li>
+</ol>
+
+<div class="box box-provider">
+<p class="label">On managed PostgreSQL</p>
+<p>Everything above is standard SQL and works unchanged. Providers differ in how they offer a place for reports: Amazon RDS and Aurora, Azure Database for PostgreSQL and Cloud SQL all offer <strong>read replicas</strong>, and a replica endpoint is the usual home for reports. Some products add their own analytical acceleration (AlloyDB has a columnar engine, for example); check the provider's current documentation and test it against your workload rather than assuming it helps (<a href="#ch21">Chapter 21</a>).</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: three fixes, one idea</p>
+<p>Friday 11 June 2027. The orders list moves to keyset pagination on <code>(created_at, id)</code>, with a cursor token in the API; page 400 now costs what page 1 did, and the "jump to page" box is replaced by a date filter. Inês asks the product team the question from Section 8.2, and they decide the header needs only "about" numbers: it reads the planner's estimate, updated hourly. The settlement report becomes a materialized view <code>daily_sales</code> refreshed concurrently at 04:00 Lisbon time, from a role with a five-minute timeout and a 64 MB <code>work_mem</code>; the analysts' daily wish is met without touching the live tables during the day. Sasha leaves one more line on the wiki: <em>"If the cost of a query grows with the table, ask what the user really needs: fewer rows, an approximate number, or yesterday's answer."</em> The reports still run on the primary, a gap that chapter 15 closes.</p>
+</aside>
+
+<h2 class="sec" id="s8-6"><span class="n">8.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 8.3 · Pagination, counting and reporting: mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td><code>OFFSET</code> for deep or unbounded lists</td><td>cost grows with the page; rows repeat or vanish as data changes</td><td>keyset pagination with a unique tie-breaker</td></tr>
+<tr><td>Keyset sorted on a non-unique column alone</td><td>rows with equal values are skipped</td><td>add <code>id</code> as the last sort key</td></tr>
+<tr><td>Showing an exact total on every page</td><td>a table scan on every page view</td><td>estimate, cap ("1,000+"), or a stored count</td></tr>
+<tr><td>Assuming <code>reltuples</code> is current</td><td>stale until the next <code>ANALYZE</code> or autovacuum</td><td>use it where "about" is acceptable</td></tr>
+<tr><td>Plain <code>REFRESH MATERIALIZED VIEW</code> on a view people read</td><td>readers blocked while it runs</td><td><code>CONCURRENTLY</code>, with a unique index</td></tr>
+<tr><td>Running big reports on the primary during peak hours</td><td>memory, I/O and lock pressure on checkout</td><td>separate role with limits, off-peak, or a replica</td></tr>
+<tr><td>A global <code>work_mem</code> raised for the analysts</td><td>out-of-memory risk for every session</td><td>set it per role</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum8">
+  <h2 class="sec" id="sum8"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><code>OFFSET n</code> makes the database produce and discard <em>n</em> rows, so deep pages get slower: 1,000,025 index entries stepped through (about 100 ms) against 25 for the keyset query (about 0.013 ms).</li>
+    <li><strong>Keyset pagination</strong> uses a row comparison on an indexed, <strong>unique</strong> sort key and a cursor from the last row shown. It cannot jump to arbitrary pages.</li>
+    <li><code>count(*)</code> is slow because MVCC means PostgreSQL has no stored count: it must check every row's visibility. Choose exact, estimated, capped or stored depending on how exact and fresh the number needs to be.</li>
+    <li><strong>Window functions</strong> add running totals and rankings without collapsing rows; they run after <code>GROUP BY</code>.</li>
+    <li>A <strong>materialized view</strong> stores a query's result for fast reads. <code>REFRESH … CONCURRENTLY</code> does not block readers but needs a unique index.</li>
+    <li>Protect the main workload from reports with a limited role, off-peak scheduling, a read replica, or a separate analytical store.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>OFFSET pagination</dt><dd>Paging with <code>LIMIT</code> and <code>OFFSET</code>, which skips rows by producing and discarding them.</dd>
+    <dt>Keyset pagination</dt><dd>Paging by asking for rows after the last one seen, using an indexed sort key; also called seek pagination.</dd>
+    <dt>Cursor (token)</dt><dd>The last row's sort values, passed back to the client to continue from.</dd>
+    <dt>Tie-breaker</dt><dd>A unique column added to a sort order so that the order is total and stable.</dd>
+    <dt>Window function</dt><dd>A function computed over a set of related rows without collapsing them, such as a running total.</dd>
+    <dt>Materialized view</dt><dd>A stored copy of a query's result, refreshed on demand.</dd>
+    <dt>reltuples</dt><dd>The planner's stored estimate of a table's row count in <code>pg_class</code>.</dd>
+    <dt>statement_timeout</dt><dd>A setting that cancels any statement that runs longer than the limit.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does <code>LIMIT 25 OFFSET 1000000</code> cost far more than <code>LIMIT 25 OFFSET 0</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>PostgreSQL has to produce the first million rows in order and discard them before it can return the next 25, so the work grows with the offset.</p></details>
+    </li>
+    <li>
+      <p>You paginate by <code>created_at</code> only, with keyset pagination, and some orders are never shown. Why? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Rows that share the same <code>created_at</code> as the last row on a page are skipped by <code>created_at &gt; last</code>. Add a unique tie-breaker such as <code>id</code> to the sort key and compare both columns as a row.</p></details>
+    </li>
+    <li>
+      <p>Why does <code>count(*)</code> on a large table take time proportional to its size in PostgreSQL? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>MVCC: the visible row count depends on the asking transaction's snapshot, so no single number is stored. Each row version must be checked for visibility.</p></details>
+    </li>
+    <li>
+      <p>The dashboard header needs a "tickets sold" number. List three approaches in order from cheapest to most exact. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>The planner estimate (<code>reltuples</code>); a materialized view or summary table refreshed periodically; an exact <code>count(*)</code> (possibly capped). The right one depends on how exact and fresh the product needs it.</p></details>
+    </li>
+    <li>
+      <p>Why does <code>REFRESH MATERIALIZED VIEW CONCURRENTLY</code> need a unique index, and what does it buy you? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It compares the old and new results row by row to apply only the differences, and needs a unique key to match rows. In return, readers are not blocked during the refresh.</p></details>
+    </li>
+    <li>
+      <p>Name three ways to stop a nightly report from slowing checkout during an on-sale. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Run it from a role with a statement timeout and modest <code>work_mem</code>; schedule it off-peak and skip on-sale days; run it on a read replica or against a precomputed materialized view.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/queries-limit.html">LIMIT and OFFSET</a>, <a href="https://www.postgresql.org/docs/16/tutorial-window.html">window functions</a> and <a href="https://www.postgresql.org/docs/16/sql-refreshmaterializedview.html">REFRESH MATERIALIZED VIEW</a>.</li>
+    <li>The Data patterns notebook's note on keyset pagination, and the deep dive on indexes and query plans.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch7">7 · Fixing slow queries</a></div>
+  <div><span>Next</span><a href="#ch9">9 · Locks and lock queues</a></div>
+</nav>
