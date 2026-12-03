@@ -11,7 +11,6 @@ BOOK = dict(
     key="cloudflare",
     series="Jef’s Handbooks",
     no=6,
-    next=1,
     title="Cloudflare for Cloud Engineers",
     subtitle="The edge, the developer platform and how to run it",
     shelf_blurb="How Cloudflare's network works, DNS, caching and security at the edge, then Workers, KV, R2, D1, Durable Objects, Queues, Workflows, Containers and AI for developers, reference architectures and an AWS/Google Cloud translation guide for architects, and Wrangler, Terraform, CI/CD, observability and operations for DevOps.",

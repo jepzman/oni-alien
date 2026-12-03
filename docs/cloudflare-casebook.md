@@ -79,3 +79,4 @@ Dates are proposals until a chapter writes them; the weekday has been checked wi
 | 25 | Tue 27 Apr 2027: at 09:03 on sale morning nobody could say attack or popularity; structured request logs, zone analytics split, and a reservations attempted/succeeded metric. |
 | 26 | Tue 4 May 2027: audit log showed the shared token `ci-deploy-api` changed the limit at 09:11; one token per job, none on laptops; budget alert and Workers spending limit at 3x the estimate; scanner in CI found two tokens in a forgotten branch. |
 | 27 | Tue 11 May 2027: game day on staging; Ravi ran the rollback runbook alone; runbooks gained "what normal looks like"; fail-open for browsing, closed for login, payment and admin. |
+| 28 | Mon 13 Sep 2027 planning; Bike Week Mon 20 Sep 2027: freeze at T-7, load test at 2x, game day, no deploys on the day; first-five-minutes check (popularity, not attack); last bike sold 09:41; bill 1.4x the estimate, mostly uncached photo reads. |
