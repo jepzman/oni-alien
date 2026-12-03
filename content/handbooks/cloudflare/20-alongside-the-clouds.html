@@ -1,0 +1,224 @@
+<!-- Handbook 6 · Cloudflare for Cloud Engineers · Chapter 20. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part III · Architect track</p>
+  <p class="chno">20</p>
+  <h1>Using Cloudflare with AWS and Google Cloud</h1>
+  <p class="promise">The common real-world case: Cloudflare in front of a hyperscaler origin. This chapter covers the ways to connect, how to lock the origin so that only Cloudflare can reach it (and why shared IP ranges are not enough), load balancing across origins, how to stop paying twice for bandwidth, and a sequence of small, reversible migration steps.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Choose between a restricted public origin, Tunnel, Workers VPC and a private interconnect.</li><li>Lock an origin with firewall rules, Authenticated Origin Pulls and Full (strict), and explain the weakness of shared IP ranges.</li><li>Describe how Load Balancing steers and fails over across origins.</li><li>Reason about egress cost, cache and the Bandwidth Alliance.</li><li>Plan a migration as small, reversible steps.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch5">Chapter 5</a> (TLS and origin certificates) and <a href="#ch19">Chapter 19</a> (Tunnel).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes; the mechanism ran locally with openssl</dd>
+      <dt>Provider</dt><dd>Cloudflare with AWS and Google Cloud origins</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+<p class="label">At Spokeful</p>
+<p>Spokeful's origin has sat behind Cloudflare for six weeks. On Thursday 18 March 2027, four days before Bike Week, Noor Haddad wants one question answered: can anyone still reach the load balancer without going through Cloudflare?</p>
+</aside>
+
+<h2 class="sec" id="s20-1"><span class="n">20.1</span>The common case: Cloudflare in front, your cloud behind</h2>
+<p class="lead">Most real deployments are not a migration off AWS or Google Cloud. They are Cloudflare in front of an origin that stays where it is. Doing that well means three things: choosing how Cloudflare reaches the origin, making sure nothing else can, and not paying twice for the bandwidth.</p>
+<h2 class="sec" id="s20-2"><span class="n">20.2</span>Three ways to reach the origin</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 20.1 · Origin connection patterns</caption>
+<thead><tr><th>Pattern</th><th>How it works</th><th>Choose when</th><th>Remaining work</th></tr></thead>
+<tbody>
+<tr><td><strong>Public origin, restricted</strong></td><td>Cloudflare connects to a public load balancer over HTTPS; you restrict who may connect</td><td>you must keep a public load balancer, or cannot run a connector</td><td>firewall to Cloudflare, add Authenticated Origin Pulls, use Full (strict)</td></tr>
+<tr><td><strong>Tunnel</strong></td><td><code>cloudflared</code> in your network opens outbound connections; the origin has no inbound path</td><td>you can run a small daemon and want no public origin</td><td>run replicas, monitor the daemon</td></tr>
+<tr><td><strong>Workers VPC</strong></td><td>a Worker reaches a private service through a bound Tunnel, Mesh or Cloudflare WAN connection</td><td>code on Cloudflare must call something private (an internal API, a database, Redis)</td><td>the connector, plus the Worker's own limits</td></tr>
+<tr><td><strong>Private interconnect</strong></td><td>a dedicated link between your network and Cloudflare (Network Interconnect)</td><td>large, steady volumes or strict network policy</td><td>a contract and a circuit; an enterprise matter</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s20-3"><span class="n">20.3</span>Locking the origin so only Cloudflare reaches it</h2>
+<p>Putting an origin behind Cloudflare does nothing if someone who learns its address can connect straight to it. There are four layers of defence, from weakest to strongest, and serious deployments use more than one.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 20.2 · Origin lockdown, layer by layer</caption>
+<thead><tr><th>Layer</th><th>What it does</th><th>Limit</th></tr></thead>
+<tbody>
+<tr><td><strong>Don't publish the address</strong></td><td>keep DNS records proxied; avoid the address in mail headers and old certificates</td><td>an address that has been public once can be found in history</td></tr>
+<tr><td><strong>Firewall to Cloudflare's IP ranges</strong></td><td>drop everything that doesn't come from Cloudflare's published ranges</td><td>the ranges are shared by <em>all</em> Cloudflare customers: another customer's Worker could reach you</td></tr>
+<tr><td><strong>Authenticated Origin Pulls (mTLS)</strong></td><td>the origin demands a client certificate that Cloudflare presents; connections without it fail the handshake</td><td>needs Full or Full (strict); the default shared certificate proves only "this came from Cloudflare", not "from your account"</td></tr>
+<tr><td><strong>Tunnel</strong></td><td>no inbound listener at all</td><td>needs a connector; AOP does not apply because there is nothing to authenticate against</td></tr>
+</tbody>
+</table>
+</div>
+<p>The shared-ranges point deserves a second reading. Allow-listing Cloudflare's addresses stops the internet but not another Cloudflare customer. The remedies are a <strong>custom client certificate</strong> for Authenticated Origin Pulls, at zone or hostname level (a certificate that only your zone presents), or <strong>Dedicated CDN Egress IPs</strong>, a pool of addresses assigned to you that you can allow-list exclusively. Use <strong>Full (strict)</strong> underneath whichever you choose, so the origin is also authenticated to Cloudflare (<a href="#ch5">Chapter 5</a>).</p>
+<figure class="wide" id="fig20-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 170" role="img" aria-labelledby="fig20-1-t fig20-1-d"><title id="fig20-1-t">A locked origin</title><desc id="fig20-1-d">Visitors reach Cloudflare. Cloudflare connects to the origin presenting a client certificate. A direct connection from anywhere else is refused during the TLS handshake because it has no certificate.</desc><defs><marker id="c20ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker></defs><rect class="ext" x="10" y="40" width="150" height="70" rx="6"/><text class="t-label" x="85" y="70" text-anchor="middle">Visitor</text><path class="wire-accent" d="M160 75H303" marker-end="url(#c20ah1)"/><text class="t-small" x="232" y="64" text-anchor="middle">HTTPS</text><rect class="pub" x="305" y="40" width="150" height="70" rx="6"/><text class="t-label" x="380" y="70" text-anchor="middle">Cloudflare</text><text class="t-small" x="380" y="90" text-anchor="middle">presents certificate</text><path class="wire-accent" d="M455 75H598" marker-end="url(#c20ah1)"/><text class="t-small" x="528" y="64" text-anchor="middle">mTLS</text><rect class="priv" x="600" y="40" width="150" height="70" rx="6"/><text class="t-label" x="675" y="70" text-anchor="middle">Origin</text><text class="t-small" x="675" y="90" text-anchor="middle">requires certificate</text><text class="t-small t-accent" x="380" y="145" text-anchor="middle">Anyone else, with no certificate, is refused during the TLS handshake</text></svg>
+  </div>
+  <figcaption><b>Figure 20.1</b> Authenticated Origin Pulls: the origin answers only clients that hold the certificate; a direct connection from anywhere else is refused in the handshake.</figcaption>
+</figure>
+<h2 class="sec" id="s20-4"><span class="n">20.4</span>Load balancing across origins and clouds</h2>
+<p>Cloudflare's <strong>Load Balancing</strong> distributes traffic across <em>pools</em> of origins, with health checks that remove a failing origin and steering policies (by geography, latency, or failover order). That is how you run Spokeful's origin in two AWS regions, or AWS and Google Cloud, behind one name, or fail over to a static "sorry" page in R2. Two cautions. Health checks come from Cloudflare's addresses and must be allowed through your firewall, and if you use mTLS or other origin features, the monitor must be told which zone's settings to simulate. And billing is by DNS queries beyond an included amount, so check the Load Balancing pricing before you put a very busy hostname behind it.</p>
+<h2 class="sec" id="s20-5"><span class="n">20.5</span>Bandwidth: avoiding the double charge</h2>
+<p>When a visitor fetches a file, the data leaves your cloud and reaches Cloudflare, then the visitor. Cloud providers charge for data leaving their network. Cloudflare charges nothing for egress from R2, and the terms of your plan say what applies to proxied traffic. Two things reduce what you pay the cloud: <strong>caching</strong> (a cached response never leaves the origin again) and <strong>tiered cache</strong> (fewer origin fetches), and <strong>provider discounts</strong>. The Bandwidth Alliance is an arrangement under which some cloud providers waive or reduce egress fees for traffic to Cloudflare; whether yours does, and on what terms, is a matter for your agreement, so ask. (If Tiered Cache and a Bandwidth Alliance arrangement both apply, Cloudflare documents that the Bandwidth Alliance takes precedence for non-Enterprise zones.)</p>
+<h2 class="sec" id="s20-6"><span class="n">20.6</span>Network services at a glance</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 20.3 · Beyond the web</caption>
+<thead><tr><th>Product</th><th>What it is for</th><th>Reach for it when</th></tr></thead>
+<tbody>
+<tr><td><strong>Spectrum</strong></td><td>proxy for arbitrary TCP and UDP services with DDoS protection</td><td>you run game servers, SSH, mail or another non-HTTP service</td></tr>
+<tr><td><strong>Magic Transit</strong></td><td>network-layer DDoS protection and routing for your own IP space</td><td>you own address space and need to protect it</td></tr>
+<tr><td><strong>Cloudflare WAN</strong> (was Magic WAN)</td><td>connect offices and data centres across Cloudflare's network</td><td>you replace a wide-area network</td></tr>
+<tr><td><strong>Network Interconnect</strong></td><td>a private physical or virtual link to Cloudflare</td><td>steady volume, strict network policy</td></tr>
+<tr><td><strong>BYOIP</strong></td><td>use your own address ranges with Cloudflare's layer 7 services</td><td>existing allow-lists on partners' side</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s20-7"><span class="n">20.7</span>Migrating one slice at a time</h2>
+<p>The safest route is not a move but a sequence of small, reversible steps, each with a measurable result:</p>
+<ol class="steps">
+  <li><strong>Proxy and protect.</strong> DNS on Cloudflare, Full (strict), the WAF, cache for static files.</li>
+  <li><strong>Lock the origin.</strong> Firewall plus a custom Authenticated Origin Pulls certificate, or a Tunnel.</li>
+  <li><strong>Cache what you can.</strong> Cache Rules for pages that are the same for everyone, purge on change.</li>
+  <li><strong>Move a route.</strong> One route into a Worker, with the origin still available behind it for rollback.</li>
+  <li><strong>Move the heavy bytes.</strong> Photos and files to R2 with Sippy.</li>
+  <li><strong>Decide what stays.</strong> The database and the services that depend on it stay put.</li>
+</ol>
+<h2 class="sec" id="s20-8"><span class="n">20.8</span>Lab: an origin that demands a certificate</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 20 · Authenticated Origin Pulls, modelled</p>
+<p><strong>You'll</strong> start a local "origin" that requires a client certificate and connect to it three ways: with no certificate, with one from the CA it trusts, and with one from another CA. You'll also do the egress arithmetic. <strong>You need</strong> openssl and curl. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the script stops its server and uses a temporary folder.</p>
+<p><strong>The script was run</strong> and its output is real. It uses a lab CA, not Cloudflare's: it demonstrates the <em>mechanism</em> of mutual TLS at an origin, not Cloudflare's actual certificates or settings. The egress rate is an <strong>assumed</strong> figure for the arithmetic: use your own provider's price. Enabling AOP on a zone and configuring an origin server were <em>not run</em>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Save the script</strong> as <code>aop_demo.sh</code>:
+<pre><code>#!/usr/bin/env bash
+# aop_demo.sh: an origin that only answers clients holding a certificate from "its" CA, as with Authenticated Origin Pulls.
+# Stand-in only: it uses a lab CA, not Cloudflare's. No account needed.
+set -euo pipefail
+HOST=origin.spokeful.example
+cd "$(mktemp -d)"
+mkca() { openssl req -x509 -newkey rsa:2048 -nodes -keyout "$1.key" -out "$1.crt" -days 30 -subj "/CN=$2" 2&gt;/dev/null; }
+mkclient() { openssl req -newkey rsa:2048 -nodes -keyout "$1.key" -out "$1.csr" -subj "/CN=$1" 2&gt;/dev/null
+             openssl x509 -req -in "$1.csr" -CA "$2.crt" -CAkey "$2.key" -CAcreateserial -out "$1.crt" -days 30 2&gt;/dev/null; }
+mkca pullca "Lab Origin Pull CA"      # the CA the origin trusts for client certificates
+mkca otherca "Some Other CA"
+mkclient edge pullca                  # a client certificate the origin accepts
+mkclient intruder otherca             # a client certificate from a CA the origin does not trust
+# the origin's own server certificate (self-signed here; the client uses -k to skip checking it)
+openssl req -x509 -newkey rsa:2048 -nodes -keyout srv.key -out srv.crt -days 30 -subj "/CN=$HOST" -addext "subjectAltName=DNS:$HOST" 2&gt;/dev/null
+openssl s_server -accept 8451 -cert srv.crt -key srv.key -CAfile pullca.crt -Verify 1 -verify_return_error -www &gt;/dev/null 2&gt;&amp;1 &amp;
+echo $! &gt; pid; sleep 1
+try() {  # try &lt;label&gt; [curl cert args...]
+  local label=$1; shift
+  local r; r=$(curl -sS --noproxy '*' -k --resolve $HOST:8451:127.0.0.1 "$@" -o /dev/null -w '%{http_code}' https://$HOST:8451/ 2&gt;&amp;1 | tr '\n' ' ' | sed 's/ More details.*//' || true)
+  printf '%-34s %s\n' "$label" "$r"
+}
+try "no client certificate"
+try "certificate from the trusted CA"   --cert edge.crt --key edge.key
+try "certificate from another CA"       --cert intruder.crt --key intruder.key
+kill $(cat pid) 2&gt;/dev/null || true</code></pre></li>
+  <li><strong>Run it</strong> (<code>bash aop_demo.sh</code>):
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>no client certificate              curl: (56) OpenSSL SSL_read: OpenSSL/3.0.13: error:0A00045C:SSL routines::tlsv13 alert certificate required, errno 0 000
+certificate from the trusted CA    200
+certificate from another CA        curl: (56) OpenSSL SSL_read: OpenSSL/3.0.13: error:0A000418:SSL routines::tlsv1 alert unknown ca, errno 0 000</code></pre></li>
+  <li><strong>Read it.</strong> Without a certificate the handshake is refused ("certificate required"). With a certificate from the wrong CA it is refused ("unknown ca"). Only a certificate from the CA the origin trusts is answered. This is why a <em>custom</em> certificate matters: with the shared one, "a certificate from the CA the origin trusts" could be presented by anyone using Cloudflare.</li>
+  <li><strong>Do the egress arithmetic.</strong> Suppose 20 TB a month leaves your origin, at an <em>assumed</em> $0.09 per GB, and caching serves 90% from Cloudflare's cache:
+<p class="code-title"><span>Output</span><span>arithmetic with an assumed rate</span></p>
+<pre><code>20 TB = 20,480 GB; at an ASSUMED $0.09/GB the origin would pay $1,843.20 for that data leaving it each month
+with a 90% cache hit ratio only 2,048 GB leave the origin: $184.32</code></pre></li>
+  <li><strong>Stretch.</strong> Change the script so the intruder presents <em>Cloudflare's</em> style of certificate, the same one anyone could get, and decide how you would tell your account's traffic from another customer's. <em>On a real zone, not run:</em> upload a custom client certificate to your zone's Authenticated Origin Pulls and require it at the origin.</li>
+</ol>
+<aside class="box box-story" aria-label="Spokeful, solved">
+<p class="label">At Spokeful: only Cloudflare</p>
+<p>Thursday 18 March 2027. Noor Haddad checks the load balancer's address against the internet. A web search service has it, from a certificate logged years ago. She curls it directly and gets a Django page, with no WAF, no rate limit and no cache. On Thursday afternoon, four days before the sale, that is the finding that matters most.</p>
+<p>The fix takes two steps. The security group on the ALB is reduced to Cloudflare's published ranges, and, because those are shared, a custom Authenticated Origin Pulls certificate is uploaded and the ALB is set to require it. Mei Lin Tan asks why not a Tunnel. Noor explains that the ALB also serves the payment provider's webhooks, which don't come through Cloudflare, so the listener has to stay public for now, restricted by its security group to the provider's ranges as well. It goes into the decision record with a review date.</p>
+</aside>
+<h2 class="sec" id="s20-9"><span class="n">20.9</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 20.4 · Working with a cloud origin: mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Proxying the site but leaving the ALB open to the world</td><td>attackers who find the address bypass everything</td><td>security group to Cloudflare, plus a custom Authenticated Origin Pulls certificate or a Tunnel</td></tr>
+<tr><td>Relying on the shared IP ranges alone</td><td>another Cloudflare customer can reach your origin</td><td>custom client certificate or Dedicated CDN Egress IPs</td></tr>
+<tr><td>Authenticated Origin Pulls with Flexible mode</td><td>it has no effect</td><td>Full (strict) with AOP</td></tr>
+<tr><td>AOP on a Tunnel hostname</td><td>no effect: no inbound listener</td><td>Tunnel's own credentials are the authentication</td></tr>
+<tr><td>Health checks blocked by your firewall</td><td>the pool is marked unhealthy and traffic fails over</td><td>allow Cloudflare's monitors</td></tr>
+<tr><td>Moving the database first</td><td>the hardest part, the least benefit</td><td>move edges first; keep the data</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum20">
+  <h2 class="sec" id="sum20"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Most deployments put Cloudflare in front of an origin that stays in AWS or Google Cloud. Choose the connection: <strong>restricted public origin</strong>, <strong>Tunnel</strong>, <strong>Workers VPC</strong> or a <strong>private interconnect</strong>.</li>
+    <li>Lock the origin in layers: don't publish its address, firewall to Cloudflare's ranges, add <strong>Authenticated Origin Pulls</strong>, or use Tunnel.</li>
+    <li>Cloudflare's IP ranges are <strong>shared by all customers</strong>: use a <strong>custom</strong> client certificate or Dedicated CDN Egress IPs. AOP needs Full or Full (strict) and doesn't apply to Tunnel.</li>
+    <li>Load Balancing steers across pools with health checks; allow the monitors through the firewall.</li>
+    <li>Cache and tiered cache cut origin egress; ask your cloud about Bandwidth Alliance terms.</li>
+    <li>Migrate in small reversible steps and keep the database where it is.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Authenticated Origin Pulls</dt><dd>Mutual TLS in which Cloudflare presents a client certificate that the origin requires.</dd>
+    <dt>Origin lockdown</dt><dd>The set of measures that make an origin reachable only through Cloudflare.</dd>
+    <dt>Dedicated CDN Egress IPs</dt><dd>A pool of Cloudflare addresses assigned to your account for connecting to your origin.</dd>
+    <dt>Load Balancing</dt><dd>A Cloudflare product that distributes traffic across pools of origins with health checks and steering.</dd>
+    <dt>Pool</dt><dd>A group of origins treated as one destination by a load balancer.</dd>
+    <dt>Bandwidth Alliance</dt><dd>An arrangement under which some cloud providers reduce egress fees for traffic to Cloudflare.</dd>
+    <dt>Spectrum</dt><dd>Cloudflare's proxy for arbitrary TCP and UDP services.</dd>
+    <dt>Cloudflare WAN</dt><dd>Cloudflare's product for connecting sites over its network, formerly Magic WAN.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why isn't allow-listing Cloudflare's IP ranges enough to protect an origin? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The ranges are shared by every Cloudflare customer, so another customer's Worker or proxy could connect to your origin from those addresses. You need a custom client certificate or dedicated egress IPs to identify <em>your</em> traffic.</p></details>
+    </li>
+    <li>
+      <p>What does Authenticated Origin Pulls require, and where does it not apply? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Full or Full (strict) SSL/TLS mode, and an origin that requests a client certificate. It does not apply to hostnames served through a Tunnel, because a Tunnel has no inbound listener.</p></details>
+    </li>
+    <li>
+      <p>When would you choose Tunnel over a restricted public origin? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>When you can run <code>cloudflared</code> and want no public listener at all. A restricted public origin is for cases where the load balancer must stay public, for example to receive webhooks that don't come through Cloudflare.</p></details>
+    </li>
+    <li>
+      <p>Estimate the saving from a 90% cache hit ratio on 20 TB of monthly origin egress at $0.09 per GB. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Without caching about $1,843; with 90% served from cache only 2,048 GB leave the origin, about $184, a saving of roughly $1,659 (the rate is an assumption).</p></details>
+    </li>
+    <li>
+      <p>A load balancer marks a healthy origin unhealthy. List two things to check. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>That the monitor's source addresses are allowed through the firewall, and that the monitor's expected response, host header and timeout match what the origin returns (and, if you use origin mTLS, that the monitor simulates the right zone).</p></details>
+    </li>
+    <li>
+      <p>Design the first three steps of moving a Django site behind Cloudflare. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Proxy and protect (DNS, Full (strict), WAF, cache for static files); lock the origin (firewall plus a custom AOP certificate or a Tunnel); then cache pages that are the same for everyone with purge on change. Each step is reversible and measurable.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/ssl/origin-configuration/authenticated-origin-pull/">Authenticated Origin Pulls</a>, <a href="https://developers.cloudflare.com/fundamentals/security/protect-your-origin-server/">protect your origin server</a> and <a href="https://developers.cloudflare.com/load-balancing/">Load Balancing</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch19">19 · Zero Trust: Access, Tunnel and Gateway</a></div>
+  <div><span>Next</span><a href="#ch21">21 · Limits, pricing, reliability and risk</a></div>
+</nav>

@@ -1,0 +1,238 @@
+<!-- Handbook 6 · Cloudflare for Cloud Engineers · Chapter 23. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part IV · DevOps track</p>
+  <p class="chno">23</p>
+  <h1>Terraform and the API for Cloudflare</h1>
+  <p class="promise">Managing zones, rules, Access policies and Workers as code, and deciding what Terraform should own and what Wrangler should. This chapter covers provider v5 and its renames, authenticating with scoped tokens, the division of labour between Terraform and Wrangler, state, drift and import, and when to reach for the API or the cf CLI instead.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain why Cloudflare configuration should be code and what Terraform provides.</li><li>Write a basic provider, DNS and Access configuration in v5 syntax and know what changed from v4.</li><li>Divide ownership between Terraform and Wrangler.</li><li>Read a plan, recognise drift and import resources safely.</li><li>Say when to use the API or <code>cf</code> instead.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch3">Chapter 3</a> (tokens) and <a href="#ch22">Chapter 22</a>. Some Terraform experience helps.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes; a model in Python, no Terraform was run</dd>
+      <dt>Provider</dt><dd>Cloudflare, with the AWS and Google providers as the comparison</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+<p class="label">At Spokeful</p>
+<p>Spokeful has been changing Cloudflare through the dashboard for three months, which means every change has been fast and none has been reviewed. On Tuesday 13 April 2027 the question on Noor Haddad's list is what a rule looked like before and after Bike Week, and nobody can say.</p>
+</aside>
+
+<h2 class="sec" id="s23-1"><span class="n">23.1</span>Why configuration should be code</h2>
+<p class="lead">Everything in the dashboard can be changed by a click, which is exactly the problem. A click leaves no review, no history you can diff and no way to rebuild the same state in another account. <span class="term">Terraform</span> is the way most teams make Cloudflare configuration <em>reviewable, repeatable and recoverable</em>: DNS, rules, certificates, Access policies and the shape of Workers described in files, applied by a pipeline.</p>
+<p>If you have used Terraform for AWS or Google Cloud, the model is identical: a <strong>provider</strong> translates resources into API calls, a <strong>state</strong> file records what Terraform believes exists, <code>plan</code> shows the difference between code and reality and <code>apply</code> changes reality to match. Two Cloudflare-specific facts matter first.</p>
+<ul>
+<li><strong>Provider v5 is the current line</strong> and is stable and under active development, but it renamed many resources and attributes from v4 (for example <code>cloudflare_record</code> became <code>cloudflare_dns_record</code>, and <code>value</code> became <code>content</code>). Older examples online use v4 names. Cloudflare publishes a migration tool, <code>tf-migrate</code>, which renames resources, rewrites attributes and generates <code>moved</code> blocks so that resources are not recreated.</li>
+<li><strong>Cloudflare is an API, so scoped tokens decide what Terraform may touch.</strong> The token you give Terraform is its entire permission. <a href="#ch3">Chapter 3</a> showed how to make it narrow.</li>
+</ul>
+<h2 class="sec" id="s23-2"><span class="n">23.2</span>A first configuration</h2>
+<p>These three snippets are written from Cloudflare's documentation in provider v5 syntax. <strong>None was run for this book</strong>, because Terraform and its registry were not reachable from the writing environment. Read them for shape and check every attribute against the provider documentation before you use one.</p>
+<p>The provider and a DNS record:</p>
+<pre><code># NOT RUN: written from Cloudflare's documentation for provider v5. Terraform and the registry were unreachable.
+terraform {
+  required_providers {
+    cloudflare = { source = "cloudflare/cloudflare", version = "~&gt; 5.0" }
+  }
+}
+
+provider "cloudflare" {
+  api_token = var.cloudflare_api_token      # an account token, scoped, from the CI secret store
+}
+
+variable "cloudflare_api_token" {
+  type      = string
+  sensitive = true
+}
+
+variable "zone_id" {
+  type = string
+}
+
+resource "cloudflare_dns_record" "api" {
+  zone_id = var.zone_id
+  name    = "api"
+  type    = "CNAME"
+  content = "spokeful-api.workers.dev"
+  ttl     = 1            # 1 means automatic
+  proxied = true
+}</code></pre><p>An Access policy (v5 uses lists of objects for <code>include</code>, <code>require</code> and <code>exclude</code>):</p>
+<pre><code># NOT RUN: an Access policy in provider v5 syntax, from the documentation's examples.
+resource "cloudflare_zero_trust_access_policy" "staff_on_managed_devices" {
+  account_id = var.cloudflare_account_id
+  name       = "Staff on managed devices"
+  decision   = "allow"
+  include = [{ email_domain = { domain = "spokeful.example" } }]
+  require = [{ device_posture = { integration_uid = var.managed_device_rule_id } }]
+}</code></pre><h2 class="sec" id="s23-3"><span class="n">23.3</span>Who owns the Worker: Terraform or Wrangler?</h2>
+<p>The most useful decision in this chapter. A Worker has two kinds of content: <em>configuration</em> that changes rarely and needs review (its existence, its name, its settings, who can deploy) and <em>code</em> that changes constantly (the bundle, the version). They want different tools.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 23.1 · Dividing the work</caption>
+<thead><tr><th>Concern</th><th>Owner</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Zones, DNS, certificates settings, WAF and rate-limit rules, cache rules</td><td><strong>Terraform</strong></td><td>configuration that must be consistent and reviewed; drift is dangerous</td></tr>
+<tr><td>Access applications and policies, Tunnels</td><td><strong>Terraform</strong></td><td>security configuration with an audit trail in Git</td></tr>
+<tr><td>The Worker resource, its routes and domains, bindings' resources (a KV namespace, a D1 database)</td><td><strong>Terraform</strong></td><td>create once, long-lived</td></tr>
+<tr><td>Worker code, versions, deployments, gradual rollouts, rollbacks, D1 and Durable Object migrations</td><td><strong>Wrangler in CI</strong></td><td>changes with every commit and needs the Wrangler workflow</td></tr>
+</tbody>
+</table>
+</div>
+<pre><code># NOT RUN: the Worker as a resource, with code and configuration kept in Wrangler.
+resource "cloudflare_worker" "api" {
+  account_id = var.cloudflare_account_id
+  name       = "spokeful-api"
+}
+# Versions and deployments are made by Wrangler in CI (Chapter 24), not by Terraform.</code></pre><p>Cloudflare supports this split directly: a Worker can be declared as a resource with no code, with configuration managed in <code>wrangler.jsonc</code> and code deployed by Wrangler, so platform teams can provision a Worker and development teams ship to it. Pick one owner per concern and write it down; two tools editing the same thing is the fastest route to drift.</p>
+<h2 class="sec" id="s23-4"><span class="n">23.4</span>State, drift and import</h2>
+<p><strong>State</strong> is a map from your code to the real resources, and it must be stored somewhere shared and locked: a remote backend such as an S3 bucket or R2 (it speaks S3), never a laptop. State can contain sensitive values, so protect it like a secret. <strong>Drift</strong> is when reality changes outside Terraform: someone edits a rule in the dashboard during an incident. <code>terraform plan</code> reveals drift as a difference, and the lab models what that looks like. <strong>Import</strong> brings an existing resource under Terraform's control: write the resource block, import by ID, run <code>plan</code> until it shows no change, then trust it. Start with the resources that hurt most when wrong (DNS, rules, Access), not everything at once.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: a plan that wants to destroy something</p>
+<p>Read every line of a plan, and be most suspicious of destroy and replace. In the lab's plan, a "destroy" is a test record that someone made by hand. It might be nothing, or it might be a record that mail depends on. Terraform cannot tell which; you must.</p>
+</div>
+<h2 class="sec" id="s23-5"><span class="n">23.5</span>The API and the cf CLI, for what Terraform doesn't cover</h2>
+<p>Terraform covers a lot but not everything, and some tasks are not configuration: purging a cache, querying analytics, a one-off investigation. For those use the API with a token scoped to the task, or Cloudflare's <code>cf</code> command-line tool, which exposes the public API with machine-readable output. Keep these scripts in the repository, review them like code and give each its own token.</p>
+<h2 class="sec" id="s23-6"><span class="n">23.6</span>Lab: read a plan</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 23 · What a plan is telling you</p>
+<p><strong>You'll</strong> run a small model of a Terraform plan over Spokeful's desired and actual configuration and decide what to do about each line. <strong>You need</strong> Python 3. <strong>Cost:</strong> nothing.</p>
+<p><strong>The script was run</strong> and its output is real, but it is a <strong>model</strong> of comparing code with reality, not Terraform. <strong>No real Terraform command was run:</strong> Terraform and its registry were not reachable here, so the HCL in section 23.2 and 23.3 is untested.</p>
+</div>
+<ol class="steps">
+  <li><strong>Save the script</strong> as <code>drift.py</code>:
+<pre><code>#!/usr/bin/env python3
+"""A tiny model of what 'terraform plan' tells you: compare the configuration in code with what actually exists.
+Resources are keyed by name. This is a thinking tool, not Terraform."""
+DESIRED = {   # what the code says
+ "dns.www":            {"type": "CNAME", "content": "spokeful-site.workers.dev", "proxied": True},
+ "dns.api":            {"type": "CNAME", "content": "spokeful-api.workers.dev",  "proxied": True},
+ "dns.mail-spf":       {"type": "TXT",   "content": "v=spf1 include:mail.example ~all"},
+ "rule.login-rate":    {"limit": 10, "period_s": 60, "action": "managed_challenge", "path": "/login"},
+ "rule.admin-access":  {"allow": "staff on managed devices", "hostname": "admin.spokeful.example"},
+}
+ACTUAL = {    # what a dashboard click and an old experiment left behind
+ "dns.www":            {"type": "CNAME", "content": "spokeful-site.workers.dev", "proxied": True},
+ "dns.api":            {"type": "CNAME", "content": "spokeful-api.workers.dev",  "proxied": False},
+ "dns.mail-spf":       {"type": "TXT",   "content": "v=spf1 include:mail.example ~all"},
+ "rule.login-rate":    {"limit": 100, "period_s": 60, "action": "managed_challenge", "path": "/login"},
+ "dns.test-bas":       {"type": "A",     "content": "203.0.113.99", "proxied": False},
+}
+def plan(desired, actual):
+    out = []
+    for k in sorted(set(desired) | set(actual)):
+        if k not in actual:   out.append(("+ create", k, "in code, missing in Cloudflare"))
+        elif k not in desired: out.append(("- destroy", k, "in Cloudflare, not in code"))
+        elif desired[k] != actual[k]:
+            diffs = [f"{f}: {actual[k].get(f)!r} -&gt; {desired[k].get(f)!r}" for f in desired[k] if desired[k][f] != actual[k].get(f)]
+            out.append(("~ update", k, "; ".join(diffs)))
+    return out
+if __name__ == "__main__":
+    for action, k, why in plan(DESIRED, ACTUAL):
+        print(f"{action:10} {k:20} {why}")
+    n = len(plan(DESIRED, ACTUAL))
+    print(f"\nPlan: {n} change(s). Read every line before you apply: '- destroy' may be someone's work.")</code></pre></li>
+  <li><strong>Run it</strong>:
+<p class="code-title"><span>Output</span><span>from a real run of the model</span></p>
+<pre><code>~ update   dns.api              proxied: False -&gt; True
+- destroy  dns.test-bas         in Cloudflare, not in code
++ create   rule.admin-access    in code, missing in Cloudflare
+~ update   rule.login-rate      limit: 100 -&gt; 10
+
+Plan: 4 change(s). Read every line before you apply: '- destroy' may be someone's work.</code></pre></li>
+  <li><strong>Decide each line.</strong> (1) <code>dns.api</code> is not proxied in Cloudflare: someone turned the proxy off to debug and forgot, so applying fixes it. (2) <code>dns.test-bas</code> is Bas's test record: ask before destroying. (3) <code>rule.admin-access</code> is missing: apply. (4) <code>rule.login-rate</code> was raised to 100 in the dashboard: find out <em>why</em> before setting it back to 10, because it may have been raised during the sale on purpose.</li>
+  <li><strong>Make the plan useful.</strong> Add a line to the script that prints who or what likely caused each drift (for example a note you attach in the dashboard), and consider what your team would need to record to make that possible.</li>
+  <li><strong>On a real account</strong> (<em>not run</em>): <code>terraform init</code>, import one DNS record, and run <code>terraform plan</code> until it shows no changes.</li>
+</ol>
+<aside class="box box-story" aria-label="Spokeful, solved">
+<p class="label">At Spokeful: the rate limit nobody remembered</p>
+<p>Tuesday 13 April 2027. The retrospective's second item, also Noor Haddad's. During Bike Week, at the busiest minute, someone raised the login rate limit from ten to a hundred in the dashboard because real buyers were being challenged. It was the right call. Nobody lowered it afterwards, nobody wrote it down, and three weeks later the login endpoint had been under a hundred-attempt limit ever since.</p>
+<p>The fix is not a rule against dashboard changes in an emergency. It is that the rules live in Terraform, a scheduled <code>plan</code> reports drift every morning, and an emergency change is allowed but has a ticket and a deadline to either become code or be reverted. Noor imports the DNS records, the rate limit and the Access policies first. The plan for the first import shows exactly the four lines in the lab, and Bas de Wit apologises for the test record.</p>
+</aside>
+<h2 class="sec" id="s23-7"><span class="n">23.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 23.2 · Terraform on Cloudflare: mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Using v4 examples with the v5 provider</td><td>unknown resources and attributes</td><td>use v5 names; run <code>tf-migrate</code> for old code</td></tr>
+<tr><td>A token with Edit on everything</td><td>one leak is total</td><td>a scoped account token per pipeline, with expiry</td></tr>
+<tr><td>Local state</td><td>two people overwrite each other; state is lost</td><td>remote, locked state, protected like a secret</td></tr>
+<tr><td>Terraform and Wrangler both editing a Worker</td><td>drift and surprise rollbacks</td><td>one owner per concern</td></tr>
+<tr><td>Importing everything at once</td><td>an unreadable first plan</td><td>import what hurts most when wrong, one area at a time</td></tr>
+<tr><td>Applying a plan without reading destroys</td><td>you delete something that is in use</td><td>review every destroy and replace</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum23">
+  <h2 class="sec" id="sum23"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Terraform makes Cloudflare configuration <strong>reviewable, repeatable and recoverable</strong>. <strong>Provider v5</strong> is the current line; it renamed resources and attributes from v4, and <code>tf-migrate</code> automates the move.</li>
+    <li>The API token you give Terraform is its entire permission: scope it, expire it, keep it in the CI secret store.</li>
+    <li>Give <strong>Terraform</strong> the long-lived configuration (zones, DNS, rules, Access, the Worker resource) and <strong>Wrangler</strong> the code, versions and migrations. One owner per concern.</li>
+    <li>State is shared, locked and sensitive; <strong>drift</strong> is a change made outside Terraform; <code>plan</code> shows it, and every destroy needs a human decision.</li>
+    <li>Import the resources that hurt most when wrong first.</li>
+    <li>Use the API or <code>cf</code> for one-off and operational tasks, with a scoped token.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Provider</dt><dd>A Terraform plug-in that translates resources into API calls for a platform, here Cloudflare.</dd>
+    <dt>State</dt><dd>Terraform's record of the resources it manages and their attributes.</dd>
+    <dt>Plan</dt><dd>The calculated set of changes between your code and what exists.</dd>
+    <dt>Drift</dt><dd>A difference between the configuration in code and the real resources, caused by a change made elsewhere.</dd>
+    <dt>Import</dt><dd>Bringing an existing resource under Terraform's management without recreating it.</dd>
+    <dt>moved block</dt><dd>A Terraform declaration that a resource has been renamed so it is not destroyed and recreated.</dd>
+    <dt>tf-migrate</dt><dd>Cloudflare's command-line tool that converts Terraform configuration from provider v4 to v5.</dd>
+    <dt>cf CLI</dt><dd>Cloudflare's command-line tool that exposes the public API with machine-readable output.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why divide ownership between Terraform and Wrangler? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Configuration (zones, DNS, rules, Access, the Worker resource) changes rarely and needs review, which suits Terraform. Code, versions and migrations change on every commit and need Wrangler's workflow. Two tools editing the same thing causes drift.</p></details>
+    </li>
+    <li>
+      <p>Your plan shows a record to destroy that isn't in code. What do you do? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Find out who made it and whether anything depends on it before applying. Either delete it deliberately, or add it to the code (or import it) so Terraform manages it.</p></details>
+    </li>
+    <li>
+      <p>What changed between provider v4 and v5 that breaks old examples? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Many resources and attributes were renamed, for example <code>cloudflare_record</code> to <code>cloudflare_dns_record</code> and <code>value</code> to <code>content</code>, and block syntax moved to lists of objects. <code>tf-migrate</code> converts configuration and creates <code>moved</code> blocks.</p></details>
+    </li>
+    <li>
+      <p>Compare local state with a remote backend for a team. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Local state lives on one machine, can be lost and lets two people overwrite each other. A remote, locked backend is shared, protected and prevents concurrent applies. State can hold sensitive values, so protect it like a secret.</p></details>
+    </li>
+    <li>
+      <p>A rate-limit rule was changed in the dashboard during an incident. How should the process treat that? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Allow the emergency change but require a ticket and a deadline to turn it into code or revert it, and run a scheduled plan that reports drift daily so it cannot be forgotten.</p></details>
+    </li>
+    <li>
+      <p>Why give Terraform a scoped account token and not your user token? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The token is Terraform's whole permission. A scoped account token limits the damage of a leak and survives staff changes; a user token carries your permissions and stops when you leave.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/terraform/">Terraform</a>, <a href="https://developers.cloudflare.com/terraform/tutorial/">tutorials</a> and the <a href="https://registry.terraform.io/providers/cloudflare/cloudflare/latest/docs">provider reference</a>; the <a href="https://developers.cloudflare.com/workers/platform/infrastructure-as-code/">Workers infrastructure-as-code page</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch22">22 · Wrangler configuration and environments</a></div>
+  <div><span>Next</span><a href="#ch24">24 · CI/CD, previews and safe rollouts</a></div>
+</nav>

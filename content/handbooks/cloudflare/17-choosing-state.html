@@ -1,0 +1,207 @@
+<!-- Handbook 6 · Cloudflare for Cloud Engineers · Chapter 17. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part III · Architect track</p>
+  <p class="chno">17</p>
+  <h1>Choosing where state lives</h1>
+  <p class="promise">A decision guide for KV, R2, D1, Durable Objects, Hyperdrive and your existing database. Four questions (who writes, how exact, how big, where it must live) decide almost every case, and this chapter turns them into a table, names the single-writer and hot-spot limits, covers data location and the cost of leaving, and works through Spokeful's decisions.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Apply the four questions to any piece of state and choose a store.</li><li>Name the hot-spot limits of Durable Objects and D1 and how to shard around them.</li><li>Identify what must be settled about data location before building.</li><li>Write an exit plan for each store.</li><li>Write a short decision record.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch9">Chapters 9</a>, <a href="#ch10">10</a> and <a href="#ch11">11</a>.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes; ran locally in Python</dd>
+      <dt>Provider</dt><dd>Cloudflare, with DynamoDB, S3, RDS and Redis in the margins</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+<p class="label">At Spokeful</p>
+<p>By Monday 15 March 2027 the team has used KV, R2, D1 and a Durable Object, each for a good reason on the day. Mei Lin Tan wants the reasons written down before Bike Week, so that nobody has to reconstruct them at 2 a.m.</p>
+</aside>
+
+<h2 class="sec" id="s17-1"><span class="n">17.1</span>Four questions decide almost everything</h2>
+<p class="lead">Chapters 9 to 11 introduced five places to keep data. Choosing between them is rarely about features; it is about four questions, asked in order. Answer them for each piece of state and the choice is usually obvious.</p>
+<ol class="steps">
+  <li><strong>Who writes it?</strong> One writer, a few, or many at once? If many requests write the same thing simultaneously, you need a single place that orders them.</li>
+  <li><strong>How exact must a read be?</strong> If "correct within a minute" is fine, caching and eventual consistency are on the table. If two people must never see different answers, they are not.</li>
+  <li><strong>How big, and what shape?</strong> A file, a small value, a counter, a table of related rows, a stream of messages?</li>
+  <li><strong>Where must it live?</strong> If it already lives in a database that other systems depend on, the question is how to reach it, not where to put a copy.</li>
+</ol>
+<h2 class="sec" id="s17-2"><span class="n">17.2</span>The decision table</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 17.1 · State, by need</caption>
+<thead><tr><th>If the state is…</th><th>Use</th><th>Because</th><th>Watch for</th></tr></thead>
+<tbody>
+<tr><td>small, read often, changed rarely, a delay is fine</td><td><strong>KV</strong></td><td>fast reads everywhere</td><td>up to a minute or more of staleness; last write wins; about one write a second per key</td></tr>
+<tr><td>files, photos, documents, backups, large objects</td><td><strong>R2</strong></td><td>strongly consistent objects, no egress fee</td><td>every read is an operation: cache public files</td></tr>
+<tr><td>relational, modest, owned by your Workers</td><td><strong>D1</strong></td><td>SQL, migrations, billed by rows</td><td>10 GB per database, single-threaded, index your filters</td></tr>
+<tr><td>already in Postgres or MySQL and shared with other systems</td><td><strong>Hyperdrive</strong> to that database</td><td>you keep one source of truth</td><td>distance to the database; the Worker is not next to it</td></tr>
+<tr><td>must be exact, written by many: counters, stock, locks, rate limits, rooms</td><td><strong>Durable Object</strong></td><td>one instance per name, one thread</td><td>one hot name is a bottleneck: shard</td></tr>
+<tr><td>in-flight work and messages</td><td><strong>Queues</strong> or <strong>Workflows</strong></td><td>durable hand-off and retries</td><td>at-least-once delivery: be idempotent</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box box-key">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+<p class="big">Choose the weakest consistency that is still correct, and the narrowest scope that fits. KV for what may be stale, an object for what must be exact, an existing database for what is shared.</p>
+</div>
+<h2 class="sec" id="s17-3"><span class="n">17.3</span>Single writers and hot spots</h2>
+<p>Two limits show up in every state design. A <strong>Durable Object is one instance per name</strong>, so all traffic for a name queues behind one thread (a soft limit of about a thousand requests a second). A <strong>D1 database is single-threaded</strong>, so its throughput is the inverse of how long your queries take. Both are the price of consistency, and both are managed the same way: <strong>split the state along its natural boundaries</strong>, one object per product or room or user, one database per tenant. If you cannot split it, it belongs in a system built for shared writes, which here means your existing database.</p>
+<h2 class="sec" id="s17-4"><span class="n">17.4</span>Where data lives: residency, jurisdictions and metadata</h2>
+<p>Cloudflare runs code everywhere by default, which is wonderful for latency and awkward for rules about where data may be. Three points to settle before you build, not after:</p>
+<ul>
+<li><strong>Which products let you restrict location.</strong> Several storage and queue products offer a <em>jurisdiction</em> (for example a Queues dead-letter queue must use the same jurisdiction as its source). Check the data-location page of every product in your design; do not assume.</li>
+<li><strong>Where metadata and logs go.</strong> Cloudflare-stored Workers traces follow your account's Customer Metadata Boundary setting where one is configured; otherwise they may be stored in Cloudflare's core data centres globally. Logs and analytics are data too.</li>
+<li><strong>What a Worker can see.</strong> A Worker runs in the data centre that received the request, so it handles personal data wherever the visitor is. If a rule forbids that, the design must keep that processing off the edge.</li>
+</ul>
+<h2 class="sec" id="s17-5"><span class="n">17.5</span>Egress and the cost of moving data</h2>
+<p>State has a gravity: once it is somewhere, moving it costs money and time. R2 charges nothing for data leaving it, which makes it the easiest store to leave. Other stores charge, or are shaped so that leaving is work (D1 is SQLite and can be exported; KV and Durable Objects are Cloudflare-specific). Put the exit in the decision record: for each store, <em>how would we get the data out, and what would it cost?</em></p>
+<h2 class="sec" id="s17-6"><span class="n">17.6</span>Worked examples</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 17.2 · Spokeful's state, decided</caption>
+<thead><tr><th>State</th><th>Choice</th><th>Reason in one line</th></tr></thead>
+<tbody>
+<tr><td>feature flags, banner text</td><td>KV</td><td>read everywhere, staleness is acceptable</td></tr>
+<tr><td>sale stock, one counter per bike</td><td>Durable Object</td><td>exact under 10x load, one writer</td></tr>
+<tr><td>photos</td><td>R2 behind the cache</td><td>files; no egress; cached reads cost nothing</td></tr>
+<tr><td>orders and payments</td><td>existing PostgreSQL, reached through Hyperdrive when needed</td><td>one source of truth shared with Django and finance</td></tr>
+<tr><td>bike availability read model</td><td>D1</td><td>small, relational, a copy that may be seconds stale</td></tr>
+<tr><td>per-visitor rate limiting</td><td>Durable Object, sharded by visitor</td><td>exact counts, narrow scope</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s17-7"><span class="n">17.7</span>Lab: run the decision procedure</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 17 · The four questions as code</p>
+<p><strong>You'll</strong> run a small decision function over eight Spokeful scenarios and then argue with it. <strong>You need</strong> Python 3. <strong>Cost:</strong> nothing.</p>
+<p><strong>The script was run</strong> and its output is real. It encodes the rules of thumb in this chapter in a few lines; it is deliberately blunt, and part of the exercise is finding where it is wrong.</p>
+</div>
+<ol class="steps">
+  <li><strong>Save the script</strong> as <code>state_chooser.py</code>:
+<pre><code>#!/usr/bin/env python3
+"""A teaching decision procedure for 'where does this state live?'. Rules of thumb from chapters 9 to 11."""
+def choose(s):
+    if s["lives_in_existing_db"]:
+        return "Hyperdrive to the existing database", "the data must stay where it is"
+    if s["shape"] == "files" or s["size"] == "large":
+        return "R2", "large or file-shaped data; strongly consistent; no egress fee"
+    if s["writers"] == "many" and s["must_be_exact"]:
+        return "Durable Object", "one writer per name gives exact answers (counters, stock, locks)"
+    if s["shape"] == "relational" and s["size"] != "large":
+        return "D1", "SQL, modest size, one database per tenant or entity if it grows"
+    if s["shape"] == "lookup" and not s["must_be_exact"]:
+        return "KV", "read-mostly values; a delay of up to a minute is acceptable"
+    return "Durable Object", "when in doubt about consistency, start with a single writer"
+
+S = [
+ ("feature flags",               dict(lives_in_existing_db=False, shape="lookup",     size="small", writers="few",  must_be_exact=False)),
+ ("1,000 bikes of sale stock",   dict(lives_in_existing_db=False, shape="counter",    size="small", writers="many", must_be_exact=True)),
+ ("bike photos",                 dict(lives_in_existing_db=False, shape="files",      size="large", writers="few",  must_be_exact=False)),
+ ("order history, payments",     dict(lives_in_existing_db=True,  shape="relational", size="large", writers="many", must_be_exact=True)),
+ ("bike availability read model",dict(lives_in_existing_db=False, shape="relational", size="small", writers="few",  must_be_exact=False)),
+ ("per-visitor rate limit",      dict(lives_in_existing_db=False, shape="counter",    size="small", writers="many", must_be_exact=True)),
+ ("redirect table (50 rules)",   dict(lives_in_existing_db=False, shape="lookup",     size="small", writers="few",  must_be_exact=False)),
+ ("chat between buyer and seller", dict(lives_in_existing_db=False, shape="stream",   size="small", writers="many", must_be_exact=True)),
+]
+if __name__ == "__main__":
+    print(f"{'state':32} {'choice':36} reason")
+    print("-" * 118)
+    for name, s in S:
+        c, why = choose(s)
+        print(f"{name:32} {c:36} {why}")</code></pre></li>
+  <li><strong>Run it</strong>:
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>state                            choice                               reason
+----------------------------------------------------------------------------------------------------------------------
+feature flags                    KV                                   read-mostly values; a delay of up to a minute is acceptable
+1,000 bikes of sale stock        Durable Object                       one writer per name gives exact answers (counters, stock, locks)
+bike photos                      R2                                   large or file-shaped data; strongly consistent; no egress fee
+order history, payments          Hyperdrive to the existing database  the data must stay where it is
+bike availability read model     D1                                   SQL, modest size, one database per tenant or entity if it grows
+per-visitor rate limit           Durable Object                       one writer per name gives exact answers (counters, stock, locks)
+redirect table (50 rules)        KV                                   read-mostly values; a delay of up to a minute is acceptable
+chat between buyer and seller    Durable Object                       one writer per name gives exact answers (counters, stock, locks)</code></pre></li>
+  <li><strong>Find the flaw.</strong> The "per-visitor rate limit" and "1,000 bikes of sale stock" get the same answer but need different sharding. Edit the function so that it also returns <em>how to shard</em> (per bike, per visitor) and rerun.</li>
+  <li><strong>Add a fifth question</strong>, <em>does the data have to stay in one jurisdiction?</em>, and decide which rules it should override.</li>
+  <li><strong>Try your own.</strong> Add three pieces of state from a system you know and check whether you agree with the answers.</li>
+</ol>
+<aside class="box box-story" aria-label="Spokeful, solved">
+<p class="label">At Spokeful: a decision record per store</p>
+<p>Monday 15 March 2027. Mei Lin Tan asks Bas de Wit and Noor Haddad to write one short decision record for each place the sale will keep data, each in the same four lines: what, who writes, how exact, how we get out. It takes the afternoon, and it changes one decision. The availability read model was going into KV because KV was already in use; written down, "who writes" says <em>Django, on every sale</em> and "how exact" says <em>a customer must not see a sold bike as available for a minute</em>. KV fails the second line. It goes into D1, with the update path from Django made explicit.</p>
+<p>The exercise is repeated for the next chapter's design, and it becomes a habit: the records live in the repository next to the Wrangler files, and each begins with the date.</p>
+</aside>
+
+<section class="summary" aria-labelledby="sum17">
+  <h2 class="sec" id="sum17"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Ask four questions: <strong>who writes</strong>, <strong>how exact</strong> must a read be, <strong>how big and what shape</strong>, and <strong>where must it live</strong>.</li>
+    <li>KV for what may be stale; R2 for files; D1 for small relational data; Hyperdrive for what lives in your existing database; Durable Objects for what must be exact under many writers; Queues and Workflows for in-flight work.</li>
+    <li>Durable Objects and D1 are single-threaded per instance: shard by natural boundaries, or use a system built for shared writes.</li>
+    <li>Settle jurisdiction, log and metadata location, and what a Worker may see before building.</li>
+    <li>R2 is the easiest store to leave; record the exit for every store.</li>
+    <li>Write a dated decision record for each store, in the repository.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Decision record</dt><dd>A short dated note stating what a piece of state is, who writes it, how exact it must be and how it could be moved.</dd>
+    <dt>Single writer</dt><dd>A design in which one instance orders all writes to a piece of state.</dd>
+    <dt>Hot spot</dt><dd>A single name, row or key that receives so much traffic that it limits throughput.</dd>
+    <dt>Sharding</dt><dd>Splitting state along natural boundaries so that no single instance is overloaded.</dd>
+    <dt>Jurisdiction</dt><dd>A restriction on the region in which a product stores or processes data.</dd>
+    <dt>Customer Metadata Boundary</dt><dd>An account setting that controls where Cloudflare stores certain metadata, such as logs and traces.</dd>
+    <dt>Exit plan</dt><dd>A note of how data would be removed from a store and at what cost.</dd>
+    <dt>Source of truth</dt><dd>The one authoritative copy when several copies exist.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Which store for a counter that thousands of buyers decrement at once, and why? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>A Durable Object, one per product: a single writer orders the decrements so the count is exact. KV would lose updates and D1 would work but serialise through one thread.</p></details>
+    </li>
+    <li>
+      <p>A flag in KV was changed but half your users still see the old value. What question did the design skip? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>"How exact must a read be?" KV is eventually consistent, so a change can take about a minute or more to be seen everywhere. If that is unacceptable, KV was the wrong store.</p></details>
+    </li>
+    <li>
+      <p>Why shard a Durable Object by product instead of using one object for the whole sale? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>All traffic for one name goes through one instance and thread, capped at roughly a thousand requests a second. One object per product spreads the load.</p></details>
+    </li>
+    <li>
+      <p>You must keep customer data in the EU. What do you check in a Cloudflare design? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Whether each product in the design offers a jurisdiction or location control, where logs, traces and metadata are stored (the Customer Metadata Boundary), and what a Worker that handles the request can see, since it runs where the visitor is. Document each answer.</p></details>
+    </li>
+    <li>
+      <p>Compare the exit costs of R2 and a KV namespace. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>R2 is S3-compatible with no egress fee, so data can be copied out with standard tools at the cost of read operations. KV is Cloudflare-specific, so you would have to export key by key through the API and rebuild the access pattern elsewhere.</p></details>
+    </li>
+    <li>
+      <p>Why does order data stay in PostgreSQL and not move to D1? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>It is shared with Django and finance, is large and relational, and needs one source of truth. D1 is small, single-threaded and owned by the Worker. Hyperdrive lets Workers reach the existing database when needed.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/workers/platform/storage-options/">choosing a data or storage product</a> and <a href="https://developers.cloudflare.com/data-localization/">data localization</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch16">16 · From AWS and Google Cloud to Cloudflare</a></div>
+  <div><span>Next</span><a href="#ch18">18 · Reference architectures</a></div>
+</nav>
