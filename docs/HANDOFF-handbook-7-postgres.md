@@ -1,6 +1,6 @@
 # Handoff: Handbook 7 · Running PostgreSQL in Production
 
-Status as of **2026-12-03**: **Parts I and II written (chapters 1–8).** Parts III–VI and appendices A–C are not written (`next=9` in `book.py`). The owner decided Aurora gets one section of chapter 21.
+Status as of **2026-12-03**: **Parts I–IV written (chapters 1–16).** Parts V–VI and appendices A–C are not written (`next=17` in `book.py`). The owner decided Aurora gets one section of chapter 21.
 Read first: `docs/HANDOFF-handbooks.md` §1–2 (voice, building blocks, look) and `docs/HANDOFF-handbooks-next.md` §0 (mechanics) and §6 (the original outline).
 
 ## 1. Decisions
@@ -46,10 +46,15 @@ product limits and prices checked against current docs with a "checked on" date 
 
 1. [x] Outline, registration, cover, shelf card (2026-12-03).
 2. [x] Part I (ch. 1–4) and Part II (ch. 5–8) written 2026-12-03. Every lab ran for real on PostgreSQL 16.15 (4-core cloud container, scratch cluster as the `postgres` user, port 5433, in `/var/tmp/pglab`); outputs in the chapters are pasted from those runs by `docs/postgres-lab/build.py`, which expands `{{sql:file}}` and `{{out:file}}` markers from the lab scripts, so printed scripts are byte-identical to the ones run. The Part II sample data (~1 M tickets) needs `lab/ch05_load.sql`. Order of the capture script: `capture.sh c1 … c8`. Checks done: unique ids, aria targets, markers, no dangling links, no horizontal overflow at 1280 and 375 px in light and dark, print emulation of `all.html`.
-3. [ ] Part III (ch. 9–12) · [ ] Part IV (ch. 13–16) · [ ] Part V (ch. 17–21) · [ ] Part VI (ch. 22–25) · [ ] Appendices A–C
+3. [x] Part III (ch. 9–12) and Part IV (ch. 13–16) written 2026-12-03, same method; labs and gotchas in `docs/postgres-lab/README-part3-4.md`. Checks done: markers resolved, unique ids, no dangling `#ch`/`#app` links, tag balance, no overflow at 1280 and 375 px in light and dark, print emulation of `all.html`. Casebook section 7 extended.
+4. [ ] Part V (ch. 17–21) · [ ] Part VI (ch. 22–25) · [ ] Appendices A–C
 
 ## 7. Notes for the next session
 
 - Lab scripts and the capture and build helpers are in `docs/postgres-lab/`. They expect `/var/tmp/pglab/{lab,out,book}`; copy them back. The cluster has `shared_preload_libraries = 'pg_stat_statements'` and the Part II data; `random_page_cost` is still at the default 4.0 (chapter 12 changes it, as chapter 7 promises).
 - Forward promises made in chapters 1–8: ch. 9 (lock queue, `lock_timeout`), ch. 10 (HOT updates, bloat on `seat_holds`, wraparound), ch. 11 (pooling; N+1 connection time), ch. 12 (`random_page_cost`, `work_mem`, WAL settings), ch. 15 (replica for reports, closing the chapter 8 gap), ch. 16 (row-level security, report role), ch. 17 (the timestamptz migration online, `CREATE INDEX CONCURRENTLY` in context, schema v1 to v2), ch. 21 (Aurora section), Appendix A (catalog queries from chapters 6 and 7), Appendix C (lab setup).
 - Honest gaps: the N+1 round-trip table in ch. 7 (Table 7.3) is arithmetic, not a measurement over a network. Ch. 3's story invents nothing about Spain beyond the casebook; check ch. 17 against it. Schema v2's two known gaps (ch. 4) can be closed with composite foreign keys in the capstone.
+- **Parts III–IV, what was not run (said so in the chapters):** pgBackRest/Barman/WAL-G, synchronous replication, `pg_rewind`, logical replication, replication conflicts, an abandoned slot filling a disk, TLS, `pg_hba.conf` changes, `pgaudit` (not available in the container), `pg_checksums`, and every provider feature (RDS Proxy pinning, parameter groups, Multi-AZ, IAM authentication). Provider paragraphs are deliberately general; check them against current docs (with a "checked on" date) in ch. 21 and Appendix B.
+- **State left in the lab cluster:** `archive_mode = on` with archive in `/var/tmp/pglab/archive` (about 2.2 GB), `random_page_cost` still 4, PgBouncer running on 6432, table `drill_marker`, the `amcheck` extension; `backup/`, `restore/` and `replica/` directories. Chapter 13's text says the lab is reset by turning archiving off.
+- **Forward promises from ch. 9–16:** ch. 17 (migrations: lock rules, `CREATE INDEX CONCURRENTLY`, backfills), ch. 18 (major upgrades: `pg_dump`, `pg_upgrade`, logical replication; `pg_rewind`), ch. 19 (partitioning), ch. 21 (provider detail; Appendix B translation table), ch. 22 (monitoring: `pg_stat_archiver`, slot lag, `cl_waiting`), ch. 24 (incident playbook: disk full from WAL, slots, wraparound), ch. 25 (the "four hours became fifteen minutes" restore story).
+- Chapter cross-references use the outline numbers: major upgrades are ch. 18 (not 20); ch. 20 is splitting a database.
