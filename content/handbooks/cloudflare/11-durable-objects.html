@@ -1,0 +1,258 @@
+<!-- Handbook 6 · Cloudflare for Cloud Engineers · Chapter 11. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part II · Developer track</p>
+  <p class="chno">11</p>
+  <h1>Durable Objects: state and coordination</h1>
+  <p class="promise">A Durable Object is a small piece of code with its own storage, addressable by name, that runs as a single instance in one place. It answers the question "where do I keep state that many requests share?" and does it with a single writer, so counters, locks, rooms and rate limits become easy to get right. This chapter explains how objects work, what they cost you and the patterns that fit.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain what a Durable Object is and why a name maps to exactly one instance.</li><li>Use SQLite-backed storage and RPC methods from a Worker.</li><li>Describe WebSockets with hibernation, and alarms.</li><li>Choose Durable Objects for a counter, lock, room or rate limiter, and shard to avoid a hot object.</li><li>Compare them with DynamoDB, Redis and similar tools.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch8">Chapter 8</a>, <a href="#ch9">Chapter 9</a> (KV's consistency) and <a href="#ch10">Chapter 10</a>.</li><li>Node.js 20 or newer.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes; ran locally</dd>
+      <dt>Provider</dt><dd>Cloudflare, compared with DynamoDB conditional writes, Redis and ZooKeeper</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+<p class="label">At Spokeful</p>
+<p>Spokeful's worst memory is from the last Bike Week: a bike sold twice. Two buyers hit "pay" for the last one within the same second. The code was correct for one buyer at a time and wrong for two. On Thursday 25 February 2027 the team wants a design in which that can't happen.</p>
+</aside>
+
+<h2 class="sec" id="s11-1"><span class="n">11.1</span>The question Durable Objects answer</h2>
+<p class="lead">Workers are stateless and run everywhere at once. That is their strength, and it leaves a gap: <em>where do I keep state that many requests share, and that must be consistent?</em> A seat count, a chat room, a rate limit, a queue position, the last bike in stock. A <span class="term">Durable Object</span> is Cloudflare's answer.</p>
+<p>A Durable Object is a small piece of code, a class, together with its own private storage. You give each instance a <strong>name</strong> (or let Cloudflare generate an ID), and every request addressed to that name, from anywhere in the world, is routed to the <strong>same single instance</strong>, which runs in one place. That single instance processes requests one at a time on one thread of execution. There is no race between two requests for the same object, because there is no second copy of it.</p>
+<figure class="wide" id="fig11-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 150" role="img" aria-labelledby="fig11-1-t fig11-1-d"><title id="fig11-1-t">Many Workers, one Durable Object per name</title><desc id="fig11-1-d">Requests from visitors in different regions reach Workers near them. Each Worker asks the Durable Object namespace for the object named bike-week-2027, and all requests reach the same single object, which holds the stock and storage.</desc><defs><marker id="c11ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker></defs><rect class="ext" x="10" y="40" width="120" height="70" rx="6"/><text class="t-label" x="70" y="70" text-anchor="middle">Visitors</text><text class="t-small" x="70" y="90" text-anchor="middle">everywhere</text><path class="wire-accent" d="M130 75H215" marker-end="url(#c11ah1)"/><text class="t-small" x="173" y="64" text-anchor="middle">HTTPS</text><rect class="pub" x="217" y="40" width="120" height="70" rx="6"/><text class="t-label" x="277" y="70" text-anchor="middle">Workers</text><text class="t-small" x="277" y="90" text-anchor="middle">one per location</text><path class="wire-accent" d="M337 75H421" marker-end="url(#c11ah1)"/><text class="t-small" x="380" y="64" text-anchor="middle">get(name)</text><rect class="priv" x="423" y="40" width="120" height="70" rx="6"/><text class="t-label" x="483" y="70" text-anchor="middle">Durable Object</text><text class="t-small" x="483" y="90" text-anchor="middle">bike-week-2027</text><path class="wire-accent" d="M543 75H628" marker-end="url(#c11ah1)"/><text class="t-small" x="587" y="64" text-anchor="middle">SQL</text><rect class="priv" x="630" y="40" width="120" height="70" rx="6"/><text class="t-label" x="690" y="70" text-anchor="middle">Its storage</text><text class="t-small" x="690" y="90" text-anchor="middle">SQLite</text></svg>
+  </div>
+  <figcaption><b>Figure 11.1</b> Any number of Workers, in any number of places, reach one object for a given name. That is what gives it a single, consistent view.</figcaption>
+</figure>
+<div class="box box-key">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+<p class="big">A Durable Object trades distribution for consistency on purpose: one name, one place, one thread. Anything that must have a single answer (a counter, a lock, a room) fits it, and anything that needs enormous parallelism on one name does not.</p>
+</div>
+<h2 class="sec" id="s11-2"><span class="n">11.2</span>How an object works</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 11.1 · The pieces of a Durable Object</caption>
+<thead><tr><th>Piece</th><th>What it is</th></tr></thead>
+<tbody>
+<tr><td>Class</td><td>the code, which extends <code>DurableObject</code>; its public methods can be called by Workers as if they were local functions (RPC)</td></tr>
+<tr><td>Namespace binding</td><td><code>env.STOCK</code>: how a Worker finds objects of this class</td></tr>
+<tr><td>ID and stub</td><td><code>env.STOCK.idFromName("bike-week-2027")</code> gives a stable ID; <code>.get(id)</code> returns a <em>stub</em> you call methods on</td></tr>
+<tr><td>Storage</td><td>private to the object: a SQLite database (<code>ctx.storage.sql</code>) or a key-value API; strongly consistent</td></tr>
+<tr><td>Lifecycle</td><td>created on first use, kept in memory while busy, evicted when idle; storage persists across evictions</td></tr>
+<tr><td>Migration</td><td>a tag in the configuration that tells Cloudflare a class is new, renamed or removed</td></tr>
+</tbody>
+</table>
+</div>
+<p>Two practical points. <strong>Use the SQLite-backed storage</strong> for new classes: it gives you SQL, up to 10 GB per object on the paid plan and is Cloudflare's recommended backend. And remember that an object <strong>may be evicted from memory</strong> when idle: any state that must survive has to be in storage, not in a class field.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 11.2 · Durable Object limits to design around</caption>
+<thead><tr><th>Limit</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>Requests per second, per object</td><td>soft limit of about 1,000; not a guarantee</td></tr>
+<tr><td>Storage, per object (SQLite, Paid)</td><td>10 GB</td></tr>
+<tr><td>Storage, whole account on Free</td><td>5 GB</td></tr>
+<tr><td>CPU per request</td><td>30 seconds by default, up to 5 minutes</td></tr>
+<tr><td>Key plus value, key-value storage</td><td>2 MB combined</td></tr>
+<tr><td>Bound parameters per SQL query</td><td>100</td></tr>
+<tr><td>Alarm handler wall time</td><td>15 minutes</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s11-3"><span class="n">11.3</span>WebSockets, hibernation and alarms</h2>
+<p>Two features turn objects into more than counters.</p>
+<ul>
+<li><strong>WebSockets.</strong> An object can accept WebSocket connections and broadcast between them, which makes it a natural chat room, game lobby or live dashboard: all participants connect to the one object for that room. With the <strong>hibernation</strong> API, an object with idle WebSockets can be removed from memory while the connections stay open, so you are not paying for compute while nobody is talking, and it is woken when a message arrives.</li>
+<li><strong>Alarms.</strong> An object can schedule itself to run at a future time (<code>ctx.storage.setAlarm</code>), even when nothing else is calling it. Use that for timeouts, retries and clean-up: "release this reservation in ten minutes if unpaid".</li>
+</ul>
+<h2 class="sec" id="s11-4"><span class="n">11.4</span>Patterns that fit</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 11.3 · What Durable Objects are good for</caption>
+<thead><tr><th>Pattern</th><th>How the object is used</th></tr></thead>
+<tbody>
+<tr><td>Counter or inventory</td><td>one object per sale or product; decrement atomically; reject at zero (the lab)</td></tr>
+<tr><td>Rate limiter</td><td>one object per user or IP; count requests in a window</td></tr>
+<tr><td>Chat room or collaborative document</td><td>one object per room; hold connections and ordered messages</td></tr>
+<tr><td>Lock or leader election</td><td>one object as the single decider for a resource</td></tr>
+<tr><td>Session or cart</td><td>one object per visitor; state close to a single writer</td></tr>
+<tr><td>Write coordinator for KV or D1</td><td>funnel writes through one object so concurrent writes can't clobber each other</td></tr>
+<tr><td>Scheduler</td><td>one object with alarms for a user's or order's timers</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: one hot name is one hot object</p>
+<p>Because a name maps to a single instance, putting all traffic on one name creates a bottleneck at roughly the per-object request rate. Shard when you can: one object per product, per room, per user or per minute, not one object for everything. A Bike Week with a thousand identical bikes might be one object per bike, or per few bikes, rather than one for the whole sale, depending on the traffic you expect.</p>
+</div>
+<div class="box box-provider">
+<p class="label">On AWS and Google Cloud</p>
+<p>The closest AWS and Google Cloud tools are not one service. DynamoDB conditional writes or Redis atomic operations give you atomic counters; Redis or ZooKeeper give you locks; API Gateway WebSockets plus a store give you rooms. A Durable Object is all of them in one: <strong>code and state together, with one writer</strong>. What you give up is the ability to scale one name horizontally; what you gain is not having to build the coordination yourself.</p>
+</div>
+<h2 class="sec" id="s11-5"><span class="n">11.5</span>Lab: sell three bikes to ten buyers</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 11 · No overselling</p>
+<p><strong>You'll</strong> write a Durable Object that holds three bikes of stock, then send ten buyers at it at the same time and see exactly three succeed. <strong>You need</strong> Node.js 20 or newer. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> stop the server; delete <code>.wrangler</code>.</p>
+<p><strong>The lab was run</strong> locally (Wrangler 4.170.0) and its output is real. Everything runs in one local process, so it demonstrates the <em>logic</em> of one-writer consistency, not the behaviour under a global load. WebSockets and alarms are described but <em>not run</em> in this lab.</p>
+</div>
+<ol class="steps">
+  <li><strong>Configuration</strong>: a Durable Object binding and a migration marking <code>BikeStock</code> as a new SQLite-backed class.
+<pre><code>{
+  "name": "spokeful-do-lab",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": { "bindings": [{ "name": "STOCK", "class_name": "BikeStock" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BikeStock"] }]
+}</code></pre></li>
+  <li><strong>The object and the Worker.</strong> The object creates its tables on construction, and its <code>buy</code> method checks and decrements in one step. The Worker calls it by name.
+<pre><code>import { DurableObject } from "cloudflare:workers";
+
+// One object per sale, named "bike-week-2027". All requests for that name
+// reach the same instance, one at a time: no overselling.
+export class BikeStock extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS stock (id INTEGER PRIMARY KEY CHECK (id = 1), left INTEGER NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS orders (n INTEGER PRIMARY KEY AUTOINCREMENT, buyer TEXT NOT NULL)");
+    this.sql.exec("INSERT OR IGNORE INTO stock (id, left) VALUES (1, 3)");   // 3 bikes in this demo
+  }
+
+  async buy(buyer) {
+    const { left } = this.sql.exec("SELECT left FROM stock WHERE id = 1").one();
+    if (left &lt;= 0) return { ok: false, left: 0 };
+    this.sql.exec("UPDATE stock SET left = left - 1 WHERE id = 1");
+    this.sql.exec("INSERT INTO orders (buyer) VALUES (?)", buyer);
+    return { ok: true, left: left - 1 };
+  }
+
+  async status() {
+    const { left } = this.sql.exec("SELECT left FROM stock WHERE id = 1").one();
+    const orders = this.sql.exec("SELECT buyer FROM orders ORDER BY n").toArray().map((r) =&gt; r.buyer);
+    return { left, orders };
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const stub = env.STOCK.get(env.STOCK.idFromName("bike-week-2027"));
+    if (url.pathname === "/buy") return Response.json(await stub.buy(url.searchParams.get("buyer") ?? "anon"));
+    if (url.pathname === "/status") return Response.json(await stub.status());
+    return new Response("Not found\n", { status: 404 });
+  },
+};</code></pre></li>
+  <li><strong>Run it</strong> (<code>npx wrangler dev --port 8792</code>) and send ten buyers at once:
+<pre><code>for i in 1 2 3 4 5 6 7 8 9 10; do
+  (curl -s "localhost:8792/buy?buyer=buyer$i"; echo) &gt; out$i.txt &amp;
+done; wait
+cat out*.txt | sort | uniq -c
+curl -s localhost:8792/status</code></pre><p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>7 {"ok":false,"left":0}
+1 {"ok":true,"left":0}
+1 {"ok":true,"left":1}
+1 {"ok":true,"left":2}
+{"left":0,"orders":["buyer10","buyer3","buyer4"]}</code></pre>Exactly three succeed, and the three results show stock going 2, 1, 0, with no repeats. Which three buyers win is arbitrary and changes from run to run.</li>
+  <li><strong>Check durability.</strong> Stop the server, start it again and call <code>/status</code>:
+<p class="code-title"><span>Output</span><span>from a real run, after a restart</span></p>
+<pre><code>{"left":0,"orders":["buyer10","buyer3","buyer4"]}</code></pre>The state survived because it is in the object's storage, not in a variable.</li>
+  <li><strong>Compare with a race.</strong> Rewrite the Worker to keep the stock in a module-level variable instead of an object and repeat step 3. Locally you may see the count come out right (one process), but think through what two isolates in two cities would do, and why that is the bug the object prevents.</li>
+  <li><strong>Stretch.</strong> Add an <code>alarm()</code> that returns a reservation to stock after ten minutes if it is not paid. <em>Not run for this book.</em></li>
+</ol>
+<aside class="box box-story" aria-label="Spokeful, solved">
+<p class="label">At Spokeful: the last bike</p>
+<p>Thursday 25 February 2027. The worst moment of the last Bike Week, Sam Okafor reminds the team, was selling a bike twice. Two buyers paid for the last Cortina Roma in the same second; Django checked stock, saw one, and both transactions went through. Ravi Nair spent two days apologising and refunding.</p>
+<p>Noor Haddad sketches the fix on the whiteboard: one Durable Object per bike in the sale, and the Worker asks it to reserve before anything else happens. The object either hands out the reservation or says no, and there is no moment at which two requests can both be told yes. Bas de Wit builds it in an afternoon, and the lab above is almost exactly what he builds. Mei Lin Tan asks the awkward question: <em>"What if the object says yes and then the payment fails?"</em> That is Chapter 12's problem.</p>
+</aside>
+<h2 class="sec" id="s11-6"><span class="n">11.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 11.4 · Durable Object mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Keeping state only in class fields</td><td>lost when the object is evicted</td><td>write to storage; treat fields as a cache</td></tr>
+<tr><td>One object for everything</td><td>a bottleneck at the per-object rate</td><td>shard by product, room or user</td></tr>
+<tr><td>Using the older key-value-backed storage for new classes</td><td>fewer features, not the recommended path</td><td>create SQLite-backed classes</td></tr>
+<tr><td>Calling an object for every tiny read</td><td>each call is a hop and counts towards limits</td><td>cache reads in KV or the Worker; use the object for writes and decisions</td></tr>
+<tr><td>Forgetting the migration tag</td><td>deploy fails or the class is not created</td><td>add a <code>migrations</code> entry for new, renamed or deleted classes</td></tr>
+<tr><td>Assuming a reservation is a sale</td><td>reservations leak if payment never comes</td><td>use alarms or workflows to expire them (<a href="#ch12">Chapter 12</a>)</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum11">
+  <h2 class="sec" id="sum11"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A <strong>Durable Object</strong> is a class with private storage. All requests for one name, from anywhere, reach the <strong>same single instance</strong>, which handles them one at a time.</li>
+    <li>That single writer makes counters, locks, rate limits, rooms and carts simple and correct, at the cost of horizontal scale on one name (about 1,000 requests a second per object, soft).</li>
+    <li>Use <strong>SQLite-backed</strong> storage for new classes (10 GB per object on Paid). Objects can be evicted when idle, so keep state in storage, not fields.</li>
+    <li><strong>WebSockets with hibernation</strong> hold connections cheaply; <strong>alarms</strong> let an object schedule its own future work.</li>
+    <li><strong>Shard</strong> by product, room or user to avoid one hot object.</li>
+    <li>A Durable Object replaces atomic counters, locks and a connection-handling tier that you would otherwise assemble from several services.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Durable Object</dt><dd>A class with private storage, instantiated once per name, that processes requests one at a time in a single location.</dd>
+    <dt>Stub</dt><dd>The handle a Worker gets for an object, on which it calls the object's methods.</dd>
+    <dt>idFromName</dt><dd>A method that turns a name into a stable Durable Object ID.</dd>
+    <dt>SQLite-backed storage</dt><dd>The recommended storage for Durable Objects, giving each object its own SQL database.</dd>
+    <dt>Hibernation</dt><dd>A WebSocket feature that lets an idle object leave memory while its connections stay open.</dd>
+    <dt>Alarm</dt><dd>A scheduled call that an object sets for itself, to run at a future time.</dd>
+    <dt>Eviction</dt><dd>Removal of an idle object from memory; its stored data remains.</dd>
+    <dt>Migration (Durable Objects)</dt><dd>A configuration entry declaring that a class is new, renamed or removed.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why can two requests not both buy the last bike when stock is held in a Durable Object? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>All requests for that object's name are routed to one instance, which processes them one at a time. The check and the decrement happen with no other request in between, so only one can see "one left".</p></details>
+    </li>
+    <li>
+      <p>Your counter object loses its count after a quiet hour. What did you do wrong? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The count was kept in a class field. Idle objects can be evicted from memory, and fields vanish. The value must be written to the object's storage.</p></details>
+    </li>
+    <li>
+      <p>When would you choose a Durable Object over KV for a value, and when KV over an object? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Use an object when the value must be exact or updated atomically (counters, stock, locks). Use KV for read-mostly values where being a minute stale is acceptable, because KV reads are fast everywhere and an object is a single location.</p></details>
+    </li>
+    <li>
+      <p>A site routes all rate limiting through one object named "global". What happens at scale and what is the fix? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>That object becomes a bottleneck at roughly its per-object request rate. Shard: one object per user, IP or API key, so each counts only its own traffic.</p></details>
+    </li>
+    <li>
+      <p>How does a Durable Object help build a chat room? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Make one object per room. All participants' WebSockets connect to that one object, which orders messages and broadcasts them. With hibernation, quiet rooms don't hold compute.</p></details>
+    </li>
+    <li>
+      <p>What is an alarm for? Give an example. <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>An alarm lets an object schedule its own future work without an incoming request, for example releasing a reservation after ten minutes if it has not been paid for.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/durable-objects/">Durable Objects</a>, <a href="https://developers.cloudflare.com/durable-objects/best-practices/architecture-guidance/">architecture guidance</a> and <a href="https://developers.cloudflare.com/durable-objects/platform/limits/">limits</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch10">10 · D1 and Hyperdrive: SQL</a></div>
+  <div><span>Next</span><a href="#ch12">12 · Queues, Workflows and scheduled work</a></div>
+</nav>

@@ -286,3 +286,7 @@ While planning, one inconsistency in Larder's canon turned up; it stays with Han
 Handbook 1 ch. 19 (undated) moves Larder's services to EKS, while Handbook 2 ch. 16 has Larder staying on ECS after
 the April 2027 trial. Smallest fix: date Handbook 1 ch. 19's move after October 2028, or reword it as "if Larder moves
 to EKS". Also, Handbook 2 ch. 17 deploys `larder-core` to ECS in 2027 while Book 5 keeps Larder Core on three VMs.
+
+## Handbook 6 · Cloudflare (in progress)
+
+Handbook 6 (`cloudflare`) took the next number while the outlines below were still unwritten, so when you start the PostgreSQL, observability and CI/CD handbooks they become **7, 8 and 9** (update `no`, the `.book--hbN` cover class and the shelf order). Handoff: `docs/HANDOFF-handbook-6-cloudflare.md`. Part I (ch. 1–5) is written.

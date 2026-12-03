@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>How the network works: anycast, the edge and a request&#x27;s journey · Cloudflare for Cloud Engineers</title>
+<meta name="description" content="Why the same address is announced from every data centre, what happens between a browser and your origin, and what “edge” really means.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 6</a> · <a href="index.html">Cloudflare for Cloud Engineers</a></span><span>Part I · Chapter 2</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part I · Foundations: everyone starts here</p>
+  <p class="chno">2</p>
+  <h1>How the network works: anycast, the edge and a request's journey</h1>
+  <p class="promise">Everything Cloudflare does depends on one trick: every data centre answers to the same addresses, and the internet's own routing sends each visitor to a nearby one. This chapter explains that trick in a page, follows one request from a browser to your origin and back, shows why latency is mostly counting round trips, and ends with a clear list of what Cloudflare decides for you and what you still control. You'll finish able to explain, without hand-waving, why a site gets faster when it moves behind Cloudflare, and the cases where it doesn't.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain anycast and why the same IP address can be in hundreds of places at once.</li>
+      <li>Trace a request through DNS, a Cloudflare data centre, the cache and your origin, naming the two separate connections.</li>
+      <li>Work out, with round-trip arithmetic, why a cache hit is fast and a cold cache miss is not.</li>
+      <li>Read the <code>cf-ray</code> header and the <code>/cdn-cgi/trace</code> page to see which data centre served you.</li>
+      <li>List what you control (cache rules, origin, TLS mode) and what you don't (which data centre answers).</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="01-what-is-cloudflare.html">Chapter 1</a>: the four families and the idea of a global network.</li>
+      <li>A terminal with <code>curl</code> and Python 3 for the lab.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes, free; part A needs any site that uses Cloudflare, no account</dd>
+      <dt>Provider</dt><dd>Cloudflare, with the AWS and Google Cloud equivalents</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+  <p class="label">At Spokeful</p>
+  <p>On Wednesday 13 January 2027, Ravi Nair from support forwards a ticket from a buyer in Singapore: “Your site takes forever. I'll buy from the other shop.” Bas de Wit, who owns the listings code, opens the page from his laptop in Utrecht and it feels fine. He opens it through a VPN exit in Singapore and it feels slow, even though the page weighs less than most news articles. “It's the same code,” he says. “The server isn't slower for him.”</p>
+  <p>Noor Haddad draws two lines on the whiteboard between a stick figure in Singapore and a box labelled Frankfurt, and writes “170 ms” on the long one. Then she writes “× 3”. “That's before the server has done anything,” she says. “Before we choose any product, you should know where the time goes.”</p>
+</aside>
+
+<!-- ======================================================== 2.1 -->
+<h2 class="sec" id="s2-1"><span class="n">2.1</span>Anycast in one page</h2>
+
+<p class="lead">An IP address normally identifies one machine in one place. With <span class="term">anycast</span>, many machines in many places <strong>announce the same address</strong>, and the internet sends each packet to whichever one is “closest” by network distance.</p>
+
+<p>It works because of how the internet's networks tell each other about addresses. Each network (an <span class="term">autonomous system</span>, such as an ISP or a cloud provider) uses the <span class="term">Border Gateway Protocol</span>, BGP, to announce “you can reach these addresses through me”. When several places announce the same range, every other network simply picks the announcement with the shortest path. Two visitors in different cities, sending to the same address, therefore arrive at different Cloudflare data centres without anyone choosing.</p>
+
+<figure class="wide" id="fig2-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 270" role="img" aria-labelledby="fig2-1-t fig2-1-d">
+      <title id="fig2-1-t">Anycast: one address, many data centres</title>
+      <desc id="fig2-1-d">Two visitors, one in Singapore and one in Utrecht, both send a request to the same IP address, 198.51.100.7. A cloud in the middle labelled the internet's routing, BGP, sends the Singapore visitor's request to a data centre in Singapore and the Utrecht visitor's request to a data centre in Amsterdam. Both data centres announce the same address. A third data centre, in Frankfurt, also announces it but receives no traffic from these two visitors.</desc>
+      <defs>
+        <marker id="c2ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker>
+        <marker id="c2ah1a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead-accent" d="M0 0 L10 5 L0 10 z"/></marker>
+      </defs>
+      <rect class="ext" x="10" y="30" width="130" height="64" rx="6"/>
+      <text class="t-label" x="75" y="56" text-anchor="middle">Visitor</text>
+      <text class="t-small" x="75" y="76" text-anchor="middle">Singapore</text>
+      <rect class="ext" x="10" y="176" width="130" height="64" rx="6"/>
+      <text class="t-label" x="75" y="202" text-anchor="middle">Visitor</text>
+      <text class="t-small" x="75" y="222" text-anchor="middle">Utrecht</text>
+
+      <rect class="region" x="230" y="80" width="190" height="110" rx="55"/>
+      <text class="t-label" x="325" y="128" text-anchor="middle">The internet</text>
+      <text class="t-small" x="325" y="148" text-anchor="middle">BGP picks the shortest</text>
+      <text class="t-small" x="325" y="166" text-anchor="middle">path to 198.51.100.7</text>
+
+      <rect class="pub" x="560" y="14" width="190" height="64" rx="6"/>
+      <text class="t-label" x="655" y="40" text-anchor="middle">Data centre: Singapore</text>
+      <text class="t-mono" x="655" y="62" text-anchor="middle">announces 198.51.100.0/24</text>
+      <rect class="pub" x="560" y="103" width="190" height="64" rx="6"/>
+      <text class="t-label" x="655" y="129" text-anchor="middle">Data centre: Frankfurt</text>
+      <text class="t-mono" x="655" y="151" text-anchor="middle">announces 198.51.100.0/24</text>
+      <rect class="pub" x="560" y="192" width="190" height="64" rx="6"/>
+      <text class="t-label" x="655" y="218" text-anchor="middle">Data centre: Amsterdam</text>
+      <text class="t-mono" x="655" y="240" text-anchor="middle">announces 198.51.100.0/24</text>
+
+      <path class="wire" d="M140 62 H215 L240 100" marker-end="url(#c2ah1)"/>
+      <path class="wire" d="M140 208 H215 L240 172" marker-end="url(#c2ah1)"/>
+      <path class="wire-accent" d="M410 100 L470 46 H560" marker-end="url(#c2ah1a)"/>
+      <path class="wire-accent" d="M410 170 L470 224 H560" marker-end="url(#c2ah1a)"/>
+      <path class="wire-dash" d="M420 135 H560"/>
+      <text class="t-small" x="490" y="127" text-anchor="middle">unused by these two</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 2.1</b> Anycast. Both visitors send to the same address. Routing, not a lookup table of yours, decides which data centre receives each request. (198.51.100.7 is from a range reserved for documentation, not a real Cloudflare address.)</figcaption>
+</figure>
+
+<p>Three consequences matter in practice:</p>
+
+<ul>
+  <li><strong>“Nearest” means network-nearest, not geographically nearest.</strong> Cloudflare's own documentation says so plainly: requests may be sent to data centres that are not the closest geographically, and when speed and reliability conflict, the system prefers a stable connection over a local one. Don't be surprised when a visitor in one city is served from another.</li>
+  <li><strong>IPv4 and IPv6 can take different routes.</strong> The same visitor may be served by different data centres over the two protocols.</li>
+  <li><strong>Failure handling is free.</strong> If a data centre stops announcing the address, routing sends its traffic to the next nearest one. There is no failover to configure for the front door.</li>
+</ul>
+
+<div class="box box-provider">
+  <p class="label">On AWS and Google Cloud</p>
+  <p>Both providers offer anycast too, as products you opt into: AWS Global Accelerator, and Google Cloud's global external load balancer, which uses a single anycast address. On Cloudflare the same mechanism is how <em>everything</em> is reached, so you get it for any proxied hostname without choosing a product.</p>
+</div>
+
+<!-- ======================================================== 2.2 -->
+<h2 class="sec" id="s2-2"><span class="n">2.2</span>A request's journey, step by step</h2>
+
+<p>Follow one request for <code>https://www.spokeful.example/bikes/1042</code>, once the site is on Cloudflare (<a href="03-accounts-and-zones.html">Chapter 3</a> and <a href="04-dns-proxy-cache.html">Chapter 4</a> show how to get there).</p>
+
+<figure class="wide" id="fig2-2">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 250" role="img" aria-labelledby="fig2-2-t fig2-2-d">
+      <title id="fig2-2-t">The journey of a request through Cloudflare</title>
+      <desc id="fig2-2-d">A horizontal flow in five stages. First, the browser asks DNS and receives a Cloudflare address. Second, it opens connection one, a TCP and TLS connection, with the nearest Cloudflare data centre. Third, the data centre applies rules and checks its cache. Fourth, on a miss, it opens or reuses connection two to the origin in Frankfurt, possibly through an upper-tier data centre. Fifth, the response travels back, is stored in the cache if allowed, and is delivered. A bracket marks connection one as short and connection two as long.</desc>
+      <defs>
+        <marker id="c2ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker>
+        <marker id="c2ah2a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead-accent" d="M0 0 L10 5 L0 10 z"/></marker>
+      </defs>
+      <rect class="ext" x="10" y="70" width="110" height="70" rx="6"/>
+      <text class="t-label" x="65" y="100" text-anchor="middle">Browser</text>
+      <text class="t-small" x="65" y="120" text-anchor="middle">visitor</text>
+      <rect class="node" x="150" y="12" width="120" height="44" rx="6"/>
+      <text class="t-label" x="210" y="39" text-anchor="middle">1 · DNS answer</text>
+      <rect class="pub" x="300" y="55" width="180" height="100" rx="6"/>
+      <text class="t-label" x="390" y="80" text-anchor="middle">2 · Nearest data centre</text>
+      <text class="t-small" x="390" y="102" text-anchor="middle">TLS ends here</text>
+      <text class="t-small" x="390" y="120" text-anchor="middle">3 · rules, then cache lookup</text>
+      <text class="t-small" x="390" y="138" text-anchor="middle">hit: answer now</text>
+      <rect class="priv" x="510" y="55" width="110" height="100" rx="6"/>
+      <text class="t-label" x="565" y="80" text-anchor="middle">4 · Upper tier</text>
+      <text class="t-small" x="565" y="102" text-anchor="middle">(optional)</text>
+      <text class="t-small" x="565" y="120" text-anchor="middle">shared cache</text>
+      <rect class="ext" x="650" y="70" width="100" height="70" rx="6"/>
+      <text class="t-label" x="700" y="100" text-anchor="middle">Origin</text>
+      <text class="t-small" x="700" y="120" text-anchor="middle">AWS Frankfurt</text>
+
+      <path class="wire-dash" d="M65 70 V34 H150" marker-end="url(#c2ah2)"/>
+      <path class="wire-accent" d="M120 105 H300" marker-end="url(#c2ah2a)"/>
+      <path class="wire-accent" d="M480 105 H510" marker-end="url(#c2ah2a)"/>
+      <path class="wire" d="M620 105 H650" marker-end="url(#c2ah2)"/>
+
+      <path class="wire-accent" d="M120 176 V186 H300 V176"/>
+      <text class="t-small t-accent" x="210" y="206" text-anchor="middle">connection 1: short</text>
+      <path class="wire" d="M480 176 V186 H750 V176"/>
+      <text class="t-small" x="615" y="206" text-anchor="middle">connection 2: long, reused</text>
+      <text class="t-small" x="380" y="238" text-anchor="middle">5 · the response returns the same way, is stored if allowed, and is delivered</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 2.2</b> Two connections, not one. The visitor's TCP and TLS handshakes happen with a nearby data centre. Only a cache miss makes the long trip to the origin, and Cloudflare tries to reuse an open connection to make it.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><strong>DNS.</strong> The browser asks for <code>www.spokeful.example</code>. Because Cloudflare hosts the zone's DNS and the record is <strong>proxied</strong>, the answer is a Cloudflare address, not your origin's. <a href="04-dns-proxy-cache.html">Chapter 4</a> explains the orange cloud. (A DNS-only record returns your origin's real address, and Cloudflare is out of the path.)</li>
+  <li><strong>Connection 1.</strong> The browser connects to that address. Anycast delivers the connection to a nearby data centre, which completes the TCP and TLS handshakes. The visitor's encrypted connection <em>ends here</em>: Cloudflare is the TLS endpoint, which is how it can read the request to cache and filter it. <a href="05-tls-and-security-basics.html">Chapter 5</a> covers what that means for certificates.</li>
+  <li><strong>Rules and cache.</strong> The data centre runs your configured rules (WAF, rate limits, redirects and so on), then checks its own cache. On a <span class="term">cache hit</span> it answers immediately, and the origin never sees the request.</li>
+  <li><strong>Connection 2.</strong> On a <span class="term">cache miss</span> it must ask the origin. With Tiered Cache turned on, it first asks an upper-tier data centre that may already have the file. Failing that, it connects to the origin on a second, separate connection, reusing an open one where it can.</li>
+  <li><strong>The return trip.</strong> The origin answers; the data centre stores the response if the rules allow, and sends it down connection 1.</li>
+</ol>
+
+<aside class="side"><b>One cache per data centre</b>Cloudflare caches only inside the data centre that serves the request. A file cached in Singapore is not in Amsterdam. That is why a popular file can still miss in a data centre where nobody has asked for it yet, and why Tiered Cache exists: it lets lower-tier data centres ask an upper tier before asking you.</aside>
+
+<p>Two details save a lot of confusion later. First, because there are <strong>two connections</strong>, there are also two TLS configurations: the one the visitor sees (an edge certificate, managed for you) and the one between Cloudflare and your origin (your choice of <em>SSL/TLS mode</em>, Chapter 5). Second, when several visitors ask for the same uncached file at the same moment at one data centre, Cloudflare uses a cache lock: only the first request goes to the origin and the rest wait for its answer, so a sudden crowd for one new listing becomes one origin request per data centre, not thousands.</p>
+
+<div class="box box-provider">
+  <p class="label">On AWS and Google Cloud</p>
+  <p>CloudFront and Cloud CDN follow the same shape (edge location, optional regional or “shield” cache, origin), and both can reuse connections to your origin. The visible differences are configuration, not concept: on Cloudflare the behaviour is controlled by zone-level rules, and the proxy is switched on per DNS record rather than by creating a separate “distribution” with its own domain name.</p>
+</div>
+
+<!-- ======================================================== 2.3 -->
+<h2 class="sec" id="s2-3"><span class="n">2.3</span>Latency is arithmetic</h2>
+
+<p>Why was Singapore slow? Because a secure web request takes <strong>several round trips</strong> before the first byte of the page arrives, and each round trip across the world costs the same wherever your server is fast or slow. With TLS 1.3 (the current version) the minimum is three:</p>
+
+<ol class="steps">
+  <li>one round trip for the TCP handshake;</li>
+  <li>one for the TLS handshake;</li>
+  <li>one for the request and the start of the response.</li>
+</ol>
+
+<p>At 170 ms between Singapore and Frankfurt that is 510 ms of pure travel, and Bas's application then needs about 80 ms to build the page. A <span class="term">round-trip time</span> (RTT) is a property of the distance and the network, not of your code, so no amount of optimising Django will remove the 510.</p>
+
+<p>A proxy near the visitor changes the arithmetic in two ways. The handshakes are completed with a data centre perhaps 15 ms away. And if the answer is in the cache, the long trip does not happen at all. The lab's script computes it for these numbers:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 2.1 · Time to first byte, from the lab script (assumptions: TLS 1.3, 15 ms to the edge, 160 ms edge to origin, 170 ms visitor to origin, 80 ms of application work)</caption>
+    <thead><tr><th>Path</th><th>First byte</th><th>Versus direct</th></tr></thead>
+    <tbody>
+      <tr><td>Straight to the origin</td><td>590 ms</td><td>baseline</td></tr>
+      <tr><td>Via Cloudflare, cache hit</td><td>45 ms</td><td>−545 ms</td></tr>
+      <tr><td>Via Cloudflare, miss, warm origin connection</td><td>285 ms</td><td>−305 ms</td></tr>
+      <tr><td>Via Cloudflare, miss, <em>cold</em> origin connection</td><td>605 ms</td><td>+15 ms</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">A proxy makes a site faster in two ways: it moves the handshakes close to the visitor, and it answers from cache so the long trip never happens. A cold miss on a cold connection is the one case where it can be no faster than going direct.</p>
+</div>
+
+<p>Read the last two rows twice. <strong>Reusing the connection to the origin is worth about 320 ms</strong> in this model, and a hit is worth far more. So the practical advice for a fast site on Cloudflare is, in order: cache everything that can be cached (<a href="04-dns-proxy-cache.html">Chapter 4</a>), keep connections to the origin warm (Cloudflare reuses open connections where it can, and a site with little traffic has fewer to reuse), and keep the origin itself near most of your uncached traffic.</p>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: a model is not a measurement</p>
+  <p>The script uses round numbers and ignores HTTP/3, connection reuse by the browser, TCP slow start and queueing. It's there to show you where the time goes, not to predict your latency. Measure real users (<a href="index.html#ch25">Chapter 25</a> covers Cloudflare's analytics and real-user monitoring) before and after a change.</p>
+</div>
+
+<!-- ======================================================== 2.4 -->
+<h2 class="sec" id="s2-4"><span class="n">2.4</span>Seeing which data centre answered</h2>
+
+<p>Cloudflare tells you, on every response, which of its data centres handled the request. Two places to look:</p>
+
+<ul>
+  <li><strong>The <code>cf-ray</code> response header</strong>, for example <code>cf-ray: 8a1b2c3d4e5f6a7b-SIN</code>. The part before the dash is a unique ID for the request (give it to support or search your logs with it); the three letters at the end are the <span class="term">colo</span>: the airport-style code of the data centre, here Singapore.</li>
+  <li><strong><code>/cdn-cgi/trace</code></strong> on any proxied hostname. This path is answered by Cloudflare itself and prints plain text including <code>colo=</code> (the data centre), <code>ip=</code> (the address Cloudflare sees for you), <code>http=</code> (the HTTP version) and <code>tls=</code> (the TLS version).</li>
+</ul>
+
+<p>One subtlety from Cloudflare's own documentation: with Argo Smart Routing or Tiered Cache, the <code>cf-ray</code> your <em>origin</em> logs receives names the data centre that connected to your origin, which may differ from the one the visitor reached. When you compare ray IDs between origin logs and a visitor's browser, expect the three-letter codes to differ in those setups.</p>
+
+<!-- ======================================================== 2.5 -->
+<h2 class="sec" id="s2-5"><span class="n">2.5</span>What you control, and what you don't</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 2.2 · Who decides what</caption>
+    <thead><tr><th>Decision</th><th>Who makes it</th><th>Where you influence it</th></tr></thead>
+    <tbody>
+      <tr><td>Which data centre receives a visitor</td><td>internet routing (BGP) and Cloudflare's traffic engineering</td><td>not directly; you can see it with <code>cf-ray</code></td></tr>
+      <tr><td>Whether a request is proxied at all</td><td><strong>you</strong>, per DNS record</td><td>the proxy status on each record (<a href="04-dns-proxy-cache.html">Chapter 4</a>)</td></tr>
+      <tr><td>What is cached, and for how long</td><td><strong>you</strong>, with your origin's headers and cache rules</td><td>Chapter 4</td></tr>
+      <tr><td>Who may reach the site, and what is blocked</td><td><strong>you</strong>, with rules</td><td>Chapter 5</td></tr>
+      <tr><td>How Cloudflare connects to your origin</td><td><strong>you</strong>, with the SSL/TLS mode</td><td>Chapter 5</td></tr>
+      <tr><td>Where the origin is</td><td><strong>you</strong></td><td>pick it near your uncached traffic; <a href="index.html#ch20">Chapter 20</a></td></tr>
+      <tr><td>Whether a Worker or its data is near the visitor</td><td>the platform, with a few exceptions for data placement</td><td>Part II, Chapter 17</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>This is the right division for most teams: the hard-to-get-right global parts are Cloudflare's job, and the application-specific parts (what is cacheable, what is dangerous, where the origin sits) stay yours.</p>
+
+<!-- ======================================================== 2.6 -->
+<h2 class="sec" id="s2-6"><span class="n">2.6</span>Lab: count the round trips, then read a trace</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 2 · The round-trip budget</p>
+  <p><strong>You'll</strong> run a small script that computes time to first byte for four paths and change its numbers to match your own users, then (optionally) read a real Cloudflare response. <strong>You need</strong> Python 3 for part A; <code>curl</code> and any site that uses Cloudflare for part B (no account needed). <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> delete the file.</p>
+  <p><strong>Part A was run</strong> while writing this book, and its output below is real. <strong>Part B was not run</strong>: the environment used to write the book can't reach Cloudflare's network, so its commands and the fields they print come from Cloudflare's documentation.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>Save the script</strong> as <code>rtt_budget.py</code> and run it.
+<p class="code-title"><span>rtt_budget.py</span><span>Python 3, standard library only</span></p>
+<pre><code><span class="c">#!/usr/bin/env python3</span>
+<span class="c">"""rtt_budget.py: time to first byte as round trips, with and without a proxy.</span>
+
+<span class="c">A teaching model, not a measurement. It assumes TLS 1.3 (one round trip for</span>
+<span class="c">TCP, one for TLS, one for the request) and ignores HTTP/3, 0-RTT and queueing.</span>
+<span class="c">Change the numbers at the top to match your own users and your own origin.</span>
+<span class="c">"""</span>
+import sys
+
+<span class="c"># one-way assumptions, in milliseconds</span>
+VISITOR_TO_EDGE = 15       <span class="c"># visitor to the nearest Cloudflare data centre (round trip)</span>
+EDGE_TO_ORIGIN = 160       <span class="c"># that data centre to the origin (round trip)</span>
+VISITOR_TO_ORIGIN = 170    <span class="c"># visitor straight to the origin (round trip)</span>
+ORIGIN_WORK = 80           <span class="c"># time the application needs to build the response</span>
+
+def direct():
+    return 3 * VISITOR_TO_ORIGIN + ORIGIN_WORK            <span class="c"># TCP + TLS + request</span>
+
+def edge_hit():
+    return 3 * VISITOR_TO_EDGE                            <span class="c"># everything is close</span>
+
+def edge_miss_warm():
+    <span class="c"># visitor handshakes with the edge, then the edge reuses an open connection</span>
+    return 2 * VISITOR_TO_EDGE + VISITOR_TO_EDGE + EDGE_TO_ORIGIN + ORIGIN_WORK
+
+def edge_miss_cold():
+    <span class="c"># the edge must also open a new connection to the origin: TCP + TLS + request</span>
+    return 2 * VISITOR_TO_EDGE + VISITOR_TO_EDGE + 3 * EDGE_TO_ORIGIN + ORIGIN_WORK
+
+rows = [
+    ("Straight to the origin",              direct()),
+    ("Via Cloudflare, cache hit",           edge_hit()),
+    ("Via Cloudflare, miss, warm origin connection", edge_miss_warm()),
+    ("Via Cloudflare, miss, cold origin connection", edge_miss_cold()),
+]
+base = rows[0][1]
+print(f"visitor-edge {VISITOR_TO_EDGE} ms, edge-origin {EDGE_TO_ORIGIN} ms, "
+      f"visitor-origin {VISITOR_TO_ORIGIN} ms, origin work {ORIGIN_WORK} ms\n")
+print(f"{'path':50} {'first byte':>10}  {'vs direct':>9}")
+for name, ms in rows:
+    print(f"{name:50} {ms:>7} ms  {ms - base:>+7} ms")</code></pre>
+<pre><code>python3 -I rtt_budget.py</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>visitor-edge 15 ms, edge-origin 160 ms, visitor-origin 170 ms, origin work 80 ms
+
+path                                               first byte  vs direct
+Straight to the origin                                 590 ms       +0 ms
+Via Cloudflare, cache hit                               45 ms     -545 ms
+Via Cloudflare, miss, warm origin connection           285 ms     -305 ms
+Via Cloudflare, miss, cold origin connection           605 ms      +15 ms</code></pre>
+  </li>
+  <li><strong>Change the world.</strong> Set <code>ORIGIN_WORK = 400</code> (a slow page) and rerun. Which row gains the most, in milliseconds, from caching? (The hit row doesn't change, so the saving grows by 320 ms.) Now set <code>EDGE_TO_ORIGIN = 20</code> (an origin next to the data centre) and look at the cold-miss row: it now beats going direct, because the edge is near both ends.</li>
+  <li><strong>Break it on purpose.</strong> Set <code>VISITOR_TO_EDGE = 120</code>, as if the nearest data centre were far away. Notice that the hit row is now 360 ms: still faster than going direct, but the gap has shrunk from 545 ms to 230 ms. A proxy helps in proportion to how much closer it is than the origin, which is why a visitor's <code>colo</code> is worth checking when one region reports slowness.</li>
+  <li><strong>Part B: read a real response (not run for this book).</strong> Pick any site that uses Cloudflare (Cloudflare's own site will do) and run:
+<pre><code>curl -sI https://www.example.com/ | grep -i -E "^(cf-ray|server|cf-cache-status)"
+curl -s https://www.example.com/cdn-cgi/trace</code></pre>
+  Expect a <code>cf-ray</code> header ending in a three-letter code, <code>server: cloudflare</code>, and a plain-text trace with lines such as <code>colo=</code> and <code>tls=</code>. Compare the colo with the nearest big airport to you. If you can, use a VPN or a friend in another country and compare. <em>Not from a recorded run; the exact fields in the trace can change.</em></li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Replace the constants with your site's real numbers: measure your visitor-to-origin time with <code>curl -w '%{time_connect} %{time_appconnect} %{time_starttransfer}\n' -o /dev/null -s URL</code> from two continents. (2) Add a fifth row for HTTP/3, where the TCP and TLS handshakes are combined into one round trip, and see how much of the gap is left.</p>
+
+<aside class="box box-story" aria-label="Spokeful, solved">
+  <p class="label">At Spokeful: the numbers on the whiteboard</p>
+  <p>Bas runs the script with his own measurements: 168 ms from a Singapore exit to Frankfurt, and about 70 ms of work to build a listing page. “Five hundred and seventy-four,” he reads out. “Without the page doing anything wrong.” Noor changes one number to model a cache hit. Bas goes quiet, then asks the useful question: “But the listing page is HTML. Does it get cached?”</p>
+  <p>It doesn't, by default, and that is the point of <a href="04-dns-proxy-cache.html">Chapter 4</a>. What Noor writes under the table instead is a rule for the week: <em>photos first</em>. The images are most of the bytes, they're cacheable on day one, and a hit in Singapore turns the longest bar on the whiteboard into the shortest.</p>
+</aside>
+
+<!-- ======================================================== common mistakes -->
+<h2 class="sec" id="s2-7"><span class="n">2.7</span>Common mistakes</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 2.3 · Network-model mistakes</caption>
+    <thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+    <tbody>
+      <tr><td>Assuming the nearest city serves you</td><td>surprise when a visitor's <code>colo</code> is in another country</td><td>read <code>cf-ray</code>; remember “nearest” means network-nearest</td></tr>
+      <tr><td>Leaving a record DNS-only and expecting protection</td><td>traffic goes straight to the origin; no cache, no WAF, the origin's address is public</td><td>proxy web records; keep DNS-only for mail and non-web services</td></tr>
+      <tr><td>Expecting a cache hit on a first request</td><td>the first visitor per data centre always misses</td><td>use Tiered Cache; warm important URLs if needed</td></tr>
+      <tr><td>Optimising the application for a latency that is distance</td><td>weeks spent shaving milliseconds off a number dominated by round trips</td><td>count round trips first; cache and move the handshakes</td></tr>
+      <tr><td>Reading <code>cf-ray</code> in origin logs as the visitor's data centre</td><td>wrong conclusions about where users are</td><td>with Tiered Cache or Argo, it names the data centre that reached your origin</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum2">
+  <h2 class="sec" id="sum2"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Anycast</strong>: many data centres announce the same IP addresses, and BGP routing sends each visitor to a nearby one. “Nearby” means network-nearest, not always geographically closest.</li>
+    <li>A proxied request makes <strong>two connections</strong>: visitor to a nearby data centre (where TLS ends), and, on a cache miss, data centre to your origin.</li>
+    <li>Each data centre has <strong>its own cache</strong>; Tiered Cache adds an upper tier so fewer requests reach the origin, and a cache lock lets one request per data centre fetch a new file for everyone waiting.</li>
+    <li>A secure request needs about <strong>three round trips</strong> before the first byte. Distance, not code, dominates the time.</li>
+    <li>A proxy helps by moving handshakes near the visitor and by answering from cache. A cold miss over a cold origin connection is about as slow as going direct.</li>
+    <li><code>cf-ray</code> and <code>/cdn-cgi/trace</code> show which data centre handled a request.</li>
+    <li>You control proxying, caching, rules, the origin and the TLS mode; Cloudflare controls which data centre answers.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Anycast</dt><dd>Announcing the same IP address from many locations so routing delivers each packet to a nearby one.</dd>
+    <dt>BGP</dt><dd>The Border Gateway Protocol, by which networks announce which addresses they can reach.</dd>
+    <dt>Autonomous system</dt><dd>A network, such as an ISP or a cloud provider, that announces address ranges using BGP.</dd>
+    <dt>Colo</dt><dd>The airport-style code of a Cloudflare data centre, shown at the end of <code>cf-ray</code> and in <code>/cdn-cgi/trace</code>.</dd>
+    <dt>Round-trip time (RTT)</dt><dd>The time for a message to reach a server and the reply to come back; set by distance and network, not by your code.</dd>
+    <dt>Cache hit</dt><dd>A request answered from the data centre's cache, without contacting the origin.</dd>
+    <dt>Cache miss</dt><dd>A request the cache could not answer, so the data centre asks the origin.</dd>
+    <dt>Tiered Cache</dt><dd>A setting that lets data centres ask an upper-tier data centre for a file before asking the origin.</dd>
+    <dt>cf-ray</dt><dd>A response header holding a unique request ID and, after the dash, the code of the data centre that handled it.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>How can the same IP address reach different data centres for visitors in different cities? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Many data centres announce the same address using BGP, and each network on the internet chooses the shortest path it knows. Different visitors therefore arrive at different data centres without any lookup or choice by you.</p></details>
+    </li>
+    <li>
+      <p>Which of the two connections in a proxied request ends TLS for the visitor, and where? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Connection 1, between the visitor and the nearby Cloudflare data centre. Cloudflare is the TLS endpoint there, which is what lets it cache and filter the request. Connection 2, to the origin, has its own TLS settings.</p></details>
+    </li>
+    <li>
+      <p>Using the chapter's model, why is a cache hit so much faster than going direct for a distant visitor? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Direct needs three round trips at the long distance (3 × 170 ms) before the page's own build time. A hit needs three round trips to a nearby data centre (3 × 15 ms) and no trip to the origin, so the long distance disappears from the sum.</p></details>
+    </li>
+    <li>
+      <p>The model shows a cold miss with a cold origin connection at 605 ms against 590 ms direct. What does that tell you about where to spend effort? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Most of the gain comes from cache hits and from reusing open connections to the origin, not from the proxy alone. Make more content cacheable, raise the cache hit rate (Tiered Cache helps), and keep the origin close to the data centres that miss most.</p></details>
+    </li>
+    <li>
+      <p>A support engineer sends you a visitor's <code>cf-ray</code> value ending in <code>-SIN</code> for a visitor in Utrecht. Is that necessarily a problem? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>It may be unexpected, but not necessarily a problem: “nearest” is network distance, and routing, IPv4 versus IPv6, or congestion can deliver a visitor to a different data centre. It is worth investigating if that visitor reports slowness, using the trace page and a comparison from other networks.</p></details>
+    </li>
+    <li>
+      <p>Spokeful's origin is in Frankfurt and most uncached traffic comes from Europe. Argue for or against adding a second origin in Singapore for Asian visitors. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Against, for now: caching and the handshake saving already remove most of the distance for static and cacheable content, and a second origin means a second database or a replication problem. Revisit it if uncached, dynamic requests from Asia become a large share and measured latency, not the model, shows they matter.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/fundamentals/concepts/traffic-flow-cloudflare/">traffic flow through Cloudflare</a>, <a href="https://developers.cloudflare.com/fundamentals/reference/tcp-connections/">TCP connections</a> and <a href="https://developers.cloudflare.com/cache/how-to/tiered-cache/">Tiered Cache</a>.</li>
+    <li>Cloudflare's explanation of <a href="https://www.cloudflare.com/learning/cdn/glossary/anycast-network/">anycast networks</a>, and the support article on <a href="https://developers.cloudflare.com/support/troubleshooting/general-troubleshooting/geographic-traffic-routing/">why traffic isn't always sent to the closest data centre</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="01-what-is-cloudflare.html">1 · What Cloudflare is</a></div>
+  <div><span>Next</span><a href="03-accounts-and-zones.html">3 · Accounts, zones and ways to manage them</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 6 · Cloudflare for Cloud Engineers</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

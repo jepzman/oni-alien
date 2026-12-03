@@ -1,0 +1,451 @@
+<!-- Handbook 6 · Cloudflare for Cloud Engineers · Chapter 4. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part I · Foundations: everyone starts here</p>
+  <p class="chno">4</p>
+  <h1>DNS, the proxy and caching</h1>
+  <p class="promise">This is the chapter where Cloudflare starts doing visible work for you. You'll see how DNS on Cloudflare differs from Route 53 or Cloud DNS, what the orange cloud really changes, which responses Cloudflare stores and which it refuses to, and how to take control with Cache Rules and purging. By the end you'll be able to look at a response header and say why a page was, or wasn't, served from cache.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain what a proxied record does that a DNS-only record doesn't.</li>
+      <li>Predict, from the file type, method, status and headers, whether a response is cached.</li>
+      <li>Read <code>CF-Cache-Status</code> and explain HIT, MISS, EXPIRED, REVALIDATED, BYPASS and DYNAMIC.</li>
+      <li>Write a Cache Rule that caches HTML safely, and say what it must exclude.</li>
+      <li>Choose between waiting for a TTL and purging, and pick the narrowest purge.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch2">Chapter 2</a> (the request journey) and <a href="#ch3">Chapter 3</a> (zones).</li>
+      <li>Python 3 for the lab. A zone with a proxied record for the optional part.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes; part A needs only Python; part B needs a zone</dd>
+      <dt>Provider</dt><dd>Cloudflare, compared with CloudFront and Cloud CDN</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+  <p class="label">At Spokeful</p>
+  <p>On Tuesday 26 January 2027, Noor Haddad moves Spokeful's DNS. The records have been imported and checked for a week; she turns the proxy on for <code>img</code> first. Within an hour Ravi Nair, the support lead, messages the team: the photo pages feel quicker. Bas de Wit looks at the headers and sees <code>cf-cache-status: HIT</code> on the bike photos.</p>
+  <p>Then Bas turns to the pages themselves. Every listing page is HTML, and the same header says <code>DYNAMIC</code>: Cloudflare is passing every request through to Django. He adds a cache rule for listing pages. It works, and on Thursday it bites: a bike is sold, and its page keeps saying “available” for two hours, because that is how long the page is cached. Ravi has a customer on the phone who wants to know why she can still “buy” a bike that is gone.</p>
+</aside>
+
+<!-- ======================================================== 4.1 -->
+<h2 class="sec" id="s4-1"><span class="n">4.1</span>DNS on Cloudflare, and what the orange cloud does</h2>
+
+<p class="lead">Cloudflare is an <span class="term">authoritative DNS</span> provider: once your registrar delegates the domain, Cloudflare's nameservers answer for it. They answer from the same anycast network as everything else, so DNS lookups are fast and, as <a href="#ch1">Chapter 1</a> noted, DNS is available on every plan, Free included.</p>
+
+<p>You manage the usual record types (<code>A</code>, <code>AAAA</code>, <code>CNAME</code>, <code>MX</code>, <code>TXT</code> and so on). Two differences from Route 53 and Cloud DNS are worth knowing now. A <code>CNAME</code> at the zone's apex (<code>spokeful.example</code> itself) is allowed, because Cloudflare flattens it to the addresses it points to. And every <code>A</code>, <code>AAAA</code> or <code>CNAME</code> record has a <strong>proxy status</strong>.</p>
+
+<figure class="wide" id="fig4-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 300" role="img" aria-labelledby="fig4-1-t fig4-1-d">
+      <title id="fig4-1-t">DNS-only versus proxied</title>
+      <desc id="fig4-1-d">Two rows. Top row, DNS only: the browser asks DNS, receives the origin's own address, and connects directly to the origin, so the origin address is public. Bottom row, proxied: the browser asks DNS, receives Cloudflare addresses, connects to Cloudflare, and Cloudflare connects to the origin whose address stays hidden.</desc>
+      <defs>
+        <marker id="c4ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker>
+        <marker id="c4ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker>
+      </defs>
+      <text class="t-title" x="10" y="22">DNS only (grey cloud)</text>
+      <rect class="ext" x="10" y="40" width="130" height="60" rx="6"/>
+      <text class="t-label" x="75" y="76" text-anchor="middle">Browser</text>
+      <rect class="pub" x="320" y="40" width="130" height="60" rx="6"/>
+      <text class="t-label" x="385" y="66" text-anchor="middle">Cloudflare DNS</text>
+      <text class="t-small" x="385" y="84" text-anchor="middle">answers: 203.0.113.40</text>
+      <rect class="priv" x="610" y="40" width="140" height="60" rx="6"/>
+      <text class="t-label" x="680" y="66" text-anchor="middle">Your origin</text>
+      <text class="t-small" x="680" y="84" text-anchor="middle">address is public</text>
+      <path class="wire-dash" d="M140 58H318" marker-end="url(#c4ah1)"/>
+      <path class="wire-accent" d="M140 86 H600 a0 0 0 0 0 0 0" marker-end="url(#c4ah2)"/>
+      <text class="t-small" x="230" y="52" text-anchor="middle">1 · where is it?</text>
+      <text class="t-small" x="380" y="136" text-anchor="middle">2 · connects straight to the origin: no cache, no WAF, no hiding</text>
+
+      <text class="t-title" x="10" y="164">Proxied (orange cloud)</text>
+      <rect class="ext" x="10" y="182" width="130" height="60" rx="6"/>
+      <text class="t-label" x="75" y="218" text-anchor="middle">Browser</text>
+      <rect class="pub" x="290" y="182" width="190" height="60" rx="6"/>
+      <text class="t-label" x="385" y="208" text-anchor="middle">Cloudflare edge</text>
+      <text class="t-small" x="385" y="226" text-anchor="middle">DNS answers Cloudflare IPs</text>
+      <rect class="priv" x="610" y="182" width="140" height="60" rx="6"/>
+      <text class="t-label" x="680" y="208" text-anchor="middle">Your origin</text>
+      <text class="t-small" x="680" y="226" text-anchor="middle">address not published</text>
+      <path class="wire-accent" d="M140 212H288" marker-end="url(#c4ah2)"/>
+      <path class="wire-accent" d="M480 212H608" marker-end="url(#c4ah2)"/>
+      <text class="t-small" x="214" y="204" text-anchor="middle">1</text>
+      <text class="t-small" x="544" y="204" text-anchor="middle">2 · only on a miss</text>
+      <text class="t-small" x="385" y="266" text-anchor="middle">Cache, WAF, rate limits and TLS all happen at the edge</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 4.1</b> The proxy status decides whether visitors talk to Cloudflare or to your origin.</figcaption>
+</figure>
+
+<p>A <strong>proxied</strong> record (orange cloud) is answered with Cloudflare's own addresses, so visitors connect to the edge, which applies caching, TLS and security and then, if needed, calls your origin. A <strong>DNS-only</strong> record (grey cloud) returns your origin's real address and Cloudflare does nothing else. Four consequences follow:</p>
+
+<ul>
+  <li><strong>Only web traffic is proxied</strong> by default. HTTP and HTTPS on the standard set of ports go through; mail (<code>MX</code>), SSH or a database port do not. A record for a mail host must be DNS-only. Proxying other TCP and UDP traffic is the job of a separate product, Spectrum.</li>
+  <li><strong>A DNS-only record exposes the origin's address</strong> to anyone who queries it, and to the history sites that record DNS. If you rely on Cloudflare to protect an origin, a grey record pointing at the same address undoes it.</li>
+  <li><strong>The proxy is what makes caching, WAF, rate limits and Workers routes apply.</strong> A grey record gets none of them.</li>
+  <li><strong>Proxied names get HTTPS records</strong> (which advertise HTTP/3 and other capabilities to browsers) automatically.</li>
+</ul>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: the origin address leaks in other ways too</p>
+  <p>Proxying the web record doesn't hide the origin if the same address appears in a grey <code>mail</code> or <code>ftp</code> record, an email header, or an old certificate. Once the origin is behind Cloudflare, firewall it so that only Cloudflare (or a tunnel, <a href="#ch19">Chapter 19</a>) can reach it. Otherwise an attacker who finds the address simply goes around.</p>
+</div>
+
+<!-- ======================================================== 4.2 -->
+<h2 class="sec" id="s4-2"><span class="n">4.2</span>What Cloudflare caches by default</h2>
+
+<p>Once a record is proxied, Cloudflare's cache sits in front of your origin. Its defaults are conservative, and surprising if you come from a CDN that caches whole pages. Five rules cover most behaviour.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 4.1 · Default caching rules</caption>
+    <thead><tr><th>Rule</th><th>What it means</th><th>Typical surprise</th></tr></thead>
+    <tbody>
+      <tr><td><strong>By file extension</strong></td><td>Cloudflare caches a response when the URL ends in a cacheable extension (images, scripts, styles, fonts, archives, media, PDFs and more). It looks at the extension, not the <code>Content-Type</code>.</td><td>A <code>.jpg</code> served as an image is cached; <code>/bikes/1042</code> with no extension is not, even if it sends <code>Cache-Control: public</code>.</td></tr>
+      <tr><td><strong>HTML and JSON are not cached</strong></td><td>No default extension covers them, so they are passed to the origin each time.</td><td>The app is “behind a CDN” and still every page request hits the origin.</td></tr>
+      <tr><td><strong>GET and HEAD only</strong></td><td>Other methods are never cached.</td><td>None, but it explains why <code>POST</code>-based search is never fast.</td></tr>
+      <tr><td><strong>Cookies and privacy block it</strong></td><td>A response with <code>Set-Cookie</code>, or with <code>private</code> or <code>no-store</code> in <code>Cache-Control</code>, is not stored.</td><td>A cached image suddenly stops hitting because the app started sending a session cookie with it.</td></tr>
+      <tr><td><strong>Default lifetime by status</strong></td><td>With no cache header, 200, 206 and 301 are kept for 120 minutes, 302 and 303 for 20, and 404 and 410 for 3. Other statuses are not cached.</td><td>A missing image is cached too, so a fixed upload can seem still missing for a few minutes.</td></tr>
+      <tr><td><strong>Size limit</strong></td><td>512 MB per object on Free, Pro and Business; 5 GB on Enterprise.</td><td>A large video stored in a bucket is never cached; use a product built for large media, such as Stream or R2.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Cloudflare tells you what it did in the <code>CF-Cache-Status</code> response header, which is the single most useful header in this chapter.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 4.2 · The values of <code>CF-Cache-Status</code></caption>
+    <thead><tr><th>Value</th><th>Meaning</th><th>What to do</th></tr></thead>
+    <tbody>
+      <tr><td><strong>HIT</strong></td><td>served from this data centre's cache</td><td>nothing: this is the goal</td></tr>
+      <tr><td><strong>MISS</strong></td><td>eligible, not in the cache, fetched from the origin (and stored for next time)</td><td>normal for the first request; many MISSes mean a low TTL or a high-variety cache key</td></tr>
+      <tr><td><strong>EXPIRED</strong></td><td>was cached but its lifetime ran out; fetched again</td><td>consider a longer Edge TTL</td></tr>
+      <tr><td><strong>REVALIDATED</strong></td><td>expired, but the origin confirmed it hadn't changed (a 304), so the cached copy was reused</td><td>cheap, but still a trip to the origin</td></tr>
+      <tr><td><strong>DYNAMIC</strong></td><td>not eligible: Cloudflare decided at request time not to cache</td><td>check the extension, the method and any cache rule</td></tr>
+      <tr><td><strong>BYPASS</strong></td><td>eligible, but something in the response (a cookie, <code>private</code>, <code>no-store</code>) stopped it being stored</td><td>read the response headers from the origin</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">DYNAMIC means “never considered”; BYPASS means “considered, then refused”. Fixing them is different work: DYNAMIC needs a rule, BYPASS needs a change at the origin.</p>
+</div>
+
+<!-- ======================================================== 4.3 -->
+<h2 class="sec" id="s4-3"><span class="n">4.3</span>How a caching decision is made</h2>
+
+<p>Cloudflare decides in a fixed order, which is also the order you should debug in.</p>
+
+<ol class="steps">
+  <li><strong>Is the request eligible?</strong> It must be a <code>GET</code> or <code>HEAD</code>, and either the extension must be cacheable by default or a <strong>Cache Rule</strong> must say “eligible for cache”. If not, the status is <strong>DYNAMIC</strong> and the origin is called.</li>
+  <li><strong>What is the cache key?</strong> By default, the full URL including the query string, plus the host. Two URLs that differ only in <code>?utm_source=…</code> are two cache entries unless a Cache Rule changes the key. Cache Rules can also include headers or cookies in the key, or ignore the query string.</li>
+  <li><strong>Is it in this data centre's cache and fresh?</strong> If yes: <strong>HIT</strong>. Each data centre has its own cache, so a page can be HIT in Amsterdam and MISS in Singapore (<a href="#ch2">Chapter 2</a>).</li>
+  <li><strong>If not, ask the origin</strong> (or, with tiered cache, an upper-tier data centre first) and look at the answer. A <code>Set-Cookie</code>, <code>private</code> or <code>no-store</code> means it isn't stored (<strong>BYPASS</strong>), unless a rule overrides the origin.</li>
+  <li><strong>How long is it fresh?</strong> The lifetime comes from the first of these headers that is present, then a default.</li>
+</ol>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 4.3 · Who decides the edge lifetime, in order of precedence</caption>
+    <thead><tr><th>Source</th><th>Who it speaks to</th><th>Use it for</th></tr></thead>
+    <tbody>
+      <tr><td>A Cache Rule's <strong>Edge TTL</strong> set to override the origin</td><td>Cloudflare's edge, whatever the origin sends</td><td>forcing a lifetime without touching the application</td></tr>
+      <tr><td><code>Cloudflare-CDN-Cache-Control</code></td><td>Cloudflare's cache only</td><td>an origin that wants a different lifetime for Cloudflare than for other caches</td></tr>
+      <tr><td><code>CDN-Cache-Control</code></td><td>CDN caches in general</td><td>a CDN-specific lifetime that browsers don't see</td></tr>
+      <tr><td><code>Cache-Control</code> (<code>s-maxage</code>, then <code>max-age</code>)</td><td>every cache, browsers included</td><td>the default place to put it</td></tr>
+      <tr><td>Default by status code</td><td></td><td>120 minutes for a 200 when the origin says nothing</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>The origin's <code>Cache-Control</code> also controls the <strong>browser's</strong> lifetime, which is separate and which Cloudflare cannot clear. A purge removes the copy at the edge, not the copy in a visitor's browser. For content you may need to change, send a short browser lifetime and a longer edge lifetime (that is what <code>CDN-Cache-Control</code> is for), or put a version in the file name (<code>app.3f2a.js</code>) so a new release is a new URL.</p>
+
+<aside class="side"><b>Revalidation is on by default</b>On Free, Pro and Business zones, Cloudflare honours the origin's <code>no-cache</code> and <code>max-age=0</code> by caching the object and checking it with the origin each time (so you see REVALIDATED), rather than refusing to store it. Enterprise zones differ. The lab's model follows the Free, Pro and Business behaviour.</aside>
+
+<!-- ======================================================== 4.4 -->
+<h2 class="sec" id="s4-4"><span class="n">4.4</span>Cache Rules: telling Cloudflare what you want</h2>
+
+<p>A <span class="term">Cache Rule</span> matches requests (by hostname, path, extension, cookie, header and more) and then sets caching behaviour. The settings you'll use most:</p>
+
+<ul>
+  <li><strong>Cache eligibility:</strong> <em>Eligible for cache</em> (cache even without a cacheable extension) or <em>Bypass cache</em>.</li>
+  <li><strong>Edge TTL:</strong> how long Cloudflare keeps it. Modes are <em>use the origin's cache headers, falling back to the defaults</em>; <em>ignore the origin and use this TTL</em>; and <em>use the origin's headers, and bypass the cache if there are none</em>.</li>
+  <li><strong>Browser TTL:</strong> how long browsers keep it. It can raise the origin's value but won't lower an origin <code>max-age</code>.</li>
+  <li><strong>Cache key:</strong> which parts of the request make two requests “the same”.</li>
+  <li><strong>Respect strong ETags, serve stale while revalidating</strong> and other refinements.</li>
+</ul>
+
+<p>The plan sets a floor on Edge TTL: <strong>2 hours on Free, 1 hour on Pro, one second on Business and Enterprise</strong>. That one number explains Spokeful's problem: with a rule that overrides the origin's lifetime, a Free zone cannot hold a page for less than two hours.</p>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: “cache everything” caches one person's page for everyone</p>
+  <p>If you tell Cloudflare to cache HTML, it caches whatever the origin returns first, including a page that shows “Hello, Ravi” or a basket with items in it, and then serves it to the next visitor. Always add conditions that exclude personalised responses: requests carrying a session cookie, paths such as <code>/account</code> and <code>/basket</code>, and anything that sets cookies. When in doubt, cache only the paths you have checked are the same for everyone.</p>
+</div>
+
+<div class="box box-provider">
+  <p class="label">On AWS and Google Cloud</p>
+  <p>A CloudFront <em>cache behaviour</em> or a Cloud CDN <em>cache mode</em> plays the role of a Cache Rule, and the cache key is set by a cache policy there too. Three differences: Cloudflare's default is by extension rather than by cache mode; rules are evaluated per zone in one ordered list, not per distribution; and you have no separate “distribution” to create, because the zone is the distribution.</p>
+</div>
+
+<!-- ======================================================== 4.5 -->
+<h2 class="sec" id="s4-5"><span class="n">4.5</span>Tiered cache and purging</h2>
+
+<p><strong>Tiered Cache</strong> arranges the data centres in layers. When a data centre near the visitor has a miss, it asks an <em>upper-tier</em> data centre before going to your origin. The upper tier collects misses from many places, so the origin sees one request, not hundreds. <strong>Smart Tiered Cache</strong> picks the upper tier closest to your origin automatically, and is available on every plan at no additional cost. For an origin on a public cloud, you can give it a region hint (for example <code>aws/eu-central-1</code>), which suits Spokeful's origin in Frankfurt.</p>
+
+<p>When content changes before its lifetime ends, you <strong>purge</strong> it. All of these purge methods are available on every plan, Free included:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 4.4 · Ways to purge</caption>
+    <thead><tr><th>Method</th><th>Removes</th><th>Best for</th></tr></thead>
+    <tbody>
+      <tr><td><strong>By URL</strong></td><td>one URL (every cached variant of it)</td><td>the usual choice: a bike was sold, a page was fixed</td></tr>
+      <tr><td><strong>By tag</strong></td><td>every response carrying a given <code>Cache-Tag</code> header</td><td>“everything about bike 1042”, or “all listing pages”</td></tr>
+      <tr><td><strong>By prefix</strong></td><td>URLs that begin with a path</td><td>a whole section such as <code>/bikes/</code></td></tr>
+      <tr><td><strong>By hostname</strong></td><td>everything for a hostname</td><td>a major release on one site</td></tr>
+      <tr><td><strong>Everything</strong></td><td>the zone's entire cache</td><td>emergencies only: the next requests all go to the origin</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>A purge request returning success means Cloudflare accepted it, not that you've verified the result. Check by requesting the URL again and confirming that <code>CF-Cache-Status</code> is no longer HIT. Purges are rate-limited per account, so a design that purges once for each of 60,000 listings an hour will fail; design for tags and prefixes where you can. Purging also does nothing for browsers that already hold a copy.</p>
+
+<!-- ======================================================== 4.6 -->
+<h2 class="sec" id="s4-6"><span class="n">4.6</span>Lab: predict the cache, then check it</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 4 · A cache decision model</p>
+  <p><strong>You'll</strong> run a small Python model of the rules in section 4.2 and 4.3, use it to predict eleven Spokeful responses, then (optionally) compare with a real zone. <strong>You need</strong> Python 3 for part A; a proxied record for part B. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> none for A; delete any test rule in B.</p>
+  <p><strong>Part A was run</strong> and its output is real. <strong>Be clear about what it is:</strong> a model written from Cloudflare's published default behaviour, not Cloudflare's code. It's the right size for learning the rules and the wrong tool for proving what a real zone does. <strong>Part B was not run</strong> (the writing environment cannot reach Cloudflare), so treat its expected results as the documented behaviour, not a recorded result.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>Save the model</strong> as <code>cache_decision.py</code>.
+<pre><code>#!/usr/bin/env python3
+"""cache_decision.py: predict what Cloudflare's CDN does with a response.
+
+A teaching model of the rules in Cloudflare's "Default cache behavior" page.
+It is NOT Cloudflare: check real behaviour with the CF-Cache-Status header.
+"""
+import re
+from dataclasses import dataclass, field
+
+# Cloudflare caches by file extension, not by MIME type.
+DEFAULT_EXTENSIONS = set("""
+7z csv gif midi png tif zip avi doc gz mkv ppt tiff zst avif docx ico mp3 pptx ttf
+apk dmg iso mp4 ps webm bin ejs jar ogg rar webp bmp eot jpg otf svg woff bz2 eps
+jpeg pdf svgz woff2 class exe js pict swf css flac mid pls tar xls xlsx
+""".split())
+
+# Edge TTL (seconds) when the origin sends no cache directive, by status code.
+STATUS_TTL = {200: 7200, 206: 7200, 301: 7200, 302: 1200, 303: 1200, 404: 180, 410: 180}
+
+MAX_BYTES = 512 * 1024 * 1024  # Free, Pro and Business plans
+
+
+@dataclass
+class Response:
+    path: str
+    status: int = 200
+    method: str = "GET"
+    headers: dict = field(default_factory=dict)
+    size: int = 10_000
+
+
+def directive(headers, name):
+    """Value of a Cache-Control style header as a dict of directives."""
+    raw = headers.get(name, "")
+    out = {}
+    for part in filter(None, (p.strip().lower() for p in raw.split(","))):
+        key, _, val = part.partition("=")
+        out[key] = val
+    return out
+
+
+def decide(r, cache_everything=False):
+    ext = r.path.rsplit(".", 1)[-1].lower() if "." in r.path.rsplit("/", 1)[-1] else ""
+    # 1. Is the request eligible? (decided before looking in the cache)
+    if r.method not in ("GET", "HEAD"):
+        return "DYNAMIC", "only GET and HEAD are cached"
+    if ext not in DEFAULT_EXTENSIONS and not cache_everything:
+        what = f"'.{ext}'" if ext else "a path with no extension"
+        return "DYNAMIC", f"{what} is not a default cached extension and no rule says cache it"
+    # 2. Would the origin's answer be stored?
+    if r.size &gt; MAX_BYTES:
+        return "BYPASS", "larger than the 512 MB cacheable size limit"
+    if "set-cookie" in {k.lower() for k in r.headers}:
+        return "BYPASS", "response has Set-Cookie"
+    # Precedence: Cloudflare-CDN-Cache-Control &gt; CDN-Cache-Control &gt; Cache-Control
+    for name in ("Cloudflare-CDN-Cache-Control", "CDN-Cache-Control", "Cache-Control"):
+        d = directive(r.headers, name)
+        if not d:
+            continue
+        if "no-store" in d or ("private" in d and d["private"] == ""):
+            return "BYPASS", f"{name}: no-store or private"
+        if "no-cache" in d or d.get("max-age") == "0" or d.get("s-maxage") == "0":
+            return "MISS then REVALIDATED", f"{name} says revalidate; cached, but checked with the origin each time"
+        ttl = d.get("s-maxage") or d.get("max-age")
+        if ttl and ttl.isdigit():
+            return "MISS then HIT", f"{name} sets a lifetime of {ttl} s"
+        break
+    # 3. No directive: use the status code's default Edge TTL
+    if r.status in STATUS_TTL:
+        return "MISS then HIT", f"no directive: default Edge TTL {STATUS_TTL[r.status] // 60} min for {r.status}"
+    return "BYPASS", f"no directive and status {r.status} is not cached by default"
+
+
+SAMPLES = [
+    ("a photo",                  Response("/img/bike-1042.jpg")),
+    ("the same photo, a cookie", Response("/img/bike-1042.jpg", headers={"Set-Cookie": "sid=abc"})),
+    ("a listing page (HTML)",    Response("/bikes/1042")),
+    ("HTML, cache rule on",      Response("/bikes/1042", headers={"Cache-Control": "public, max-age=300"}), True),
+    ("JSON API",                 Response("/api/search.json")),
+    ("JS bundle, one year",      Response("/app.3f2a.js", headers={"Cache-Control": "public, max-age=31536000"})),
+    ("a missing image (404)",    Response("/img/gone.jpg", status=404)),
+    ("private account page",     Response("/account/orders.pdf", headers={"Cache-Control": "private, max-age=600"})),
+    ("origin says no-cache",     Response("/style.css", headers={"Cache-Control": "no-cache"})),
+    ("CDN header beats origin",  Response("/style.css", headers={"Cache-Control": "max-age=0", "CDN-Cache-Control": "max-age=3600"})),
+    ("a POST to an image path",  Response("/img/upload.jpg", method="POST")),
+]
+
+if __name__ == "__main__":
+    print(f"{'case':26} {'status':24} why")
+    print("-" * 100)
+    for item in SAMPLES:
+        label, resp = item[0], item[1]
+        rule = item[2] if len(item) &gt; 2 else False
+        status, why = decide(resp, cache_everything=rule)
+        print(f"{label:26} {status:24} {why}")</code></pre></li>
+  <li><strong>Before you run it, predict.</strong> For each of the eleven samples at the bottom, write down DYNAMIC, BYPASS, MISS then HIT, or REVALIDATED, with a one-line reason. Then run it:
+<pre><code>python3 cache_decision.py</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run of the model</span></p>
+<pre><code>case                       status                   why
+----------------------------------------------------------------------------------------------------
+a photo                    MISS then HIT            no directive: default Edge TTL 120 min for 200
+the same photo, a cookie   BYPASS                   response has Set-Cookie
+a listing page (HTML)      DYNAMIC                  a path with no extension is not a default cached extension and no rule says cache it
+HTML, cache rule on        MISS then HIT            Cache-Control sets a lifetime of 300 s
+JSON API                   DYNAMIC                  '.json' is not a default cached extension and no rule says cache it
+JS bundle, one year        MISS then HIT            Cache-Control sets a lifetime of 31536000 s
+a missing image (404)      MISS then HIT            no directive: default Edge TTL 3 min for 404
+private account page       BYPASS                   Cache-Control: no-store or private
+origin says no-cache       MISS then REVALIDATED    Cache-Control says revalidate; cached, but checked with the origin each time
+CDN header beats origin    MISS then HIT            CDN-Cache-Control sets a lifetime of 3600 s
+a POST to an image path    DYNAMIC                  only GET and HEAD are cached</code></pre></li>
+  <li><strong>Read the surprises.</strong> Three are worth stopping at. The photo with a cookie is BYPASS, so one stray <code>Set-Cookie</code> can switch caching off for a whole path. The HTML page is DYNAMIC until a rule makes it eligible. And the 404 is cached for three minutes.</li>
+  <li><strong>Change a sample</strong> to see the effect: give the HTML page <code>Cache-Control: private</code> and set the rule flag; the model should say BYPASS. Then try the JSON API with the flag set and reflect on whether you'd want that.</li>
+  <li><strong>Part B. Check on a real zone</strong> (optional; <em>not run for this book</em>). With a proxied record serving an image, request it twice and compare the header:
+<pre><code>curl -sI https://img.spokeful.example/img/bike-1042.jpg | grep -i -E 'cf-cache-status|age|cache-control'
+curl -sI https://img.spokeful.example/img/bike-1042.jpg | grep -i -E 'cf-cache-status|age|cache-control'</code></pre>
+  The documented expectation is MISS on the first request and HIT, with an <code>age</code> header, on the second. Then repeat with an HTML page to see DYNAMIC. If you see something else, the headers from your origin are the next thing to read.</li>
+  <li><strong>Purge and verify.</strong> Purge the image by URL from the dashboard, request it again and confirm that the status is no longer HIT. Remove any test rules you added.</li>
+</ol>
+
+<aside class="box box-story" aria-label="Spokeful, solved">
+  <p class="label">At Spokeful: the page that outlived the bike</p>
+  <p>Bas lists the options on the team's whiteboard. <strong>Shorter lifetime:</strong> the Free plan's floor is two hours, so it can't be fixed that way without paying. <strong>Don't cache listing pages:</strong> safe, but Bike Week's traffic goes straight to Django. <strong>Purge on sale:</strong> when Django marks a bike sold, it calls the purge API for that one URL, and listing pages carry a <code>Cache-Tag</code> so a whole category can be cleared at once. He picks the third, with the rule excluding anything with a session cookie and everything under <code>/account</code> and <code>/basket</code>.</p>
+  <p>Mei Lin Tan asks what happens when the purge call fails. Nobody has an answer, so it goes on the list as a question for the capstone: a sale that can't purge must fail loudly, not quietly leave a page up.</p>
+</aside>
+
+<!-- ======================================================== common mistakes -->
+<h2 class="sec" id="s4-7"><span class="n">4.7</span>Common mistakes</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 4.5 · DNS and caching mistakes</caption>
+    <thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+    <tbody>
+      <tr><td>Expecting HTML to be cached because the site is “on Cloudflare”</td><td>every page request reaches the origin; status DYNAMIC</td><td>add a Cache Rule for the paths you've checked, with exclusions</td></tr>
+      <tr><td>Caching HTML without excluding sessions</td><td>one visitor's personalised page is served to others</td><td>exclude cookies, account paths and baskets in the rule</td></tr>
+      <tr><td>Proxying a mail or SSH record</td><td>it simply doesn't work; the proxy carries web traffic only</td><td>keep those records DNS-only and don't put the origin's web service on the same name</td></tr>
+      <tr><td>Leaving the origin open to the internet</td><td>attackers who learn the address skip the WAF and the cache</td><td>firewall the origin to Cloudflare, or use a tunnel</td></tr>
+      <tr><td>A cookie on image responses</td><td>BYPASS: the images stop being cached</td><td>serve static files from a cookieless hostname such as <code>img</code></td></tr>
+      <tr><td>Purging everything as a habit</td><td>the whole site is cold and the origin takes the load</td><td>purge by URL, tag or prefix</td></tr>
+      <tr><td>Expecting a purge to refresh browsers</td><td>visitors keep an old copy until their browser lifetime ends</td><td>shorter browser TTL for changeable content, versioned file names for assets</td></tr>
+      <tr><td>Query strings that never repeat</td><td>every URL is a separate cache entry; hit ratio is near zero</td><td>ignore tracking parameters in the cache key</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum4">
+  <h2 class="sec" id="sum4"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Cloudflare is an authoritative DNS provider. A <strong>proxied</strong> record sends web traffic through the edge; a <strong>DNS-only</strong> record returns the origin's address and does nothing more.</li>
+    <li>Only HTTP and HTTPS traffic is proxied by default, and a DNS-only record can expose the origin's address.</li>
+    <li>By default Cloudflare caches by <strong>file extension</strong>, only for GET and HEAD, and not HTML or JSON. A cookie, <code>private</code> or <code>no-store</code> stops a response being stored.</li>
+    <li><code>CF-Cache-Status</code> tells you what happened: HIT, MISS, EXPIRED, REVALIDATED, DYNAMIC or BYPASS.</li>
+    <li>The edge lifetime comes from a Cache Rule override, then <code>Cloudflare-CDN-Cache-Control</code>, <code>CDN-Cache-Control</code>, <code>Cache-Control</code>, then the status-code default (120 minutes for a 200).</li>
+    <li>Cache Rules make things eligible, set TTLs and shape the cache key. The Edge TTL floor is 2 hours on Free and 1 hour on Pro.</li>
+    <li>Caching HTML needs exclusions for personalised responses.</li>
+    <li>Smart Tiered Cache and every purge method are available on all plans. Purge by URL or tag; purging doesn't affect browsers.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Authoritative DNS</dt><dd>The servers that hold a domain's records and give the official answer for it.</dd>
+    <dt>Proxied record</dt><dd>A DNS record answered with Cloudflare's addresses so that traffic passes through the edge (the orange cloud).</dd>
+    <dt>DNS-only record</dt><dd>A DNS record answered with its real value, with no proxying (the grey cloud).</dd>
+    <dt>CNAME flattening</dt><dd>Resolving a CNAME to its target's addresses at query time so that a CNAME can sit at the zone apex.</dd>
+    <dt>CF-Cache-Status</dt><dd>The response header that reports what the Cloudflare cache did with a request.</dd>
+    <dt>Cache key</dt><dd>The parts of a request (host, URL, optionally headers or cookies) that decide whether two requests share a cached response.</dd>
+    <dt>Cache Rule</dt><dd>A rule that matches requests and sets caching behaviour such as eligibility, TTLs and the cache key.</dd>
+    <dt>Edge TTL</dt><dd>How long Cloudflare keeps a response in its cache before it must refetch or revalidate.</dd>
+    <dt>Browser TTL</dt><dd>How long a visitor's browser may reuse a response without asking again.</dd>
+    <dt>Tiered Cache</dt><dd>A hierarchy in which a data centre with a miss asks an upper-tier data centre before the origin.</dd>
+    <dt>Purge</dt><dd>Removing cached content before its lifetime ends, by URL, tag, prefix, hostname or everything.</dd>
+    <dt>Cache-Tag</dt><dd>A response header that labels a response so that groups can be purged together.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>A listing page at <code>/bikes/1042</code> sends <code>Cache-Control: public, max-age=300</code> and the response shows <code>cf-cache-status: DYNAMIC</code>. Why? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The URL has no cacheable file extension and no Cache Rule marks it eligible, so Cloudflare decided before looking in the cache not to cache it. The header is not enough: HTML is cached only when a rule says so.</p></details>
+    </li>
+    <li>
+      <p>Why does adding a session cookie to image responses make their status BYPASS? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>By default Cloudflare doesn't store a response that contains <code>Set-Cookie</code>, as it may be specific to one visitor. The image is eligible but isn't stored.</p></details>
+    </li>
+    <li>
+      <p>The origin sends <code>Cache-Control: max-age=0</code> and <code>CDN-Cache-Control: max-age=3600</code> for a stylesheet. How long does Cloudflare keep it? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>One hour. <code>CDN-Cache-Control</code> takes precedence over <code>Cache-Control</code> for Cloudflare's cache, and browsers still see <code>max-age=0</code>.</p></details>
+    </li>
+    <li>
+      <p>Compare setting a very short Edge TTL with purging on change, for a listing page. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>A short TTL is simple but sends traffic to the origin constantly, and on Free the floor is two hours. Purging on change keeps a long TTL, so the origin is rarely called, but needs code that issues a purge and handles its failure. Purge by URL or tag is the better design for content that changes rarely but must be correct.</p></details>
+    </li>
+    <li>
+      <p>You purged a changed script, yet some visitors still run the old one. What did the purge miss, and what is the durable fix? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Browsers hold their own copies until the browser TTL ends, and a purge only affects Cloudflare's cache. The durable fix is to put a version in the file name so each release is a new URL.</p></details>
+    </li>
+    <li>
+      <p>Design a Cache Rule that caches Spokeful's listing pages but never one buyer's basket. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Match <code>www.spokeful.example</code> with a path starting <code>/bikes/</code>, and exclude requests with the session cookie. Make it eligible for cache, use the origin's headers where the app sends them, set a browser TTL that is short, and add a <code>Cache-Tag</code> at the origin. Keep <code>/account</code> and <code>/basket</code> out of the rule completely, and test with <code>CF-Cache-Status</code> logged in and logged out.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/cache/concepts/default-cache-behavior/">default cache behavior</a>, <a href="https://developers.cloudflare.com/cache/how-to/cache-rules/">Cache Rules</a>, <a href="https://developers.cloudflare.com/cache/how-to/tiered-cache/">Tiered Cache</a> and <a href="https://developers.cloudflare.com/cache/how-to/purge-cache/">purging</a>.</li>
+    <li><a href="https://developers.cloudflare.com/cache/troubleshooting/investigating-uncached-responses/">Investigating uncached responses</a> is a checklist you will use often.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch3">3 · Accounts, zones and ways to manage them</a></div>
+  <div><span>Next</span><a href="#ch5">5 · TLS and security basics</a></div>
+</nav>

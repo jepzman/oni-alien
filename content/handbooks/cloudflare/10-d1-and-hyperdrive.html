@@ -1,0 +1,264 @@
+<!-- Handbook 6 · Cloudflare for Cloud Engineers · Chapter 10. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part II · Developer track</p>
+  <p class="chno">10</p>
+  <h1>D1 and Hyperdrive: SQL</h1>
+  <p class="promise">Two ways to give a Worker a relational database. D1 is a serverless SQLite database that lives on Cloudflare, billed by rows read and written. Hyperdrive lets Workers use the PostgreSQL or MySQL database you already run, by pooling connections and caching reads. This chapter explains how each works, what limits shape a design, and how to choose.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain what D1 is and the limits that shape a design (single-threaded, 10 GB, row billing).</li><li>Write, apply and manage migrations, and query D1 from a Worker.</li><li>Explain what Hyperdrive does and does not do.</li><li>Choose between D1, Hyperdrive, KV and Durable Objects for a requirement.</li><li>Reason about a second copy of data and its source of truth.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch8">Chapter 8</a> (bindings), basic SQL.</li><li>Node.js 20 or newer.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes; the D1 parts ran locally, Hyperdrive was not run</dd>
+      <dt>Provider</dt><dd>Cloudflare, compared with Aurora, Cloud SQL, RDS Proxy and PgBouncer</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+<p class="label">At Spokeful</p>
+<p>The availability Worker has been answering from a hard-coded list for two weeks. On Tuesday 23 February 2027 it's time to give it real data. Spokeful already has PostgreSQL on RDS, with sixty thousand listings in it. The question is whether the Worker should use that database, a new one, or both.</p>
+</aside>
+
+<h2 class="sec" id="s10-1"><span class="n">10.1</span>Two answers to "I need SQL"</h2>
+<p class="lead">If your Worker needs a relational database, Cloudflare offers two different answers. <span class="term">D1</span> is a serverless SQL database built on SQLite that lives on the platform. <span class="term">Hyperdrive</span> is not a database at all: it is a service that lets a Worker use a PostgreSQL or MySQL database you already run, without the cost of opening a new connection on every request.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 10.1 · D1 and Hyperdrive</caption>
+<thead><tr><th></th><th>D1</th><th>Hyperdrive</th></tr></thead>
+<tbody>
+<tr><td>What it is</td><td>a SQLite-based database, managed by Cloudflare</td><td>a connection pool and query cache in front of your Postgres or MySQL</td></tr>
+<tr><td>Where the data lives</td><td>on Cloudflare</td><td>where it does today: RDS, Cloud SQL, a server</td></tr>
+<tr><td>Language</td><td>SQLite dialect</td><td>your database's dialect, through a normal driver</td></tr>
+<tr><td>Choose it when</td><td>the data is new, per-application and modest in size</td><td>a Worker needs data that must stay in the existing database</td></tr>
+<tr><td>Binding</td><td><code>env.DB.prepare(sql)</code></td><td><code>env.HYPERDRIVE.connectionString</code>, passed to a driver</td></tr>
+<tr><td>AWS or Google Cloud neighbour</td><td>a small serverless database; closest to Aurora Serverless or Cloud SQL, with much smaller limits</td><td>RDS Proxy or PgBouncer, plus a cache</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s10-2"><span class="n">10.2</span>D1: SQLite on the platform</h2>
+<p>D1 gives you SQL tables, indexes, transactions and a familiar dialect, billed by use rather than by instance hours. You create a database, apply <strong>migrations</strong> (numbered SQL files that Wrangler applies in order and records), and query it from a Worker with prepared statements.</p>
+<p>Three properties shape how you design with it:</p>
+<ul>
+<li><strong>Each database is single-threaded.</strong> It processes queries one at a time, so throughput is set by how long your queries take. A query that takes 1 ms allows about a thousand a second; one that takes 100 ms allows ten. Slow queries are expensive in a way they are not on a database with many cores.</li>
+<li><strong>Each database is limited to 10 GB</strong> on the paid plan (500 MB on Free), and that cannot be raised. D1 is designed for many small databases, such as one per tenant or per entity, and the paid plan includes 100,000 of them. A single large shared database is not what it is for.</li>
+<li><strong>You pay for rows read and rows written</strong>, not for time. A query that scans a 5,000-row table reads 5,000 rows however few it returns. An index makes a filtered query read far fewer rows, at the price of one extra row written whenever you write an indexed column. Every query returns a <code>meta</code> object with its row counts, so you can see the cost of a query as you write it.</li>
+</ul>
+<div class="table-wrap">
+<table>
+<caption>Table 10.2 · D1 limits and pricing, as published</caption>
+<thead><tr><th></th><th>Workers Free</th><th>Workers Paid</th></tr></thead>
+<tbody>
+<tr><td>Rows read</td><td>5 million per day</td><td>25 billion per month included, then $0.001 per million</td></tr>
+<tr><td>Rows written</td><td>100,000 per day</td><td>50 million per month included, then $1.00 per million</td></tr>
+<tr><td>Storage</td><td>5 GB in total</td><td>5 GB included, then $0.75 per GB-month</td></tr>
+<tr><td>Database size</td><td>500 MB each</td><td>10 GB each</td></tr>
+<tr><td>Databases</td><td>10</td><td>100,000 included, then $0.10 per month each</td></tr>
+<tr><td>Point-in-time recovery (Time Travel)</td><td>7 days</td><td>30 days</td></tr>
+<tr><td>Data transfer</td><td>none charged</td><td>none charged</td></tr>
+</tbody>
+</table>
+</div>
+<p>On the Free plan, the daily row limits are enforced: since September 2026 queries fail with an error until midnight UTC when an account exceeds them. D1 also offers <strong>read replication</strong>, which places read-only copies closer to users without extra charge beyond the rows you read and write.</p>
+<div class="box box-provider">
+<p class="label">On AWS and Google Cloud</p>
+<p>D1 looks like a small Aurora or Cloud SQL, but think of it as <strong>a different tool</strong>: a database per tenant or per feature, not one large shared one. There are no connections to pool, no instance to size and no patch window, and no stored procedures, extensions or large single datasets. If you need those, you want Hyperdrive in front of the database you have.</p>
+</div>
+<h2 class="sec" id="s10-3"><span class="n">10.3</span>Hyperdrive: use the Postgres you already run</h2>
+<p>A Worker that talks to Postgres has a problem. Every request starts in a possibly different isolate, so there is no long-lived connection to reuse, and a database connection involves several network round trips for TCP, TLS and authentication before any query runs. Do that on every request, from a data centre on the other side of the world from the database, and the latency is poor and the database runs out of connections.</p>
+<p>Hyperdrive solves both. You create a Hyperdrive configuration with your database's connection details. Cloudflare keeps <strong>pools of warm connections</strong> close to the database and the Worker connects to a nearby Hyperdrive endpoint instead. It can also <strong>cache the results of read queries</strong>. Your Worker uses a normal driver (such as <code>pg</code> or <code>postgres</code>) with the connection string that the binding supplies:</p>
+<pre><code>import { Client } from "pg";
+
+export default {
+  async fetch(request, env) {
+    const client = new Client({ connectionString: env.HYPERDRIVE.connectionString });
+    await client.connect();
+    const { rows } = await client.query("SELECT id, model, price_eur FROM bikes WHERE status = $1", ["available"]);
+    return Response.json(rows);
+  },
+};</code></pre><p>This needs the <code>nodejs_compat</code> flag (<a href="#ch7">Chapter 7</a>) and a hyperdrive entry in the configuration. If the database is in a private network, as Spokeful's RDS instance is, Hyperdrive reaches it through a Cloudflare Tunnel, and Cloudflare Access and a service token can be set up to restrict that tunnel to the Hyperdrive configuration (<a href="#ch19">Chapter 19</a>).</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: Hyperdrive reduces round trips; it does not move the database</p>
+<p>If the database is in Frankfurt and the user is in Singapore, a Worker near the user still has to reach Frankfurt for each uncached query. Pooling and caching help a lot, but physics remains. The Workers closest to your database are the fastest, so for query-heavy pages consider where the work happens.</p>
+</div>
+<h2 class="sec" id="s10-4"><span class="n">10.4</span>Choosing between them</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 10.3 · A short decision guide</caption>
+<thead><tr><th>Situation</th><th>Choose</th></tr></thead>
+<tbody>
+<tr><td>New data, only your Workers use it, under 10 GB</td><td>D1</td></tr>
+<tr><td>Many small independent datasets (per tenant, per user)</td><td>D1, one database each</td></tr>
+<tr><td>The data already lives in Postgres or MySQL and must stay</td><td>Hyperdrive</td></tr>
+<tr><td>You need extensions, stored procedures or one big dataset</td><td>Hyperdrive in front of your database</td></tr>
+<tr><td>Mostly key lookups, no SQL needed</td><td>KV (<a href="#ch9">Chapter 9</a>)</td></tr>
+<tr><td>Strict coordination of a hot piece of state</td><td>Durable Objects (<a href="#ch11">Chapter 11</a>)</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s10-5"><span class="n">10.5</span>Lab: migrations and queries in a local D1</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 10 · A local D1 database</p>
+<p><strong>You'll</strong> write two migrations, apply them to a local database, query it from the command line and from a Worker, and watch the row counts. <strong>You need</strong> Node.js 20 or newer. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> delete the <code>.wrangler</code> folder.</p>
+<p><strong>Part A was run</strong> (local D1, Wrangler 4.170.0) and the output is real. <strong>Hyperdrive was not run</strong>: it needs a real database and a Cloudflare account, so the code above is documentation-based, not tested.</p>
+</div>
+<ol class="steps">
+  <li><strong>Configuration</strong> (the <code>database_id</code> is only a placeholder locally):
+<pre><code>{
+  "name": "spokeful-d1-lab",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "d1_databases": [
+    { "binding": "DB", "database_name": "spokeful-listings", "database_id": "local-only", "migrations_dir": "migrations" }
+  ]
+}</code></pre></li>
+  <li><strong>First migration</strong>, <code>migrations/0001_create_bikes.sql</code>:
+<pre><code>CREATE TABLE bikes (
+  id          INTEGER PRIMARY KEY,
+  model       TEXT NOT NULL,
+  price_eur   INTEGER NOT NULL CHECK (price_eur &gt; 0),
+  status      TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available','sold'))
+);
+CREATE INDEX idx_bikes_status ON bikes (status);
+INSERT INTO bikes (id, model, price_eur) VALUES
+  (1042, 'Gazelle Chamonix', 340),
+  (1043, 'Batavus Personal', 290),
+  (1044, 'Cortina Roma', 410);</code></pre>and a <strong>second</strong>, <code>migrations/0002_add_city.sql</code>:
+<pre><code>ALTER TABLE bikes ADD COLUMN city TEXT NOT NULL DEFAULT 'Utrecht';</code></pre></li>
+  <li><strong>Apply them locally.</strong>
+<pre><code>npx wrangler d1 migrations apply spokeful-listings --local
+npx wrangler d1 migrations apply spokeful-listings --local</code></pre><p class="code-title"><span>Output</span><span>from a real run, trimmed</span></p>
+<pre><code>Migrations to be applied: 0001_create_bikes.sql, 0002_add_city.sql
+🚣 4 commands executed successfully.
+(second run:)
+✅ No migrations to apply!</code></pre>Wrangler records which migrations have run, so applying again does nothing. Add new changes as new numbered files; never edit one that has been applied elsewhere.</li>
+  <li><strong>Query it directly.</strong> <code>npx wrangler d1 execute spokeful-listings --local --command "SELECT id, model, price_eur, status, city FROM bikes"</code> returns the three rows, each with <code>status: available</code> and <code>city: Utrecht</code> (the default added by the second migration).</li>
+  <li><strong>The Worker</strong> (<code>src/index.js</code>) lists bikes, shows one, and marks one as sold only if it is still available:
+<pre><code>export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const m = url.pathname.match(/^\/bikes(?:\/(\d+))?$/);
+    if (!m) return new Response("Not found\n", { status: 404 });
+
+    if (request.method === "POST" &amp;&amp; m[1]) {            // mark as sold
+      const r = await env.DB.prepare("UPDATE bikes SET status = 'sold' WHERE id = ?1 AND status = 'available'")
+        .bind(Number(m[1])).run();
+      return Response.json({ changed: r.meta.changes, rows_written: r.meta.rows_written });
+    }
+    if (m[1]) {
+      const bike = await env.DB.prepare("SELECT * FROM bikes WHERE id = ?1").bind(Number(m[1])).first();
+      return bike ? Response.json(bike) : Response.json({ error: "no such bike" }, { status: 404 });
+    }
+    const status = url.searchParams.get("status") ?? "available";
+    const { results, meta } = await env.DB.prepare("SELECT id, model, price_eur FROM bikes WHERE status = ?1 ORDER BY id")
+      .bind(status).all();
+    return Response.json({ results, rows_read: meta.rows_read });
+  },
+};</code></pre></li>
+  <li><strong>Run and use it</strong> (<code>npx wrangler dev --port 8791</code>), selling bike 1042 twice:
+<pre><code>curl -s localhost:8791/bikes
+curl -s -X POST localhost:8791/bikes/1042
+curl -s -X POST localhost:8791/bikes/1042
+curl -s localhost:8791/bikes
+curl -s "localhost:8791/bikes?status=sold"</code></pre><p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>{"results":[{"id":1042,"model":"Gazelle Chamonix","price_eur":340},{"id":1043,"model":"Batavus Personal","price_eur":290},{"id":1044,"model":"Cortina Roma","price_eur":410}],"rows_read":3}
+{"changed":1,"rows_written":2}
+{"changed":0,"rows_written":0}
+{"results":[{"id":1043,"model":"Batavus Personal","price_eur":290},{"id":1044,"model":"Cortina Roma","price_eur":410}],"rows_read":3}
+{"results":[{"id":1042,"model":"Gazelle Chamonix","price_eur":340}],"rows_read":1}</code></pre></li>
+  <li><strong>Read the numbers.</strong> The first sale changed one row and reported <code>rows_written: 2</code>: the row itself and the index entry on <code>status</code>. The second sale changed nothing, because the <code>WHERE status = 'available'</code> guard stopped it: that is a safe way to avoid selling a bike twice. The <code>rows_read</code> counts come from a three-row table; on a large table, compare the reads with and without the index.</li>
+  <li><strong>Stretch.</strong> Add 10,000 rows, drop the index and compare <code>rows_read</code> for the available-bikes query with and without it. Then think about what that difference would cost per million requests.</li>
+</ol>
+<aside class="box box-story" aria-label="Spokeful, solved">
+<p class="label">At Spokeful: where the truth lives</p>
+<p>Tuesday 23 February 2027. Bas de Wit wants the availability Worker to answer from a database close to the visitor, and shows Noor Haddad a tidy D1 table of bikes. Noor asks the question she asks of any second copy of data: <em>who is the source of truth, and what happens when the two disagree?</em></p>
+<p>They settle it in an hour. The truth stays in PostgreSQL on RDS, where Django and the payments live. D1 holds a small read model, one row per bike with its status, that Django updates when a sale completes. Hyperdrive, through a tunnel to the private RDS instance, is for the few listing queries the Worker needs to run itself. Mei Lin Tan adds the line that matters to the runbook: <em>"D1 may be stale by seconds. Checkout always asks Postgres."</em></p>
+</aside>
+<h2 class="sec" id="s10-6"><span class="n">10.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 10.4 · SQL on Cloudflare: mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>One big shared D1 database</td><td>hits the 10 GB cap or single-thread throughput</td><td>split by tenant or entity</td></tr>
+<tr><td>No index on a filtered column</td><td>every query reads the whole table and burns row-read quota</td><td>index the columns you filter and join on</td></tr>
+<tr><td>Editing an applied migration</td><td>environments diverge</td><td>add a new numbered migration</td></tr>
+<tr><td>Two sources of truth with no rule</td><td>stale or conflicting data</td><td>name the source of truth; treat the copy as a cache</td></tr>
+<tr><td>Opening a Postgres connection without Hyperdrive</td><td>slow requests and exhausted connections</td><td>use the binding's connection string</td></tr>
+<tr><td>Expecting Hyperdrive to remove distance</td><td>uncached queries still travel to the database</td><td>put hot queries close to the database, cache reads</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum10">
+  <h2 class="sec" id="sum10"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>D1</strong> is a SQLite-based database managed by Cloudflare. Each database is <strong>single-threaded</strong> and limited to <strong>10 GB</strong> (500 MB on Free); it is designed for many small databases.</li>
+    <li>D1 bills <strong>rows read and written</strong>, not time. Indexes cut rows read but add a row written per write. Every query returns its row counts in <code>meta</code>.</li>
+    <li>Use <strong>migrations</strong> (numbered SQL files) to change the schema; never edit an applied one.</li>
+    <li><strong>Hyperdrive</strong> pools connections and caches reads in front of your existing Postgres or MySQL, so Workers can use a normal driver; it does not move the database or remove distance.</li>
+    <li>Private databases are reached through a Cloudflare Tunnel.</li>
+    <li>Choose D1 for new, modest, per-application data; Hyperdrive for data that must stay where it is; KV for simple lookups; Durable Objects for hot coordinated state.</li>
+    <li>If you copy data, name the <strong>source of truth</strong> and treat the copy as a cache.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>D1</dt><dd>Cloudflare's serverless SQL database, built on SQLite.</dd>
+    <dt>Migration</dt><dd>A numbered SQL file that changes a database's schema and is applied once, in order.</dd>
+    <dt>Rows read</dt><dd>The count of rows a query scans, which D1 bills regardless of how many are returned.</dd>
+    <dt>Rows written</dt><dd>The count of rows a query inserts, updates or deletes, including index entries.</dd>
+    <dt>Read replication</dt><dd>D1 read-only copies placed closer to users to speed up reads.</dd>
+    <dt>Time Travel</dt><dd>D1's point-in-time recovery, 30 days on Paid.</dd>
+    <dt>Hyperdrive</dt><dd>A service that pools connections and caches reads for a Worker's access to Postgres or MySQL.</dd>
+    <dt>Source of truth</dt><dd>The one copy of the data that is authoritative when copies disagree.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does a D1 database not suit one large shared dataset for a busy product? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Each database is single-threaded (throughput is limited by query duration) and capped at 10 GB. D1 is designed for many small databases, one per tenant or entity, rather than one big one.</p></details>
+    </li>
+    <li>
+      <p>A query returns two rows from a 5,000-row table with no index. How many rows does D1 bill as read? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>About 5,000: D1 bills rows scanned, not rows returned. An index on the filtered column would cut that to roughly the matching rows.</p></details>
+    </li>
+    <li>
+      <p>What problem does Hyperdrive solve for a Worker using Postgres? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Connection cost and exhaustion. It keeps warm connection pools near the database, so a Worker doesn't open a new TCP, TLS and authentication round trip on every request, and it can cache read results.</p></details>
+    </li>
+    <li>
+      <p>Compare D1 with Aurora or Cloud SQL for a new internal tool with a small dataset. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>D1 has no instance to size or patch and bills by use, so a small tool costs little. Aurora and Cloud SQL give you full Postgres or MySQL features, big storage and many cores. For a small, simple dataset, D1 is simpler and cheaper; for extensions or scale, use the managed database.</p></details>
+    </li>
+    <li>
+      <p>Your D1 read model is a few seconds behind Postgres. Which operations may rely on it? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Display and filtering (showing availability on a page) can. Any operation that must be exact, such as taking payment for the last bike, must ask the source of truth.</p></details>
+    </li>
+    <li>
+      <p>A team edits migration 0003 after it was applied in staging. What goes wrong and what is the fix? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Staging has the old version recorded as applied, so the changed file never runs there and the environments diverge. Revert the edit and put the change in a new migration, 0004.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/d1/">D1</a>, <a href="https://developers.cloudflare.com/d1/platform/limits/">D1 limits</a>, <a href="https://developers.cloudflare.com/d1/best-practices/use-indexes/">using indexes</a> and <a href="https://developers.cloudflare.com/hyperdrive/">Hyperdrive</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch9">9 · KV and R2: keys and objects</a></div>
+  <div><span>Next</span><a href="#ch11">11 · Durable Objects: state and coordination</a></div>
+</nav>

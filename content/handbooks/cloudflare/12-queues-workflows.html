@@ -1,0 +1,262 @@
+<!-- Handbook 6 · Cloudflare for Cloud Engineers · Chapter 12. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part II · Developer track</p>
+  <p class="chno">12</p>
+  <h1>Queues, Workflows and scheduled work</h1>
+  <p class="promise">Three tools for work that should not happen while the visitor waits: Queues for messages handled later, Workflows for durable multi-step processes that retry, sleep and wait, and cron triggers for schedules. This chapter explains what each promises, what each costs, and how to choose, and ends with a local lab where one order uses all three.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Choose between a queue, a workflow, a cron trigger and <code>waitUntil</code> for background work.</li><li>Configure a queue consumer with batching, retries and a dead-letter queue.</li><li>Write a Workflow with retried steps and explain why steps must be idempotent.</li><li>Design for at-least-once delivery.</li><li>Estimate Queues operations from message counts.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch7">Chapter 7</a> (<code>waitUntil</code>) and <a href="#ch11">Chapter 11</a> (the reservation).</li><li>Node.js 20 or newer.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes; ran locally</dd>
+      <dt>Provider</dt><dd>Cloudflare, compared with SQS, Pub/Sub, Step Functions and Cloud Scheduler</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+<p class="label">At Spokeful</p>
+<p>On Tuesday 2 March 2027 the question left over from last week is on the whiteboard in Mei Lin Tan's handwriting: <em>"What if the bike is reserved and then the payment fails?"</em> Reserving was easy; undoing it, reliably, with a flaky card processor in the middle, is a different shape of problem.</p>
+</aside>
+
+<h2 class="sec" id="s12-1"><span class="n">12.1</span>Getting work out of the request</h2>
+<p class="lead">A visitor is waiting for the response, so the request should do only what the visitor needs to see. Sending an email, charging a card, generating a PDF or syncing to another system can happen a moment later. Cloudflare has three tools for work that happens off the request path, and they differ in what they promise.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 12.1 · Queues, Workflows and cron triggers</caption>
+<thead><tr><th></th><th>Queues</th><th>Workflows</th><th>Cron triggers</th></tr></thead>
+<tbody>
+<tr><td>What it is</td><td>a message queue: send now, a consumer handles it later</td><td>a durable, multi-step process that survives failures and can wait</td><td>a schedule that invokes a Worker</td></tr>
+<tr><td>Unit of work</td><td>one message, handled in batches</td><td>a run of several named steps</td><td>one invocation per tick</td></tr>
+<tr><td>Retries</td><td>automatic, per message or batch; dead-letter queue</td><td>automatic, per step, with limits and delays you set</td><td>none; the next tick is the retry</td></tr>
+<tr><td>Can wait for time or events</td><td>delay a message</td><td>sleep for days; wait for an external event</td><td>fixed schedule only</td></tr>
+<tr><td>Use when</td><td>fire-and-forget jobs, smoothing bursts, fan-out</td><td>order processes, onboarding, anything with steps and compensations</td><td>sweeps, reports, refreshes</td></tr>
+<tr><td>AWS or Google Cloud neighbour</td><td>SQS, Pub/Sub, Cloud Tasks</td><td>Step Functions, Google Workflows</td><td>EventBridge Scheduler, Cloud Scheduler</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s12-2"><span class="n">12.2</span>Queues</h2>
+<p>A <strong>producer</strong> (any Worker with the queue binding) calls <code>env.EMAILS.send(message)</code>. A <strong>consumer</strong> (a Worker with a <code>queue()</code> handler) receives messages in <strong>batches</strong>. If the handler finishes without error, the batch is done; if it throws, the messages are retried.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 12.2 · Queues: settings and limits</caption>
+<thead><tr><th>Setting or limit</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td>Message size</td><td>128 KB</td></tr>
+<tr><td>Consumer batch size</td><td>default 10, up to 100</td></tr>
+<tr><td>Batch wait (<code>max_batch_timeout</code>)</td><td>default 5 seconds, up to 60</td></tr>
+<tr><td>Retries (<code>max_retries</code>)</td><td>default 3, up to 100</td></tr>
+<tr><td>Dead-letter queue</td><td>optional; without one, a message that exhausts its retries is deleted</td></tr>
+<tr><td>Retention</td><td>24 hours on Free; 4 days by default on Paid, up to 14</td></tr>
+<tr><td>Pricing (Paid)</td><td>1 million operations a month included, then $0.40 per million; free tier 10,000 operations a day</td></tr>
+</tbody>
+</table>
+</div>
+<p>The delivery guarantee is <strong>at least once</strong>: a message may be delivered more than once, for instance after a retry, so consumers must be <strong>idempotent</strong>, safe to run twice for the same message. Send an email, and record that you did so, keyed by the order ID, so a retry doesn't send a second one. Know the cost model, too: a message normally costs three operations (write, read, delete), and each retry adds a read.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: a failing message retries the whole batch</p>
+<p>If one message in a batch fails and you haven't acknowledged the others, the entire batch is retried, and the already-processed messages are delivered again. Use <code>message.ack()</code> for each success (as the lab does) and <code>message.retry()</code> for failures, so only the failed message repeats.</p>
+</div>
+<h2 class="sec" id="s12-3"><span class="n">12.3</span>Workflows</h2>
+<p>A <span class="term">Workflow</span> is code that runs as a sequence of <strong>steps</strong>, where the platform remembers which steps are done. If a step fails, it is retried by your rules; if the machine running it disappears, the Workflow resumes from the last completed step; and it can <code>sleep</code> for seconds or days and <strong>wait for an event</strong> from outside, without holding a process open or costing CPU while it waits. State in each step's return value is saved.</p>
+<p>The rule for writing steps is that <strong>each step must be safe to run again</strong> and should do one side-effecting thing, because a step may be re-executed after a failure. A step that charges a card should be idempotent with the payment provider's own idempotency key, not rely on Workflows to run it once.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 12.3 · Workflows at a glance</caption>
+<thead><tr><th>Aspect</th><th>What to know</th></tr></thead>
+<tbody>
+<tr><td>Steps</td><td><code>step.do(name, fn)</code> runs and saves a result; with options you set retry limits and delays</td></tr>
+<tr><td>Waiting</td><td><code>step.sleep</code> and <code>step.sleepUntil</code> pause for a time; waiting for an event pauses until one arrives</td></tr>
+<tr><td>Billing</td><td>requests, CPU time, storage (GB-months) and steps; waiting and sleeping use no CPU. Step and storage billing starts after August 2026, and the Free plan includes 3,000 steps a day</td></tr>
+<tr><td>Limits</td><td>each step's CPU is capped at your Worker's CPU limit; subrequests count (10,000 on Paid by default)</td></tr>
+<tr><td>Local development</td><td>runs in <code>wrangler dev</code></td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s12-4"><span class="n">12.4</span>Cron triggers</h2>
+<p>A cron trigger is a schedule in the configuration (<code>"triggers": { "crons": ["*/15 * * * *"] }</code>) that calls the Worker's <code>scheduled()</code> handler. All times are UTC. Free accounts can have 5 triggers; Paid accounts 1,000. A scheduled invocation has a CPU limit of 30 seconds by default, or up to 15 minutes for intervals of an hour or more. If a tick must not be missed or must do several dependent things, have the handler start a Workflow or send to a queue rather than doing the work itself.</p>
+<div class="box box-provider">
+<p class="label">On AWS and Google Cloud</p>
+<p>Queues are SQS or Pub/Sub, with fewer knobs. Workflows are Step Functions or Google Workflows, but written as code instead of JSON or YAML state machines. Cron triggers are EventBridge Scheduler. The model is simpler and the integrations narrower: if you depend on a feature such as strict FIFO ordering, check the Queues documentation for it before you commit.</p>
+</div>
+<h2 class="sec" id="s12-5"><span class="n">12.5</span>Lab: a queue, a workflow and a cron tick</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 12 · One order, three kinds of background work</p>
+<p><strong>You'll</strong> accept an order, put a confirmation email on a queue, run a three-step workflow that retries a failing payment step, and trigger a cron handler by hand. <strong>You need</strong> Node.js 20 or newer. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> stop the server; delete <code>.wrangler</code>.</p>
+<p><strong>The lab was run</strong> locally (Wrangler 4.170.0) and the output is real. The local queue, workflow engine and scheduler are simulations: real delivery, retention, dead-letter behaviour, billing and clock-based schedules are <em>not run for this book</em>. Wrangler's local workflow status includes a development-only field named <code>__LOCAL_DEV_STEP_OUTPUTS</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Configuration</strong>: a queue producer and consumer, a workflow and a cron trigger.
+<pre><code>{
+  "name": "spokeful-async-lab",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "queues": {
+    "producers": [{ "binding": "EMAILS", "queue": "order-emails" }],
+    "consumers": [{ "queue": "order-emails", "max_batch_size": 5, "max_batch_timeout": 1, "max_retries": 2 }]
+  },
+  "workflows": [{ "name": "order-flow", "binding": "ORDER_FLOW", "class_name": "OrderFlow" }],
+  "triggers": { "crons": ["*/15 * * * *"] }
+}</code></pre></li>
+  <li><strong>The Worker.</strong> <code>/order</code> sends to the queue and starts the workflow; <code>queue()</code>, <code>scheduled()</code> and the workflow class do the background work.
+<pre><code>import { WorkflowEntrypoint } from "cloudflare:workers";
+
+export class OrderFlow extends WorkflowEntrypoint {
+  async run(event, step) {
+    const order = event.payload;
+    await step.do("reserve bike", async () =&gt; { console.log(`[flow] reserved bike ${order.bike}`); return "reserved"; });
+    await step.sleep("pay window", "2 seconds");
+    let attempts = 0;
+    await step.do("charge card", { retries: { limit: 3, delay: "100 milliseconds" } }, async () =&gt; {
+      attempts++;
+      console.log(`[flow] charge attempt ${attempts}`);
+      if (attempts &lt; 2) throw new Error("card processor timeout");   // fails once, then works
+      return "charged";
+    });
+    await step.do("send receipt", async () =&gt; { console.log(`[flow] receipt sent to ${order.email}`); });
+    return { done: true, attempts };
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/order") {
+      const order = { bike: "1042", email: "buyer@example.com" };
+      await env.EMAILS.send({ to: order.email, template: "order-confirmation" });
+      const run = await env.ORDER_FLOW.create({ params: order });
+      return Response.json({ accepted: true, workflow: run.id }, { status: 202 });
+    }
+    if (url.pathname === "/flow") {
+      const run = await env.ORDER_FLOW.get(url.searchParams.get("id"));
+      return Response.json(await run.status());
+    }
+    return new Response("Not found\n", { status: 404 });
+  },
+
+  async queue(batch, env) {
+    for (const msg of batch.messages) {
+      console.log(`[queue] sending ${msg.body.template} to ${msg.body.to} (attempt ${msg.attempts})`);
+      msg.ack();
+    }
+  },
+
+  async scheduled(event, env, ctx) {
+    console.log(`[cron] ${event.cron} fired: would sweep unpaid reservations`);
+  },
+};</code></pre></li>
+  <li><strong>Run it</strong> with the scheduled-test flag so the cron handler can be called by hand:
+<pre><code>npx wrangler dev --test-scheduled --port 8793</code></pre></li>
+  <li><strong>Place an order</strong> and look at the workflow while it runs and after:
+<pre><code>curl -s localhost:8793/order
+curl -s "localhost:8793/flow?id=&lt;the id returned&gt;"      # right away
+curl -s "localhost:8793/flow?id=&lt;the id returned&gt;"      # six seconds later</code></pre><p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>{"accepted":true,"workflow":"2153a270-6589-478b-9a8b-12a3a9d511cf"}
+{"status":"running","__LOCAL_DEV_STEP_OUTPUTS":["reserved"],"output":null}
+{"status":"complete","__LOCAL_DEV_STEP_OUTPUTS":["reserved","charged",null],"output":{"done":true,"attempts":2}}</code></pre>The order returned straight away with <code>202</code>. At one second the workflow was still running, having done the first step and now sleeping; later it finished, and the output shows the charge step needed two attempts.</li>
+  <li><strong>Read the server's log.</strong> It shows the three kinds of work interleaved:
+<p class="code-title"><span>Output</span><span>from a real run, the Worker's log lines</span></p>
+<pre><code>[flow] reserved bike 1042
+[queue] sending order-confirmation to buyer@example.com (attempt 1)
+[flow] charge attempt 1
+[flow] charge attempt 2
+[flow] receipt sent to buyer@example.com
+[cron] */15 * * * * fired: would sweep unpaid reservations</code></pre>The retry happened inside the workflow, automatically, with the 100 ms delay set in the step options, and without the visitor waiting for any of it.</li>
+  <li><strong>Fire the cron by hand</strong> (the last log line above came from this):
+<pre><code>curl -s "localhost:8793/cdn-cgi/handler/scheduled?cron=*/15+*+*+*+*" -o /dev/null -w '%{http_code}\n'</code></pre>which returns <code>200</code>.</li>
+  <li><strong>Break it.</strong> Change the charge step to always throw and watch the retries run out and the workflow fail, then change the queue handler to <code>msg.retry()</code> on a simulated error and add <code>dead_letter_queue</code> to the consumer. <em>Dead-letter delivery is not run for this book.</em></li>
+</ol>
+<aside class="box box-story" aria-label="Spokeful, solved">
+<p class="label">At Spokeful: when payment fails after the reservation</p>
+<p>Tuesday 2 March 2027. Mei Lin Tan's question from last week has an answer. Bas de Wit and Noor Haddad draw the order as a Workflow with four steps: <em>reserve the bike</em> in its Durable Object, <em>charge the card</em>, <em>mark sold</em>, <em>send the receipt</em>. If the card step fails after its retries, the next step runs the compensation, which releases the reservation, so the bike goes back on sale. A ten-minute wait is built in: an unpaid reservation is released automatically.</p>
+<p>Emails go on a queue with a dead-letter queue behind it, because a flaky email provider should never block a sale. The nightly "sweep for stuck reservations" is a cron trigger that starts a Workflow instead of working directly. Sam Okafor reads the diagram and asks what happens when the same message is delivered twice. <em>"Nothing, by design: the receipt step records the order number before it sends."</em> It goes into the checklist.</p>
+</aside>
+<h2 class="sec" id="s12-6"><span class="n">12.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 12.4 · Background-work mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>A consumer that isn't idempotent</td><td>a retry sends a second email or charge</td><td>key the side effect on a unique ID and record it</td></tr>
+<tr><td>Not acknowledging individual messages</td><td>one failure retries the whole batch</td><td><code>ack()</code> successes, <code>retry()</code> failures</td></tr>
+<tr><td>No dead-letter queue</td><td>a message that keeps failing is deleted after its retries</td><td>configure one and monitor it</td></tr>
+<tr><td>A Workflow step that does several side effects</td><td>a retry repeats some but not all of them</td><td>one side effect per step, idempotent</td></tr>
+<tr><td>Doing the real work inside <code>scheduled()</code></td><td>a failure is lost until the next tick</td><td>start a Workflow or queue message from the cron</td></tr>
+<tr><td>Using <code>waitUntil</code> for must-not-lose work</td><td>can be cut off with no retry</td><td>use a queue or a Workflow</td></tr>
+<tr><td>Cron expressions in local time</td><td>jobs run at the wrong hour (they are UTC)</td><td>write schedules in UTC and comment the local time</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum12">
+  <h2 class="sec" id="sum12"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Keep the request short. <strong>Queues</strong> are fire-and-forget messages handled in batches; <strong>Workflows</strong> are durable, multi-step processes that retry, sleep and wait; <strong>cron triggers</strong> are schedules. <code>waitUntil</code> is neither durable nor retried.</li>
+    <li>Queues deliver <strong>at least once</strong>: consumers must be <strong>idempotent</strong>. Defaults: batches of 10, 3 retries, 4 days' retention on Paid. A message costs about three operations; retries add reads.</li>
+    <li>A failing message retries the <strong>whole batch</strong> unless you ack individual messages. Configure a <strong>dead-letter queue</strong> or exhausted messages are deleted.</li>
+    <li>Workflow steps are saved and retried; each step must be safe to run again and do one side effect. Waiting and sleeping cost no CPU.</li>
+    <li>Cron triggers are in UTC; use them to start a Workflow or queue message, not to do all the work.</li>
+    <li>Limits and prices change: check the Queues and Workflows pages before you plan a bill.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Queue</dt><dd>A buffer of messages that a producer writes and a consumer handles later, in batches.</dd>
+    <dt>Producer</dt><dd>A Worker that sends messages to a queue.</dd>
+    <dt>Consumer</dt><dd>A Worker with a <code>queue()</code> handler that processes batches from a queue.</dd>
+    <dt>At-least-once delivery</dt><dd>A guarantee that a message is delivered one or more times, so duplicates are possible.</dd>
+    <dt>Idempotent</dt><dd>Safe to perform more than once with the same effect as performing it once.</dd>
+    <dt>Dead-letter queue</dt><dd>A queue that receives messages which exhausted their retries.</dd>
+    <dt>Workflow</dt><dd>A durable process made of retried, saved steps that can sleep and wait for events.</dd>
+    <dt>Cron trigger</dt><dd>A schedule, in UTC, that invokes a Worker's <code>scheduled()</code> handler.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why must a queue consumer be idempotent? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Delivery is at least once: a message can be delivered again after a retry or a timeout. If handling it twice sends two emails or two charges, the consumer is wrong. It should record the effect under a unique key and check before acting.</p></details>
+    </li>
+    <li>
+      <p>A batch of 10 messages has one poison message that always throws. What happens, and how do you limit the damage? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The whole batch is retried, so the nine good messages are redelivered too. Ack each success and retry only the failing one, and configure a dead-letter queue so the poison message eventually leaves the main queue.</p></details>
+    </li>
+    <li>
+      <p>When would you use a Workflow instead of a queue? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>When the work has several dependent steps, needs per-step retries, must wait (for time or an external event), or needs compensation if a step fails. A queue is for independent, single-step messages.</p></details>
+    </li>
+    <li>
+      <p>Estimate the Queues operations for 3 million messages a month with no retries. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>About 9 million operations (write, read and delete for each message). On Paid, 1 million are included, so roughly 8 million are billed at $0.40 per million.</p></details>
+    </li>
+    <li>
+      <p>Your cron handler does a 20-minute job and keeps timing out. What do you change? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Keep the cron trigger as the start only: have it create a Workflow (or send queue messages for chunks), where steps can run longer, retry and be resumed, instead of doing all of the work in the scheduled invocation.</p></details>
+    </li>
+    <li>
+      <p>Why is a Workflow step that charges a card and sends a receipt a bad design? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Two side effects in one step: if the receipt fails, a retry repeats the charge. Split them into separate steps, and use the payment provider's idempotency key on the charge.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/queues/">Queues</a>, <a href="https://developers.cloudflare.com/workflows/">Workflows</a> and <a href="https://developers.cloudflare.com/workers/configuration/cron-triggers/">cron triggers</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch11">11 · Durable Objects: state and coordination</a></div>
+  <div><span>Next</span><a href="#ch13">13 · Front ends: static assets and full-stack frameworks</a></div>
+</nav>

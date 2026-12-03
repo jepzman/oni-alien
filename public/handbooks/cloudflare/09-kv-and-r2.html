@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>KV and R2: keys and objects · Cloudflare for Cloud Engineers</title>
+<meta name="description" content="The two simplest stores: a global read-mostly key-value store, and object storage with no egress fees.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 6</a> · <a href="index.html">Cloudflare for Cloud Engineers</a></span><span>Part II · Chapter 9</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Developer track</p>
+  <p class="chno">9</p>
+  <h1>KV and R2: keys and objects</h1>
+  <p class="promise">The two simplest stores on the platform: Workers KV, a global read-mostly key-value store with eventual consistency, and R2, object storage with strong consistency and no egress fees. This chapter explains where each fits, what each costs, and the traps that catch people who treat them like DynamoDB and S3.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Choose between KV and R2 for a given piece of data.</li><li>Explain KV's eventual consistency and its effect on a design.</li><li>Estimate R2 costs from storage and operation classes.</li><li>Choose between a public bucket, a Worker in front and a presigned URL.</li><li>Use both through bindings in a Worker.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="08-bindings-and-dev.html">Chapter 8</a> (bindings).</li><li>Node.js 20 or newer.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes; all of it ran locally</dd>
+      <dt>Provider</dt><dd>Cloudflare, compared with DynamoDB, S3 and Cloud Storage</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+<p class="label">At Spokeful</p>
+<p>Spokeful has two small storage problems that look unrelated. A million photos in S3 are costing more in egress than anyone likes, and a handful of feature flags need to be readable from anywhere very fast. On Thursday 18 February 2027, Noor Haddad and Sam Okafor look at both.</p>
+</aside>
+
+<h2 class="sec" id="s9-1"><span class="n">9.1</span>Choosing the simplest store that fits</h2>
+<p class="lead">Cloudflare has several places to put data, and the next three chapters take them in order of complexity. The two simplest are <span class="term">Workers KV</span>, a global key-value store for small values that are read far more often than written, and <span class="term">R2</span>, object storage for files, with no charge for data leaving it.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 9.1 · KV and R2 side by side</caption>
+<thead><tr><th></th><th>Workers KV</th><th>R2</th></tr></thead>
+<tbody>
+<tr><td>Model</td><td>key to small value</td><td>bucket of objects, any size</td></tr>
+<tr><td>Consistency</td><td>eventually consistent across locations</td><td>strongly consistent</td></tr>
+<tr><td>Strength</td><td>very fast reads of cached values, anywhere</td><td>large files, S3-compatible tools, no egress fees</td></tr>
+<tr><td>Weakness</td><td>a write can take 60 seconds or more to be seen elsewhere; no transactions</td><td>each read is an operation, so not for tiny hot values</td></tr>
+<tr><td>Typical use</td><td>feature flags, configuration, redirects, allow-lists</td><td>photos, documents, backups, build artefacts, logs</td></tr>
+<tr><td>AWS or Google Cloud neighbour</td><td>DynamoDB (read-mostly use) or ElastiCache</td><td>S3 or Cloud Storage</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s9-2"><span class="n">9.2</span>KV: global, fast, eventually consistent</h2>
+<p>KV stores each value centrally and copies it, on demand, to the data centres that read it. A read in a place that has the value cached is very fast; a read in a place that has not seen it yet travels to the central store, and then the result is cached. That gives you the behaviour in the next table, and the single most important sentence in this section: <strong>KV is eventually consistent</strong>.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 9.2 · What eventual consistency means in practice</caption>
+<thead><tr><th>Situation</th><th>What you see</th></tr></thead>
+<tbody>
+<tr><td>You write a key and read it in the same data centre</td><td>usually the new value immediately, but this is not guaranteed</td></tr>
+<tr><td>You write a key and read it somewhere else</td><td>the old value, for up to about 60 seconds or more, until that location's cache expires</td></tr>
+<tr><td>You read a key that doesn't exist, then create it</td><td>the "not found" answer is cached too, so the new key can take as long to appear as a changed one</td></tr>
+<tr><td>Two writers write the same key at the same time</td><td>the last write wins; there is no merge</td></tr>
+<tr><td>You write the same key often</td><td>one write per second per key is the limit through the binding</td></tr>
+</tbody>
+</table>
+</div>
+<p>The cache lifetime is the <code>cacheTtl</code> option of <code>get()</code>. Its default is 60 seconds and, since early 2026, the minimum you can set is 30. A longer lifetime makes reads faster and changes slower to appear; choose it on purpose. Keys can expire on their own with <code>expirationTtl</code> or <code>expiration</code>.</p>
+<div class="box box-key">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+<p class="big">Use KV for values where "correct within a minute" is correct enough. If two users must never see different answers, or a read must reflect the write just made, you want something else (D1 or a Durable Object).</p>
+</div>
+<div class="box box-provider">
+<p class="label">On AWS and Google Cloud</p>
+<p>KV resembles DynamoDB used as a read-mostly cache, without the table design, capacity units or per-item transactions. It is <strong>not</strong> DynamoDB: it has no secondary indexes, no conditional writes and no atomic counters. For counters and locks, see <a href="11-durable-objects.html">Chapter 11</a>.</p>
+</div>
+<h2 class="sec" id="s9-3"><span class="n">9.3</span>R2: objects without egress fees</h2>
+<p>R2 is object storage: you put an object under a key in a bucket and get it back. It speaks the S3 API, so the AWS CLI, SDKs and tools such as rclone work against it, and it has its own binding for Workers. Its two defining facts are a <strong>strongly consistent</strong> model (a write is visible to the next read) and <strong>no charge for egress</strong>: you pay for storage and for operations, and nothing for the bytes that leave it.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 9.3 · R2 pricing, as published</caption>
+<thead><tr><th></th><th>Standard</th><th>Infrequent Access</th></tr></thead>
+<tbody>
+<tr><td>Storage</td><td>$0.015 per GB-month</td><td>$0.01 per GB-month</td></tr>
+<tr><td>Class A operations (writes, lists)</td><td>$4.50 per million</td><td>$9.00 per million</td></tr>
+<tr><td>Class B operations (reads)</td><td>$0.36 per million</td><td>$0.90 per million</td></tr>
+<tr><td>Data retrieval</td><td>none</td><td>$0.01 per GB</td></tr>
+<tr><td>Egress to the internet</td><td>free</td><td>free</td></tr>
+<tr><td>Free each month (Standard only)</td><td>10 GB, 1 million Class A, 10 million Class B</td><td>not included</td></tr>
+</tbody>
+</table>
+</div>
+<p>Infrequent Access has a 30-day minimum storage duration, so it suits backups and archives, not photos that may be viewed tomorrow. Deletes are free. Check the current pricing page before you plan a bill; these figures are as of the date of this book.</p>
+<p>Three ways to get objects to users, from the least to the most work for your Worker:</p>
+<ul>
+<li><strong>A public bucket on a custom domain.</strong> The bucket is served directly, through Cloudflare's cache, with no Worker. Set <code>Cache-Control</code> on the objects, and cached reads cost nothing in R2 operations. This is the right answer for public photos.</li>
+<li><strong>A Worker in front.</strong> The Worker reads the object through the binding and returns it, which lets you check permissions, resize or add headers. Use it when access needs a decision.</li>
+<li><strong>Presigned URLs.</strong> Your code creates a time-limited signed URL, and the browser uploads or downloads directly from R2, so the bytes never pass through your Worker. Use it for large user uploads.</li>
+</ul>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: a public bucket is public</p>
+<p>Connecting a custom domain to a bucket makes every object in it readable by anyone. Put private files in a separate bucket, and apply a WAF rule or Worker check if you need to limit who can fetch from the public one.</p>
+</div>
+<aside class="side"><b>Moving from S3</b>R2 has migration tools. <strong>Super Slurper</strong> copies a bucket across in bulk, and <strong>Sippy</strong> copies each object on first request, so you can move over gradually. Both are free to use; you pay only for the R2 write operations they make, and your source provider may still charge for its own reads.</aside>
+<h2 class="sec" id="s9-4"><span class="n">9.4</span>Lab: a flag in KV and photos in R2, locally</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 9 · KV and R2</p>
+<p><strong>You'll</strong> store and read a flag in KV and put, list, fetch and delete photos in R2, all through bindings. <strong>You need</strong> Node.js 20 or newer. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> stop the server; local data is in <code>.wrangler</code>.</p>
+<p><strong>The lab was run</strong> locally (Wrangler 4.170.0) and the output is real. Local KV and R2 are simulations: the one-minute delay between locations and real egress behaviour are properties of the deployed services and are <em>not run for this book</em>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Configuration.</strong> The KV binding has no <code>id</code> and the R2 binding names a bucket; locally both are created for you.
+<pre><code>{
+  "name": "spokeful-storage-lab",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "kv_namespaces": [{ "binding": "FLAGS" }],
+  "r2_buckets": [{ "binding": "PHOTOS", "bucket_name": "spokeful-photos" }]
+}</code></pre></li>
+  <li><strong>The Worker.</strong> <code>/flags/*</code> uses KV; <code>/photos/*</code> uses R2.
+<pre><code>export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const [, area, ...rest] = url.pathname.split("/");
+    const key = rest.join("/");
+
+    // KV: small, read-mostly values (feature flags, config)
+    if (area === "flags") {
+      if (request.method === "PUT") {
+        await env.FLAGS.put(key, await request.text(), { expirationTtl: 3600 });
+        return new Response("stored\n", { status: 201 });
+      }
+      const value = await env.FLAGS.get(key);
+      return value === null ? new Response("missing\n", { status: 404 }) : new Response(value + "\n");
+    }
+
+    // R2: objects (photos)
+    if (area === "photos") {
+      if (request.method === "PUT") {
+        const obj = await env.PHOTOS.put(key, request.body, {
+          httpMetadata: { contentType: request.headers.get("content-type") ?? "application/octet-stream" },
+          customMetadata: { uploadedBy: "lab" },
+        });
+        return Response.json({ key: obj.key, size: obj.size }, { status: 201 });
+      }
+      if (request.method === "DELETE") {
+        await env.PHOTOS.delete(key);
+        return new Response(null, { status: 204 });
+      }
+      if (key === "") {
+        const list = await env.PHOTOS.list({ prefix: "bikes/" });
+        return Response.json(list.objects.map((o) =&gt; ({ key: o.key, size: o.size })));
+      }
+      const obj = await env.PHOTOS.get(key);
+      if (!obj) return new Response("no such photo\n", { status: 404 });
+      return new Response(obj.body, {
+        headers: { "content-type": obj.httpMetadata?.contentType ?? "", etag: obj.httpEtag },
+      });
+    }
+    return new Response("Not found\n", { status: 404 });
+  },
+};</code></pre></li>
+  <li><strong>Run it</strong> with <code>npx wrangler dev --port 8790</code>.</li>
+  <li><strong>KV.</strong> Write a flag with a one-hour expiry, read it, and read a key that doesn't exist:
+<pre><code>curl -s -i -X PUT --data on localhost:8790/flags/new-checkout | head -1
+curl -s localhost:8790/flags/new-checkout
+curl -s -w '%{http_code}\n' localhost:8790/flags/nothing</code></pre><p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>HTTP/1.1 201 Created
+on
+missing
+404</code></pre></li>
+  <li><strong>R2.</strong> Upload two fake photos (random bytes with an image content type), list them, read one back and delete the other:
+<pre><code>head -c 2048 /dev/urandom &gt; p.bin
+curl -s -X PUT -H 'content-type: image/jpeg' --data-binary @p.bin localhost:8790/photos/bikes/1042/front.jpg
+curl -s -X PUT -H 'content-type: image/jpeg' --data-binary @p.bin localhost:8790/photos/bikes/1042/side.jpg
+curl -s localhost:8790/photos/
+curl -s -D - -o /dev/null localhost:8790/photos/bikes/1042/front.jpg | sed -n '1p;/^content-type/Ip;/^etag/Ip'
+curl -s -X DELETE -w 'delete %{http_code}\n' localhost:8790/photos/bikes/1042/side.jpg
+curl -s -w ' %{http_code}\n' localhost:8790/photos/bikes/1042/side.jpg</code></pre><p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>{"key":"bikes/1042/front.jpg","size":2048}
+{"key":"bikes/1042/side.jpg","size":2048}
+[{"key":"bikes/1042/front.jpg","size":2048},{"key":"bikes/1042/side.jpg","size":2048}]
+HTTP/1.1 200 OK
+Content-Type: image/jpeg
+ETag: "b632277af798ffe8951a05b4752000f3"
+delete 204
+no such photo
+ 404</code></pre></li>
+  <li><strong>Think about cost.</strong> Count the R2 operations in step 5: two <code>put</code>s are Class A, one <code>list</code> is Class A, two <code>get</code>s are Class B and the delete is free. Now estimate, for your own site, how many Class B reads a day a Worker in front of a public bucket would cause if nothing were cached, and how many would remain with a one-day <code>Cache-Control</code>.</li>
+  <li><strong>Stretch.</strong> On a real account, create a bucket, enable a public custom domain and request an object twice with <code>curl -I</code> to see <code>cf-cache-status</code> change (<a href="04-dns-proxy-cache.html">Chapter 4</a>). <em>Not run for this book.</em></li>
+</ol>
+<aside class="box box-story" aria-label="Spokeful, solved">
+<p class="label">At Spokeful: photos and a flag</p>
+<p>Thursday 18 February 2027. Spokeful's roughly one million photos sit in S3 and are served straight from the bucket, which is why the egress line on the AWS bill has been uncomfortable. Noor Haddad proposes moving them to R2 with Sippy, so each photo is copied on first request and the old bucket slowly stops being read. Nobody has to schedule a migration weekend.</p>
+<p>The same afternoon Sam Okafor flips the <code>new-checkout</code> flag, stored in KV, to test the redesigned basket. Ravi Nair is on the phone with a customer in Rotterdam who sees the old basket, while Sam, in Utrecht, sees the new one. For a minute they cannot agree on what the site looks like. It corrects itself. The postmortem is short and useful: <em>KV is fine for flags, but the checkout's on/off must not flip mid-session</em>, so the flag is read once at the start of a visit and kept in a cookie.</p>
+</aside>
+<h2 class="sec" id="s9-5"><span class="n">9.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 9.4 · KV and R2 mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Using KV for something that must be exact</td><td>two users see different values for up to a minute</td><td>use D1 or a Durable Object</td></tr>
+<tr><td>Writing to the same KV key rapidly</td><td>hits the one-write-per-second limit; last write wins</td><td>aggregate in a Durable Object, write to KV occasionally</td></tr>
+<tr><td>Reading R2 through a Worker for public files</td><td>every view is a Class B operation plus a Worker invocation</td><td>public bucket with a custom domain and long <code>Cache-Control</code></td></tr>
+<tr><td>Private and public files in one bucket</td><td>a public domain exposes everything</td><td>separate buckets</td></tr>
+<tr><td>Proxying big uploads through a Worker</td><td>CPU, memory and request-size pressure</td><td>presigned URLs so browsers upload directly</td></tr>
+<tr><td>Putting hot tiny counters in R2</td><td>operations cost more than the data</td><td>use a Durable Object or D1</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum9">
+  <h2 class="sec" id="sum9"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>KV</strong> is a global key-value store for small, read-mostly values. It is <strong>eventually consistent</strong>: a change can take 60 seconds or more to appear elsewhere, and not-found answers are cached too.</li>
+    <li>KV caches reads for <code>cacheTtl</code> (default 60 seconds, minimum 30), allows about one write per second per key, and the last write wins. It is not for counters, locks or exact values.</li>
+    <li><strong>R2</strong> is S3-compatible object storage with strong consistency and <strong>no egress charge</strong>. Pricing is storage plus Class A (write) and Class B (read) operations; the Standard free tier is 10 GB, 1 million Class A and 10 million Class B a month.</li>
+    <li>Infrequent Access is cheaper to store, charges retrieval and has a 30-day minimum.</li>
+    <li>Serve public files from a public bucket on a custom domain with <code>Cache-Control</code>; use a Worker when access needs a decision, and presigned URLs for large uploads.</li>
+    <li>Super Slurper and Sippy move data from S3 in bulk or gradually.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Workers KV</dt><dd>A global key-value store optimised for reads, with eventually consistent writes.</dd>
+    <dt>Eventual consistency</dt><dd>A model in which a change becomes visible everywhere after a delay rather than immediately.</dd>
+    <dt>cacheTtl</dt><dd>The option controlling how long a KV read is cached at a location.</dd>
+    <dt>R2</dt><dd>Cloudflare's S3-compatible object storage with no egress fees.</dd>
+    <dt>Class A operation</dt><dd>An R2 operation that mutates state or lists, such as a put or a list; billed at the higher rate.</dd>
+    <dt>Class B operation</dt><dd>An R2 operation that reads, such as a get or head; billed at the lower rate.</dd>
+    <dt>Presigned URL</dt><dd>A time-limited signed link that lets a client upload or download directly from storage.</dd>
+    <dt>Sippy</dt><dd>An R2 tool that copies objects from another provider the first time they are requested.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>You change a KV value and a user in another country still sees the old one a few seconds later. Is that a bug? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>No. KV is eventually consistent: other locations keep a cached copy until its <code>cacheTtl</code> (60 seconds by default) expires. If that is unacceptable for this value, KV is the wrong store.</p></details>
+    </li>
+    <li>
+      <p>Why is KV a poor place for a page-view counter? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Writes to one key are limited to about one per second, and concurrent writes overwrite each other (last write wins), so counts are lost. Use a Durable Object or D1 for counters.</p></details>
+    </li>
+    <li>
+      <p>A site serves 10 million photo views a month through a Worker reading R2. What could cut the cost? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Serve the photos from a public bucket on a custom domain with a long <code>Cache-Control</code>, so cached views never become R2 reads or Worker invocations. Keep the Worker only for requests that need an access decision.</p></details>
+    </li>
+    <li>
+      <p>Compare R2 with S3 for a workload that is mostly reads to the internet. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Both are S3-compatible and strongly consistent. R2 charges nothing for egress, so a read-heavy workload costs storage plus operations. S3 charges for data transferred out, which usually dominates such a workload.</p></details>
+    </li>
+    <li>
+      <p>When is a presigned URL better than uploading through a Worker? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>For large files. The browser uploads straight to R2, so the bytes don't consume the Worker's CPU time, memory or request-size limits, and you don't pay for a Worker to relay them.</p></details>
+    </li>
+    <li>
+      <p>Which of these belongs in KV and which in R2: a feature flag, a 4 MB bike video, the shop's banner text, a nightly database backup? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>KV: the flag and the banner text (small, read often, slight delay is fine). R2: the video and the backup (large objects).</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/kv/concepts/how-kv-works/">how KV works</a>, <a href="https://developers.cloudflare.com/r2/">R2</a>, <a href="https://developers.cloudflare.com/r2/pricing/">R2 pricing</a> and <a href="https://developers.cloudflare.com/r2/data-migration/">data migration</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="08-bindings-and-dev.html">8 · Bindings and local development</a></div>
+  <div><span>Next</span><a href="10-d1-and-hyperdrive.html">10 · D1 and Hyperdrive: SQL</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 6 · Cloudflare for Cloud Engineers</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
