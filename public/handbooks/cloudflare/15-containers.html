@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Containers and when a Worker is not enough · Cloudflare for Cloud Engineers</title>
+<meta name="description" content="Running a Docker image on the platform, controlled by a Worker, and a rule for when to reach for it.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 6</a> · <a href="index.html">Cloudflare for Cloud Engineers</a></span><span>Part II · Chapter 15</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Developer track</p>
+  <p class="chno">15</p>
+  <h1>Containers and when a Worker is not enough</h1>
+  <p class="promise">Running a Docker image on the platform, controlled by a Worker and a Durable Object. This chapter gives a rule for when a Worker is not enough, explains how containers start on demand and sleep when idle, lists the instance types and prices with a worked example, and covers sandboxes for untrusted code. It closes the developer track.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>State what a Worker can't do and when a Container is the answer.</li><li>Explain the on-demand lifecycle and the role of a Durable Object as control plane.</li><li>Pick an instance type and estimate cost from the published rates.</li><li>Describe how to run untrusted code safely in a sandbox.</li><li>Decide when to leave a workload where it is.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="07-runtime.html">Chapter 7</a> (the runtime's limits) and <a href="11-durable-objects.html">Chapter 11</a> (Durable Objects).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes; a paper lab, nothing here was run</dd>
+      <dt>Provider</dt><dd>Cloudflare, compared with Fargate and Cloud Run</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+<p class="label">At Spokeful</p>
+<p>After two months of Workers, Spokeful has a short list of things that clearly are not Worker-shaped. The first is the invoice renderer, and on Thursday 11 March 2027 the team is deciding whether it belongs on Containers.</p>
+</aside>
+
+<h2 class="sec" id="s15-1"><span class="n">15.1</span>When a Worker is not enough</h2>
+<p class="lead">Workers cover a great deal, but they run only what an isolate can run: JavaScript, TypeScript and WebAssembly, with small per-request limits. Some programs do not fit: a tool that expects Linux and the file system, a language runtime Workers does not support, a native library, a job that needs gigabytes of memory or several cores for minutes. <span class="term">Cloudflare Containers</span> lets you run a Docker image on the platform, controlled by a Worker.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 15.1 · A rule for choosing</caption>
+<thead><tr><th>If the work</th><th>Use</th></tr></thead>
+<tbody>
+<tr><td>is request handling, API logic, routing, auth, transformation</td><td>a Worker</td></tr>
+<tr><td>needs a native binary, a full Linux environment or a language Workers can't run</td><td>a Container</td></tr>
+<tr><td>needs more than 128 MB of memory, or minutes of CPU on several cores</td><td>a Container</td></tr>
+<tr><td>runs untrusted code that you want isolated</td><td>a Container, or a sandbox (section 15.4)</td></tr>
+<tr><td>is a long-running always-on server with steady traffic</td><td>probably your existing cloud's container service; compare the cost</td></tr>
+<tr><td>is a database</td><td>not a container: use D1, Durable Objects or Hyperdrive (<a href="10-d1-and-hyperdrive.html">Chapter 10</a>)</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box box-key">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+<p class="big">Start with a Worker. Reach for a Container when you can name the specific thing a Worker can't do, and keep the Container small and on-demand: the Worker is still the front door.</p>
+</div>
+<h2 class="sec" id="s15-2"><span class="n">15.2</span>How Containers run</h2>
+<p>You declare a container image in the Wrangler configuration, usually a Dockerfile in the project. Wrangler builds and uploads it when you deploy. A container instance is <strong>started on demand</strong>, when a request is sent to it, and <strong>stopped after a period without activity</strong> (it "sleeps"), so you pay only while it runs. There is no pool to size and nothing running overnight, in exchange for a <strong>start-up delay</strong> on the first request after a quiet period. It is a cold start in the container sense, seconds rather than the milliseconds of an isolate.</p>
+<p>A container is managed by a <strong>Durable Object</strong> (<a href="11-durable-objects.html">Chapter 11</a>), which is the control plane: it decides when to start the container, how large it is, what to send it, and when to stop it. A Worker calls the Durable Object, and the object talks to the program inside the container. You get the same one-name, one-place addressing: one container per user, per job or per session.</p>
+<figure class="wide" id="fig15-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 150" role="img" aria-labelledby="fig15-1-t fig15-1-d"><title id="fig15-1-t">A Worker controlling a container</title><desc id="fig15-1-d">A Worker receives a request and calls a Durable Object. The Durable Object starts a container instance if none is running and forwards the work to it. The container stops after a period of idleness.</desc><defs><marker id="c15ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker></defs><rect class="pub" x="10" y="40" width="120" height="70" rx="6"/><text class="t-label" x="70" y="70" text-anchor="middle">Worker</text><text class="t-small" x="70" y="90" text-anchor="middle">front door</text><path class="wire-accent" d="M130 75H215" marker-end="url(#c15ah1)"/><text class="t-small" x="173" y="64" text-anchor="middle">stub.render</text><rect class="priv" x="217" y="40" width="120" height="70" rx="6"/><text class="t-label" x="277" y="70" text-anchor="middle">Durable Object</text><text class="t-small" x="277" y="90" text-anchor="middle">control plane</text><path class="wire-accent" d="M337 75H421" marker-end="url(#c15ah1)"/><text class="t-small" x="380" y="64" text-anchor="middle">start</text><rect class="priv" x="423" y="40" width="120" height="70" rx="6"/><text class="t-label" x="483" y="70" text-anchor="middle">Container</text><text class="t-small" x="483" y="90" text-anchor="middle">your Docker image</text><path class="wire-accent" d="M543 75H628" marker-end="url(#c15ah1)"/><text class="t-small" x="587" y="64" text-anchor="middle">idle</text><rect class="ext" x="630" y="40" width="120" height="70" rx="6"/><text class="t-label" x="690" y="70" text-anchor="middle">Idle: stops</text><text class="t-small" x="690" y="90" text-anchor="middle">no charge idle</text></svg>
+  </div>
+  <figcaption><b>Figure 15.1</b> The Worker stays the front door. A Durable Object starts the container on demand and stops it when it is idle.</figcaption>
+</figure>
+<h2 class="sec" id="s15-3"><span class="n">15.3</span>Instance types, limits and cost</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 15.2 · Instance types</caption>
+<thead><tr><th>Type</th><th>vCPU</th><th>Memory</th><th>Disk</th></tr></thead>
+<tbody>
+<tr><td>lite</td><td>1/16</td><td>256 MiB</td><td>2 GB</td></tr>
+<tr><td>basic</td><td>1/4</td><td>1 GiB</td><td>4 GB</td></tr>
+<tr><td>standard-1</td><td>1/2</td><td>4 GiB</td><td>8 GB</td></tr>
+<tr><td>standard-2</td><td>1</td><td>6 GiB</td><td>12 GB</td></tr>
+<tr><td>standard-3</td><td>2</td><td>8 GiB</td><td>16 GB</td></tr>
+<tr><td>standard-4</td><td>4</td><td>12 GiB</td><td>20 GB</td></tr>
+</tbody>
+</table>
+</div>
+<p>You can also define a <strong>custom instance type</strong> (vCPU, memory and disk individually), within the per-instance maximums of 4 vCPU, 12 GiB of memory and 20 GB of disk, and with at least 3 GiB of memory for every vCPU. These are defaults that can be raised for an account on request; account-wide limits on concurrent memory, CPU and disk are large, and total image storage is 50 GB per account.</p>
+<p>Billing is for the time an instance is <strong>actively running</strong>, measured every 10 ms. <strong>Memory and disk are charged on what you provision</strong> (the instance type), <strong>CPU on what you actually use</strong>. On Workers Paid the monthly allowance includes 25 GiB-hours of memory, 375 vCPU-minutes and 200 GB-hours of disk. Beyond it the published rates are $0.0000025 per GiB-second of memory, $0.000020 per vCPU-second and $0.00000007 per GB-second of disk, plus network egress. There is no free-plan Containers allowance.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 15.3 · A worked cost example (memory and disk only)</caption>
+<thead><tr><th>Step</th><th>Calculation</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Plan</td><td>one <code>standard-1</code> instance (4 GiB, 8 GB) for 100 hours in a month</td><td>—</td></tr>
+<tr><td>Memory used</td><td>4 GiB × 100 h = 400 GiB-hours; minus 25 included = 375 GiB-hours = 1,350,000 GiB-seconds</td><td>× $0.0000025 = $3.375</td></tr>
+<tr><td>Disk used</td><td>8 GB × 100 h = 800 GB-hours; minus 200 included = 600 GB-hours = 2,160,000 GB-seconds</td><td>× $0.00000007 = $0.15</td></tr>
+<tr><td>Total, excluding CPU and egress</td><td></td><td>about $3.53</td></tr>
+</tbody>
+</table>
+</div>
+<p>That is arithmetic from the published rates, not a bill. CPU, egress and the Workers Paid subscription are extra, and rates change; use the pricing page. The point it makes is that a container used for an hour at a time is cheap and one left running all month is not.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: a container is not a Worker with more memory</p>
+<p>It starts slowly, it has a disk that is lost when it stops, it can only run where Containers are available, and it is billed while it runs. If you find yourself running one all day to avoid the cold start, you are paying for an always-on server on a platform designed for scale to zero.</p>
+</div>
+<h2 class="sec" id="s15-4"><span class="n">15.4</span>Sandboxes for untrusted code</h2>
+<p>A recurring use of containers is <strong>running code you did not write</strong>: a user's script, an AI agent's generated program, a build step. A container gives you a Linux process boundary around that code. Cloudflare also offers a Sandbox SDK built on Containers for exactly this, with an API to run commands and read files. The rules that matter: give the sandbox <strong>no outbound internet</strong> unless required (<code>enableInternet: false</code>), no credentials, a short life and a small instance, and treat everything that comes out of it as untrusted input.</p>
+<div class="box box-provider">
+<p class="label">On AWS and Google Cloud</p>
+<p>A Container with a Durable Object in front is Fargate or Cloud Run with a different shape: instead of a service with a minimum and maximum instance count behind a load balancer, you have <strong>many named instances created on demand and stopped when idle</strong>. It suits bursty, per-job workloads and is a poor fit for a steady, always-on service. Containers is a newer product than Fargate or Cloud Run, so read its current limits and feature list before you commit.</p>
+</div>
+<h2 class="sec" id="s15-5"><span class="n">15.5</span>Lab: classify eight workloads, then read the configuration</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 15 · A paper lab</p>
+<p><strong>This lab was not run.</strong> Containers need a Docker image built on your machine and a Cloudflare account to deploy to, and the book's writing environment has neither a Cloudflare connection nor an account. The configuration and the Durable Object below are written from Cloudflare's documentation and are <em>not tested</em>. The classification exercise and the cost arithmetic are real.</p>
+</div>
+<ol class="steps">
+  <li><strong>Classify.</strong> For each workload, write Worker, Container, or "neither", with one line of reason. (a) Resize a photo to three sizes. (b) Render an invoice PDF with a Linux tool that needs fonts and a headless browser. (c) Check a Turnstile token. (d) Run a customer's uploaded Python script. (e) Serve the listing API. (f) Run a nightly 40-minute data export using 6 GiB of memory. (g) Hold a hot counter for a sale. (h) Host the main Django application.</li>
+  <li><strong>Read the configuration.</strong> This is the shape of a container declaration; the image is a Dockerfile in the project:
+<pre><code>{
+  "name": "spokeful-pdf",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "containers": [
+    {
+      "image": "./Dockerfile",
+      "instance_type": "standard-1"
+    }
+  ]
+}</code></pre></li>
+  <li><strong>Read the control plane.</strong> A Durable Object that starts the container on demand with no internet access:
+<pre><code>// NOT RUN: shape taken from Cloudflare's documentation for the durable_object scheduling policy.
+import { DurableObject } from "cloudflare:workers";
+
+export class PdfRenderer extends DurableObject {
+  async render(html) {
+    if (!this.ctx.container.running) {
+      this.ctx.container.start({
+        image: this.ctx.container.images.base,   // the image declared in the configuration
+        enableInternet: false,                   // no outbound internet unless you need it
+        instance: "standard-1",
+      });
+    }
+    // ...then send the work to the program inside the container and return its result.
+  }
+}</code></pre>Note what is missing: nothing keeps the container running when work stops. That is on purpose.</li>
+  <li><strong>Price it.</strong> Reproduce the worked example in Table 15.3 with your own numbers: a <code>standard-2</code> instance (6 GiB, 12 GB) for 40 hours a month. Which line dominates, memory or disk, and what would you change to cut it?</li>
+  <li><strong>On a real account</strong> (<em>not run</em>): deploy the container, call it twice with a pause longer than its idle timeout between, and compare the time of the second call with the first.</li>
+</ol>
+<details><summary>Show a worked answer to step 1</summary>
+<div class="table-wrap">
+<table>
+<caption>Table 15.4 · One reasonable classification</caption>
+<thead><tr><th>Workload</th><th>Choice</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>(a) Resize photos</td><td>neither, or Worker with image transformation</td><td>Cloudflare's image products do this without a container; native libraries like <code>sharp</code> can't run in a Worker</td></tr>
+<tr><td>(b) Render a PDF with a browser</td><td>Container (or Browser Run)</td><td>needs a Linux tool and fonts; a managed browser product may be simpler</td></tr>
+<tr><td>(c) Check a Turnstile token</td><td>Worker</td><td>one small <code>fetch</code></td></tr>
+<tr><td>(d) Run a customer's script</td><td>Container (sandbox)</td><td>untrusted code needs an isolation boundary; no internet, no secrets</td></tr>
+<tr><td>(e) Listing API</td><td>Worker</td><td>request handling</td></tr>
+<tr><td>(f) 40-minute export, 6 GiB</td><td>Container, or a Workflow if it can be chunked</td><td>exceeds a Worker's memory; consider splitting the job into steps first</td></tr>
+<tr><td>(g) Hot counter</td><td>Durable Object</td><td>a state problem, not a compute one</td></tr>
+<tr><td>(h) Main Django app</td><td>neither, for now</td><td>an always-on service; stays on Fargate until a measured reason to move</td></tr>
+</tbody>
+</table>
+</div>
+</details>
+<aside class="box box-story" aria-label="Spokeful, solved">
+<p class="label">At Spokeful: the invoice that needed Linux</p>
+<p>Thursday 11 March 2027. Spokeful's invoices are PDFs rendered by a Linux tool with a headless browser and a font set that took Bas de Wit a week to get right. Mei Lin Tan asks whether it could move off the Fargate task that renders them, since it runs for maybe forty minutes a day in bursts. The classification exercise above takes the team a quarter of an hour, and the answer is the one in the table: a Container, controlled by a Durable Object, one instance per rendering burst.</p>
+<p>Noor Haddad is the one who slows it down. The first estimate is cheap, but the idle timeout is the hidden decision: too short and every invoice pays a start-up delay, too long and the container is a server again. She writes the number into the runbook with a date to review it. And the main Django app? "Stays where it is," she says. "We are not moving a server to a platform for people who don't want servers." Mei Lin writes that on the whiteboard for Part III.</p>
+</aside>
+<h2 class="sec" id="s15-6"><span class="n">15.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 15.4 · Container mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Using a Container for something a Worker can do</td><td>slower start, higher cost, more to operate</td><td>start with a Worker</td></tr>
+<tr><td>Keeping a container warm all day</td><td>you pay for an always-on server</td><td>let it sleep; accept the start-up, or choose another service</td></tr>
+<tr><td>Relying on the container's disk</td><td>data is lost when it stops</td><td>store results in R2, D1 or the Durable Object</td></tr>
+<tr><td>Giving sandboxed code internet and secrets</td><td>untrusted code can exfiltrate data</td><td>no outbound internet, no credentials, short life</td></tr>
+<tr><td>One container for all users</td><td>contention, and a shared failure</td><td>one instance per user, job or session</td></tr>
+<tr><td>Choosing a large instance type by default</td><td>memory and disk are billed as provisioned</td><td>start small and measure</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum15">
+  <h2 class="sec" id="sum15"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Start with a Worker. Use a <strong>Container</strong> when you need a native binary, a full Linux environment, a language Workers can't run, or much more memory or CPU than a request allows.</li>
+    <li>Containers are <strong>started on demand and stop when idle</strong>, with a start-up delay measured in seconds after a quiet period. A <strong>Durable Object</strong> is the control plane that starts, feeds and stops them.</li>
+    <li>Instance types run from <code>lite</code> (1/16 vCPU, 256 MiB) to <code>standard-4</code> (4 vCPU, 12 GiB); custom types fit within those maximums.</li>
+    <li>Billing: time actively running; memory and disk by provisioned size, CPU by use. The Paid plan includes an allowance. Free has none.</li>
+    <li>A container is for bursty, per-job work. An always-on service is usually cheaper elsewhere.</li>
+    <li>For untrusted code, use a sandbox: no internet, no secrets, small and short-lived. Store results outside the container, because its disk is not durable.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Cloudflare Containers</dt><dd>A product that runs a Docker image on Cloudflare's platform, started and controlled by a Worker.</dd>
+    <dt>Instance type</dt><dd>A named size (vCPU, memory, disk) for a container, such as <code>standard-1</code>.</dd>
+    <dt>Scheduling policy</dt><dd>The setting that decides how container instances are placed; <code>durable_object</code> ties each to a Durable Object.</dd>
+    <dt>Control plane</dt><dd>The code, here a Durable Object, that decides when to start, feed and stop a container.</dd>
+    <dt>Sleep</dt><dd>The state a container enters after an idle period, in which it is stopped and no longer billed.</dd>
+    <dt>Sandbox</dt><dd>An isolated environment for running untrusted code.</dd>
+    <dt>GiB-second</dt><dd>The unit in which container memory is billed: gibibytes of memory multiplied by seconds running.</dd>
+    <dt>Custom instance type</dt><dd>A container size defined by individual vCPU, memory and disk values, within limits.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Name two things a Worker cannot do that might justify a Container. <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Run a native binary or a full Linux environment (including languages Workers can't run), and use much more memory or CPU than a request's limits, for example gigabytes of memory for minutes.</p></details>
+    </li>
+    <li>
+      <p>Why does the first request after a quiet period to a container take longer? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Containers are started on demand and stopped when idle. After a quiet period no instance is running, so it must start before it can handle the request. That takes seconds, not the milliseconds of an isolate.</p></details>
+    </li>
+    <li>
+      <p>A team keeps a container warm all day to avoid cold starts. What is wrong? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>They are paying for an always-on server on a platform built for scale to zero. Either accept the start-up delay, shorten the work, or run the always-on service on a platform priced for it.</p></details>
+    </li>
+    <li>
+      <p>Estimate the memory cost of one <code>standard-1</code> instance (4 GiB) running 10 hours a month, ignoring the free allowance. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>4 GiB × 10 h = 40 GiB-hours = 144,000 GiB-seconds, times $0.0000025 is $0.36. With the 25 GiB-hour allowance it would be covered, which is why short bursts are cheap.</p></details>
+    </li>
+    <li>
+      <p>How do you run a customer's script without risking your data? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>In a sandbox container with no outbound internet, no credentials, a small instance type and a short life; pass input in and take output out through the controlling object; treat the output as untrusted; and store nothing you need on its disk.</p></details>
+    </li>
+    <li>
+      <p>Compare Containers with Fargate for a bursty, per-job workload and for a steady web service. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>For bursty per-job work, Containers' on-demand start, sleep when idle and per-job instances suit well. For a steady always-on service with predictable traffic, Fargate or Cloud Run give you instance counts, load balancing and pricing designed for it.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/containers/">Containers</a>, <a href="https://developers.cloudflare.com/containers/platform/limits/">limits and instance types</a>, <a href="https://developers.cloudflare.com/containers/platform/pricing/">pricing</a> and <a href="https://developers.cloudflare.com/sandbox/">Sandbox</a>.</li>
+    <li>This ends the developer track. Architects continue with <a href="index.html#ch16">Chapter 16</a>; DevOps engineers with <a href="index.html#ch22">Chapter 22</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="14-ai.html">14 · AI: Workers AI, AI Gateway, Vectorize and Agents</a></div>
+  <div><span>Next</span><a href="index.html#ch16">16 · From AWS and Google Cloud to Cloudflare</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 6 · Cloudflare for Cloud Engineers</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

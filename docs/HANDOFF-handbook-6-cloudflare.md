@@ -88,6 +88,7 @@ written, not run. Each lab states cost (usually nothing on the free plan, with t
 2. [x] Owner decisions: handbook series, number 6, standalone story, start Part I.
 3. [x] Lab toolchain: Wrangler 4.170.0 installs via npm and `wrangler dev` runs locally (verified). `wrangler whoami` reports not authenticated. cloudflare.com is blocked by the agent proxy (403), so anything on Cloudflare's network is **written, not run** and labelled so. openssl 3.0.13 and Python 3 are available: ch. 2 (RTT model), ch. 4 (cache model) and ch. 5 (TLS modes) labs were run for real and print real output.
 4. [x] Part I (ch. 1–5) written, built, ids/links/markers checked, figures checked at 1280 and 375 px (the narrow figure scrolls inside its frame like the other books).
-5. [ ] Part II (ch. 6–15), III (16–21), IV (22–27), V (28), appendices A–C. Per-part checks in `HANDOFF-handbooks-next.md` §0 item 8.
+5. [x] Part II (ch. 6–15) written 2026-12-03: labs 6–13 ran locally with Wrangler 4.170.0 (real output); ch. 14 (AI) and ch. 15 (Containers) are paper labs, not run; Hyperdrive, deploys, routes, remote bindings and anything on Cloudflare's network are written, not run.
+5b. [ ] Part III (16–21), IV (22–27), V (28), appendices A–C. Per-part checks in `HANDOFF-handbooks-next.md` §0 item 8.
 6. [ ] When Part II starts, drop `next=1` logic if needed and renumber the old outlined Handbooks 6–8 in `HANDOFF-handbooks-next.md` to 7–9.
 7. [ ] Print-clipping check of `all.html` for Part I not yet done.

@@ -56,3 +56,13 @@ Dates are proposals until a chapter writes them; the weekday has been checked wi
 | 3 | Account under cloud-admin@spokeful.example; Noor and Sam are Super Administrators; Bas and Mei Lin members; two-factor on; one token, terraform-spokeful-config, with scope and expiry in the runbook. Domain added, pending, all records DNS-only. |
 | 4 | Proxy turned on for img (Tue 26 Jan 2027); photos HIT. Listing pages cached by rule, sold bike stayed up two hours (Free Edge TTL floor is 2 h). Fix: purge by URL on sale, Cache-Tag on listing pages, rule excludes session cookie, /account, /basket. Open question for the capstone: what if the purge call fails. |
 | 5 | 526 on Thu 4 Feb 2027 (private ACM certificate). Fixed with an Origin CA certificate imported into ACM. Rule: Full (strict) always. Always Use HTTPS, HSTS at one day. Free rate limit spent on /login (Managed Challenge); Turnstile on sign-up with server-side check. Open question: will it survive Bike Week. |
+| 6 | Tue 9 Feb 2027: Bas's first Worker (health and availability), on workers.dev; route `www.spokeful.example/api/availability/*`, Django keeps the rest. Bike Week spring sale is **Mon 22 March 2027**. |
+| 7 | Thu 11 Feb 2027: the Worker sorting 5 MB of search hit error 1102 on Free; sorting went back to the database; Spokeful moved to Workers Paid. |
+| 8 | Mon 15 Feb 2027: Turnstile secret found in `vars` in a PR; revoked, stored as a secret; `.dev.vars` ignored; `wrangler types` added to CI. |
+| 9 | Thu 18 Feb 2027: ~1M photos move from S3 to R2 with Sippy; `new-checkout` flag in KV showed two baskets for a minute; flag now read once per visit and kept in a cookie. |
+| 10 | Tue 23 Feb 2027: truth stays in Postgres on RDS; D1 holds a bike-status read model updated by Django; Hyperdrive via tunnel for a few listing queries; checkout always asks Postgres. |
+| 11 | Thu 25 Feb 2027: one Durable Object per bike (sale) reserves stock; no double sale. Open: payment failing after a reservation. |
+| 12 | Tue 2 Mar 2027: order is a four-step Workflow (reserve, charge, mark sold, receipt) with compensation and a 10-minute unpaid expiry; emails on a queue with a dead-letter queue; nightly sweep is a cron that starts a Workflow. |
+| 13 | Thu 4 Mar 2027: Bike Week landing page rebuilt as static assets plus one cached API route in the Worker. |
+| 14 | Tue 9 Mar 2027: "ask about this bike" via retrieval; AI Gateway with a daily limit and cache; prompt logging off until Sam and Mei Lin decide; the assistant never states price or availability. |
+| 15 | Thu 11 Mar 2027: invoice renderer becomes a Container controlled by a Durable Object; idle timeout number recorded for review; Django stays on Fargate. |

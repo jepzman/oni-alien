@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>AI: Workers AI, AI Gateway, Vectorize and Agents · Cloudflare for Cloud Engineers</title>
+<meta name="description" content="Running models next to your code, putting a gateway in front of any model provider, and building retrieval and agents.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 6</a> · <a href="index.html">Cloudflare for Cloud Engineers</a></span><span>Part II · Chapter 14</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Developer track</p>
+  <p class="chno">14</p>
+  <h1>AI: Workers AI, AI Gateway, Vectorize and Agents</h1>
+  <p class="promise">Four building blocks for AI features, all reachable from a Worker: Workers AI to run models, AI Gateway to put controls and a cache in front of any model provider, Vectorize to search by meaning, and the Agents SDK for stateful agents on Durable Objects. This chapter explains each, how the pieces make a retrieval feature, what they cost, and where the risks are.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Name the four AI products and what each is for.</li><li>Explain how Workers AI is billed in Neurons and estimate a bill.</li><li>Say what AI Gateway adds in front of a model and what to decide before logging.</li><li>Describe retrieval-augmented generation with Vectorize.</li><li>Explain what the Agents SDK builds on and the cautions that apply.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="08-bindings-and-dev.html">Chapter 8</a> (bindings, remote bindings) and <a href="11-durable-objects.html">Chapter 11</a> (Durable Objects).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes; a paper lab, nothing here was run</dd>
+      <dt>Provider</dt><dd>Cloudflare, compared with Bedrock, Vertex AI and vector databases</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+<p class="label">At Spokeful</p>
+<p>Customers ask support the same few questions about bikes every day, and the answers sit in the listings. On Tuesday 9 March 2027 the team wonders whether an assistant could answer them. Nobody wants to build a feature that costs a fortune or says something false.</p>
+</aside>
+
+<h2 class="sec" id="s14-1"><span class="n">14.1</span>AI on the platform: four pieces</h2>
+<p class="lead">Cloudflare has put several AI building blocks on the same platform as Workers, so a Worker can call a model, cache and monitor model calls, search by meaning and run long-lived agents, using the bindings you already know. They are separate products, and each solves a different problem.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 14.1 · The AI building blocks</caption>
+<thead><tr><th>Product</th><th>What it is for</th><th>AWS and Google Cloud neighbour</th></tr></thead>
+<tbody>
+<tr><td><strong>Workers AI</strong></td><td>running open models (text, embeddings, images, speech) on Cloudflare's GPUs, called from a Worker with <code>env.AI.run()</code>, billed in Neurons</td><td>Bedrock with open models; Vertex AI Model Garden</td></tr>
+<tr><td><strong>AI Gateway</strong></td><td>a proxy in front of any model provider (Cloudflare's or others'): caching, rate limiting, retries, fallbacks, logging and analytics</td><td>no direct equivalent; an API gateway plus a caching layer you build</td></tr>
+<tr><td><strong>Vectorize</strong></td><td>a vector database for similarity search over embeddings</td><td>OpenSearch vector search, pgvector, Vertex AI Vector Search</td></tr>
+<tr><td><strong>Agents SDK</strong></td><td>a framework for stateful agents built on Durable Objects: persistent state, tools, schedules, WebSockets</td><td>Bedrock Agents; Vertex AI Agent Builder</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s14-2"><span class="n">14.2</span>Workers AI</h2>
+<p>You call a model by name. The binding is declared in the configuration and has no local simulation, so during local development you set <code>"remote": true</code> and your Worker, running on your machine, calls the real service (and uses real Neurons).</p>
+<p>Pricing is a <strong>Neuron</strong>: a unit that Cloudflare maps from each model's own measure (tokens, images, audio seconds). The rate is <strong>$0.011 per 1,000 Neurons</strong>, and every account gets <strong>10,000 Neurons a day free</strong>, on both Workers plans, resetting at midnight UTC. Beyond that you need the Paid plan, and a few of the largest models are available only on Paid; the model catalog tells you which. Use the pricing page to convert a model's tokens to Neurons, since the rate differs by model.</p>
+<div class="box box-key">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+<p class="big">Neurons are a billing unit, not a speed or quality measure. Compare models by cost per task and by quality on your task, not by name.</p>
+</div>
+<h2 class="sec" id="s14-3"><span class="n">14.3</span>AI Gateway</h2>
+<p>Once an application calls models in several places, you want to see and control those calls in one place. <strong>AI Gateway</strong> sits between your code and the model provider. You send requests to a gateway address instead of the provider's, and it adds the controls you would otherwise build yourself.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 14.2 · What a gateway adds</caption>
+<thead><tr><th>Feature</th><th>Why you want it</th></tr></thead>
+<tbody>
+<tr><td>Caching</td><td>an identical request returns a stored response, saving money and time; the cacheable request size is up to 25 MB and the cache lifetime up to a month</td></tr>
+<tr><td>Rate limiting</td><td>protects your budget and your provider's quota from a runaway loop or an abusive client</td></tr>
+<tr><td>Retries and fallbacks</td><td>when one provider or model fails, the request can go to another</td></tr>
+<tr><td>Logging and analytics</td><td>see prompts, responses, tokens, cost and latency per request, with custom metadata (up to five entries per request)</td></tr>
+<tr><td>Bring your own keys</td><td>use your own provider credentials, stored at the gateway rather than in your code</td></tr>
+</tbody>
+</table>
+</div>
+<p>Gateways are limited by plan (10 on Free, 20 on Paid per account). Logging has its own limits and pricing, which follow Workers Logs for gateways created from September 2026, so check the current terms before turning on full logging for a busy gateway. One thing to decide on purpose: <strong>logging prompts and responses stores your users' text</strong>. Decide what may be logged, for how long, and who can read it, before you enable it.</p>
+<h2 class="sec" id="s14-4"><span class="n">14.4</span>Vectorize and retrieval</h2>
+<p>A language model knows only what it was trained on. To answer questions about <em>your</em> data, such as Spokeful's sixty thousand bike descriptions, you use <strong>retrieval-augmented generation</strong> (RAG): find the pieces of your data most relevant to the question, and give them to the model along with the question.</p>
+<ol class="steps">
+  <li><strong>Index.</strong> Turn each document into an <em>embedding</em> (a list of numbers that places it by meaning) with an embedding model, and store the vector and the document's metadata in a Vectorize index.</li>
+  <li><strong>Retrieve.</strong> At question time, embed the question the same way and ask Vectorize for the nearest vectors.</li>
+  <li><strong>Generate.</strong> Put the retrieved text into the prompt and ask a text model to answer using only that text.</li>
+</ol>
+<p>A Vectorize index holds up to 10 million vectors of up to 1,536 dimensions. The index's dimension and distance metric are fixed when you create it and must match the embedding model, so choose the embedding model first. Cloudflare also offers <strong>AI Search</strong>, a managed service that handles the indexing and retrieval for you from your files or website, if you would rather not assemble the three steps yourself.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: retrieval is not a guarantee of truth</p>
+<p>A model told to answer "only from the listings" can still be wrong, or invent details when the retrieved text is thin. Test with questions whose answers are not in the data and check that it says so; show the sources to the user; and never let a generated answer drive a payment or a promise without a check.</p>
+</div>
+<h2 class="sec" id="s14-5"><span class="n">14.5</span>The Agents SDK</h2>
+<p>An <strong>agent</strong> is a program that uses a model to decide what to do, call tools and carry on across many steps and conversations. That needs state, scheduling and long-lived connections, which is what Durable Objects (<a href="11-durable-objects.html">Chapter 11</a>) provide. The <strong>Agents SDK</strong> packages those into a base class: each agent is a Durable Object with its own storage, WebSocket connections for streaming to clients, scheduled tasks, and a way to expose tools. Because an agent is an object with a name, there is one per user, per conversation or per task, and idle agents cost nothing.</p>
+<p>Treat agents with the caution you would give any program that acts on its own: give it the narrowest set of tools, validate what the model asks for before doing it, and put a person in the loop for anything irreversible.</p>
+<div class="box box-provider">
+<p class="label">On AWS and Google Cloud</p>
+<p>Workers AI plays the role of Bedrock or Vertex AI for open models, but the <strong>catalogue is narrower</strong>: if you need a particular proprietary model, you reach it through AI Gateway (to the provider) rather than hosting it on Cloudflare. The advantages are that the call is a binding (no keys, no VPC), billing is in one place, and the gateway adds controls that otherwise take a project to build.</p>
+</div>
+<h2 class="sec" id="s14-6"><span class="n">14.6</span>Lab: design and cost an "ask about bikes" feature</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 14 · A paper lab: retrieve, generate, and price it</p>
+<p><strong>This lab was not run.</strong> Workers AI, Vectorize and AI Gateway have no local simulation and need a Cloudflare account, which the book's writing environment cannot reach. Instead, you'll read the Worker below (written from the documentation, <em>not tested</em>), predict how it behaves, and then work out the cost of running it with real arithmetic.</p>
+</div>
+<ol class="steps">
+  <li><strong>The configuration.</strong> Both bindings set <code>remote: true</code>, as the documentation recommends for these products.
+<pre><code>{
+  "name": "spokeful-ask",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "ai": { "binding": "AI", "remote": true },
+  "vectorize": [{ "binding": "BIKES_INDEX", "index_name": "bike-descriptions", "remote": true }]
+}</code></pre></li>
+  <li><strong>The Worker.</strong> Read it and mark where each of the three steps (index, retrieve, generate) happens. Notice that the index is only <em>queried</em> here; indexing is done separately.
+<pre><code>// NOT RUN: written from Cloudflare's documentation. Model names change; check the catalog.
+export default {
+  async fetch(request, env) {
+    const { question } = await request.json();
+
+    // 1. Turn the question into a vector (embedding model)
+    const emb = await env.AI.run("@cf/baai/bge-base-en-v1.5", { text: [question] });
+
+    // 2. Find the closest bike descriptions in a Vectorize index
+    const hits = await env.BIKES_INDEX.query(emb.data[0], { topK: 3, returnMetadata: "all" });
+    const context = hits.matches.map((m) =&gt; m.metadata.description).join("\n");
+
+    // 3. Ask a text model, with those descriptions as the only source
+    const answer = await env.AI.run("@cf/google/gemma-4-26b-a4b-it", {
+      messages: [
+        { role: "system", content: "Answer using only the listings provided. If they do not contain the answer, say so." },
+        { role: "user", content: `Listings:\n${context}\n\nQuestion: ${question}` },
+      ],
+    });
+    return Response.json(answer);
+  },
+};</code></pre></li>
+  <li><strong>Predict the failure modes.</strong> Write down three questions the feature would answer badly (one whose answer is not in the data, one that needs arithmetic across several bikes, one in Dutch if your descriptions are in English) and what you'd change for each.</li>
+  <li><strong>Price it.</strong> Suppose, <em>hypothetically</em>, that one question uses 400 Neurons (check your model's real figure on the pricing page). With 10,000 free Neurons a day and $0.011 per 1,000 beyond that:
+<p class="code-title"><span>Output</span><span>arithmetic, not a measurement</span></p>
+<pre><code>    5,000 questions a day  -&gt;   2,000,000 Neurons  -&gt;  $21.89 a day
+   50,000 questions a day  -&gt;  20,000,000 Neurons  -&gt; $219.89 a day
+  (free allowance: 10,000 Neurons a day; 400 Neurons per question is invented for this exercise)</code></pre>The numbers are a model of the pricing formula, not a quote. Do the same with your own figures, then work out what a one-hour cache of repeated questions in AI Gateway would save if 60% of questions repeat.</li>
+  <li><strong>On a real account</strong> (<em>not run</em>): create a Vectorize index with the embedding model's dimension, index fifty listings, deploy the Worker with a gateway in front, and compare the cost and the answers with and without the cache.</li>
+</ol>
+<aside class="box box-story" aria-label="Spokeful, solved">
+<p class="label">At Spokeful: "ask about this bike"</p>
+<p>Tuesday 9 March 2027. Ravi Nair has a proposal that gets an unusual amount of agreement: customers ask the same questions over and over ("Does it have a rear rack? Is it good for a 175 cm rider?"), and the answers are in the listings. Could the site answer them?</p>
+<p>Bas de Wit sketches the retrieval design from this chapter in an hour. Noor Haddad's first question is not about the model, it is about the bill and the blast radius: she puts AI Gateway in front with a daily limit and a cache, restricts the feature to listing text only, and switches prompt logging off until Sam Okafor and Mei Lin Tan have decided what customer text may be stored. Mei Lin adds a rule to the design: <em>the assistant never states a price or availability; it links to the listing.</em></p>
+</aside>
+<h2 class="sec" id="s14-7"><span class="n">14.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 14.3 · AI feature mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>No limit on model calls</td><td>a loop or abuse empties the budget</td><td>AI Gateway rate limits and a daily cap</td></tr>
+<tr><td>Embedding model and index mismatch</td><td>wrong dimension: inserts fail or results are meaningless</td><td>create the index for the embedding model you will use</td></tr>
+<tr><td>Trusting generated answers</td><td>invented details reach customers</td><td>ground in retrieved text, show sources, test with unanswerable questions</td></tr>
+<tr><td>Logging all prompts by default</td><td>users' personal data is stored without a decision</td><td>decide what is logged, retention and access first</td></tr>
+<tr><td>Calling the model for repeat questions</td><td>you pay for the same answer many times</td><td>cache in AI Gateway</td></tr>
+<tr><td>Giving an agent broad tools</td><td>a mistaken or manipulated agent causes harm</td><td>narrow tools, validate arguments, human approval for irreversible actions</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum14">
+  <h2 class="sec" id="sum14"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Workers AI</strong> runs models from a Worker (<code>env.AI.run</code>), billed in <strong>Neurons</strong> at $0.011 per 1,000 with 10,000 free a day; a few large models need the Paid plan. There is no local simulation, so use <code>remote: true</code>.</li>
+    <li><strong>AI Gateway</strong> proxies any provider and adds caching, rate limiting, retries and fallbacks, and logging. Decide what you log before you turn it on.</li>
+    <li><strong>Vectorize</strong> stores embeddings (up to 10 million vectors, 1,536 dimensions); the index must match the embedding model.</li>
+    <li><strong>RAG</strong> is index, retrieve, generate. It improves answers but does not guarantee truth: test, cite and don't act on generated claims.</li>
+    <li>The <strong>Agents SDK</strong> builds stateful agents on Durable Objects. Give agents narrow tools and keep a person in the loop for irreversible actions.</li>
+    <li>Cache repeated questions and cap spending: the cheapest model call is the one you don't make.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Workers AI</dt><dd>Cloudflare's service for running AI models from a Worker, billed in Neurons.</dd>
+    <dt>Neuron</dt><dd>The billing unit of Workers AI, mapped from each model's tokens, images or audio seconds.</dd>
+    <dt>AI Gateway</dt><dd>A proxy in front of model providers that adds caching, rate limiting, fallbacks and logging.</dd>
+    <dt>Embedding</dt><dd>A list of numbers that represents the meaning of text so similar texts are close together.</dd>
+    <dt>Vectorize</dt><dd>Cloudflare's vector database for similarity search over embeddings.</dd>
+    <dt>RAG</dt><dd>Retrieval-augmented generation: retrieving relevant data and giving it to a model with the question.</dd>
+    <dt>Agent</dt><dd>A program that uses a model to decide actions and call tools across many steps.</dd>
+    <dt>Agents SDK</dt><dd>A framework for building stateful agents on Durable Objects.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What does AI Gateway add that calling a provider directly does not? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A single place for caching, rate limiting, retries and fallbacks, and logging and analytics for model calls, in front of any provider, without writing that machinery yourself.</p></details>
+    </li>
+    <li>
+      <p>Why does a Workers AI binding need <code>remote: true</code> in local development? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>There is no local simulation of Workers AI. With <code>remote: true</code> the Worker runs locally but the calls go to the real service.</p></details>
+    </li>
+    <li>
+      <p>You created a Vectorize index with 768 dimensions but your embedding model outputs 1,024. What happens? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Inserts and queries fail or are meaningless: the index dimension must match the model's output. Recreate the index for the embedding model you chose.</p></details>
+    </li>
+    <li>
+      <p>Compare answering product questions with a retrieval pipeline versus fine-tuning a model on your listings. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Retrieval keeps your data outside the model: you update the index when listings change, and you can show sources. Fine-tuning bakes data into the model, so changes need retraining and answers can't be traced to a source. For changing, factual data, retrieval is usually the better fit.</p></details>
+    </li>
+    <li>
+      <p>Estimate the daily cost of 20,000 questions at 400 Neurons each, with the free allowance. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>8,000,000 Neurons; minus 10,000 free is 7,990,000; at $0.011 per 1,000 that is about $87.89 a day. A cache that stops 60% of the repeats would cut it substantially.</p></details>
+    </li>
+    <li>
+      <p>Design safeguards for a customer-facing assistant that answers questions about bikes. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Ground answers in retrieved listing text and show sources; refuse and say so when the text lacks an answer; never state price or availability, link to the listing; rate-limit and cap spend at the gateway; cache repeats; decide logging and retention for prompts; test with unanswerable and adversarial questions.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/workers-ai/">Workers AI</a>, <a href="https://developers.cloudflare.com/workers-ai/platform/pricing/">Workers AI pricing</a>, <a href="https://developers.cloudflare.com/ai-gateway/">AI Gateway</a>, <a href="https://developers.cloudflare.com/vectorize/">Vectorize</a> and <a href="https://developers.cloudflare.com/agents/">Agents</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="13-front-ends.html">13 · Front ends: static assets and full-stack frameworks</a></div>
+  <div><span>Next</span><a href="15-containers.html">15 · Containers and when a Worker is not enough</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 6 · Cloudflare for Cloud Engineers</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
