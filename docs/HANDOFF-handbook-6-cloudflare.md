@@ -1,4 +1,4 @@
-# Handoff: Handbook 9 · Cloudflare for Cloud Engineers
+# Handoff: Handbook 6 · Cloudflare for Cloud Engineers
 
 Status as of **2026-12-03**: **outline drafted, awaiting owner review. No chapters written.** The book is registered and shows
 on the shelf as "coming soon · 28 chapters planned". Read first: `docs/HANDOFF-handbooks.md` §1–2 (voice, building blocks, look)
@@ -38,14 +38,13 @@ Editing `bujo.css` changes its cache-busting hash, so a full build rewrites abou
 Every chapter has an "On AWS and Google Cloud" comparison where they differ (the repo's `.box-provider` block), because the reader's
 anchor is the cloud they already know. Appendix B is the long-form translation table; chapter 16 is the readable version.
 
-## 4. Story (proposal, not yet in the casebook)
+## 4. Story (decided)
 
-Stagedoor (see `docs/stagedoor-casebook.md`) already runs on AWS from 2027 and has on-sale nights with bot traffic. That is a natural
-fit for Cloudflare: put it in front of the AWS origin, then move the pieces that suit the edge (a waiting room or queue, the door
-scanning API, image delivery) onto Workers, and keep the database where it is. Proposed time: **2028, after Handbook 4's events**.
-**Before writing chapter 1, read the casebook and check every date and person against it**, then add this book's facts under a new
-section. Tiago and Rafaela are the obvious leads; Javier (Door team, scanning API) owns the Workers migration.
-Do not give Cloudflare a role in any earlier book's story.
+Standalone: **Spokeful**, a refurbished-bicycle marketplace in Utrecht, told through 2027. Full people, dates and per-chapter facts are in
+`docs/cloudflare-casebook.md`; read it before writing any chapter and add rows to its section 4 as you go. Do not give Cloudflare a role in
+any other book's story. Pronouns: Sam they/them; Noor, Mei Lin she/her; Bas, Ravi he/him.
+
+Open questions planted for the capstone (ch. 28): what if the purge call on sale fails; will the Free-plan rate limit and rules survive Bike Week.
 
 ## 5. Facts and accuracy rules
 
@@ -76,16 +75,19 @@ written, not run. Each lab states cost (usually nothing on the free plan, with t
 | # | Question | Default if you don't mind |
 | --- | --- | --- |
 | 1 | Built in this repo's handbook series instead of Starlight (§1) | yes |
-| 2 | Number and key: Handbook **9**, `cloudflare` (6–8 are still outlines) | 9 |
+| 2 | Number and key: Handbook **6**, `cloudflare` (decided; the old outlined 6–8 become 7–9 when they start) | done |
 | 3 | 28 chapters in five parts (§3); anything to add or cut | keep |
-| 4 | Stagedoor as the running story, in 2028 (§4) | yes |
+| 4 | Standalone Spokeful story (§4) | decided |
 | 5 | Labs: local and free-plan only, deploy steps written not run (§6) | yes |
 | 6 | Cover colour: amber and Cloudflare orange | keep |
 | 7 | Start writing Part I | when you say start |
 
 ## 8. Progress
 
-1. [x] Outline, registration, cover, shelf card (2026-12-03).
-2. [ ] Owner review of §7.
-3. [ ] Check the lab toolchain (§6); add Stagedoor 2028 facts to the casebook.
-4. [ ] Part I (ch. 1–5), then Part II, III, IV, V, with the per-part checks in `HANDOFF-handbooks-next.md` §0 item 8.
+1. [x] Outline, registration, cover, shelf card.
+2. [x] Owner decisions: handbook series, number 6, standalone story, start Part I.
+3. [x] Lab toolchain: Wrangler 4.170.0 installs via npm and `wrangler dev` runs locally (verified). `wrangler whoami` reports not authenticated. cloudflare.com is blocked by the agent proxy (403), so anything on Cloudflare's network is **written, not run** and labelled so. openssl 3.0.13 and Python 3 are available: ch. 2 (RTT model), ch. 4 (cache model) and ch. 5 (TLS modes) labs were run for real and print real output.
+4. [x] Part I (ch. 1–5) written, built, ids/links/markers checked, figures checked at 1280 and 375 px (the narrow figure scrolls inside its frame like the other books).
+5. [ ] Part II (ch. 6–15), III (16–21), IV (22–27), V (28), appendices A–C. Per-part checks in `HANDOFF-handbooks-next.md` §0 item 8.
+6. [ ] When Part II starts, drop `next=1` logic if needed and renumber the old outlined Handbooks 6–8 in `HANDOFF-handbooks-next.md` to 7–9.
+7. [ ] Print-clipping check of `all.html` for Part I not yet done.
