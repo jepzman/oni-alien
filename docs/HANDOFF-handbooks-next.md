@@ -289,4 +289,4 @@ to EKS". Also, Handbook 2 ch. 17 deploys `larder-core` to ECS in 2027 while Book
 
 ## Handbook 6 · Cloudflare (in progress)
 
-Handbook 6 (`cloudflare`) took the next number while the outlines below were still unwritten, so when you start the PostgreSQL, observability and CI/CD handbooks they become **7, 8 and 9** (update `no`, the `.book--hbN` cover class and the shelf order). Handoff: `docs/HANDOFF-handbook-6-cloudflare.md`. Part I (ch. 1–5) is written.
+Handbook 6 (`cloudflare`) took the next number while the outlines below were still unwritten, so when you start the PostgreSQL, observability and CI/CD handbooks they become **7, 8 and 9** (update `no`, the `.book--hbN` cover class and the shelf order). Handoff: `docs/HANDOFF-handbook-6-cloudflare.md`. All 28 chapters and appendices are written; see its handoff for what remains.

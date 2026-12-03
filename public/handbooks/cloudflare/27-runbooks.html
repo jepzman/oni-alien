@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Runbooks: incidents, rollbacks and attacks · Cloudflare for Cloud Engineers</title>
+<meta name="description" content="What to do at 03:00: a bad deployment, a cache that serves the wrong thing, a rule that blocks real customers, an attack in progress.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 6</a> · <a href="index.html">Cloudflare for Cloud Engineers</a></span><span>Part IV · Chapter 27</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · DevOps track</p>
+  <p class="chno">27</p>
+  <h1>Runbooks: incidents, rollbacks and attacks</h1>
+  <p class="promise">What to do at 03:00. This chapter gives short runbooks for a bad deployment, a cache serving the wrong content, diagnosing with the request path, and an attack in progress, then covers failing open versus closed, communicating during an incident and a blameless review template, and ends with a drill. It closes the DevOps track.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Write a runbook in five parts and keep it short enough to follow under stress.</li><li>Roll back a Worker and say what the rollback leaves untouched.</li><li>Purge with the narrowest scope and verify that it worked.</li><li>Diagnose a failure from an error code and the request path.</li><li>Respond to an attack without weakening the origin, and decide fail-open or fail-closed per route.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="04-dns-proxy-cache.html">Chapter 4</a>, <a href="24-ci-cd.html">Chapter 24</a>, <a href="25-observability.html">Chapter 25</a> and <a href="26-operations.html">Chapter 26</a>.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes; the fail-open lab ran locally, no rollback, purge or attack rule was run</dd>
+      <dt>Provider</dt><dd>Cloudflare, with runbooks that compare to any cloud's</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+<p class="label">At Spokeful</p>
+<p>Spokeful has a pipeline, rules in code, logs worth reading and tokens in order. On Tuesday 11 May 2027, Noor Haddad wants to find out whether any of it works at 03:00 when the person on call is someone who did not build it.</p>
+</aside>
+
+<h2 class="sec" id="s27-1"><span class="n">27.1</span>What a runbook is for</h2>
+<p class="lead">A runbook is a page you can follow at 03:00 with half your brain. It does not explain; it says <em>what to look at, what to do, and how to know it worked</em>. This chapter gives you the runbooks Cloudflare systems most often need, in the order that you reach for them, and ends with a drill so that the first time you follow one is not the night you need it.</p>
+<p>Every runbook below has the same five parts: <strong>symptom</strong> (what you see), <strong>first check</strong> (the one thing to look at), <strong>action</strong> (the smallest safe change), <strong>verify</strong> (how you know it worked) and <strong>afterwards</strong> (what to record). Keep them short enough to read in a minute.</p>
+<h2 class="sec" id="s27-2"><span class="n">27.2</span>Runbook 1: a bad deployment</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 27.1 · Bad deployment</caption>
+<thead><tr><th>Part</th><th>Content</th></tr></thead>
+<tbody>
+<tr><td>Symptom</td><td>errors or latency rise right after a release; metrics show the release marker and the change</td></tr>
+<tr><td>First check</td><td>the Worker's metrics by <em>version</em> and the release annotation: is the new version the one failing?</td></tr>
+<tr><td>Action</td><td><code>npx wrangler rollback</code> (or the dashboard's Deployments tab) to the last good version. If a gradual deployment is in progress, a rollback replaces the split with the selected version at 100%.</td></tr>
+<tr><td>Verify</td><td>error rate and latency return to normal within a few minutes; the rollback appears as a release event</td></tr>
+<tr><td>Careful</td><td>a rollback does not undo data written by the bad version, assets that older pages already requested, or Durable Object lifecycle migrations (you can't go back past one)</td></tr>
+<tr><td>Afterwards</td><td>tag the bad version, write what the pipeline should have caught</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s27-3"><span class="n">27.3</span>Runbook 2: the cache is serving the wrong thing</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 27.2 · Wrong content from cache</caption>
+<thead><tr><th>Part</th><th>Content</th></tr></thead>
+<tbody>
+<tr><td>Symptom</td><td>a sold bike still shown as available; an old price; one visitor sees another's page</td></tr>
+<tr><td>First check</td><td><code>curl -sI</code> the URL and read <code>cf-cache-status</code> and <code>age</code>. HIT with a large age confirms it is cached</td></tr>
+<tr><td>Action</td><td><strong>if a personalised page was cached, stop first:</strong> disable the cache rule, then purge. Otherwise purge the narrowest scope that fixes it: <em>by URL</em> for one page, <em>by tag</em> for a group, <em>by prefix</em> for a section. Purge everything only as a last resort: the origin takes the full load</td></tr>
+<tr><td>Verify</td><td>request again and confirm <code>cf-cache-status</code> is no longer HIT; remember that browsers keep their own copy until its lifetime ends, which a purge does not touch</td></tr>
+<tr><td>Afterwards</td><td>fix the cache rule's exclusions; add a test for the page that leaked</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s27-4"><span class="n">27.4</span>Runbook 3: diagnose with the request path</h2>
+<p>When something is broken and you do not know where, walk the path from the outside in. The error code is the best clue, because Cloudflare errors say which hop failed.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 27.3 · Reading the symptom</caption>
+<thead><tr><th>You see</th><th>It usually means</th><th>Look at</th></tr></thead>
+<tbody>
+<tr><td><strong>525</strong></td><td>TLS handshake with the origin failed</td><td>the origin's TLS on 443, and the SSL/TLS mode (<a href="05-tls-and-security-basics.html">Chapter 5</a>)</td></tr>
+<tr><td><strong>526</strong></td><td>origin certificate failed validation in Full (strict)</td><td>expiry, issuer, and the certificate's names</td></tr>
+<tr><td><strong>521</strong></td><td>the origin refused the connection</td><td>origin up? firewall allowing Cloudflare? listening on the right port?</td></tr>
+<tr><td><strong>1102</strong></td><td>a Worker exceeded CPU or memory</td><td>the Worker's CPU metrics and recent code changes (<a href="07-runtime.html">Chapter 7</a>)</td></tr>
+<tr><td><strong>cf-cache-status: DYNAMIC</strong> on something you expected cached</td><td>not eligible for cache</td><td>extension, method, Cache Rule (<a href="04-dns-proxy-cache.html">Chapter 4</a>)</td></tr>
+<tr><td><strong>A challenge page for real customers</strong></td><td>a WAF or rate-limit rule is too broad</td><td>the rule's recent matches; put it in Log mode</td></tr>
+</tbody>
+</table>
+</div>
+<p>Two tools turn this into evidence. The <code>cf-ray</code> header on any response identifies the request and its data centre, so a customer can send you one value and you can find their request in the logs. And a request made with <code>curl -sI</code> shows what the edge sent, which is not necessarily what a browser saw.</p>
+<h2 class="sec" id="s27-5"><span class="n">27.5</span>Runbook 4: an attack in progress</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 27.4 · Under attack</caption>
+<thead><tr><th>Step</th><th>Action</th><th>Note</th></tr></thead>
+<tbody>
+<tr><td>1. Confirm it is an attack</td><td>compare requests with challenges and blocks (<a href="25-observability.html">Chapter 25</a>)</td><td>a sale produces the same graph as a flood; look at who, not how many</td></tr>
+<tr><td>2. Raise the cheapest defence</td><td>raise the security level or turn on Under Attack mode, which challenges every visitor</td><td>blunt: real customers see a challenge page; expect lower conversion</td></tr>
+<tr><td>3. Tighten what is specific</td><td>a rate-limit rule on the targeted path; a custom rule on a country, ASN or user agent, in <strong>Log</strong> first if you have the minute, otherwise <strong>Managed Challenge</strong></td><td>prefer a challenge to a block for anything a person could trigger</td></tr>
+<tr><td>4. Protect the origin</td><td>confirm it only accepts Cloudflare (<a href="20-alongside-the-clouds.html">Chapter 20</a>); cache aggressively on the targeted pages</td><td>DDoS protection is on by default and unmetered; application attacks are yours to rule</td></tr>
+<tr><td>5. Record every change</td><td>a ticket per change, with a deadline to revert</td><td>so emergency changes become code or are removed (<a href="23-terraform.html">Chapter 23</a>)</td></tr>
+<tr><td>6. Wind down</td><td>remove the emergency rules in the reverse order</td><td>leave the lessons, not the rules</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: don't weaken the origin to be nice to customers</p>
+<p>Under pressure it is tempting to "just open the origin for a minute" to bypass a rule that is blocking buyers. That minute is exactly when an attacker who has the address gets through. Change the rule, not the origin.</p>
+</div>
+<h2 class="sec" id="s27-6"><span class="n">27.6</span>Failing open, and failing closed</h2>
+<p>Every protective helper (a blocklist, a rate limiter, an authentication check, a feature flag) can itself fail. The runbook question is decided in <em>advance</em>: when it fails, does traffic <strong>pass</strong> (fail open: keeps the site up, weakens protection) or <strong>stop</strong> (fail closed: keeps protection, takes the site down)? There is no universal answer. A good default is to <strong>fail open for browsing and fail closed where a mistake is expensive</strong>, such as login, payment and admin. Write the decision per route, make it visible in code and logs, and test it, as the lab does.</p>
+<h2 class="sec" id="s27-7"><span class="n">27.7</span>Communicating during an incident</h2>
+<ol class="steps">
+  <li><strong>Name one incident lead.</strong> One person decides; others act and report.</li>
+  <li><strong>Post a first update in ten minutes</strong> even if it only says "we know, we are looking", on one channel and, for customers, one status page.</li>
+  <li><strong>Say what you know, what you don't and when the next update is.</strong> Then keep to the time.</li>
+  <li><strong>Avoid blame and guesses</strong> in public updates.</li>
+  <li><strong>Stop and write down</strong> the timeline as you go: the post-incident review is made of it.</li>
+</ol>
+<h2 class="sec" id="s27-8"><span class="n">27.8</span>A post-incident review template</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 27.5 · Short, blameless, useful</caption>
+<thead><tr><th>Section</th><th>Content</th></tr></thead>
+<tbody>
+<tr><td>Summary</td><td>two sentences: what happened, how long, who was affected</td></tr>
+<tr><td>Timeline</td><td>times in one time zone: detected, acknowledged, mitigated, resolved</td></tr>
+<tr><td>Impact</td><td>customers, money, data; numbers if you have them</td></tr>
+<tr><td>Causes</td><td>what made it possible (several), not who</td></tr>
+<tr><td>What went well</td><td>detection, the runbook, a person's good call</td></tr>
+<tr><td>What went badly</td><td>gaps in alerts, tooling and access</td></tr>
+<tr><td>Actions</td><td>each with an owner and a date; at most five</td></tr>
+<tr><td>What we learned about Cloudflare</td><td>a behaviour or limit we didn't know: add it to the architecture record</td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="sec" id="s27-9"><span class="n">27.9</span>Lab: a dependency fails, open and closed</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 27 · Fail open, fail closed</p>
+<p><strong>You'll</strong> run a Worker that reads a blocklist from KV, make KV "fail" on demand with a request header, and watch the two policies behave differently on the login and on ordinary pages. <strong>You need</strong> Node.js 20 or newer. <strong>Cost:</strong> nothing.</p>
+<p><strong>The lab was run</strong> locally (Wrangler 4.170.0) and its output is real. The KV failure is <strong>simulated</strong> by a header the Worker itself reads, so it shows the <em>logic</em> of a failure policy, not a real KV outage. A rollback, a purge, Under Attack mode and rate-limit rules need a real account and were <em>not run</em>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Configuration</strong> (the default mode is <code>open</code>):
+<pre><code>{ "name": "spokeful-failopen-lab", "main": "src/index.js", "compatibility_date": "2026-11-01",
+  "vars": { "RATE_LIMIT_MODE": "open" }, "kv_namespaces": [{ "binding": "FLAGS" }] }</code></pre></li>
+  <li><strong>The Worker.</strong> If the blocklist can't be read it fails open for ordinary pages and closed for <code>/login</code>, and a <code>?mode=closed</code> parameter forces fail-closed everywhere:
+<pre><code>// Two ways to behave when a dependency (here: KV, simulated as down) fails.
+async function readBlocklist(env, simulateDown) {
+  if (simulateDown) throw new Error("KV unavailable");
+  return (await env.FLAGS.get("blocked-ips"))?.split(",") ?? [];
+}
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const down = request.headers.get("x-simulate-kv-down") === "1";
+    const ip = request.headers.get("cf-connecting-ip") ?? "203.0.113.7";
+    const mode = url.searchParams.get("mode") ?? env.RATE_LIMIT_MODE;     // "open" or "closed"
+    const isLogin = url.pathname === "/login";
+    try {
+      const blocked = await readBlocklist(env, down);
+      if (blocked.includes(ip)) return new Response("blocked\n", { status: 403 });
+      return new Response("welcome\n");
+    } catch (err) {
+      console.error(JSON.stringify({ level: "error", msg: "blocklist unavailable", mode, route: url.pathname }));
+      // Fail OPEN for ordinary browsing; fail CLOSED for the login, where letting a bot in is the worse outcome.
+      if (mode === "closed" || (mode === "open" &amp;&amp; isLogin)) return new Response("temporarily unavailable\n", { status: 503, headers: { "retry-after": "30" } });
+      return new Response("welcome (degraded: blocklist unavailable)\n");
+    }
+  },
+};</code></pre></li>
+  <li><strong>Run it</strong> (<code>npx wrangler dev --port 8803</code>) and try four requests:
+<pre><code>curl -s -w '[%{http_code}]\n' localhost:8803/bikes
+curl -s -w '[%{http_code}]\n' -H 'x-simulate-kv-down: 1' localhost:8803/bikes
+curl -s -w '[%{http_code}]\n' -H 'x-simulate-kv-down: 1' localhost:8803/login
+curl -s -w '[%{http_code}]\n' -H 'x-simulate-kv-down: 1' "localhost:8803/bikes?mode=closed"</code></pre><p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>KV healthy, /bikes                             welcome
+[200]
+KV down, /bikes (fail open)                    welcome (degraded: blocklist unavailable)
+[200]
+KV down, /login (fail closed for login)        temporarily unavailable
+[503]
+KV down, /bikes, mode=closed                   temporarily unavailable
+[503]</code></pre>The ordinary page stayed up with a visible "degraded" marker, the login refused with a <code>503</code> and a <code>retry-after</code> header, and forcing closed mode refused everything. The Worker also logged an error line each time, so an alert can find it.</li>
+  <li><strong>Decide your own table.</strong> List ten routes in a system you know and write <em>open</em> or <em>closed</em> for each, with the reason in a few words. Argue about the ones where you disagree: that argument is the point.</li>
+  <li><strong>Run the drill.</strong> Choose a runbook, set a timer, and have someone who didn't write it follow it on staging. Note every step where they asked a question, and fix the runbook, not the person.</li>
+</ol>
+<aside class="box box-story" aria-label="Spokeful, solved">
+<p class="label">At Spokeful: the game day</p>
+<p>Tuesday 11 May 2027, a quiet afternoon, chosen because it is quiet. Noor Haddad sets up three drills on staging and asks Ravi Nair, who has never touched a Wrangler command, to run the first one from the runbook alone: <em>a bad deployment</em>. Ravi finds the rollback command in the page, runs it, and then stops at the verification step. "What does 'normal' look like?" he asks. The runbook never said. It gets a screenshot and a number.</p>
+<p>The second drill is a cache that serves a sold bike, and takes four minutes. The third, a login flood, takes a long time, because the runbook says "tighten what is specific" and no one knows which rule. Mei Lin Tan writes the rule's name in. Sam Okafor, watching, asks how often to do this. "Before every Bike Week, and whenever someone new joins," Noor says. The September sale is Monday 20 September: the capstone is how all of this behaves when it's real.</p>
+</aside>
+<h2 class="sec" id="s27-10"><span class="n">27.10</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 27.6 · Runbook mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>A runbook that explains instead of instructing</td><td>nobody reads it at 03:00</td><td>symptom, first check, action, verify, afterwards</td></tr>
+<tr><td>Never testing it</td><td>it is wrong when needed</td><td>a drill before every big event and for each new joiner</td></tr>
+<tr><td>Purging everything first</td><td>a cold origin takes the full load</td><td>the narrowest purge that works</td></tr>
+<tr><td>Opening the origin to get around a rule</td><td>the attacker walks in</td><td>change the rule, not the origin</td></tr>
+<tr><td>No fail-open or fail-closed decision</td><td>an outage in a helper becomes your outage</td><td>decide per route, in writing, and test it</td></tr>
+<tr><td>No incident lead</td><td>five people change five things</td><td>one lead decides; others act and report</td></tr>
+<tr><td>A review that names a person</td><td>people hide things next time</td><td>blameless: causes, not culprits</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum27">
+  <h2 class="sec" id="sum27"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A runbook has five parts: <strong>symptom, first check, action, verify, afterwards</strong>. Keep it a minute long.</li>
+    <li><strong>Bad deployment:</strong> read the metrics by version, <code>wrangler rollback</code>, verify. A rollback does not undo data, assets pages already requested, or Durable Object migrations.</li>
+    <li><strong>Wrong cache content:</strong> check <code>cf-cache-status</code> and <code>age</code>, stop a leaking rule first, then purge the narrowest scope, and verify it is no longer HIT; browsers keep their own copy.</li>
+    <li><strong>Diagnose</strong> from the code: 525 and 526 (TLS), 521 (origin down), 1102 (Worker limits), a challenge for customers (rule too broad). <code>cf-ray</code> identifies a request.</li>
+    <li><strong>Attack:</strong> confirm, raise the cheap defence, tighten specifically (prefer challenge to block), protect the origin and never open it, record each change with a deadline.</li>
+    <li>Decide <strong>fail open or closed</strong> per route; default open for browsing, closed for login, payment and admin. Run drills before every big event.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Runbook</dt><dd>A short, ordered set of steps for handling a specific problem, written to be followed under stress.</dd>
+    <dt>Incident lead</dt><dd>The one person who decides during an incident while others act and report.</dd>
+    <dt>Blameless review</dt><dd>A post-incident review that records causes and actions, not culprits.</dd>
+    <dt>cf-ray</dt><dd>A response header that identifies a request and the data centre that handled it.</dd>
+    <dt>Under Attack mode</dt><dd>A setting that challenges every visitor, a blunt defence for use during an attack.</dd>
+    <dt>Purge scope</dt><dd>How broad a cache purge is: by URL, tag, prefix, host or everything.</dd>
+    <dt>Fail open</dt><dd>Let traffic pass when a protective helper fails.</dd>
+    <dt>Game day</dt><dd>A planned rehearsal in which people follow runbooks on a safe system.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What are the five parts of a runbook? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Symptom, first check, action, verify and afterwards.</p></details>
+    </li>
+    <li>
+      <p>After a bad deploy you roll back, but errors continue on some requests. Name two reasons. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The bad version may have written data in a shape the old code can't handle, or older pages loaded from the bad version request assets that the restored version lacks. Rolling back code does not undo data.</p></details>
+    </li>
+    <li>
+      <p>A customer sends you a screenshot of an old price. Walk through the first two steps. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Request the URL with <code>curl -sI</code> and read <code>cf-cache-status</code> and <code>age</code> to confirm it is cached. If so, purge the narrowest scope (that URL, or its tag), request again to verify it is no longer HIT, and remember the customer's browser may keep its copy.</p></details>
+    </li>
+    <li>
+      <p>Why not open the origin to bypass a rule that blocks real customers during an attack? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The attacker who has the origin address gets straight in, without the WAF, rate limits or cache. Adjust or add a rule at Cloudflare instead, and prefer a challenge to a block.</p></details>
+    </li>
+    <li>
+      <p>For which Spokeful routes would you fail closed and for which open? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Closed for login, payment and the admin site, where letting a bot in is the worse outcome. Open for browsing listings and photos, where staying up matters most. Write it down and test it.</p></details>
+    </li>
+    <li>
+      <p>Design a drill for a new on-call engineer. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Pick one runbook, have the new person follow it alone on staging with a timer, note each question they ask and each step that wasn't clear, then fix the runbook. Repeat before every major event.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/">rollbacks</a>, <a href="https://developers.cloudflare.com/cache/how-to/purge-cache/">purge</a>, <a href="https://developers.cloudflare.com/support/troubleshooting/http-status-codes/">HTTP status codes</a> and <a href="https://developers.cloudflare.com/cache/troubleshooting/investigating-uncached-responses/">investigating uncached responses</a>.</li>
+    <li>This ends the DevOps track. Chapter 28 puts all three tracks together.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="26-operations.html">26 · Operating it: access, tokens, secrets and cost</a></div>
+  <div><span>Next</span><a href="28-capstone.html">28 · Capstone: Spokeful's flash-sale week, end to end</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 6 · Cloudflare for Cloud Engineers</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

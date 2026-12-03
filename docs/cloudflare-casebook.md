@@ -66,3 +66,17 @@ Dates are proposals until a chapter writes them; the weekday has been checked wi
 | 13 | Thu 4 Mar 2027: Bike Week landing page rebuilt as static assets plus one cached API route in the Worker. |
 | 14 | Tue 9 Mar 2027: "ask about this bike" via retrieval; AI Gateway with a daily limit and cache; prompt logging off until Sam and Mei Lin decide; the assistant never states price or availability. |
 | 15 | Thu 11 Mar 2027: invoice renderer becomes a Container controlled by a Durable Object; idle timeout number recorded for review; Django stays on Fargate. |
+| 16 | Fri 12 Mar 2027: Mei Lin's inventory on the meeting-room wall: 14 AWS services, 3 same, 8 similar, 3 absent (database, cache, VPC). |
+| 17 | Mon 15 Mar 2027: one dated decision record per store; the availability read model moves from KV to D1 because a sold bike must not look available for a minute. |
+| 18 | Tue 16 Mar 2027: design A is where Spokeful is; one slice of B (availability and reservation routes) for Bike Week; two written triggers for the next rung. |
+| 19 | Wed 17 Mar 2027: VPN replaced by Access plus a Tunnel for `admin.spokeful.example`; staff on managed devices, contractors blocked; account-wide block turned on last. |
+| 20 | Thu 18 Mar 2027: origin ALB found directly reachable; security group to Cloudflare plus a custom Authenticated Origin Pulls certificate; the listener stays public for the payment provider's webhooks (restricted by security group), with a review date. |
+| 21 | Fri 19 Mar 2027: Bike Week estimate in the low hundreds of dollars, mostly uncached photo reads; checklist fails on control plane and exit. |
+| (22–27) | **Bike Week (spring) ran Mon 22 Mar 2027 and went well; Part IV is its retrospective and the work after it.** Autumn Bike Week is Mon 20 Sep 2027 and is the capstone. |
+| 22 | Tue 6 Apr 2027: a staging deploy overwrote production for six minutes (same Worker name); each environment now names itself and owns its resources; dry run with warnings as errors. |
+| 23 | Tue 13 Apr 2027: the login rate limit raised to 100 during the sale was never lowered; rules and DNS imported into Terraform; daily plan reports drift; emergency changes get a ticket and a deadline. |
+| 24 | Tue 20 Apr 2027: the 90-day CI/Terraform token (made Mon 18 Jan) expired Sun 18 Apr; Bas deployed from his laptop on Mon 19 Apr and broke the availability route for four minutes; rollback by Noor. Pipeline now uploads a version and a person promotes it; laptop deploys removed; linter in the repo. |
+| 25 | Tue 27 Apr 2027: at 09:03 on sale morning nobody could say attack or popularity; structured request logs, zone analytics split, and a reservations attempted/succeeded metric. |
+| 26 | Tue 4 May 2027: audit log showed the shared token `ci-deploy-api` changed the limit at 09:11; one token per job, none on laptops; budget alert and Workers spending limit at 3x the estimate; scanner in CI found two tokens in a forgotten branch. |
+| 27 | Tue 11 May 2027: game day on staging; Ravi ran the rollback runbook alone; runbooks gained "what normal looks like"; fail-open for browsing, closed for login, payment and admin. |
+| 28 | Mon 13 Sep 2027 planning; Bike Week Mon 20 Sep 2027: freeze at T-7, load test at 2x, game day, no deploys on the day; first-five-minutes check (popularity, not attack); last bike sold 09:41; bill 1.4x the estimate, mostly uncached photo reads. |
