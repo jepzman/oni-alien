@@ -1,0 +1,291 @@
+<!-- Handbook 8 · Observability from Scratch · Chapter 15. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Service-level objectives and alerts</p>
+  <p class="chno">15</p>
+  <h1>SLIs and SLOs</h1>
+  <p class="promise">Dashboards show you what is happening. A service-level objective says what <em>should</em> be happening, in numbers everyone agreed to in advance. It turns "is checkout fast enough?" from an argument into a measurement. This chapter explains how to choose what to measure from the fan's side, how to write it as a query, how to pick a target you can keep, and how to write it all down. The lab computes the objectives for Friday's half hour on a real Prometheus.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Say the difference between an SLI, an SLO and an SLA.</li><li>Define an SLI as good events over valid events, from the user's side.</li><li>Choose SLIs for availability, latency and freshness, and write each as a PromQL query.</li><li>Pick an objective from data, and say what each extra nine costs.</li><li>Write a one-page SLO document that a team and its stakeholders can sign.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch4">Chapter 4</a> (histograms and bucket boundaries) and <a href="#ch10">Chapter 10</a> (PromQL).</li><li>For the lab: Prometheus instance A from Lab 10 (the Friday data) and Python 3.9 or newer.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes, run for real on Prometheus 3; the monthly volume is an assumption</dd>
+      <dt>Provider</dt><dd>SLO features in CloudWatch, Google Cloud and others</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 12 February 2029. The first meeting of the checkout objectives is in the small room: Rafaela Costa, Sasha Petrova, Tiago Neves and, by invitation, Joana Matos. Joana arrives with a number. "I want checkout to be four nines," she says. "Ninety-nine point nine nine." Rafaela does not argue; she puts a table on the screen that shows what each nine allows in a month. Four nines is 4.3 minutes. "That is less than the time we would take to <em>notice</em> a problem, on a good day," she says. "Sasha, what did we do last year?"</p>
+<p>Tiago has done the homework Rafaela set him: he measured. On Friday 17 November's normal traffic (Chapter 1's half hour, on the scratch Prometheus), checkout's availability was 99.85 per cent, and for everyone except the Madrid Android group it was 99.91. A promise of 99.9 would have no room left on an ordinary day. The meeting settles on a number that can be kept: <strong>99.8 per cent of checkout requests succeed, and 99 per cent finish within three seconds, measured over 30 days.</strong> Joana asks what happens if they miss it. "That is the next chapter," says Rafaela, "and it is the more interesting question."</p>
+</aside>
+
+<h2 class="sec" id="s15-1"><span class="n">15.1</span>Three terms that get confused</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 15.1 · SLI, SLO and SLA</caption>
+<thead><tr><th>Term</th><th>Means</th><th>Example</th><th>Who cares</th></tr></thead>
+<tbody>
+<tr><td><span class="term">SLI</span> (service-level <em>indicator</em>)</td><td>a measurement of how well the service is doing, from the user's side</td><td>the fraction of checkout requests that finish within 3 s</td><td>the engineers who measure it</td></tr>
+<tr><td><span class="term">SLO</span> (service-level <em>objective</em>)</td><td>a target for an SLI over a period</td><td>at least 99% of checkout requests within 3 s, over 30 days</td><td>the team, its leads and the business: the internal promise</td></tr>
+<tr><td><span class="term">SLA</span> (service-level <em>agreement</em>)</td><td>a contract, usually with penalties, based on an SLO</td><td>Stagedoor's venues contract: 99.5% availability, with service credits below it</td><td>customers and lawyers</td></tr>
+</tbody>
+</table>
+</div>
+<p>The order matters. You <strong>measure</strong> an SLI first, <strong>choose</strong> an SLO from what you measure and what users need, and <strong>only then</strong> consider writing an SLA, which should always be looser than the SLO, so that you notice and repair before you owe anyone money. This chapter is about the first two.</p>
+
+<h2 class="sec" id="s15-2"><span class="n">15.2</span>Choosing an SLI</h2>
+<p class="lead">A good SLI is the fraction of events that went well: <strong>good events divided by valid events</strong>. It is always a number between 0 and 1, it can be read as a percentage, and it falls when users are unhappy.</p>
+<p>The recipe has three steps. First, decide which <strong>events</strong> matter: checkout requests, door scans, confirmation messages. Second, define <strong>good</strong> from the user's side: the request succeeded, and was fast enough. Third, define <strong>valid</strong>: which events count at all. Health checks, synthetic probes (<a href="#ch9">Chapter 9</a>), and requests that failed because the client sent something wrong (a 4xx caused by a bad input) usually should not count, or the SLI measures the users' mistakes. For checkout:</p>
+<pre><code>good  = requests with status below 500 and duration at most 3 s
+valid = all checkout requests, except probes and health checks</code></pre>
+<p>That gives a <span class="term">request-based SLI</span>. Its counterpart is a <span class="term">window-based SLI</span>: divide time into slices (a minute each) and call a slice good if the system met a condition, for example "p95 latency under 1 s for the whole minute". Window-based SLIs suit systems without clean events (a batch job's freshness, an availability probe); request-based ones weigh a busy minute more than a quiet one, which matches how users experience it. Prefer request-based wherever you have events.</p>
+<h3>Which kinds of SLI</h3>
+<div class="table-wrap">
+<table>
+<caption>Table 15.2 · SLI types and Stagedoor's candidates</caption>
+<thead><tr><th>Type</th><th>Good means</th><th>Stagedoor candidate (proposed)</th></tr></thead>
+<tbody>
+<tr><td><strong>Availability</strong></td><td>the request succeeded</td><td>checkout requests below 500; door scans accepted</td></tr>
+<tr><td><strong>Latency</strong></td><td>fast enough</td><td>checkout requests within 3 s; scan responses within 500 ms</td></tr>
+<tr><td><strong>Freshness</strong></td><td>the data or result is recent enough</td><td>confirmation emails sent within 5 minutes of purchase (<a href="#ch22">Chapter 22</a>); nightly payouts completed by 06:00</td></tr>
+<tr><td><strong>Correctness</strong></td><td>the answer was right</td><td>no double charges, no double-sold seats (counted from reconciliations)</td></tr>
+<tr><td><strong>Experience</strong></td><td>the fan's own view</td><td>app-side purchases completing without a "try again" screen (<a href="#ch9">Chapter 9</a>)</td></tr>
+</tbody>
+</table>
+</div>
+<p>Pick <strong>a small number per service</strong>: two or three. An availability and a latency SLI cover most request-driven services; add freshness for anything asynchronous. A long list of SLOs is the same as a long list of dashboards: nobody can keep them in mind. And choose them from the fan's seat: not "the database CPU is under 70 per cent", which is a cause, but "the purchase completed quickly", which is the effect.</p>
+
+<h2 class="sec" id="s15-3"><span class="n">15.3</span>Writing the SLI as a query</h2>
+<p>With the histogram and counters of Chapter 4, the two checkout SLIs are short:</p>
+<pre><code># availability: the share of requests that did not fail with a 5xx
+1 - sum(rate(http_server_request_duration_seconds_count{status_class="5xx"}[30d]))
+      / sum(rate(http_server_request_duration_seconds_count[30d]))
+
+# latency: the share of requests that finished within 3 s
+sum(rate(http_server_request_duration_seconds_bucket{le="3.0"}[30d]))
+  / sum(rate(http_server_request_duration_seconds_bucket{le="+Inf"}[30d]))</code></pre>
+<p>(The lab uses a 31-minute window because that is all the data it has; production queries over 30 days are better done from recording rules, which keep short windows and add them up.) Two details deserve attention:</p>
+<ol>
+<li><strong>The latency SLI is only exact if the threshold is a bucket boundary.</strong> Lab section 3 asks for <code>le="3.0"</code> and gets an answer; asking for <code>le="2.5"</code>, which is not a boundary, returns nothing, and no query can fix it afterwards. Decide the thresholds you need (0.5 s, 1 s, 3 s) before you choose buckets (<a href="#ch4">Chapter 4</a>).</li>
+<li><strong>Exclude what is not the fan's request.</strong> Probe and health-check traffic is marked at the source (<a href="#ch9">Chapter 9</a>) so that it can be removed here with a label matcher such as <code>synthetic!="true"</code>.</li>
+</ol>
+
+<h2 class="sec" id="s15-4"><span class="n">15.4</span>Choosing the objective</h2>
+<p class="lead">The objective is a promise about how good the service will be. Promise what you can keep and what users need; not more.</p>
+<p>Start with <strong>data</strong>. Measure the SLI for a few weeks of normal traffic, and look at the distribution of good days and bad days. An objective set above what the system does on an ordinary day is already broken. The lab shows it: the availability of everyone except one group was 99.91 per cent, so a 99.9 per cent objective would leave almost no margin for error, and web users alone were below it. The first draft, 99.9, was replaced by 99.8.</p>
+<p>Then think about <strong>what each nine costs</strong>. The lab prints it: 99 per cent allows 432 minutes of total outage in 30 days; 99.8 per cent, 86 minutes; 99.9 per cent, 43; 99.99 per cent, 4.3. Each extra nine is ten times less room, and costs far more than ten times the engineering: redundancy across zones, careful releases, quick detection (<a href="#ch16">Chapter 16</a>), and an on-call that can respond in minutes.</p>
+<p>Finally, <strong>look upward at your dependencies</strong>. A service cannot be more available than what it depends on. If checkout calls payments, the database and the payment provider in series, each 99.9 per cent available, the combined availability is at best the product: 0.999 × 0.999 × 0.999 ≈ 99.7 per cent. Retries, caches and fallbacks improve on that; a hard dependency on a 99.9 per cent provider caps you below a 99.95 per cent promise.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>An SLO is not a goal to maximise. It is a <strong>line</strong>: above it users are happy enough that more reliability is not worth its cost, below it they are not. That is what makes the error budget in the next chapter useful: the space between the line and 100 per cent is what you are allowed to spend on changes and risk.</p>
+</div>
+
+<h3>Per-segment trouble</h3>
+<p>The lab's section 2 repeats a lesson from <a href="#ch1">Chapter 1</a> at a higher level. Taken as a whole, checkout's latency SLI on Friday was 98.26 per cent, a miss against the 99 per cent objective. Cut by app version, three versions were at 100 per cent and Android 5.3.0 at 90.4 per cent. An SLO over everyone tells you <em>that</em> you are failing; the cut tells you <em>for whom</em>. For this reason Stagedoor's alerts (<a href="#ch16">Chapter 16</a>) are evaluated per app version and per region as well as overall, even though the objective is written once.</p>
+
+<h2 class="sec" id="s15-5"><span class="n">15.5</span>The SLO document</h2>
+<p>An objective nobody has read is a number in a file. A short document, kept next to the code, is what makes it a commitment. Stagedoor's template has nine fields; the first draft for checkout is below.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 15.3 · Checkout's SLO document (draft of 12 February 2029)</caption>
+<thead><tr><th>Field</th><th>Entry</th></tr></thead>
+<tbody>
+<tr><td>Service and owner</td><td>Checkout (ticketing service, waiting room); Checkout team, lead Sasha Petrova</td></tr>
+<tr><td>User journey</td><td>a fan taps Buy and gets a confirmed order</td></tr>
+<tr><td>SLI 1, availability</td><td>good: status below 500; valid: all checkout requests except synthetic and health checks</td></tr>
+<tr><td>SLI 2, latency</td><td>good: finished within 3 s; valid: as above</td></tr>
+<tr><td>Objectives</td><td>availability 99.8%; latency 99% within 3 s; rolling 30 days</td></tr>
+<tr><td>Where measured</td><td>the request-duration histogram at the gateway and in checkout (chapters 4 and 10); app-side success when the apps report it (chapter 9)</td></tr>
+<tr><td>Segments watched</td><td>by app version and by region, for alerting</td></tr>
+<tr><td>What happens at risk or miss</td><td>the budget policy (Chapter 16)</td></tr>
+<tr><td>Review</td><td>in July 2029, then every six months; changes by pull request</td></tr>
+</tbody>
+</table>
+</div>
+<p>Two practices make the document live. <strong>Review it with the business</strong>: Joana's four nines became 99.8 because she saw the table, not because someone said no. <strong>Keep it in the repository</strong> and let the rules that compute the SLI refer to it, so that changing a number changes the alert (<a href="#ch16">Chapter 16</a>). Tools such as Sloth, Pyrra and the OpenSLO format generate recording and alert rules from a short YAML description of an SLO; Stagedoor started with hand-written rules to learn the mechanics. None of those tools was run for this book.</p>
+
+<h2 class="sec" id="s15-6"><span class="n">15.6</span>Lab: the objectives on Friday's data</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 15 · Compute the SLIs, compare them with the objectives, and spend the budget</p>
+<p><strong>You'll</strong> ask a real Prometheus for the availability and latency SLIs over Friday's half hour, cut them by app version, see why a threshold must be a bucket boundary, and work out how much of a month's error budget the half hour used. <strong>You need</strong> Prometheus instance A from <a href="#ch10">Lab 10</a> running on 127.0.0.1:9090 with the Friday block, and Python 3.9 or newer. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> stop instance A.</p>
+<p><strong>What is real and what is assumed.</strong> Every SLI value comes from PromQL on the real (lab-generated) Friday data. The number of requests in a 30-day window, 2,000,000, is an <strong>assumption</strong> invented for this book, used only to turn a fraction into counts. The objectives are Stagedoor's draft, not a recommendation for your system.</p>
+</div>
+<ol class="steps">
+  <li><strong>Run it.</strong> Save as <code>ch15_slo.py</code> and run <code>python3 ch15_slo.py</code>:
+<pre><code>"""Chapter 15 lab: SLIs and SLOs on Friday's half hour, asked of a real Prometheus (instance A of Lab 10, :9090).
+Request-based SLIs: good events over valid events. The monthly volume for the error-budget part is an ASSUMPTION made for this book."""
+import json, urllib.parse, urllib.request
+T = "2028-11-17T10:30:00Z"
+B, C = "http_server_request_duration_seconds_bucket", "http_server_request_duration_seconds_count"
+def q(expr):
+    url = "http://127.0.0.1:9090/api/v1/query?" + urllib.parse.urlencode(dict(query=expr, time=T))
+    return json.load(urllib.request.urlopen(url))["data"]["result"]
+def one(expr, by=None):
+    r = q(expr)
+    return float(r[0]["value"][1]) if not by else {x["metric"][by]: float(x["value"][1]) for x in r}
+W = "[31m]"
+# SLI 1, availability: requests that did not fail with a 5xx, over all requests.
+avail = lambda sel="": f'1 - sum(rate({C}{{status_class="5xx"{sel}}}{W})) / sum(rate({C}{{{sel.lstrip(",")}}}{W}))'
+# SLI 2, latency: requests that finished within 3 s, over all requests. 3.0 is a bucket boundary, so this is exact, not estimated.
+fast = lambda sel="": f'sum(rate({B}{{le="3.0"{sel}}}{W})) / sum(rate({B}{{le="+Inf"{sel}}}{W}))'
+SLO_AVAIL, SLO_FAST = 0.998, 0.99        # 99.9% was the first draft: normal traffic sits barely above it (see 1b), so the objective is 99.8%
+print("== 1. The SLIs for the half hour, against the objectives")
+a, f = one(avail()), one(fast())
+print(f"   availability   {a:.4%}   objective {SLO_AVAIL:.2%}   {'MET' if a &gt;= SLO_AVAIL else 'MISSED'}")
+print(f"   latency &lt;= 3 s {f:.4%}   objective {SLO_FAST:.2%}   {'MET' if f &gt;= SLO_FAST else 'MISSED'}")
+a_rest = one(avail(',app_version!="android-5.3.0"'))
+print(f"   (1b) availability of everyone except android-5.3.0: {a_rest:.4%}  -&gt; normal traffic sits barely above 99.9% (web alone is below it), so 99.9% leaves no budget")
+print("\n== 2. The same latency SLI, cut by app version (the objective is per product, but look at the slices)")
+lat = one(f'sum by (app_version) (rate({B}{{le="3.0"}}{W})) / sum by (app_version) (rate({B}{{le="+Inf"}}{W}))', "app_version")
+av = one(f'1 - sum by (app_version) (rate({C}{{status_class="5xx"}}{W})) / sum by (app_version) (rate({C}{W}))', "app_version")
+print(f"   {'':&lt;15}{'latency':&gt;9}{'':&gt;8}{'availability':&gt;14}")
+for k in sorted(lat):
+    print(f"   {k:&lt;15}{lat[k]:9.3%}  {'MET   ' if lat[k] &gt;= SLO_FAST else 'MISSED'}{av[k]:12.3%}  {'MET' if av[k] &gt;= SLO_AVAIL else 'MISSED'}")
+print("\n== 3. Why 3.0 must be a bucket boundary")
+for le in ("3.0", "2.5"):
+    r = q(f'sum(rate({B}{{le="{le}"}}{W}))')
+    print(f"   le={le}: " + (f"{float(r[0]['value'][1]):.1f} requests per second at or under {le} s" if r else "no series: there is no bucket there, so this SLI cannot be computed"))
+print("\n== 4. Error budget arithmetic (ASSUMPTION: 2,000,000 checkout requests in the 30-day window)")
+month = 2_000_000
+for name, slo in (("latency 99%", SLO_FAST), ("availability 99.8%", SLO_AVAIL)):
+    budget = month * (1 - slo)
+    bad = month_bad = None
+    n = one(f"sum(increase({C}[31m]))")
+    bad = (1 - (f if "latency" in name else a)) * n          # bad events in the half hour
+    print(f"   {name:&lt;20} budget {budget:&gt;8,.0f} bad requests; the half hour used {bad:&gt;7,.0f} ({bad / budget:6.1%} of a month's budget)")
+print("\n== 5. What the nines allow per 30 days")
+for slo in (0.99, 0.995, 0.998, 0.999, 0.9995, 0.9999):
+    print(f"   {slo:.2%}  -&gt;  {(1 - slo) * 30 * 24 * 60:8.1f} minutes of total outage-equivalent")</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. The SLIs for the half hour, against the objectives
+   availability   99.8500%   objective 99.80%   MET
+   latency &lt;= 3 s 98.2567%   objective 99.00%   MISSED
+   (1b) availability of everyone except android-5.3.0: 99.9084%  -&gt; normal traffic sits barely above 99.9% (web alone is below it), so 99.9% leaves no budget
+
+== 2. The same latency SLI, cut by app version (the objective is per product, but look at the slices)
+                    latency          availability
+   android-5.2.4   100.000%  MET        99.939%  MET
+   android-5.3.0    90.389%  MISSED     99.587%  MISSED
+   ios-5.3.0       100.000%  MET        99.917%  MET
+   web             100.000%  MET        99.894%  MET
+
+== 3. Why 3.0 must be a bucket boundary
+   le=3.0: 31.7 requests per second at or under 3.0 s
+   le=2.5: no series: there is no bucket there, so this SLI cannot be computed
+
+== 4. Error budget arithmetic (ASSUMPTION: 2,000,000 checkout requests in the 30-day window)
+   latency 99%          budget   20,000 bad requests; the half hour used   1,046 (  5.2% of a month's budget)
+   availability 99.8%   budget    4,000 bad requests; the half hour used      90 (  2.2% of a month's budget)
+
+== 5. What the nines allow per 30 days
+   99.00%  -&gt;     432.0 minutes of total outage-equivalent
+   99.50%  -&gt;     216.0 minutes of total outage-equivalent
+   99.80%  -&gt;      86.4 minutes of total outage-equivalent
+   99.90%  -&gt;      43.2 minutes of total outage-equivalent
+   99.95%  -&gt;      21.6 minutes of total outage-equivalent
+   99.99%  -&gt;       4.3 minutes of total outage-equivalent</code></pre></li>
+  <li><strong>Read the sections.</strong> Section 1: availability 99.85 per cent meets the 99.8 per cent objective with a little to spare; latency, 98.26 per cent, misses 99. The line 1b shows what everyone <em>except</em> Android 5.3.0 achieved on availability, 99.91 per cent: the reason the first draft of 99.9 was abandoned. Section 2: by app version, three are perfect on latency (100 per cent within three seconds) and Android 5.3.0 is at 90.4 per cent, with the lowest availability too (99.59 per cent, a miss). Section 3: the SLI at 3.0 s exists; at 2.5 s there is no series. Section 4: with the assumed 2 million requests a month, the half hour consumed 5.2 per cent of the month's latency budget and 2.2 per cent of its availability budget, all of it from one group. Section 5 is the table of nines.</li>
+  <li><strong>Move the objective.</strong> Change <code>SLO_FAST</code> to 0.9825 and 0.98 and see when the latency SLI passes. Then ask whether 98 per cent describes something fans would call "fast enough". That question is the real work.</li>
+  <li><strong>Change a threshold.</strong> Make the latency SLI use <code>le="1.0"</code> and see how much lower it is. Then decide whether the 3-second promise is the right one for a fan buying a ticket on a phone.</li>
+  <li><strong>Pick the dependency maths.</strong> Compute the best-case availability of checkout if it depends in series on the gateway (99.95%), payments (99.9%) and the database (99.95%) with no fallbacks. Then say which dependency to improve first.</li>
+</ol>
+
+<h2 class="sec" id="s15-7"><span class="n">15.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">SLO features in the clouds</p>
+<p>Several platforms build SLOs in. <strong>Amazon CloudWatch Application Signals</strong> lets you define SLOs on service-level metrics and shows error budgets and burn rates; <strong>Google Cloud Monitoring</strong> has an SLO monitoring feature with burn-rate alerts; Grafana, Datadog, New Relic and others have their own. They save writing recording rules, and their SLI definitions are usually tied to the metrics that platform collects, which is the lock-in to watch: an SLO defined in a vendor's console is not portable. The version in this book keeps definitions in the repository and computes them in Prometheus. None of the managed features was used in the lab, and their capabilities change, so check the current documentation of the one you choose.</p>
+</div>
+
+<h2 class="sec" id="s15-8"><span class="n">15.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 15.4 · SLO mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Setting the target from ambition, not data</td><td>the objective is missed on a normal day; nobody believes it</td><td>measure for weeks; choose a number you can keep</td></tr>
+<tr><td>Asking for another nine without its cost</td><td>a promise that needs redundancy and speed you do not have</td><td>show the budget in minutes and the engineering behind it</td></tr>
+<tr><td>SLIs about causes (CPU, memory)</td><td>green SLO, unhappy users</td><td>measure the fan's outcome: success and speed</td></tr>
+<tr><td>Counting probes, health checks and client errors as requests</td><td>SLI distorted by traffic that is not users'</td><td>exclude them at the source; define "valid"</td></tr>
+<tr><td>A latency threshold that is not a bucket boundary</td><td>the SLI cannot be computed exactly</td><td>choose boundaries for every threshold first</td></tr>
+<tr><td>One SLO over everyone, no segments</td><td>a small group suffers while the total is fine</td><td>watch by app version and region too</td></tr>
+<tr><td>Too many SLOs</td><td>nobody knows which matter</td><td>two or three per service</td></tr>
+<tr><td>An SLA stricter than the SLO</td><td>penalties before anyone notices a problem</td><td>SLA looser than SLO, always</td></tr>
+<tr><td>An SLO nobody reviews</td><td>stale numbers and a false sense of safety</td><td>review twice a year, with the business</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum15">
+  <h2 class="sec" id="sum15"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>An <strong>SLI</strong> measures service quality from the user's side; an <strong>SLO</strong> is a target for it over a period; an <strong>SLA</strong> is a contract, always looser than the SLO.</li>
+    <li>An SLI is <strong>good events over valid events</strong>. Define good by success and speed; define valid to exclude probes, health checks and client mistakes. Prefer request-based SLIs.</li>
+    <li>Pick two or three SLIs per service: availability, latency, freshness, correctness, or the fan's own experience. Write them as queries; a latency threshold must be a bucket boundary.</li>
+    <li>Choose objectives from <strong>data</strong>, the <strong>cost of each nine</strong> (99.8% allows 86 minutes a month; 99.99% allows 4.3) and the <strong>dependencies</strong> you rely on. The lab's draft of 99.9% availability was dropped for 99.8%.</li>
+    <li>An SLO over everyone can hide a segment: latency was 98.26% overall and 90.4% for Android 5.3.0. Watch by app version and region.</li>
+    <li>Write a one-page <strong>SLO document</strong> with owner, SLIs, objectives, segments, consequences and review date, in the repository, agreed with the business.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>SLI</dt><dd>Service-level indicator: a measure of how well a service is doing, as a ratio of good to valid events.</dd>
+    <dt>SLO</dt><dd>Service-level objective: a target for an SLI over a period.</dd>
+    <dt>SLA</dt><dd>Service-level agreement: a contract, usually with consequences, based on service levels.</dd>
+    <dt>Good events / valid events</dt><dd>The numerator and denominator of a request-based SLI.</dd>
+    <dt>Request-based SLI</dt><dd>An SLI computed over individual events, such as requests.</dd>
+    <dt>Window-based SLI</dt><dd>An SLI computed as the fraction of time slices that met a condition.</dd>
+    <dt>Error budget</dt><dd>The amount of failure the objective allows: one minus the objective.</dd>
+    <dt>User journey</dt><dd>A sequence of steps a user takes to achieve something, such as buying a ticket.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Define a good SLI for door scanning in terms of good and valid events. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>For example good: a scan request returns a decision (accepted or rejected for a legitimate reason) within 500 ms; valid: all scan requests from door devices, excluding health checks and test scans. Measured at the scan API, from the fan's and door staff's side.</p></details>
+    </li>
+    <li>
+      <p>Why is an SLA looser than the SLO behind it? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>So that you detect and repair a shortfall against the internal objective before you breach the contract and owe customers credits. The SLO is the early warning; the SLA is the penalty line.</p></details>
+    </li>
+    <li>
+      <p>Your latency SLO uses 2.5 seconds but the histogram has buckets at 2 and 3. What can you do? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Either change the objective's threshold to a bucket boundary (2 or 3 s), or change the histogram's buckets to include 2.5 s (accepting a break in the series). You cannot get an exact 2.5 s fraction from existing data.</p></details>
+    </li>
+    <li>
+      <p>Three dependencies in series are each 99.9% available. What is the best case for the service, and how can you do better? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>About 99.7% (0.999³). Improve by removing hard dependencies: caching, fallbacks, retries with limits, asynchronous steps, or redundancy across zones.</p></details>
+    </li>
+    <li>
+      <p>The overall latency SLI is 98.3% against a 99% objective, but three of four app versions are at 100%. What does it tell you, and what do you do? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>That the miss is concentrated in one segment (here Android 5.3.0 at 90.4%), so the fix is for that group, not a general slowdown. Evaluate alerts by segment so a concentrated problem is found early rather than diluted by the total.</p></details>
+    </li>
+    <li>
+      <p>The business asks for 99.99%. What do you show them? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>The budget in minutes (4.3 a month) against the time it takes to notice and fix a problem, what normal traffic achieves today, the dependencies' own availability, and the engineering cost of each extra nine. Then propose a number you can keep, with a plan if the business wants more.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Google, <em>Site Reliability Engineering</em> (chapter 4, service level objectives) and <em>The Site Reliability Workbook</em> (chapter 2, implementing SLOs); <a href="https://openslo.com/">OpenSLO</a>; <a href="https://sloth.dev/">Sloth</a> and <a href="https://github.com/pyrra-dev/pyrra">Pyrra</a>.</li>
+    <li>Chapter 16 turns the error budget into alerts that fire in time.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch14">14 · Infrastructure and Kubernetes telemetry</a></div>
+  <div><span>Next</span><a href="#ch16">16 · Error budgets and burn-rate alerts</a></div>
+</nav>
