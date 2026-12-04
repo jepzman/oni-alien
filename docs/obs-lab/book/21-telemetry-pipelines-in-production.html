@@ -1,0 +1,226 @@
+<!-- Handbook 8 · Observability from Scratch · Chapter 21. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part V · Debugging and the cost of telemetry</p>
+  <p class="chno">21</p>
+  <h1>Telemetry pipelines in production</h1>
+  <p class="promise">The pipeline that carries your telemetry is itself a production system. It handles data about real people, so it must not leak it; it sits on the path of every incident, so it must not fail silently; and it must grow with the business. This chapter covers the three jobs: keeping personal data out (in layers, with an audit that counts what slipped through), hardening and scaling the Collectors, and monitoring the monitoring. The lab sends 2,000 spans full of personal data through a real Collector and counts what survives, then tests the alerts that watch the pipeline.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>List the layers of defence against personal data in telemetry, and say what each can and cannot catch.</li><li>Configure Collector processors to delete, hash and pattern-scrub values, and write an audit that measures the result.</li><li>Describe how to harden a Collector that faces the internet, and how to scale the internal ones.</li><li>Write and test alerts that notice when the pipeline is silent, refusing data or losing it.</li><li>Explain access control and retention duties for telemetry.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch3">Chapter 3</a> (what never to log), <a href="#ch8">Chapter 8</a> (the Collector) and <a href="#ch17">Chapter 17</a> (alerts, dead man's switch).</li><li>For the lab: the Collector with the <code>attributes</code> and <code>transform</code> processors (<a href="#appC">Appendix C</a>), <code>promtool</code>, <code>jq</code>, Python 3.9 or newer with the OpenTelemetry packages.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes, run for real with Collector 0.166.0 and promtool</dd>
+      <dt>Provider</dt><dd>encryption, access and private networking on AWS</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 19 March 2029. Diogo Ramos and Rafaela Costa meet Stagedoor's data protection adviser to review what the apps will send in version 5.4. The adviser asks plain questions: what does each field tell you about a person, who can see it, how long is it kept, and how does someone make it stop? They come away with a short list: no fan identifier in client telemetry, a region assigned at the edge and no stored IP address, raw data kept thirty days, and a setting in the app to turn it off. The adviser will take the remaining question, whether a notice or a consent is required, to Stagedoor's lawyers; the release waits for the answer.</p>
+<p>Two days later, Tiago's scrub audit finds the problem the meeting was about, in staging. Three spans carry fans' email addresses inside an <code>exception.message</code>, from a validation error that printed the value it rejected. No one wrote code to log an email; a library did. The Collector's scrubbing rule is already there; the audit is what tells them it did not cover this attribute. The audit script goes into the pipeline that deploys Collector changes, with one line in its README: <em>"A scrubbing rule you have not tested is a hope."</em></p>
+</aside>
+
+<h2 class="sec" id="s21-1"><span class="n">21.1</span>Telemetry is data about people</h2>
+<p class="lead">It is easy to forget, because telemetry looks technical. But a trace of a purchase has a time, a place, a device, an order, and usually something that identifies a person if you look hard enough. Logs are worse: they hold whatever a programmer or a library decided to print.</p>
+<p>In the European Union, the GDPR treats information that can identify a person, including online identifiers and, depending on context, IP addresses and device identifiers, as personal data, wherever it sits. For telemetry that has three practical consequences, with the usual caveat that <strong>this book is not legal advice</strong> and your own adviser decides what applies to you:</p>
+<ul>
+<li><strong>Minimise.</strong> Collect only what you need. The cheapest personal data to protect is the data you never collected.</li>
+<li><strong>Limit who sees it and for how long.</strong> Access control and retention (<a href="#ch20">Chapter 20</a>) are protections, and for personal data they may be duties.</li>
+<li><strong>Be able to find and delete it.</strong> If someone exercises a right to have their data erased, you must be able to say where it is. Telemetry that is anonymous by design has no such cost; telemetry full of emails has one in every backend.</li>
+</ul>
+
+<h2 class="sec" id="s21-2"><span class="n">21.2</span>Layers of defence</h2>
+<p>No single control is reliable, so use several, in order from cheapest to most expensive failure:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 21.1 · Defending against personal data in telemetry</caption>
+<thead><tr><th>Layer</th><th>What it does</th><th>What it misses</th></tr></thead>
+<tbody>
+<tr><td><strong>1. Do not emit</strong></td><td>logging and tracing libraries wrapped to allow only known fields; code review of new log lines (<a href="#ch3">Chapter 3</a>)</td><td>libraries and frameworks that print values themselves (the exception message)</td></tr>
+<tr><td><strong>2. Scrub at the Collector</strong></td><td>delete or hash known attributes by name; rewrite patterns (emails, card numbers, tokens) inside any value</td><td>forms a pattern does not recognise: a spaced card number, an address written "name at example dot com"</td></tr>
+<tr><td><strong>3. Audit</strong></td><td>scan what was stored, on a schedule and in CI, and count leaks</td><td>only what the scanner's patterns can see; it measures, it does not prevent</td></tr>
+<tr><td><strong>4. Restrict access</strong></td><td>role-based access to dashboards, logs and traces; separate tenants for sensitive data</td><td>nothing in the data; it limits who can see a leak</td></tr>
+<tr><td><strong>5. Retain briefly, delete on request</strong></td><td>short raw retention; a way to remove a person's records</td><td>copies in backups and exports</td></tr>
+</tbody>
+</table>
+</div>
+<p>The Collector is the right place for layer 2 because one set of rules covers every service in every language, and a service cannot forget to apply it. But it is a safety net: layer 1 exists because the best way to keep an email out of a trace is for no code to put it there.</p>
+
+<h2 class="sec" id="s21-3"><span class="n">21.3</span>Scrubbing in the Collector</h2>
+<p>Two processors do the work. The <code>attributes</code> processor acts on attributes <em>by name</em>: delete the authorization header, hash the email so that the same fan still maps to the same opaque value (useful for counting distinct fans, and not reversible by someone who lacks the data). The <code>transform</code> processor uses the OpenTelemetry Transformation Language to rewrite <em>values</em> that match a regular expression, in every attribute of every span:</p>
+<pre><code>transform/scrub:
+  trace_statements:
+    - context: span
+      statements:
+        - replace_all_patterns(attributes, "value", "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[email]")
+        - replace_all_patterns(attributes, "value", "\\b\\d{13,19}\\b", "[number]")
+        - replace_all_patterns(attributes, "value", "Bearer [A-Za-z0-9._~+/=-]+", "Bearer [token]")</code></pre>
+<p>Two design choices recur. <strong>Deny-list or allow-list?</strong> A deny-list (remove what you know is bad) is easy to start and always incomplete. An <strong>allow-list</strong> keeps only attributes you have approved, and drops the rest; it is safer for edge Collectors (Section 21.4) and tedious inside the company, where new attributes appear every week. A common balance is an allow-list at the edge and a deny-list plus audit inside. And <strong>hash or delete?</strong> Hash when you need to count or correlate (distinct fans); delete when you do not. A hash of a low-entropy value, like a phone number, can be reversed by guessing, so it is not anonymisation; prefer a keyed hash or an internal ID.</p>
+<p>The processors have to be in the pipeline where the data passes <em>before any exporter</em> and, as in <a href="#ch8">Chapter 8</a>, after the memory limiter. Logs need the same treatment in their own pipeline (<code>log_statements</code>), and metrics should simply never carry a sensitive label (<a href="#ch4">Chapter 4</a>).</p>
+
+<h2 class="sec" id="s21-4"><span class="n">21.4</span>Hardening the Collector that faces the internet</h2>
+<p>The Collector that receives telemetry from fans' phones and browsers (<a href="#ch9">Chapter 9</a>) is a public service that accepts data from strangers. It should be <strong>a separate deployment</strong>, not the internal gateway, with a short list of rules:</p>
+<ul>
+<li><strong>Allow only what you expect.</strong> An allow-list of attributes, applied first; everything else is dropped. Cap the size of a request and the number of attributes and their lengths, so one client cannot send a gigabyte.</li>
+<li><strong>Limit rates</strong> per source at the load balancer or web application firewall, and bound the Collector's memory with the limiter.</li>
+<li><strong>Terminate TLS</strong> and, where possible, require a per-app token; treat the token as public (it ships in the app) and use it only to filter noise, never to trust the content.</li>
+<li><strong>Assume the data is false.</strong> A hostile client can send anything. Never use client telemetry to make a decision about money, access or an individual; use it only for aggregate understanding.</li>
+<li><strong>Forward only through a narrow pipe</strong> to the internal gateway, with the client region assigned here from the connection and the IP address discarded.</li>
+</ul>
+<p>(The OTLP receiver has a request-size limit, but rate limiting, allow-listing at the edge and authentication need other components that were not in the lab binary, so none of this section was run.)</p>
+
+<h2 class="sec" id="s21-5"><span class="n">21.5</span>Scaling and failing well</h2>
+<p>Internal gateways are mostly stateless, so scaling is mostly the Kubernetes habits of Handbook 4: several replicas, a horizontal autoscaler on CPU and memory, a PodDisruptionBudget, resource requests and limits that put the memory limiter below the pod limit (<a href="#ch8">Chapter 8</a>), replicas spread across zones. Add three telemetry-specific ones:</p>
+<ul>
+<li><strong>Plan the failure of each part.</strong> If the Collector is down, SDKs buffer briefly then drop. If the backend is down, exporters queue and retry, then drop (Chapter 8's lab: 160 of 160 spans failed after retries). Decide what loss is acceptable for each signal and document it. For metrics, Prometheus keeps its data locally and catches up; for traces and logs there is no catch-up.</li>
+<li><strong>Scale with traffic spikes in mind.</strong> On-sale traffic arrives in ten minutes. A pipeline sized for the average will refuse data at the moment you most want it. Pre-scale the gateways with the sale (<a href="#ch23">Chapter 23</a>), as Stagedoor pre-scales checkout.</li>
+<li><strong>Isolate the fate of the sensitive and the noisy.</strong> One misbehaving service that floods spans should not starve the others; per-service quotas at the gateway or separate pipelines for the top producers contain it.</li>
+</ul>
+
+<h2 class="sec" id="s21-6"><span class="n">21.6</span>Monitoring the monitoring</h2>
+<p class="lead">If the pipeline fails quietly, a quiet night looks the same as a broken one. The remedy is a small set of alerts about the pipeline itself, and one rule above all: <strong>the thing that watches must not share a failure with the thing it watches.</strong></p>
+<p>The lab's rules, each tested:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 21.2 · Alerts for the pipeline</caption>
+<thead><tr><th>Alert</th><th>Fires when</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><code>Watchdog</code></td><td>always</td><td>a dead man's switch: routed to an external heartbeat service that pages if it <em>stops</em> (<a href="#ch17">Chapter 17</a>)</td></tr>
+<tr><td><code>TelemetryPipelineSilent</code></td><td>no spans accepted for 10 minutes</td><td>the Collector is up and nothing arrives: an SDK misconfigured, a network path closed</td></tr>
+<tr><td><code>TelemetryPipelineGone</code></td><td>the Collector's own metrics are absent for 5 minutes</td><td>when the Collector disappears, a "rate is zero" rule has no series to be zero: only <code>absent()</code> notices</td></tr>
+<tr><td><code>CollectorRefusingData</code></td><td>the memory limiter is refusing data</td><td>capacity: scale up or shed load</td></tr>
+<tr><td><code>ExporterFailing</code></td><td>send failures for 5 minutes</td><td>data is being lost between the Collector and the backend</td></tr>
+</tbody>
+</table>
+</div>
+<p>Two further habits. <strong>Alert from a second system.</strong> If Prometheus evaluates these rules and Prometheus is the thing that failed, the alerts die with it. The dead man's switch covers that; so does a check from the cloud provider's own monitoring, or from a probe outside the cluster (<a href="#ch9">Chapter 9</a>). And <strong>rehearse</strong>: once a quarter, deliberately stop a Collector in staging and see which alert fires, how fast and in which channel.</p>
+
+<h2 class="sec" id="s21-7"><span class="n">21.7</span>Who may see what, and for how long</h2>
+<p>Access to telemetry is access to data about customers and about how the company works. Start with <strong>roles</strong>: read access for engineers to what they own; wider read for on-call; write and administration for the platform group only. Use <strong>separate tenants or datasets</strong> for anything more sensitive (Loki and Tempo support multiple tenants selected by a request header; managed services use accounts or workspaces). Put <strong>authentication</strong> in front of Grafana with the company's single sign-on, and avoid shared logins. <strong>Log the access</strong> to the places that hold sensitive data. And apply <strong>retention</strong> (<a href="#ch20">Chapter 20</a>) as a privacy tool: data that is gone cannot leak, and cannot be demanded. Raw client telemetry at thirty days, as agreed on 19 March, is an example.</p>
+<p>For deletion on request, know in advance what you would do: for metrics, that no personal data is in them to begin with; for logs and traces, either that nothing identifiable is stored (the aim) or how to find and remove by identifier, which is expensive and unreliable if the identifier was never indexed. This is one more reason to keep identifiers out of telemetry in the first place.</p>
+
+<h2 class="sec" id="s21-8"><span class="n">21.8</span>Lab: scrub, audit, and watch the pipeline</h2>
+<div class="box box-lab">
+<p class="label">{{labicon}}Lab 21 · Count personal data before and after scrubbing, then test the pipeline's alerts</p>
+<p><strong>You'll</strong> send 2,000 spans containing made-up personal data through a pass-through Collector and through a scrubbing one, scan what each stored, and then test five alerts about the pipeline with <code>promtool</code>. <strong>You need</strong> a Collector binary with the <code>attributes</code> and <code>transform</code> processors and the file exporter (<a href="#appC">Appendix C</a>), the Python packages of Chapter 6 with <code>opentelemetry-exporter-otlp-proto-http</code>, <code>jq</code>, and <code>promtool</code>. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> delete <code>out_raw.jsonl</code> and <code>out_stored.jsonl</code>.</p>
+<p><strong>Run for real</strong> with the Collector built from the 0.166.0 release and Python 3.13. Every email, card number and token is invented (the card number is a well-known test number). The "disguised" examples are there on purpose: they show what a pattern cannot catch.</p>
+</div>
+<ol class="steps">
+  <li><strong>The configurations and the audit.</strong> Save <code>ch21_scrub.yaml</code> (the scrubbing pipeline), <code>ch21_passthrough.yaml</code> (the same without the processors: copy it and change the processor list, the file name and the comment), <code>ch21_send.py</code>, <code>ch21_scan.py</code> and <code>ch21_run.sh</code>:
+<pre><code>{{src:ch21_scrub.yaml}}</code></pre>
+<pre><code>{{src:ch21_send.py}}</code></pre>
+<pre><code>{{src:ch21_scan.py}}</code></pre>
+<pre><code>{{src:ch21_run.sh}}</code></pre></li>
+  <li><strong>Run it:</strong> <code>bash ch21_run.sh /path/to/otelcol-lab</code>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>{{out:ch21_run.txt}}</code></pre></li>
+  <li><strong>Read the audit.</strong> Through the pass-through Collector, 2,000 spans stored 750 emails, 500 long digit strings, 500 bearer tokens (250 in the authorization header and 250 inside text), and 250 unhashed <code>fan.email</code> attributes. Through the scrubbing one, all of those are zero: the named attributes were deleted or hashed, and the pattern rules rewrote the emails and numbers inside the URL and the exception message (the last two lines show the stored spans). But <strong>two forms leaked in both</strong>: 250 spaced card numbers (<code>4111 1111 1111 1111</code>) and 250 obfuscated addresses (<code>fan12 at stagedoor dot example</code>). The rules did what they were written to do; the audit is what found what they were not written for.</li>
+  <li><strong>Close one gap.</strong> Add a pattern for spaced card numbers, <code>replace_all_patterns(attributes, "value", "\\b(?:\\d{4}[ -]){3}\\d{4}\\b", "[number]")</code>, rerun and confirm that count falls to zero (not run for this book). The obfuscated address cannot be fixed with a reasonable pattern; the answer is layer 1, not to put it there.</li>
+  <li><strong>Test the pipeline's alerts.</strong> Save <code>ch21_alerts.yml</code> and <code>ch21_test.yml</code> and run <code>promtool check rules ch21_alerts.yml</code> and <code>promtool test rules ch21_test.yml</code>:
+<pre><code>{{src:ch21_alerts.yml}}</code></pre>
+<pre><code>{{src:ch21_test.yml}}</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>{{out:ch21_test.txt}}</code></pre>
+  Four tests pass: the heartbeat always fires; the silent alert fires ten minutes after the rate falls to zero; with the Collector's metrics absent, only <code>absent()</code> notices, while the silent alert cannot; and the failing-exporter alert pages five minutes after failures start.</li>
+  <li><strong>Break the alert</strong> (not run for this book). Remove <code>for: 10m</code> from <code>TelemetryPipelineSilent</code> and run the tests: test 2 fails at 30 minutes, because the alert now fires as soon as the rate hits zero. Decide whether a ten-minute wait is the right balance for your pipeline.</li>
+  <li><strong>Put it in CI.</strong> Wire <code>ch21_run.sh</code> into a job that fails if any count other than the known disguised forms is non-zero. The expected leaks should be listed explicitly in the job, so that a new leak cannot hide among them.</li>
+</ol>
+
+<h2 class="sec" id="s21-9"><span class="n">21.9</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">Encryption, access and private networks on AWS</p>
+<p>Managed telemetry services encrypt data at rest and in transit, usually with keys you can choose (AWS KMS) and with access governed by IAM: who may read a CloudWatch log group, query a managed Prometheus workspace or open a Grafana workspace is a policy you write. Private connectivity (VPC endpoints for CloudWatch and the managed Prometheus ingest endpoint) keeps telemetry off the public internet. CloudWatch Logs offers data protection policies that can detect and mask common sensitive data in log events as they are ingested, which is a managed form of layer 2 for logs. Retention is set per log group; deletion of individual records is limited, which is one more argument for keeping identifiers out. Azure and Google Cloud have equivalents. None of these features was used in the lab, and their details change; check each against current documentation and with your adviser.</p>
+</div>
+
+<h2 class="sec" id="s21-10"><span class="n">21.10</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 21.3 · Pipeline mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Trusting a scrubbing rule that was never audited</td><td>unknown leaks (the lab's 250 spaced card numbers)</td><td>an automated audit, run in CI and on stored data</td></tr>
+<tr><td>Scrubbing as the only control</td><td>patterns miss disguised forms</td><td>also keep values out of code, restrict access, retain briefly</td></tr>
+<tr><td>Hashing low-entropy values and calling it anonymous</td><td>reversible by guessing</td><td>delete, or use a keyed hash or an internal ID</td></tr>
+<tr><td>The public Collector doubles as the internal gateway</td><td>strangers can send into, and probe, your pipeline</td><td>a separate hardened edge deployment, allow-list first</td></tr>
+<tr><td>Trusting client telemetry</td><td>false data drives a decision</td><td>aggregate understanding only, never money or access</td></tr>
+<tr><td>Pipeline sized for the average day</td><td>data refused during the on-sale</td><td>pre-scale with the sale; per-service quotas</td></tr>
+<tr><td>Alerts for the pipeline that live in the pipeline</td><td>the watcher fails with the watched</td><td>a dead man's switch to an external service; a second system</td></tr>
+<tr><td>Only "rate is zero" alerts</td><td>nothing fires when the metrics vanish entirely</td><td>pair with <code>absent()</code></td></tr>
+<tr><td>Shared logins and wide read access</td><td>anyone can read customer data</td><td>single sign-on, roles, tenants, access logs</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum21">
+  <h2 class="sec" id="sum21"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Telemetry is <strong>data about people</strong>. Minimise it, control access and retention, and be able to find and delete it. (This book is not legal advice; ask your adviser.)</li>
+    <li>Defend in <strong>layers</strong>: do not emit; scrub at the Collector; audit; restrict access; retain briefly and delete on request.</li>
+    <li>Scrub with <code>attributes</code> (delete or hash by name) and <code>transform</code> (OTTL regular expressions over values). In the lab, scrubbing took 750 emails, 500 digit strings and 500 tokens to zero, but 250 spaced card numbers and 250 obfuscated addresses still leaked: <strong>audit what you scrub</strong>.</li>
+    <li>The <strong>edge Collector</strong> is separate and hardened: allow-list attributes, size and rate limits, TLS, no trust in content, region assigned at the edge and no stored IP.</li>
+    <li>Scale internal gateways like any stateless service, pre-scale for sales, plan each failure and the loss you accept, and contain noisy producers.</li>
+    <li><strong>Monitor the monitoring</strong>: a dead man's switch, silent, absent, refusing and failing alerts (all unit-tested), evaluated by a different system from the one they watch.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Personal data</dt><dd>Information that can identify a person, directly or in combination with other data.</dd>
+    <dt>Scrubbing</dt><dd>Removing or masking sensitive values from telemetry before it is stored.</dd>
+    <dt>Allow-list / deny-list</dt><dd>Keeping only approved items, or removing only known-bad ones.</dd>
+    <dt>OTTL</dt><dd>The OpenTelemetry Transformation Language used by Collector processors to rewrite data.</dd>
+    <dt>Keyed hash</dt><dd>A hash computed with a secret key, which cannot be reversed by guessing the input without the key.</dd>
+    <dt>Edge Collector</dt><dd>A hardened Collector that receives telemetry from untrusted clients on the internet.</dd>
+    <dt>Dead man's switch</dt><dd>An always-firing alert whose absence at an external receiver signals a failure.</dd>
+    <dt>Tenant</dt><dd>An isolated partition of a shared telemetry backend, selected by a request header or an account.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is scrubbing in the Collector a safety net and not the plan? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Patterns catch only the forms they describe: the lab's spaced card numbers and obfuscated addresses passed. The most reliable protection is that no code puts personal data in telemetry; the Collector catches what slips through and an audit measures it.</p></details>
+    </li>
+    <li>
+      <p>When would you hash an attribute and when delete it? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Hash when you need to count or correlate distinct values (distinct fans) without keeping the value; delete when you do not need it at all. A hash of a guessable value is reversible, so prefer a keyed hash or an internal ID.</p></details>
+    </li>
+    <li>
+      <p>Why does the public Collector need to be separate from the internal gateway? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It accepts data from untrusted strangers, so it needs a different security posture: allow-listed attributes, size and rate limits, and no trust in content. If it were the internal gateway, anyone could reach and probe the internal pipeline.</p></details>
+    </li>
+    <li>
+      <p>The Collector crashes and its metrics disappear. Which alert fires, and why does the rate-based one not? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>TelemetryPipelineGone</code> (<code>absent()</code>) fires. A rule like <code>rate(...) == 0</code> needs a series to evaluate; with no series it returns nothing, so it cannot fire.</p></details>
+    </li>
+    <li>
+      <p>Why must the alerts about the pipeline be evaluated by a different system from the pipeline? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>If both fail together, nothing alerts. An external heartbeat (dead man's switch), a cloud provider alarm or an outside probe keeps working when the pipeline's own components are down.</p></details>
+    </li>
+    <li>
+      <p>An engineer asks for fans' emails in traces "to debug faster". What do you propose? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>Use an internal fan ID (not personal data on its own) or a trace ID that support can look up, keep the email out of telemetry, and explain that every backend and every reader would otherwise hold it, with retention and deletion consequences.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>OpenTelemetry Collector <a href="https://opentelemetry.io/docs/security/">security guidance</a> and the <code>transformprocessor</code> and <code>attributesprocessor</code> READMEs; your data protection authority's guidance on logging and online identifiers.</li>
+    <li>Chapter 22 adds three things that are not requests: dependencies, queues and scheduled jobs.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch20">20 · Sampling and the cost of telemetry</a></div>
+  <div><span>Next</span><a href="#ch22">22 · Dependencies, queues and background jobs</a></div>
+</nav>
