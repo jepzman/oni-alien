@@ -1,7 +1,6 @@
 # Handoff: Handbook 8 · Observability from Scratch
 
-Status as of **2026-12-04**: **started.** Outline (24 chapters, appendices A–C by hand, D and E generated), registration, cover and shelf card are done;
-**no chapters written yet** (`next=1` in `book.py`). Read first: `docs/HANDOFF-handbooks.md` §1–2 (voice, building blocks, look),
+Status as of **2026-12-04**: **Part I (ch. 1–4) written.** Outline (24 chapters, appendices A–C by hand, D and E generated), registration, cover and shelf card are done; `next=5` in `book.py`. Read first: `docs/HANDOFF-handbooks.md` §1–2 (voice, building blocks, look),
 `docs/HANDOFF-handbooks-next.md` §0 (mechanics) and §7 (the original sketch), and `docs/HANDOFF-handbook-7-postgres.md` §5–7 (method and lab helpers).
 
 ## 1. Decisions
@@ -15,8 +14,7 @@ Status as of **2026-12-04**: **started.** Outline (24 chapters, appendices A–C
 | 5 | Cover midnight ink `#1B2340`, band signal yellow `#E8C547` (`.book--hb8`) | done |
 | 6 | Registered in `BOOKS` (`scripts/build_handbooks.py`) and in `pdf-build.json` | done |
 
-Questions for the owner: (a) Loki and Tempo as the logs and traces examples in ch. 12, or OpenSearch/Jaeger? (b) Is a whole chapter on the fan's view
-(ch. 9: browsers, apps, synthetic checks) wanted, or a section of ch. 6? (c) Opening episode: see §3.
+Owner answers (2026-12-04): **Loki and Tempo** for logs and traces (ch. 12); the fan's view is **its own chapter** (ch. 9); the telemetry stack (Prometheus and Grafana on EKS, CloudWatch for AWS services, OpenTelemetry everywhere) is **approved**. Opening episode: Fri 17 Nov 2028 (casebook §8).
 
 ## 2. Where things are
 
@@ -60,5 +58,13 @@ figures checked at 1280 and 375 px in light and dark. Reuse the lab helpers from
 ## 7. Progress
 
 1. [x] Outline, registration, cover, shelf card (2026-12-04). Contents page checked at 1280 px.
-2. [ ] Casebook section 8 (the telemetry stack and the opening episode) and owner answers to §1.
-3. [ ] Part I (ch. 1–4) · [ ] Part II (ch. 5–9) · [ ] Part III (ch. 10–14) · [ ] Part IV (ch. 15–18) · [ ] Part V (ch. 19–22) · [ ] Part VI (ch. 23–24) · [ ] Appendices A–C
+2. [x] Casebook section 8 and owner answers (2026-12-04).
+3. [x] Part I (ch. 1–4) written 2026-12-04. Labs run for real (Python 3.13, `prometheus-client` 0.26.0, `jq` 1.7); outputs pasted by `docs/obs-lab/build.py`, which expands `{{src:}}`, `{{out:}}` and `{{raw:}}` markers (sources in `docs/obs-lab/book/`, lab scripts in `docs/obs-lab/`, outputs in `docs/obs-lab/out/`). It expects `/var/tmp/obslab/{lab,out,book}`: copy them back. `checkout.jsonl` (the shared sample, 60,000 requests, seed 2028) is made by `checkout_data.py`; `ch01_fig.py` makes Figure 1.2. Checks done: no unclosed tags or duplicate ids, markers resolved, no overflow at 1280 and 375 px in light and dark on all pages, figures looked at. Not run: real Prometheus (ch. 4 re-implements `histogram_quantile` in Python and says so); CloudWatch statements in the provider boxes are general and carry no prices or limits (to be checked, with a "checked on" date, in ch. 13 and Appendix B).
+4. [ ] Part II (ch. 5–9) · [ ] Part III (ch. 10–14) · [ ] Part IV (ch. 15–18) · [ ] Part V (ch. 19–22) · [ ] Part VI (ch. 23–24) · [ ] Appendices A–C
+
+## 8. Notes for the next session
+
+- Chapter 5 onward uses the real `opentelemetry-sdk` (pip works here). Before ch. 8 (the Collector) decide whether to build it with `ocb` (the builder installs via `go install`; see §6) and budget the time.
+- Forward promises made in Part I are listed at the end of casebook §8. Chapter cross-references use outline numbers (ch. 19 debugging, ch. 20 sampling and cost, ch. 23 rollout).
+- Ch. 1's story promises a cause for the Madrid slowness in ch. 19; the invented cause must fit the facts in the lab data: only Madrid and only Android 5.3.0, median 4.8 s, 3% errors, not time-dependent over the half hour. Suggestion to review with the owner before ch. 9 (the fan's view chapter hints at it).
+- The two chapters' shared sample is a model, not Rafaela's real export; say so wherever it appears (done in chs. 1 and 4).
