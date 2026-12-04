@@ -224,14 +224,14 @@ EXTRAS = {
 "t-sqs": dict(
     rule="Decouple and buffer with SQS. Need order and no duplicates: FIFO. Poison messages: a dead-letter queue.",
     picture="A takeaway order spike: tickets pile on a rail (<b>queue</b>) and the cooks pull one at a time at their own speed.",
-    nums=[["Visibility timeout", "30 seconds default (0 to 12 hours)"], ["Retention", "4 days default, up to 14"], ["Message size", "256 KB (larger via S3)"], ["Long polling", "up to 20 seconds"], ["FIFO", "ordering per message group, exactly-once"]],
+    nums=[["Visibility timeout", "30 seconds default (0 to 12 hours)"], ["Retention", "4 days default, up to 14"], ["Message size", "up to 1 MiB (older questions say 256 KB); larger via S3"], ["Long polling", "up to 20 seconds"], ["FIFO", "ordering per message group, exactly-once"]],
     scen=dict(q="Order processing occasionally fails on a malformed message and the same message loops forever, blocking others. What do you configure?",
               a="A dead-letter queue with a <code>maxReceiveCount</code> on the source queue.",
               why="Raising the visibility timeout only delays the retry. Deleting everything loses valid orders.")),
 "t-sns": dict(
     rule="One message to many: SNS (fan-out). Route by rules or from SaaS: EventBridge. Keep an existing broker protocol: Amazon MQ.",
     picture="SNS is a loudspeaker, EventBridge is a smart mail sorter, MQ is the old phone exchange you keep.",
-    nums=[["SNS to SQS", "fan-out pattern"], ["SNS message size", "256 KB"], ["EventBridge", "rules, schedules, archive and replay"], ["Amazon MQ", "ActiveMQ and RabbitMQ (AMQP, MQTT, JMS)"]],
+    nums=[["SNS to SQS", "fan-out pattern"], ["SNS message size", "256 KB in older questions; current docs allow more"], ["EventBridge", "rules, schedules, archive and replay"], ["Amazon MQ", "ActiveMQ and RabbitMQ (AMQP, MQTT, JMS)"]],
     scen=dict(q="An order event must trigger inventory, billing and email processing independently, each able to retry. What design?",
               a="Publish to an SNS topic with an SQS queue per consumer (fan-out).",
               why="One queue read by three consumers splits the messages instead of copying them.")),
