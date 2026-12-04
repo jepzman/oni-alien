@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Capacity planning and cost · Running PostgreSQL in Production</title>
+<meta name="description" content="How big, how fast and how much, before the on-sale.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 7</a> · <a href="index.html">Running PostgreSQL in Production</a></span><span>Part VI · Chapter 23</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part VI · Running it</p>
+  <p class="chno">23</p>
+  <h1>Capacity planning and cost</h1>
+  <p class="promise">"How big should the database be?" has no answer from a formula. It has an answer from a measurement of your own transaction, a growth rate you have written down, and a margin you chose on purpose. This chapter measures how far one purchase transaction scales on a four-core machine, turns the numbers into a size, WAL and disk projection, and lists the levers that change the bill without changing the behaviour.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Load-test a real transaction with <code>pgbench</code> and find where throughput stops growing.</li><li>Project data growth, WAL volume and disk from measured per-transaction numbers.</li><li>Explain why the answer from a load test on a laptop does not transfer, and what does.</li><li>Choose instance size, memory and storage with a stated margin.</li><li>Name the cost levers on a managed service, and the traps in each.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="11-connections-and-pooling.html">Chapter 11</a> (connections), <a href="12-configuration.html">Chapter 12</a> (WAL settings), <a href="15-replication-and-failover.html">Chapter 15</a> (replicas) and <a href="22-monitoring.html">Chapter 22</a> (monitoring).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, run for real on a 4-core container</dd>
+      <dt>Provider</dt><dd>cost levers, in Section 23.5</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Tuesday 18 April 2028. The summer tour goes on sale on Friday 14 July, and the CEO wants to know whether the database needs to be bigger. Last time the answer was "I think it will be fine", which Sasha has banned. The platform group is moving checkout to Kubernetes (Handbook 4), the pods will multiply the connections (Chapter 11), and nobody has counted the rows that a ticket adds. "Three numbers," says Sasha. "How much work one purchase costs the database. How many we have to survive per second. How fast the data grows. I want each one measured, and I want to know which of them we guessed."</p>
+</aside>
+
+<h2 class="sec" id="s23-1"><span class="n">23.1</span>Four resources, four questions</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 23.1 · What a database can run out of</caption>
+<thead><tr><th>Resource</th><th>The question</th><th>Where to look</th></tr></thead>
+<tbody>
+<tr><td><strong>CPU</strong></td><td>How many purchases per second before queries queue?</td><td>a load test of the real transaction; CPU graphs</td></tr>
+<tr><td><strong>Memory</strong></td><td>Does the hot data fit in <code>shared_buffers</code> plus the OS cache?</td><td>buffer reads vs hits, I/O waits, the size of the hot tables and indexes</td></tr>
+<tr><td><strong>Disk space</strong></td><td>How big in a year, with indexes, WAL and backups?</td><td>bytes per row from a measurement, times the growth</td></tr>
+<tr><td><strong>Disk throughput and WAL</strong></td><td>Can the volume write the peak WAL rate and the checkpoint burst?</td><td>WAL bytes per transaction; <code>pg_stat_wal</code>; provider I/O limits</td></tr>
+</tbody>
+</table>
+</div>
+<p>A fifth, the <strong>connection count</strong>, is not a capacity of the hardware but a design: a pooler turns a thousand clients into tens of server connections (Chapter 11). Plan it first, because it determines how many connections the CPU has to serve.</p>
+
+<h2 class="sec" id="s23-2"><span class="n">23.2</span>Load-testing the real transaction</h2>
+<p><code>pgbench</code> ships with a built-in test (a bank-account workload) that is useful for comparing hardware and useless for planning your capacity: the transactions are not yours. Test <em>your</em> transaction, with your tables and indexes, at increasing numbers of clients, and look for the point where adding clients stops adding throughput.</p>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 23 · How far does one purchase scale?</p>
+<p><strong>You'll</strong> run a purchase transaction (one order and one ticket, in one transaction) with 1, 2, 4, 8, 16, 32 and 64 clients for ten seconds each, recording throughput, latency and WAL bytes per transaction, and the growth of the two tables. <strong>Cost:</strong> about 250 MB of disk, removed by the script. <strong>Clean-up:</strong> the script deletes the test rows; vacuum afterwards.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15 on a 4-core container with the <code>pgbench</code> clients on the same machine, so the clients compete for the same cores. The numbers show the <em>shape</em>; the absolute values would be different on your hardware, which is the reason to run this on yours.</p>
+</div>
+<pre><code>\set fan random(1, 200000)
+\set ev random(1, 1200)
+\set seat random(1, 50000)
+BEGIN;
+INSERT INTO orders (fan_id, event_id, status, total) VALUES (:fan, :ev, 'paid', 50.00) RETURNING id AS oid \gset
+INSERT INTO tickets (order_id, event_id, seat_id, price, status) VALUES (:oid, :ev, :seat, 50.00, 'valid') ON CONFLICT DO NOTHING;
+COMMIT;</code></pre>
+<pre><code># Load test: the "purchase" transaction (one order, one ticket) at increasing client counts.
+psql -Atc "select 'start: '||count(*)||' orders, '||pg_size_pretty(pg_total_relation_size('orders')+pg_total_relation_size('tickets'))||' in orders+tickets' from orders"
+printf "%-8s %-10s %-12s %-14s\n" clients tps avg_ms wal_per_txn
+for c in 1 2 4 8 16 32 64; do
+  L0=$(psql -Atc "select pg_current_wal_lsn()")
+  OUT=$(pgbench -n -c $c -j 4 -T 10 -f lab/ch23_purchase.sql 2&gt;&amp;1)
+  L1=$(psql -Atc "select pg_current_wal_lsn()")
+  TPS=$(echo "$OUT" | awk '/^tps/ {print int($3)}'); LAT=$(echo "$OUT" | awk '/latency average/ {print $4}')
+  N=$(echo "$OUT" | awk '/number of transactions actually processed/ {print $6}')
+  W=$(psql -Atc "select pg_wal_lsn_diff('$L1','$L0')")
+  printf "%-8s %-10s %-12s %-14s\n" $c $TPS $LAT "$(( W / N )) bytes"
+done
+psql -Atc "select 'end: '||count(*)||' orders, '||pg_size_pretty(pg_total_relation_size('orders')+pg_total_relation_size('tickets'))||' in orders+tickets' from orders"
+echo "--- clean up the test rows"
+psql -qc "DELETE FROM tickets WHERE order_id &gt; 1019157; DELETE FROM orders WHERE id &gt; 1019157"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>start: 1019157 orders, 345 MB in orders+tickets
+clients  tps        avg_ms       wal_per_txn   
+1        2251       0.444        4437 bytes    
+2        4292       0.466        1749 bytes    
+4        5930       0.674        1186 bytes    
+8        10437      0.766        1241 bytes    
+16       10271      1.558        1163 bytes    
+32       12118      2.641        1871 bytes    
+64       12693      5.042        1192 bytes    
+end: 1598877 orders, 580 MB in orders+tickets
+--- clean up the test rows</code></pre>
+<ol class="steps">
+<li><strong>Throughput climbs and then flattens.</strong> One client did 2,251 purchases a second at 0.44 ms. It roughly doubled with two (4,292) and again with four (5,930), then reached about <strong>10,400 at 8 clients</strong>, matching the 4 cores plus their waiting time on commit. After that the extra clients did little: 10,271 at 16, 12,118 at 32 and 12,693 at 64. The <em>knee</em> is around 8 to 16 clients.</li>
+<li><strong>Latency is the price of extra clients.</strong> Average latency stayed under 1 ms up to 8 clients and rose to 1.6 ms at 16, 2.6 ms at 32 and 5.0 ms at 64, for a gain of less than 25%. That is the Chapter 11 result again: clients above the knee only wait, and a pooler that keeps the database near the knee gives the same throughput at lower latency.</li>
+<li><strong>WAL per purchase</strong> was between 1.2 and 1.9 KB in most runs and 4.4 KB for the single-client run, where each transaction was the first to touch a page after a checkpoint (the first change to a page after a checkpoint logs a whole 8 KB page image, which dominates the average when few transactions share it). So WAL volume depends on how soon after a checkpoint you measure; take the steady-state number and round it up.</li>
+<li><strong>Growth.</strong> The test added 579,720 purchases, and <code>orders</code> plus <code>tickets</code> grew from <strong>345 MB to 580 MB</strong>: about <strong>425 bytes per purchase</strong> including both tables' indexes. (The script then deleted the rows, which leaves dead tuples for vacuum, the same lesson as Chapter 17.)</li>
+</ol>
+
+<h2 class="sec" id="s23-3"><span class="n">23.3</span>From measurements to a size</h2>
+<p>Three more inputs, which are not measurements and have to be written down as assumptions: the purchases per month, the peak purchases per second, and the retention. Stagedoor's: 3 million purchases in a busy month (an assumption), and the peak planned for the big on-sale, 1,200 purchases a second (the figure the payment team's load test uses, Handbook 4). The arithmetic is a query, so that it is repeatable and its inputs are visible:</p>
+<pre><code>\pset pager off
+-- From the load test: 579,720 purchases grew orders+tickets from 345 MB to 580 MB; steady WAL was about 1.2 kB per purchase.
+WITH m AS (
+  SELECT (580 - 345) * 1024.0 * 1024 / 579720.0 AS bytes_per_purchase,
+         1200::numeric AS wal_bytes_per_purchase,
+         3000000::numeric AS purchases_per_month,      -- an assumption: Stagedoor's busy-month volume
+         12::numeric AS months,
+         1200::numeric AS peak_purchases_per_second     -- the Maré plan (Handbook 4)
+)
+SELECT round(bytes_per_purchase)                                              AS bytes_per_purchase,
+       pg_size_pretty((bytes_per_purchase * purchases_per_month * months)::bigint) AS growth_in_12_months,
+       pg_size_pretty((wal_bytes_per_purchase * purchases_per_month / 30.0)::bigint) AS wal_per_average_day,
+       pg_size_pretty((wal_bytes_per_purchase * peak_purchases_per_second)::bigint)  AS wal_per_second_at_peak,
+       pg_size_pretty((wal_bytes_per_purchase * peak_purchases_per_second * 600)::bigint) AS wal_in_a_ten_minute_on_sale
+FROM m;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>Pager usage is off.
+ bytes_per_purchase | growth_in_12_months | wal_per_average_day | wal_per_second_at_peak | wal_in_a_ten_minute_on_sale 
+--------------------+---------------------+---------------------+------------------------+-----------------------------
+                425 | 14 GB               | 114 MB              | 1406 kB                | 824 MB
+(1 row)</code></pre>
+<ol class="steps">
+<li><strong>Disk growth:</strong> 425 bytes × 3 million × 12 is about <strong>14 GB a year</strong> for orders and tickets. Small: the tables are not the capacity problem here. Add the other tables, the WAL kept for replicas and archiving, and the backups (Chapter 13): the data volume might be three to five times that, which is still modest. A partitioned table such as the scans table (Chapter 19) grows faster and is worth its own line.</li>
+<li><strong>WAL:</strong> about 114 MB on an average day, but <strong>1.4 MB a second at the peak</strong> and <strong>824 MB in a ten-minute on-sale</strong>. A replica that falls behind during the burst needs the primary to keep that much WAL (Chapter 15), and the archive command must keep up (Chapter 13). This is what the disk alarm of Chapter 22 is for.</li>
+<li><strong>CPU:</strong> the lab served 10,000 purchases a second on four cores, about 0.4 ms of CPU each. At 1,200 a second that is roughly half of one core. That is the answer for <em>this simplified transaction</em>, and the honest conclusion is that it is the wrong transaction: a real checkout also reads the event, holds the seat (Chapter 2), writes the outbox (Chapter 20), calls the pooler and runs through the ORM, which is likely 10 to 30 times as much work. <strong>Replace the lab's two inserts with your real transaction, recorded from the statement log, and run the sweep again.</strong> I did not test a real mix.</li>
+<li><strong>Memory:</strong> the whole database in the lab is under 2 GB, so it sits in memory at any instance size. At scale the question is whether the <em>hot</em> data (recent events, open orders and the indexes you read) fits: size memory for the hot set, not the total, and check with buffer hit and I/O wait numbers (Chapter 22) after growth.</li>
+</ol>
+<p>Then add margin explicitly. A common stance: <strong>size for peak at about half of the measured knee</strong>, so that a failover, a vacuum, a slow query or a bigger on-sale than planned still fits. Write the margin down so that the reason for buying the larger instance survives the next budget review.</p>
+
+<h2 class="sec" id="s23-4"><span class="n">23.4</span>Planning for the on-sale, not the average</h2>
+<ul>
+<li><strong>Peak, not mean.</strong> An on-sale delivers a month of purchases in ten minutes. Size for the burst, and decide whether to pay for that capacity all month (a bigger instance), rent it for a day (scale up before the event, down after, where the provider allows it with a short interruption), or protect the database with a queue in front (the waiting room of Handbook 4).</li>
+<li><strong>Replicas and standbys</strong> do not add write capacity: all writes go to the primary (Chapter 15). Replicas take reads off it.</li>
+<li><strong>Test the failure case.</strong> After a failover the new primary has cold caches (Chapter 14). Run the load test again on a freshly restarted instance, and note how long it takes to reach the earlier throughput.</li>
+<li><strong>Rehearse at scale</strong> against a restored copy of production (Chapter 14) with a production-sized data set, not against the 1 GB staging database. Plans change with size (Chapter 5).</li>
+<li><strong>Re-measure after every big change,</strong> such as a new index, a new feature on the checkout path or a major version (Chapter 18). A capacity number has a shelf life.</li>
+</ul>
+
+<h2 class="sec" id="s23-5"><span class="n">23.5</span>Across providers: the cost levers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>I list the levers without prices (Chapter 21 explains why). <strong>Instance class and size:</strong> the main line. Burstable classes on several providers allow short peaks on a low baseline and throttle when their credits run out, which can look like a mystery slowdown after a long on-sale, so use them for development, not for the production primary. <strong>Committed use:</strong> reserved instances or committed-use discounts lower the compute price for a stable baseline, at the cost of flexibility. <strong>High availability:</strong> a standby is a second instance on the bill. <strong>Storage:</strong> provisioned size and provisioned I/O or throughput are separate charges on several services, and increasing storage is often easy while <em>reducing</em> it is not (a database cannot usually be shrunk in place, so over-provisioning is a long-term cost). <strong>Autoscaling storage</strong> (Aurora, and options on others) removes the sizing question and replaces it with a usage-based charge. <strong>Replicas</strong> are full instances. <strong>Backup retention</strong> beyond the free allowance and <strong>cross-region copies</strong> are billed by volume. <strong>Data transfer</strong> between zones and regions can be a surprise line: an application in one zone reading from a primary in another pays for every byte. <strong>Idle environments:</strong> stop or delete staging and test databases outside working hours where the service allows it, and rebuild them from a backup. Tag every instance with its owner so a cost report (Handbook 4 covers the Kubernetes equivalent) can be split by team. The translation table is in <a href="appendix-b-managed-translation.html">Appendix B</a>.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: three numbers and a margin</p>
+<p>By Friday 28 April Sasha and Tiago have the one-page plan. <strong>Work per purchase:</strong> the lab's simplified transaction fits ten thousand a second on four cores, so they replace it with the recorded checkout mix, which Tiago builds from the statement log (it has eleven statements) and runs on a restored copy of production on the target instance class. It reaches its knee at 1,900 checkouts a second. <strong>Required:</strong> the plan says 1,200 at peak, so they are at 63% of the knee, and Sasha's margin rule (half of the knee) says they should have 2,000 at the knee: they go one instance size up, a few hundred euros a month for the margin, in writing. <strong>Growth:</strong> 14 GB a year for orders and tickets, 114 MB of WAL a day, 824 MB in a ten-minute on-sale: the disk alarm threshold is set from that, and the replica's retained-WAL cap is set to twice it. The page also lists the guessed inputs: purchases per month, and the 1,200. Both get a review date. They scale up on the Thursday before 14 July and back down on the Monday, a ten-minute interruption each way, announced.</p>
+</aside>
+
+<h2 class="sec" id="s23-6"><span class="n">23.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 23.2 · Capacity mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Sizing from the built-in <code>pgbench</code> workload or a vendor chart</td><td>a number for a transaction you do not run</td><td>load-test your own transaction mix, recorded from logs</td></tr>
+<tr><td>Testing on a small data set</td><td>plans and cache behaviour change at scale</td><td>a restored copy of production on the target hardware</td></tr>
+<tr><td>Sizing for the average</td><td>the on-sale takes it down</td><td>size for the peak, with a stated margin</td></tr>
+<tr><td>Letting load-test clients share the database's machine</td><td>the clients take CPU the database needed</td><td>separate client hosts (this chapter's lab could not)</td></tr>
+<tr><td>More connections to gain throughput</td><td>latency rises, throughput does not (8 to 64 clients here)</td><td>a pooler near the knee (Chapter 11)</td></tr>
+<tr><td>Forgetting WAL and backups in the disk budget</td><td>a disk that fills in the first big on-sale</td><td>include WAL volume at peak, retained WAL and backups</td></tr>
+<tr><td>Over-provisioned storage that cannot shrink</td><td>a permanent cost</td><td>grow in steps; autoscaling storage where offered</td></tr>
+<tr><td>Burstable instances for a production primary</td><td>credits run out; unexplained slowness</td><td>a fixed-performance class</td></tr>
+<tr><td>An unwritten margin and unwritten assumptions</td><td>the next review cannot tell what was guessed</td><td>a one-page plan with the inputs and review dates</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum23">
+  <h2 class="sec" id="sum23"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Capacity has four resources: <strong>CPU, memory, disk space and disk throughput including WAL</strong>. Plan the connection count first with a pooler.</li>
+    <li>Load-test <strong>your own transaction</strong> at rising client counts and find the knee. In the lab throughput went 2,251, 4,292, 5,930, 10,437 for 1, 2, 4, 8 clients, then flattened (10,271, 12,118, 12,693) while latency rose from 0.8 ms to 5.0 ms.</li>
+    <li>Measured per purchase: about <strong>425 bytes</strong> of table and index growth and about <strong>1.2 to 1.9 KB</strong> of steady WAL (more right after a checkpoint). Projected: 14 GB a year, 114 MB of WAL on an average day, 1.4 MB/s at 1,200 purchases a second, 824 MB in a ten-minute on-sale.</li>
+    <li>The lab's CPU result (about 0.4 ms per purchase) is for a <em>simplified</em> transaction; replace it with the recorded real mix before drawing conclusions.</li>
+    <li>Size for the <strong>peak</strong>, with a written margin (for example, half the measured knee), and write down which inputs were guessed, with review dates.</li>
+    <li>Replicas add read capacity, not write capacity. Re-measure after every big change and rehearse on a production-sized copy.</li>
+    <li>Cost levers on a managed service: instance size and class, committed use, a standby, storage and I/O, replicas, backups and transfers, idle environments.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Knee</dt><dd>The load at which adding clients stops adding throughput and only adds latency.</dd>
+    <dt>Load test</dt><dd>Running a realistic workload at increasing concurrency to find a system's limits.</dd>
+    <dt>pgbench</dt><dd>The PostgreSQL benchmarking tool; with <code>-f</code> it runs your own script.</dd>
+    <dt>Working set</dt><dd>The data that is actually read and written regularly; memory is sized for it.</dd>
+    <dt>Headroom (margin)</dt><dd>Capacity kept above the expected peak, as a stated fraction.</dd>
+    <dt>Full-page write</dt><dd>The logging of a whole page the first time it changes after a checkpoint.</dd>
+    <dt>Burstable instance</dt><dd>A cloud instance class with a low baseline CPU and credits for short bursts.</dd>
+    <dt>Committed use</dt><dd>A discount for promising to use a level of capacity for a period.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>In Lab 23, why is 64 clients not the best configuration even though it has the highest throughput? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It gives about 5% more than 32 and 22% more than 8 to 16 clients, at 5.0 ms average latency against 0.8 to 1.6 ms. Past the knee clients wait; a pooler near the knee gives most of the throughput at a fraction of the latency.</p></details>
+    </li>
+    <li>
+      <p>Why can't you size production from the lab's 10,000 purchases a second? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The test transaction is two inserts; the real checkout does many more statements, runs through the application stack, on different hardware and with the clients on a different host. The method transfers, the number does not.</p></details>
+    </li>
+    <li>
+      <p>Compute the yearly growth if a purchase adds 425 bytes and volume is 5 million a month. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>425 × 5,000,000 × 12 ≈ 25.5 GB (about 24 GiB), before other tables, WAL, replicas and backups.</p></details>
+    </li>
+    <li>
+      <p>Your on-sale produces 1.4 MB of WAL a second and the replica falls 10 minutes behind. How much WAL must the primary retain, and what do you set? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>About 1.4 MB × 600 s ≈ 840 MB for the lag, so the slot's retained-WAL cap and the disk alarm must be well above that (the story uses twice). The archive command must keep up too.</p></details>
+    </li>
+    <li>
+      <p>The CEO asks for a bigger instance "to be safe". What do you ask for first? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>The measured knee of the real transaction, the required peak and the margin rule. If peak is at about half the knee, the instance is big enough; if not, the gap says how much bigger. A bigger instance without the numbers is a guess with a bill.</p></details>
+    </li>
+    <li>
+      <p>Write the one-page capacity plan's headings. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Measured: work per transaction, the knee, bytes and WAL per purchase. Assumed: monthly volume, peak rate, retention (with review dates). Derived: disk, WAL, CPU and memory needs. Margin rule and decision. Cost levers chosen. When to re-measure.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/pgbench.html">pgbench</a> (custom scripts and <code>\gset</code>), <a href="https://www.postgresql.org/docs/16/wal-configuration.html">WAL configuration</a>.</li>
+    <li>Your provider's pages on instance classes, storage and I/O pricing; dated notes in your plan.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="22-monitoring.html">22 · Monitoring PostgreSQL</a></div>
+  <div><span>Next</span><a href="24-incident-playbook.html">24 · Incident playbook</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 7 · Running PostgreSQL in Production</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

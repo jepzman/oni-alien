@@ -1,0 +1,428 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 17. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part V · Change and scale</p>
+  <p class="chno">17</p>
+  <h1>Schema migrations without downtime</h1>
+  <p class="promise">A migration is a change to a database that everyone is using. Most are harmless and some take the site down, and you cannot tell which by reading the SQL. This chapter measures which statements rewrite a table, which block writers, and which do neither, then walks through the one technique that makes every risky change safe: expand, migrate, contract.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Tell whether an <code>ALTER TABLE</code> rewrites the table, scans it, or only touches the catalog.</li><li>Add constraints and indexes without blocking writers.</li><li>Change a column's type with expand, migrate, contract, using a trigger and a batched backfill.</li><li>Put a <code>lock_timeout</code> on every migration and retry safely.</li><li>Write a migration review checklist.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch9">Chapter 9</a> (lock queues) and <a href="#ch10">Chapter 10</a> (dead tuples).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>what changes on a managed service, in Section 17.7</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Tuesday 28 September 2027. The door team has a table, <code>scans</code>, that records every ticket scanned at a gate: 3 million rows by now. Its <code>scanned_at</code> column is a <code>timestamp</code> without a time zone, the same mistake as in the venues table in February (Chapter 3). The February change was easy because the table was small and the migration ran in a quiet window. This one cannot: scanning runs every night of the week, in two countries soon. Tiago writes <code>ALTER TABLE scans ALTER COLUMN scanned_at TYPE timestamptz</code> and shows it to Sasha. "What does that do to the table?" she asks. He does not know. "Then let's find out, on a copy, before anyone's Friday depends on it."</p>
+</aside>
+
+<h2 class="sec" id="s17-1"><span class="n">17.1</span>Three costs of a DDL statement</h2>
+<p class="lead">Every schema change pays up to three costs, and the dangerous ones are about <em>time under a lock</em>, not about the SQL's size.</p>
+<ol class="steps">
+<li><strong>The lock.</strong> Most <code>ALTER TABLE</code> forms take <code>ACCESS EXCLUSIVE</code>: no reader or writer gets in. If a long transaction already holds a lock on the table, the <code>ALTER</code> waits, and everything behind it queues (Chapter 9).</li>
+<li><strong>The rewrite.</strong> Some changes write a complete new copy of the table while holding that lock: time proportional to table size, plus a doubling of disk use and WAL.</li>
+<li><strong>The scan.</strong> Some changes read every row to check a rule, again under the lock. No new copy, but still proportional to size.</li>
+</ol>
+<p>A safe migration is one that either takes the lock for a few milliseconds, or does the slow work <em>without</em> the strong lock. Lab 17a and 17b measure which is which.</p>
+
+<h2 class="sec" id="s17-2"><span class="n">17.2</span>Which statements rewrite the table</h2>
+<p>To measure rather than guess, the lab uses the test <code>pg_class.relfilenode</code>: it is the name of the table's file, and a rewrite creates a <em>new</em> file. If the number changes, the table was rewritten.</p>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 17a · Rewrite or not?</p>
+<p><strong>You'll</strong> build <code>scans</code> (3 million rows, 172 MB) and run six <code>ALTER TABLE</code> statements, timing each and checking whether the table's file changed. <strong>Cost:</strong> about 400 MB of disk, briefly. <strong>Clean-up:</strong> <code>DROP TABLE scans</code>.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. Timings are one run each on a shared container; the contrast between "under a millisecond" and "about three seconds" is the result.</p>
+</div>
+<pre><code>DROP TABLE IF EXISTS scans;
+CREATE TABLE scans (
+  id         integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  ticket_id  bigint NOT NULL,
+  scanned_at timestamp NOT NULL,          -- the 2023 mistake: no time zone
+  gate       text NOT NULL
+);
+INSERT INTO scans (ticket_id, scanned_at, gate)
+SELECT (random()*1000000)::bigint + 1,
+       timestamp '2027-01-01' + random() * interval '240 days',
+       'gate-' || (1 + (random()*7)::int)
+FROM generate_series(1, 3000000);
+ANALYZE scans;
+SELECT pg_size_pretty(pg_table_size('scans')) AS table_size, count(*) AS rows FROM scans;</code></pre>
+<pre><code>\set QUIET on
+\pset pager off
+CREATE OR REPLACE FUNCTION relfile() RETURNS oid LANGUAGE sql AS $$ SELECT relfilenode FROM pg_class WHERE relname = 'scans' $$;
+SELECT relfile() AS file_before \gset
+\echo == 1. ADD COLUMN, nullable
+\timing on
+ALTER TABLE scans ADD COLUMN note text;
+\timing off
+SELECT relfile() = :file_before AS same_file;
+\echo == 2. ADD COLUMN with a constant DEFAULT (PostgreSQL 11 and later)
+\timing on
+ALTER TABLE scans ADD COLUMN status text NOT NULL DEFAULT 'ok';
+\timing off
+SELECT relfile() = :file_before AS same_file;
+\echo == 3. ADD COLUMN with a volatile DEFAULT
+\timing on
+ALTER TABLE scans ADD COLUMN token double precision NOT NULL DEFAULT random();
+\timing off
+SELECT relfile() = :file_before AS same_file;
+SELECT relfile() AS file_before \gset
+\echo == 4. int -&gt; bigint
+\timing on
+ALTER TABLE scans ALTER COLUMN id TYPE bigint;
+\timing off
+SELECT relfile() = :file_before AS same_file;
+SELECT relfile() AS file_before \gset
+\echo == 5. timestamp -&gt; timestamptz, session TimeZone = UTC
+SHOW timezone;
+\timing on
+ALTER TABLE scans ALTER COLUMN scanned_at TYPE timestamptz;
+\timing off
+SELECT relfile() = :file_before AS same_file;
+\timing on
+ALTER TABLE scans ALTER COLUMN scanned_at TYPE timestamp;   -- put it back (also instant for UTC)
+\timing off
+SELECT relfile() AS file_before \gset
+\echo == 6. the same change when TimeZone is Europe/Lisbon
+SET timezone = 'Europe/Lisbon';
+\timing on
+ALTER TABLE scans ALTER COLUMN scanned_at TYPE timestamptz;
+\timing off
+SELECT relfile() = :file_before AS same_file;
+RESET timezone;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. ADD COLUMN, nullable
+Time: 0.482 ms
+ same_file 
+-----------
+ t
+(1 row)
+
+== 2. ADD COLUMN with a constant DEFAULT (PostgreSQL 11 and later)
+Time: 0.543 ms
+ same_file 
+-----------
+ t
+(1 row)
+
+== 3. ADD COLUMN with a volatile DEFAULT
+Time: 2603.572 ms (00:02.604)
+ same_file 
+-----------
+ f
+(1 row)
+
+== 4. int -&gt; bigint
+Time: 3027.205 ms (00:03.027)
+ same_file 
+-----------
+ f
+(1 row)
+
+== 5. timestamp -&gt; timestamptz, session TimeZone = UTC
+ TimeZone 
+----------
+ Etc/UTC
+(1 row)
+
+Time: 0.620 ms
+ same_file 
+-----------
+ t
+(1 row)
+
+Time: 0.449 ms
+== 6. the same change when TimeZone is Europe/Lisbon
+Time: 3042.731 ms (00:03.043)
+ same_file 
+-----------
+ f
+(1 row)</code></pre>
+<div class="table-wrap">
+<table>
+<caption>Table 17.1 · What the six statements did</caption>
+<thead><tr><th>#</th><th>Statement</th><th>Time</th><th>Rewrote the table?</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>ADD COLUMN note text</code></td><td>0.5 ms</td><td>no</td></tr>
+<tr><td>2</td><td><code>ADD COLUMN status text NOT NULL DEFAULT 'ok'</code></td><td>0.5 ms</td><td>no (since PostgreSQL 11: the default is stored once in the catalog)</td></tr>
+<tr><td>3</td><td><code>ADD COLUMN token double precision NOT NULL DEFAULT random()</code></td><td><strong>2.6 s</strong></td><td><strong>yes</strong>: a volatile default must be computed per row</td></tr>
+<tr><td>4</td><td><code>ALTER COLUMN id TYPE bigint</code></td><td><strong>3.0 s</strong></td><td><strong>yes</strong></td></tr>
+<tr><td>5</td><td><code>timestamp</code> to <code>timestamptz</code>, session <code>TimeZone</code> = UTC</td><td>0.6 ms</td><td><strong>no</strong></td></tr>
+<tr><td>6</td><td>the same, <code>TimeZone</code> = Europe/Lisbon</td><td><strong>3.0 s</strong></td><td><strong>yes</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p>Rows 5 and 6 are the finding Tiago did not expect. The same statement is instant when the session's time zone is UTC (the two types have the same bit representation then, so PostgreSQL skips the rewrite) and takes three seconds on 3 million rows when it is anywhere else. The rule is in the documentation, and the lab shows it works: <strong>it depends on a setting nobody thinks to check</strong>. It also shows <em>when it is not what you want</em>. The data was written as Lisbon local time, so converting it "as UTC" would silently shift every scan by an hour in summer. The instant version would have been wrong, and the correct one needs a rewrite or a backfill, which is Section 17.4.</p>
+<p>Three seconds on 172 MB is a number to scale: a 50 GB table would hold <code>ACCESS EXCLUSIVE</code> for many minutes, during which no scan is recorded and every request that touches the table waits. Row 4 is the classic: an <code>integer</code> primary key running out of range (2.1 billion) forces <code>int</code> to <code>bigint</code>, and it is far better done as an expand-and-contract migration <em>before</em> the table is large.</p>
+
+<h2 class="sec" id="s17-3"><span class="n">17.3</span>Constraints and indexes without blocking writers</h2>
+<p>Constraints and indexes are the other common migrations. For each there is a blocking form and a non-blocking form.</p>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 17b · Who waits?</p>
+<p><strong>You'll</strong> start a DDL statement in the background, then time an <code>INSERT</code> that begins 0.3 seconds later. If the insert waits, the DDL is blocking writers. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the same table as Lab 17a.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15, on <code>scans</code> after Lab 17a. The check constraint uses an expensive expression (an <code>md5</code> per row) so that validation takes long enough to see. A cheap check on 3 million rows finished in 142 ms in my first attempt, shorter than the 0.3 s head start, so the insert did not notice it. Timing depends on the table size, and the principle does not.</p>
+</div>
+<pre><code># For each DDL: start it in the background, then time an INSERT that starts 0.3 s later.
+psql -qc "DROP INDEX IF EXISTS scans_ticket_idx; ALTER TABLE scans DROP CONSTRAINT IF EXISTS gate_nonempty" 2&gt;/dev/null
+probe() {   # $1 = label, $2 = DDL
+  echo "== $1"
+  ( s=$(date +%s%N); psql -qc "$2" ; e=$(date +%s%N); echo "   DDL took $(( (e-s)/1000000 )) ms" ) &amp;
+  sleep 0.3
+  s=$(date +%s%N); psql -qc "INSERT INTO scans(ticket_id, scanned_at, gate) VALUES (1, now(), 'gate-1')"; e=$(date +%s%N)
+  echo "   INSERT that started 0.3 s later took $(( (e-s)/1000000 )) ms"
+  wait
+}
+probe "CREATE INDEX" "CREATE INDEX scans_ticket_idx ON scans(ticket_id)"
+psql -qc "DROP INDEX scans_ticket_idx"
+probe "CREATE INDEX CONCURRENTLY" "CREATE INDEX CONCURRENTLY scans_ticket_idx ON scans(ticket_id)"
+probe "ADD CONSTRAINT ... CHECK (validates while blocking)" "ALTER TABLE scans ADD CONSTRAINT gate_nonempty CHECK (md5(gate || ticket_id::text) &lt;&gt; '')"
+psql -qc "ALTER TABLE scans DROP CONSTRAINT gate_nonempty"
+probe "ADD CONSTRAINT ... CHECK NOT VALID" "ALTER TABLE scans ADD CONSTRAINT gate_nonempty CHECK (md5(gate || ticket_id::text) &lt;&gt; '') NOT VALID"
+probe "VALIDATE CONSTRAINT" "ALTER TABLE scans VALIDATE CONSTRAINT gate_nonempty"
+psql -Atc "select 'constraint validated: '||convalidated from pg_constraint where conname='gate_nonempty'"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== CREATE INDEX
+   DDL took 778 ms
+   INSERT that started 0.3 s later took 477 ms
+== CREATE INDEX CONCURRENTLY
+   INSERT that started 0.3 s later took 8 ms
+   DDL took 1451 ms
+== ADD CONSTRAINT ... CHECK (validates while blocking)
+   INSERT that started 0.3 s later took 1612 ms
+   DDL took 1915 ms
+== ADD CONSTRAINT ... CHECK NOT VALID
+   DDL took 8 ms
+   INSERT that started 0.3 s later took 10 ms
+== VALIDATE CONSTRAINT
+   INSERT that started 0.3 s later took 12 ms
+   DDL took 1936 ms
+constraint validated: true</code></pre>
+<div class="table-wrap">
+<table>
+<caption>Table 17.2 · Blocking and non-blocking forms</caption>
+<thead><tr><th>Goal</th><th>Blocking form</th><th>Insert waited</th><th>Safe form</th><th>Insert waited</th></tr></thead>
+<tbody>
+<tr><td>Index</td><td><code>CREATE INDEX</code></td><td><strong>477 ms</strong> (the rest of the build)</td><td><code>CREATE INDEX CONCURRENTLY</code></td><td>8 ms</td></tr>
+<tr><td>Check constraint</td><td><code>ADD CONSTRAINT … CHECK</code></td><td><strong>1,612 ms</strong> (the whole scan)</td><td><code>… NOT VALID</code>, then <code>VALIDATE CONSTRAINT</code></td><td>10 ms and 12 ms</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li><strong><code>CREATE INDEX CONCURRENTLY</code></strong> builds the index while writers continue, at the price of taking about twice as long (1,451 ms against 778 ms here), doing two table scans, and a rule: it <em>cannot run inside a transaction block</em>, and if it fails or is cancelled it leaves an <strong>invalid index</strong> behind (check <code>pg_index.indisvalid</code>, drop it and retry). It still has to wait for transactions that were open when it started, so a forgotten <code>idle in transaction</code> session (Chapter 9) can stall it.</li>
+<li><strong><code>NOT VALID</code> then <code>VALIDATE</code></strong> splits the constraint in two. Adding it <code>NOT VALID</code> takes the strong lock for milliseconds and starts enforcing the rule for <em>new</em> rows. <code>VALIDATE CONSTRAINT</code> then checks the old rows while holding only a lock that does not block reads or writes (<code>SHARE UPDATE EXCLUSIVE</code>). The same pattern works for foreign keys (<code>ADD FOREIGN KEY … NOT VALID</code>, then <code>VALIDATE</code>). I ran only the check-constraint version in this lab.</li>
+<li><strong><code>SET NOT NULL</code></strong> normally scans the whole table under the strong lock. Since PostgreSQL 12 it skips the scan if a validated <code>CHECK (col IS NOT NULL)</code> constraint already exists, so the sequence is: add the check <code>NOT VALID</code>, validate it, then <code>SET NOT NULL</code> (and drop the check). In Lab 17c the final <code>SET NOT NULL</code> was the longest step of the swap (about 200 ms on 3 million rows), which is the number this trick removes.</li>
+<li><strong>Dropping</strong> an index or a column is cheap in the catalog (<code>DROP INDEX CONCURRENTLY</code> avoids the lock), but the application must have stopped using it first.</li>
+</ul>
+
+<h2 class="sec" id="s17-4"><span class="n">17.4</span>Expand, migrate, contract</h2>
+<p>Some changes, such as a type change that cannot be instant, cannot be done in place without a long lock. The answer is a three-phase pattern that works for almost any change, and the only one that lets you roll back at every step:</p>
+<ol class="steps">
+<li><strong>Expand.</strong> Add the <em>new</em> thing beside the old one: a new column, a new table. Nothing the application does is affected. Make sure new writes keep both in step (a trigger, or the application writing both).</li>
+<li><strong>Migrate.</strong> Copy the old data to the new place in <strong>small batches</strong>, each its own short transaction, with pauses if needed. Then deploy application code that reads the new column.</li>
+<li><strong>Contract.</strong> When nothing reads or writes the old thing any more, in a later deploy, remove it, with a short lock.</li>
+</ol>
+<p>Each phase is a separate deployment, and the old and new application versions must both work against the intermediate schema. That is the price, and it is also why it is safe: at any point you can stop, or go back one step.</p>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 17c · The scans migration, with writers running</p>
+<p><strong>You'll</strong> convert <code>scans.scanned_at</code> from <code>timestamp</code> (Lisbon local time) to <code>timestamptz</code> on a rebuilt 3-million-row table while two clients keep inserting scans. <strong>Cost:</strong> about 200 MB, and dead rows to vacuum afterwards. <strong>Clean-up:</strong> <code>DROP TABLE scans</code>.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. The writers are <code>pgbench</code> clients inserting one row per transaction (<code>lab/ch17c_writer.sql</code>), and their per-transaction log gives the latency summary.</p>
+</div>
+<pre><code>INSERT INTO scans(ticket_id, scanned_at, gate) VALUES (1 + (random()*1000000)::bigint, now()::timestamp, 'gate-1');</code></pre>
+<pre><code># Expand / migrate / contract: timestamp -&gt; timestamptz (as Europe/Lisbon local time) while writes continue.
+psql -qX -c "DROP FUNCTION IF EXISTS scans_sync_tz()" 2&gt;/dev/null; psql -qX -f lab/ch17_setup.sql &gt; /dev/null 2&gt;&amp;1
+echo "== expand: new column + trigger that keeps it in step"
+psql -qX &lt;&lt;'SQL'
+SET lock_timeout = '2s';
+ALTER TABLE scans ADD COLUMN scanned_at_tz timestamptz;
+CREATE FUNCTION scans_sync_tz() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN NEW.scanned_at_tz := NEW.scanned_at AT TIME ZONE 'Europe/Lisbon'; RETURN NEW; END $$;
+CREATE TRIGGER scans_sync_tz BEFORE INSERT OR UPDATE OF scanned_at ON scans
+  FOR EACH ROW EXECUTE FUNCTION scans_sync_tz();
+SQL
+echo "== migrate: backfill in batches of 100000 ids, one transaction each, while 2 clients keep inserting"
+rm -f /var/tmp/pglab/out/pgb_log*
+pgbench -n -c 2 -T 40 -l --log-prefix=/var/tmp/pglab/out/pgb_log -f lab/ch17c_writer.sql &gt; out/ch17c_pgbench.txt 2&gt;&amp;1 &amp;
+sleep 1
+max=$(psql -Atc "select max(id) from scans"); lo=0; n=0; start=$(date +%s%N)
+while [ $lo -lt $max ]; do
+  hi=$((lo+100000))
+  psql -qX -c "UPDATE scans SET scanned_at_tz = scanned_at AT TIME ZONE 'Europe/Lisbon' WHERE id &gt; $lo AND id &lt;= $hi AND scanned_at_tz IS NULL"
+  lo=$hi; n=$((n+1))
+done
+echo "   $n batches in $(( ($(date +%s%N)-start)/1000000 )) ms"
+psql -Atc "select 'rows still NULL: '||count(*) from scans where scanned_at_tz is null"
+kill %1 2&gt;/dev/null; wait 2&gt;/dev/null; pkill -f ch17c_writer 2&gt;/dev/null; sleep 1
+echo "== what the writers saw (all transactions during the backfill)"
+cat out/pgb_log* | awk '{n++; s+=$3; if($3&gt;m)m=$3} END {printf "   %d inserts, average %.2f ms, slowest %.1f ms\n", n, s/n/1000, m/1000}'
+echo "== verify before contract"
+psql -Atc "select 'mismatches: '||count(*) from scans where scanned_at_tz &lt;&gt; scanned_at AT TIME ZONE 'Europe/Lisbon' or scanned_at_tz is null"
+echo "== contract: the swap, in one short transaction"
+t0=$(date +%s%N)
+psql -qX &lt;&lt;'SQL'
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+DROP TRIGGER scans_sync_tz ON scans;
+ALTER TABLE scans DROP COLUMN scanned_at;
+ALTER TABLE scans RENAME COLUMN scanned_at_tz TO scanned_at;
+ALTER TABLE scans ALTER COLUMN scanned_at SET NOT NULL;
+COMMIT;
+SQL
+echo "   swap held its locks for about $(( ($(date +%s%N)-t0)/1000000 )) ms (includes starting psql)"
+psql -Atc "select column_name||' '||data_type from information_schema.columns where table_name='scans' and column_name='scanned_at'"
+psql -Atc "select 'dead tuples left behind by the backfill: '||n_dead_tup from pg_stat_user_tables where relname='scans'"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== expand: new column + trigger that keeps it in step
+== migrate: backfill in batches of 100000 ids, one transaction each, while 2 clients keep inserting
+   31 batches in 11569 ms
+rows still NULL: 0
+== what the writers saw (all transactions during the backfill)
+   61419 inserts, average 0.41 ms, slowest 503.4 ms
+== verify before contract
+mismatches: 0
+== contract: the swap, in one short transaction
+   swap held its locks for about 214 ms (includes starting psql)
+scanned_at timestamp with time zone
+dead tuples left behind by the backfill: 2999361</code></pre>
+<ol class="steps">
+<li><strong>Expand.</strong> A nullable <code>scanned_at_tz</code> column (instant) and a <code>BEFORE INSERT OR UPDATE</code> trigger that fills it from <code>scanned_at</code> using the Lisbon zone. From now on every new row is correct.</li>
+<li><strong>Migrate.</strong> 31 batches of 100,000 ids, each its own transaction, took 11.6 seconds in total while two clients inserted 61,419 scans. Their average insert took <strong>0.41 ms</strong>. The slowest was <strong>503 ms</strong> in this run (in two earlier runs of the same script it was 237 ms and 265 ms). I did not find out what caused those spikes: I suspect checkpoint or write bursts from the updates, which is the reason to run a backfill with a pause between batches and to watch latency, not to assume.</li>
+<li><strong>Verify.</strong> Zero rows with a NULL new column and zero mismatches against the expression, before anything is dropped.</li>
+<li><strong>Contract.</strong> One transaction with <code>SET LOCAL lock_timeout = '2s'</code> dropped the trigger and the old column, renamed the new one and set it <code>NOT NULL</code>: about 214 ms with the lock held, most of it the <code>SET NOT NULL</code> scan. The result is <code>scanned_at timestamp with time zone</code>.</li>
+<li><strong>The bill.</strong> The backfill updated every row, so the table now holds <strong>2,999,361 dead tuples</strong> (Chapter 10), and autovacuum has to clean them. On a big table, schedule a <code>VACUUM</code> after a backfill and expect the table to be larger until it is reused. The same backfill without batching would have been one huge transaction: it would hold locks and a snapshot for its whole length, and could not be paused.</li>
+</ol>
+<p>The application-side phases were not part of the lab, but they matter. Deploy one: code that writes the old column only (the trigger fills the new one) and tolerates the new column existing. Deploy two, after the backfill: code that reads the new column. Deploy three: code that no longer mentions the old column, <em>before</em> the contract migration drops it. Dropping a column that a running deployment still selects is the commonest migration outage there is.</p>
+
+<h2 class="sec" id="s17-5"><span class="n">17.5</span>Migration rules</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 17.3 · A review checklist for every migration</caption>
+<thead><tr><th>Rule</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><code>SET lock_timeout = '2s'</code> (or <code>SET LOCAL</code> in the migration's transaction), and retry on failure</td><td>a migration that cannot get its lock quickly gives up instead of queuing the whole application behind it (Chapter 9)</td></tr>
+<tr><td>Also set a <code>statement_timeout</code>, and run migrations as a separate role with its own limits</td><td>so a mistake cannot run for an hour (Chapters 12, 16)</td></tr>
+<tr><td>One schema change per migration, and nothing slow in the same transaction as a lock-taking statement</td><td>locks are held until the transaction commits</td></tr>
+<tr><td>Know the table's size and its traffic before you run it</td><td>the same statement is trivial on a small table and an outage on a big one</td></tr>
+<tr><td>Rehearse on a recent copy (a restored backup, Chapter 14) and time it</td><td>the staging table is never the same size as production</td></tr>
+<tr><td>No <code>DROP</code> and no rename in the same deploy as the code that stops using the thing</td><td>old application instances are still running</td></tr>
+<tr><td>Backfill in batches, pausing on load, and watch replication lag (Chapter 15) and vacuum</td><td>big updates generate WAL and dead tuples; replicas fall behind</td></tr>
+<tr><td>Roll forward, not back: write the undo as a new migration when needed</td><td>data written under the new schema cannot be "un-migrated" by rerunning the old one</td></tr>
+<tr><td>Test for a long-running transaction before starting: <code>pg_stat_activity</code> ordered by <code>xact_start</code></td><td>the usual reason a migration waits</td></tr>
+</tbody>
+</table>
+</div>
+<p>A migration <strong>tool</strong> (Flyway, Liquibase, Alembic, your ORM's migration command, or plain numbered SQL files run in order) records which migrations have run, so every environment gets the same ones in the same order. I did not run any of them for this chapter. Whatever you use, make it a rule that the tool's default of "run everything in one transaction with no timeouts" is wrong for production, and set the timeouts yourself.</p>
+
+<h2 class="sec" id="s17-6"><span class="n">17.6</span>Other changes worth knowing</h2>
+<ul>
+<li><strong>Renaming a column or table</strong> is instant in the catalog and breaks every query that uses the old name. Treat it as a copy-and-contract, or add a compatibility view, never as a single step.</li>
+<li><strong>Changing a column from <code>integer</code> to <code>bigint</code></strong> on a large table: expand with a <code>bigint</code> column, backfill, switch, contract: exactly the Lab 17c steps, but you must also move the primary key and any foreign keys, which is why it is easier before the table is large.</li>
+<li><strong>Adding a foreign key</strong>: <code>NOT VALID</code> then <code>VALIDATE</code>. The referenced table takes a lock that blocks writes to it briefly, so keep that step short too.</li>
+<li><strong>Enum and type changes</strong>: adding an enum value is quick; removing or reordering is not supported. A <code>CHECK</code> constraint on text is easier to change (Chapter 3).</li>
+<li><strong>Extensions and settings</strong> that need a restart are changes too: plan them in a window (Chapter 12).</li>
+</ul>
+
+<h2 class="sec" id="s17-7"><span class="n">17.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>The engine is the same PostgreSQL, so Tables 17.1 to 17.3 hold unchanged: managed services do not make a rewrite faster or a lock shorter. What differs is the safety net around you. <strong>Storage and WAL:</strong> a table rewrite doubles the table on disk and produces a lot of WAL, which on a storage-limited instance can fill the disk, and on a replicated one makes replicas lag. <strong>Rehearsal:</strong> managed services make it cheap to <em>restore a copy</em> (a point-in-time restore or a snapshot clone), which is the best way to time a migration on realistic data; ask your provider whether a clone is quick and what it costs. <strong>Blue/green style deployments:</strong> some providers offer a managed second environment kept in sync by logical replication, with a switchover; they are aimed at major-version upgrades and some schema changes, and they come with restrictions on what the replication carries (for example DDL, and sequences). Read the current documentation and test before relying on one. <strong>Extensions and parameters:</strong> a change that needs a restart is a reboot or a failover on a managed instance (Chapter 12). The translation table is in <a href="#appB">Appendix B</a>.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: three weeks, no incident</p>
+<p>Tiago's first draft was a single <code>ALTER COLUMN … TYPE</code>. After the lab on a copy he rewrites it as three deployments and tells the door team. The week of 4 October he adds the column and the trigger; the following week the door app starts writing both and he backfills at night in batches of 100,000 with a ten-second pause, watching replication lag; on 19 October the door app reads the new column; on the 26th the old column is dropped with a two-second lock timeout. A scan-in is recorded every night in between. One Wednesday the backfill stalls for twenty minutes: <code>lock_timeout</code> cancelled a batch that was waiting behind a report, as designed, and the script retried it. The wiki page is called <em>How we change a table</em>, and its first line is Sasha's: <em>the migration is the easy part; the deploys around it are the work.</em></p>
+</aside>
+
+<h2 class="sec" id="s17-8"><span class="n">17.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 17.4 · Migration mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>No <code>lock_timeout</code></td><td>the migration waits behind a report and the site queues behind it</td><td><code>lock_timeout</code> plus retry</td></tr>
+<tr><td>Assuming a statement is instant because it was instant on staging</td><td>3 seconds on 3 M rows is 50 minutes on 1 billion</td><td>rehearse on production-sized data</td></tr>
+<tr><td>Changing a type with <code>ALTER … TYPE</code> on a big table</td><td>a rewrite under <code>ACCESS EXCLUSIVE</code></td><td>expand, migrate, contract</td></tr>
+<tr><td>Trusting the "instant" timestamp conversion</td><td>times silently shifted by an hour</td><td>check what the data means, and verify after</td></tr>
+<tr><td>A plain <code>CREATE INDEX</code> on a live table</td><td>writes blocked for the whole build</td><td><code>CONCURRENTLY</code>; check for invalid indexes afterwards</td></tr>
+<tr><td>One giant <code>UPDATE</code> backfill</td><td>one huge transaction, replica lag, bloat, no way to pause</td><td>batches, a pause, monitoring</td></tr>
+<tr><td>Dropping a column in the same deploy as the code that stops using it</td><td>old instances fail with "column does not exist"</td><td>contract in a later deploy</td></tr>
+<tr><td>Forgetting vacuum after a backfill</td><td>a table full of dead tuples</td><td>schedule <code>VACUUM</code> and watch Chapter 10's numbers</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum17">
+  <h2 class="sec" id="sum17"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A DDL statement costs a <strong>lock</strong>, possibly a <strong>rewrite</strong> or a <strong>scan</strong>. The danger is the time spent holding the lock, which grows with table size.</li>
+    <li>Check <code>pg_class.relfilenode</code> to see whether a table was rewritten. In the lab, adding a nullable column or a constant default was instant (0.5 ms), a volatile default or <code>int</code> to <code>bigint</code> took about 3 s on 3 million rows.</li>
+    <li><code>timestamp</code> to <code>timestamptz</code> was instant with the session time zone at UTC and took 3 s anywhere else, and the instant version would have been <em>wrong</em> for data stored as local time.</li>
+    <li>Use <code>CREATE INDEX CONCURRENTLY</code> (an insert waited 8 ms against 477 ms) and <code>NOT VALID</code> then <code>VALIDATE</code> (10 ms and 12 ms against 1,612 ms). Concurrent builds can leave invalid indexes.</li>
+    <li><strong>Expand, migrate, contract</strong>: add the new column and a trigger, backfill in batches (31 batches, 11.6 s, with writers at 0.41 ms average), verify, then swap in a short transaction (about 214 ms).</li>
+    <li>A backfill leaves dead tuples (2,999,361 here); plan vacuum, and watch latency and replica lag while it runs.</li>
+    <li>Set <code>lock_timeout</code> on every migration and retry; roll forward, not back; rehearse on a copy; each phase of a risky change is its own deploy.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Table rewrite</dt><dd>An operation that writes a complete new copy of a table's file while holding a strong lock.</dd>
+    <dt>relfilenode</dt><dd>The number naming a table's file; it changes when the table is rewritten.</dd>
+    <dt>CREATE INDEX CONCURRENTLY</dt><dd>An index build that lets writes continue, at the cost of time and a failure mode (invalid indexes).</dd>
+    <dt>NOT VALID constraint</dt><dd>A constraint enforced for new rows and checked later for old rows by <code>VALIDATE CONSTRAINT</code>.</dd>
+    <dt>Expand, migrate, contract</dt><dd>A three-phase pattern: add the new structure, move the data in batches, then remove the old one.</dd>
+    <dt>Backfill</dt><dd>Filling a new column or table from existing data, normally in batches.</dd>
+    <dt>lock_timeout</dt><dd>A limit on how long a statement waits for a lock before failing.</dd>
+    <dt>Invalid index</dt><dd>An index left behind by a failed concurrent build; it is maintained but never used.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>How can you tell, from SQL, that an <code>ALTER TABLE</code> rewrote the table? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Compare <code>pg_class.relfilenode</code> for the table before and after: a rewrite creates a new file, so the number changes.</p></details>
+    </li>
+    <li>
+      <p>Why was <code>ADD COLUMN status text NOT NULL DEFAULT 'ok'</code> instant while <code>DEFAULT random()</code> was not? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A constant default is stored once in the catalog and returned for old rows, so no row is touched (PostgreSQL 11 and later). A volatile default would give a different value per row, so every row must be written.</p></details>
+    </li>
+    <li>
+      <p>You need a unique index on a 400 GB live table. What do you run, and what do you check afterwards? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>CREATE UNIQUE INDEX CONCURRENTLY</code> outside a transaction, with a <code>lock_timeout</code> on the statement's lock waits. Afterwards check <code>pg_index.indisvalid</code>; if it is false (or the build failed), drop the invalid index and retry. If the unique build finds duplicates it fails and leaves an invalid index.</p></details>
+    </li>
+    <li>
+      <p>Describe the safe way to add <code>CHECK (price &gt;= 0)</code> to a large live table. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>ADD CONSTRAINT … CHECK (price &gt;= 0) NOT VALID</code> (milliseconds under the strong lock, enforced for new rows), then <code>VALIDATE CONSTRAINT</code> (scans without blocking reads or writes). Fix any violating rows first, or validation fails.</p></details>
+    </li>
+    <li>
+      <p>In Lab 17c, why was the backfill done in 31 batches instead of one <code>UPDATE</code>? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Each batch is a short transaction: locks and snapshots are held briefly, the work can be paused or throttled, replication can keep up, and a failure loses one batch, not everything. One <code>UPDATE</code> is one long transaction with all those costs at once.</p></details>
+    </li>
+    <li>
+      <p>Write the three deployments for renaming a column <code>fan_name</code> to <code>display_name</code> with no downtime. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Expand: add <code>display_name</code>, a trigger keeping it equal to <code>fan_name</code>, and backfill; deploy code that writes both and reads the new one. Migrate: confirm the old column is unused in logs and code. Contract: in a later deploy drop the trigger and <code>fan_name</code>.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/sql-altertable.html">ALTER TABLE</a> (notes on rewrites and lock levels), <a href="https://www.postgresql.org/docs/16/sql-createindex.html">CREATE INDEX</a> (building indexes concurrently) and <a href="https://www.postgresql.org/docs/16/explicit-locking.html">explicit locking</a>.</li>
+    <li>The Data patterns notebook has a note on online table rewrites; <a href="#ch24">Chapter 24</a> covers what to do when a migration goes wrong anyway.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch16">16 · Security</a></div>
+  <div><span>Next</span><a href="#ch18">18 · Major-version upgrades</a></div>
+</nav>
