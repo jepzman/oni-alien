@@ -25,6 +25,7 @@ import dive  # noqa: E402
 import grimoire
 import vendor  # noqa: E402
 import build_handbooks  # noqa: E402
+import build_aws  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLIC = ROOT / "public"
@@ -2759,7 +2760,7 @@ def compact_shelf(items_html, extra=""):
     return f'  <ul class="shelf shelf--compact{extra}">\n{items_html}\n  </ul>'
 
 
-def render_landing(sheets=(), dives=(), darkside=None, books=()):
+def render_landing(sheets=(), dives=(), darkside=None, books=(), aws=None):
     series1 = [j for j in shelf() if j.get("series", 1) == 1]
     series2 = [j for j in shelf() if j.get("series", 1) == 2]
     months = []
@@ -2846,6 +2847,15 @@ def render_landing(sheets=(), dives=(), darkside=None, books=()):
                             "The same MetroVolt as the grimoire, seen through the glass by the people it hires. Visitor pass, fixed price, one rival who never leaves.",
                             "A practitioner's notebook told by <b>Ines</b>, lead architect at <b>Wrenfield Digital</b>, an 80-person consultancy that wins MetroVolt's <b>Lodestar</b> programme: tenders, contracts, legacy systems, other vendors, office politics you can see but not touch, and the stress of a fixed price. Every note shows <b>both sides of the table</b>, the clause that applies, a template to copy and a <b>try it</b>. Complete in six volumes, from the tender in February 2027 to a closed door on floor 27 in June 2029."),
                  compact_shelf(pv)])))
+    if aws:
+        series.append(dict(id="aws", name="AWS Cert Prep", time="a study desk per exam",
+             count=f"{aws['manuals']} manuals · {aws['topics']} topic cards · {aws['questions']} questions",
+             spines=mini_spines(aws["classes"]),
+             panel="\n".join([
+                 panel_head("☁", "AWS Cert Prep", "a study desk per exam",
+                            "Four field manuals for the AWS exams: every service on a card, with what it does, when to reach for it and the trap the exam sets.",
+                            'Each manual has collapsible topic cards with diagrams, topic quizzes and drills, a question bank of original exam-style questions and timed mock exams. A progress dashboard, search and a contents sidebar keep track of where you are; progress stays in your browser. Or <a href="aws/index.html">open the hub</a>. Independent study notes, not affiliated with AWS.'),
+                 compact_shelf(aws["items"])])))
     return "\n".join([
         head("Jef’s Notes", "Software design in sizes that fit a working day: ten-minute pattern notes with doodles and trade-offs, thirty-minute deep dives, whole-course handbooks, five practitioner notebooks that follow one start-up and its vendor, printable cheat sheets and a survival grimoire for office life.", 0, "Architects+Daughter&family=Permanent+Marker&family=IBM+Plex+Sans+Condensed:wght@700&family=Pirata+One&family=IM+Fell+English+SC&family=Archivo:wght@800&family=Archivo+Narrow:wght@700"),
         body_open(),
@@ -3392,7 +3402,8 @@ def main():
     darkside = grimoire.build(asset)
     books, hb_listing = build_handbooks.build()
     listing.extend(hb_listing)
-    (PUBLIC / "index.html").write_text(render_landing(sheets, dives, darkside, books), encoding="utf-8")
+    aws = build_aws.build()
+    (PUBLIC / "index.html").write_text(render_landing(sheets, dives, darkside, books, aws), encoding="utf-8")
     (PUBLIC / "journals.json").write_text(json.dumps(listing, indent=1), encoding="utf-8")
     # old links from before the shelf existed (everything was the distributed journal)
     old = PUBLIC / "notes"
