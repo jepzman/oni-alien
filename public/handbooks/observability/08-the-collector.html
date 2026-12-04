@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>The OpenTelemetry Collector · Observability from Scratch</title>
+<meta name="description" content="Receivers, processors and exporters, and why to run one between the app and the backend.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 8</a> · <a href="index.html">Observability from Scratch</a></span><span>Part II · Chapter 8</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · OpenTelemetry in practice</p>
+  <p class="chno">8</p>
+  <h1>The OpenTelemetry Collector</h1>
+  <p class="promise">A service can send telemetry straight to a backend. In production it is better to send it to a Collector: one place to limit memory, scrub personal data, add attributes, retry when the backend is down, and change destination without touching a service. This chapter explains how the Collector is built, how to lay it out, how it fails, and how to watch it. The lab runs a real Collector, built from source for this book, and then points it at a backend that is down.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Describe a Collector configuration: receivers, processors, exporters and pipelines.</li><li>Put processors in a sensible order and say why the memory limiter comes first.</li><li>Choose between no Collector, an agent, a gateway, or both.</li><li>Say what happens to telemetry when a backend is down, and which settings decide it.</li><li>Read the Collector's own metrics to tell whether it is healthy.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="05-opentelemetry-in-one-picture.html">Chapter 5</a> (the pipeline) and <a href="06-instrumenting-a-python-service.html">Chapter 6</a> (a service that emits OTLP).</li><li>For the lab: a Collector binary (<a href="index.html#appC">Appendix C</a> shows two ways, including building your own), <code>curl</code>, <code>jq</code>, and the packages from Chapter 6.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes (plus a one-off build of about two minutes), run for real with Collector 0.166.0</dd>
+      <dt>Provider</dt><dd>the AWS distribution and exporters</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 11 December 2028. Checkout's first load test of the new instrumentation, on staging: thirty pods, every one sending spans directly to a single Collector that Tiago set up the week before with its default settings and no limits. Seven minutes in, the Collector pod is killed for using too much memory, and Kubernetes restarts it. For the next four minutes the pods' exporters fail and retry, their queues fill, and spans are dropped. The load test's results are good; its traces have a hole in the middle.</p>
+<p>"That's not a bug in the Collector," Rafaela says. "It did what you told it. You told it to accept everything and keep it all in memory." By Wednesday the configuration has a memory limit that starts refusing data <em>before</em> the pod is in danger, a batch step that sends in groups, three replicas behind a service, and a list of what to scrub. Tiago asks whether the Collector will now lose data in an on-sale. "Yes, a little, if we are unlucky enough. The question is whether we decide how, or the kernel does."</p>
+</aside>
+
+<h2 class="sec" id="s8-1"><span class="n">8.1</span>Why a Collector</h2>
+<p class="lead">A Collector is a separate process between your services and your backends. You can run without one, and for a small system it is fine. It earns its place as soon as one of these becomes true:</p>
+<ul>
+<li><strong>You want to change the backend</strong> without redeploying twenty-five services. With a Collector, the services know one address and the Collector holds the backend credentials and exporters.</li>
+<li><strong>You want one place for policy</strong>: scrub personal data (<a href="index.html#ch21">Chapter 21</a>), drop noisy spans, add the cluster name, decide sampling (<a href="index.html#ch20">Chapter 20</a>).</li>
+<li><strong>You want to protect the application.</strong> An SDK that exports directly must retry and buffer inside your service's memory; a slow backend then hurts the service. A Collector absorbs that.</li>
+<li><strong>You collect more than OTLP.</strong> It can scrape Prometheus endpoints, read host metrics, receive logs from files and the cloud, and speak other protocols.</li>
+</ul>
+<p>The cost is one more thing to run, scale and monitor. It is a service with its own failure modes, and Section 8.5 is about those.</p>
+
+<h2 class="sec" id="s8-2"><span class="n">8.2</span>Receivers, processors, exporters, pipelines</h2>
+<p>A Collector is configured with a YAML file and has four kinds of component:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 8.1 · The Collector's building blocks</caption>
+<thead><tr><th>Component</th><th>Job</th><th>Examples</th></tr></thead>
+<tbody>
+<tr><td><strong>Receiver</strong></td><td>takes data in</td><td><code>otlp</code> (HTTP and gRPC), <code>prometheus</code> (scrape), <code>filelog</code>, <code>hostmetrics</code></td></tr>
+<tr><td><strong>Processor</strong></td><td>changes data on its way through</td><td><code>memory_limiter</code>, <code>batch</code>, <code>attributes</code>, <code>resource</code>, <code>transform</code>, <code>filter</code>, <code>tail_sampling</code></td></tr>
+<tr><td><strong>Exporter</strong></td><td>sends data out</td><td><code>otlp</code> and <code>otlp_http</code> (to another Collector or a backend), <code>prometheus</code>, <code>file</code>, <code>debug</code>, <code>awsxray</code>, <code>loki</code>-compatible OTLP</td></tr>
+<tr><td><strong>Extension</strong></td><td>adds capabilities that are not in the data path</td><td><code>health_check</code>, <code>pprof</code>, authentication, <code>file_storage</code> for persistent queues</td></tr>
+</tbody>
+</table>
+</div>
+<p>Defining a component does nothing by itself. What is used is decided in the <code>service.pipelines</code> section, where each <strong>pipeline</strong> is one signal (traces, metrics or logs) with a list of receivers, processors and exporters:</p>
+<pre><code>service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/scrub, resource/stagedoor, batch]
+      exporters: [debug, file/traces]</code></pre>
+<p>Two details matter. <strong>Order of processors is the order of execution</strong>: data passes through them top to bottom. And a component name can have a <strong>suffix</strong> after a slash (<code>attributes/scrub</code>, <code>file/traces</code>), so you can have several of the same kind with different settings.</p>
+
+<h2 class="sec" id="s8-3"><span class="n">8.3</span>The processors you will always want</h2>
+<ol>
+<li><strong><code>memory_limiter</code> first.</strong> It checks the Collector's memory at an interval and, past a soft limit, starts <em>refusing</em> new data (the sender sees an error and retries); past a hard limit it forces garbage collection. It is the only protection between a surge and the kernel's out-of-memory killer, and it must come first so that it can refuse data before any other processor spends memory on it. Set it a little below the container's memory limit (the lab uses 200 MiB with a 50 MiB spike margin).</li>
+<li><strong><code>resource</code> and <code>attributes</code>.</strong> Add or change facts about the data: set <code>k8s.cluster.name</code> once for everything, <strong>hash or delete</strong> a personal attribute. In the lab, <code>attributes/scrub</code> hashes <code>fan.email</code> and deletes an <code>Authorization</code> header attribute.</li>
+<li><strong><code>transform</code> and <code>filter</code>.</strong> Rewrite or drop data with the OpenTelemetry Transformation Language (OTTL): rename an attribute, cut noisy spans, truncate long values. Powerful, and easy to make slow or wrong; use it when the simpler processors cannot.</li>
+<li><strong><code>batch</code> last (before the exporters).</strong> Groups items into batches, so that exporters send fewer, larger requests. Without it, each exporter call carries a handful of spans and the backend does far more work.</li>
+<li><strong><code>tail_sampling</code></strong> (in a gateway only): decides after a whole trace has arrived whether to keep it (<a href="index.html#ch20">Chapter 20</a>).</li>
+</ol>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>The standard order is <strong>memory_limiter → everything that edits data → batch</strong>. The limiter protects the process, the middle does your policy, and the batcher prepares the data for the network.</p>
+</div>
+
+<h2 class="sec" id="s8-4"><span class="n">8.4</span>Where to run it: agent, gateway, or both</h2>
+<figure class="wide" id="fig8-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 300" role="img" aria-labelledby="fig8-1-t fig8-1-d">
+      <title id="fig8-1-t">Collector layouts</title>
+      <desc id="fig8-1-d">Three layouts side by side. Direct: services send to the backend. Gateway: services send to a pool of gateway Collectors, which send to the backend. Agent plus gateway: services send to an agent on each node, agents send to the gateway, which sends to the backend.</desc>
+      <defs><marker id="c8ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker></defs>
+      <text class="t-title" x="10" y="22">1 · Direct</text>
+      <rect class="priv" x="10" y="40" width="130" height="40" rx="6"/><text class="t-small" x="75" y="65" text-anchor="middle">services (SDK)</text>
+      <rect class="ext" x="10" y="200" width="130" height="40" rx="6"/><text class="t-small" x="75" y="225" text-anchor="middle">backend</text>
+      <path class="wire" d="M75 80V198" marker-end="url(#c8ah1)"/>
+      <text class="t-small" x="10" y="270">each service holds backend</text><text class="t-small" x="10" y="285">credentials and retries</text>
+      <text class="t-title" x="260" y="22">2 · Gateway</text>
+      <rect class="priv" x="260" y="40" width="130" height="40" rx="6"/><text class="t-small" x="325" y="65" text-anchor="middle">services (SDK)</text>
+      <rect class="pub" x="260" y="120" width="130" height="50" rx="6"/><text class="t-label" x="325" y="142" text-anchor="middle">gateway ×3</text><text class="t-small" x="325" y="159" text-anchor="middle">Deployment</text>
+      <rect class="ext" x="260" y="200" width="130" height="40" rx="6"/><text class="t-small" x="325" y="225" text-anchor="middle">backend</text>
+      <path class="wire" d="M325 80V118" marker-end="url(#c8ah1)"/><path class="wire" d="M325 170V198" marker-end="url(#c8ah1)"/>
+      <text class="t-small" x="260" y="270">one policy point; start here</text>
+      <text class="t-title" x="510" y="22">3 · Agent + gateway</text>
+      <rect class="priv" x="510" y="40" width="240" height="40" rx="6"/><text class="t-small" x="630" y="65" text-anchor="middle">services (SDK) on each node</text>
+      <rect class="pub" x="510" y="100" width="240" height="40" rx="6"/><text class="t-label" x="630" y="125" text-anchor="middle">agent (DaemonSet)</text>
+      <rect class="pub" x="510" y="160" width="240" height="40" rx="6"/><text class="t-label" x="630" y="185" text-anchor="middle">gateway ×3 (Deployment)</text>
+      <rect class="ext" x="510" y="220" width="240" height="30" rx="6"/><text class="t-small" x="630" y="240" text-anchor="middle">backend</text>
+      <path class="wire" d="M630 80V98" marker-end="url(#c8ah1)"/><path class="wire" d="M630 140V158" marker-end="url(#c8ah1)"/><path class="wire" d="M630 200V218" marker-end="url(#c8ah1)"/>
+      <text class="t-small" x="510" y="270">host metrics, node logs, local</text><text class="t-small" x="510" y="285">buffering; more to run</text>
+    </svg>
+  </div>
+  <figcaption>Figure 8.1 · Three layouts. Most teams should start at the middle one and add agents only for a reason.</figcaption>
+</figure>
+<p>Start with a <strong>gateway</strong>: a Deployment of a few identical Collector replicas behind a Kubernetes Service, which every service sends OTLP to. Add an <strong>agent</strong>, a Collector on every node (a DaemonSet), when you need what only a node-local process can do: collect host and container metrics, read log files from the node, or buffer very close to the application so that a gateway blip is invisible. Gateways are mostly <strong>stateless</strong>, so they scale horizontally, with one exception: tail sampling needs all spans of one trace on the same instance, which requires routing by trace ID (<a href="index.html#ch20">Chapter 20</a>).</p>
+
+<h2 class="sec" id="s8-5"><span class="n">8.5</span>When things go wrong: memory, queues and retries</h2>
+<p class="lead">The question to ask of any telemetry pipeline is not "does it work?" but "what does it do when something is down, slow or too big?" The Collector has three mechanisms, and you should know each.</p>
+<ol>
+<li><strong>Refusal (memory_limiter).</strong> Past its soft limit the Collector rejects incoming data. Well-behaved senders, the SDKs, retry later; if the pressure lasts they drop. You have chosen to lose the newest data rather than be killed and lose everything in memory.</li>
+<li><strong>A sending queue and retries (exporters).</strong> Each exporter has a bounded in-memory queue. When the backend fails, the exporter retries with growing delays up to a maximum time (<code>max_elapsed_time</code>); when the queue is full, new data is dropped. The lab's second configuration shrinks the queue and shortens the retries to make this visible.</li>
+<li><strong>A persistent queue (optional).</strong> With the <code>file_storage</code> extension, an exporter can keep its queue on disk, so a Collector restart does not lose what was waiting. It trades speed and a disk dependency for durability; for telemetry, most teams accept the in-memory queue and say so.</li>
+</ol>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: telemetry is usually "best effort", and you should say so</p>
+<p>Unlike a payment, a lost span rarely matters; unlike a log you must keep for audit, a trace can be dropped. Decide for each signal what loss is acceptable and write it down. For <em>audit</em> logs the answer is different, and they do not belong in this pipeline at all unless it is built for them.</p>
+</div>
+<p>The lab shows the second mechanism. With a tiny queue and a backend that refuses connections, eight sends of 20 spans each, 160 in total, were all <em>accepted</em> by the Collector and all <em>failed</em> to be sent: <code>otelcol_exporter_send_failed_spans</code> reached 160 and <code>sent_spans</code> stayed at zero. The sender saw success, because the Collector acknowledged the data before the backend failed. That is the behaviour of a pipeline that favours the application, and it is why you must watch the Collector's own counters (Section 8.7) rather than the service's view.</p>
+
+<h2 class="sec" id="s8-6"><span class="n">8.6</span>Distributions, versions and building your own</h2>
+<p>The Collector comes in <em>distributions</em>, which are sets of components compiled together. The <strong>core</strong> distribution has a small set; the <strong>contrib</strong> distribution has hundreds, including most of the receivers, processors and exporters in this chapter; vendors (for example AWS with its Distro for OpenTelemetry) ship their own curated set. For production, a good fourth choice is <strong>your own</strong>: the OpenTelemetry Collector Builder (<code>ocb</code>) takes a short manifest listing exactly the components you want and produces one binary or image. That gives a smaller attack surface, a smaller image, and a version you control.</p>
+<p>For this book the lab binary was built that way. The manifest lists the OTLP receiver; the batch, memory limiter, attributes, resource, transform and tail-sampling processors; and the debug, OTLP, OTLP-HTTP, file and Prometheus exporters. Building took under two minutes on a 4-core machine once the Go modules were downloaded and produced a binary of about 53 MB. Appendix C has the manifest.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: the Collector's configuration changes between versions</p>
+<p>While preparing this lab, the first configuration was rejected by version 0.166.0: the Prometheus exporter's <code>resource_to_telemetry_conversion</code> setting was disabled behind a feature gate and replaced by <code>resource_constant_labels</code> with an <code>included</code> list (the lab's configuration uses the new form). Settings are renamed, deprecated and removed while the project is below 1.0 for many components. <strong>Pin the Collector version</strong>, read the release notes before upgrading, and run the new version in staging with the real configuration; the Collector refuses to start on an invalid file, which is helpful.</p>
+</div>
+
+<h2 class="sec" id="s8-7"><span class="n">8.7</span>Watching the Collector itself</h2>
+<p>The Collector exposes its own metrics, by default in Prometheus format on port 8888. The handful that matter:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 8.2 · The Collector's vital signs</caption>
+<thead><tr><th>Metric (Prometheus name)</th><th>Healthy</th><th>Means when it rises</th></tr></thead>
+<tbody>
+<tr><td><code>otelcol_receiver_accepted_spans</code> (and <code>_metric_points</code>, <code>_log_records</code>)</td><td>tracks your traffic</td><td>(a fall means senders are not reaching it)</td></tr>
+<tr><td><code>otelcol_receiver_refused_spans</code></td><td>0</td><td>the memory limiter is refusing: scale up or reduce load</td></tr>
+<tr><td><code>otelcol_exporter_sent_spans</code></td><td>close to accepted</td><td>(a gap between accepted and sent is data stuck or lost)</td></tr>
+<tr><td><code>otelcol_exporter_send_failed_spans</code></td><td>0</td><td>the backend is refusing or unreachable</td></tr>
+<tr><td><code>otelcol_exporter_queue_size</code> against <code>otelcol_exporter_queue_capacity</code></td><td>far below capacity</td><td>the backend is slow; next comes dropping</td></tr>
+<tr><td>process memory and CPU</td><td>steady</td><td>growth without traffic points to a leak or a misconfigured processor</td></tr>
+</tbody>
+</table>
+</div>
+<p>Alert on the failed-and-refused counters, graph accepted against sent, and add a <strong>health check</strong> extension for Kubernetes probes (with the same rule as Handbook 4: a liveness probe must not depend on the backend being up). The deeper habit is the one from <a href="index.html#ch21">Chapter 21</a>: <em>monitor the monitoring</em>, with an alert that fires if the Collector's own telemetry stops arriving.</p>
+
+<h2 class="sec" id="s8-8"><span class="n">8.8</span>Security in one paragraph</h2>
+<p>A Collector's receiver is a network service that accepts data and may forward it onward with credentials. Bind it to the cluster network, not the internet; use TLS and an authentication extension between clusters; give each exporter only the credentials it needs; and treat the configuration as code in the repository. The one exception, a receiver exposed to the internet for apps and browsers (<a href="09-the-fans-view.html">Chapter 9</a>), needs rate limits, a narrow set of accepted fields, and its own, separate Collector.</p>
+
+<h2 class="sec" id="s8-9"><span class="n">8.9</span>Lab: a real Collector, then a broken backend</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 8 · Scrub, tag and export, then lose the backend</p>
+<p><strong>You'll</strong> run a gateway Collector with a memory limiter, a scrubbing processor, a resource processor and a batcher; send it 300 spans and a histogram from Python; look at what comes out of the file and Prometheus exporters, and at the Collector's own counters. Then run a second configuration whose only backend is down. <strong>You need</strong> a Collector binary with the components in the configuration (the lab used one built with <code>ocb</code> as described in <a href="index.html#appC">Appendix C</a>), <code>curl</code>, <code>jq</code>, and the packages from Chapter 6 with <code>opentelemetry-exporter-otlp-proto-http</code>. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the script stops the Collector; delete <code>out_traces.jsonl</code> and <code>col*.log</code>.</p>
+<p><strong>Run for real</strong> with a Collector built from the 0.166.0 release and Python 3.13. The sent data is made up; the email address and the token are fake. Ports 4318 (OTLP), 8889 (Prometheus exporter) and 8888 (the Collector's own metrics) are on 127.0.0.1.</p>
+</div>
+<ol class="steps">
+  <li><strong>The gateway configuration.</strong> Save as <code>ch08_gateway.yaml</code>:
+<pre><code># Lab 8: a gateway Collector. Receives OTLP over HTTP, scrubs and tags, batches, and writes to files and a Prometheus endpoint.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  memory_limiter:                    # first in every pipeline: refuse data before the process runs out of memory
+    check_interval: 1s
+    limit_mib: 200
+    spike_limit_mib: 50
+  attributes/scrub:                  # personal data out, before it is stored anywhere
+    actions:
+      - key: fan.email
+        action: hash
+      - key: http.request.header.authorization
+        action: delete
+  resource/stagedoor:                # facts about where the data came from, added once for every service
+    attributes:
+      - key: k8s.cluster.name
+        value: stagedoor-lab
+        action: upsert
+  batch:
+    timeout: 1s
+    send_batch_size: 512
+
+exporters:
+  debug:
+    verbosity: basic
+  file/traces:
+    path: out_traces.jsonl
+  prometheus:
+    endpoint: 127.0.0.1:8889
+    resource_constant_labels:        # resource attributes to copy onto every series (the older resource_to_telemetry_conversion is gated off)
+      included: [service.name, k8s.cluster.name]
+
+service:
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+    logs:
+      level: info
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/scrub, resource/stagedoor, batch]
+      exporters: [debug, file/traces]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/stagedoor, batch]
+      exporters: [prometheus]</code></pre></li>
+  <li><strong>The failing-backend configuration.</strong> Save as <code>ch08_failing.yaml</code>:
+<pre><code># Lab 8, step 4: the same receiver, but the only exporter points at a backend that is down.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+processors:
+  batch:
+    timeout: 200ms
+exporters:
+  otlp_http/backend:
+    endpoint: http://127.0.0.1:9            # nothing listens here
+    sending_queue:
+      queue_size: 5                         # a deliberately tiny queue so the lab shows it filling
+    retry_on_failure:
+      initial_interval: 200ms
+      max_interval: 400ms
+      max_elapsed_time: 3s
+service:
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_http/backend]</code></pre></li>
+  <li><strong>The sender and the driver.</strong> Save <code>ch08_send.py</code> and <code>ch08_run.sh</code>. The sender uses <code>stagedoor_otel.py</code> (Chapter 6) with <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> set:
+<pre><code>"""Lab 8: sends 300 checkout spans and a duration histogram to the Collector over OTLP/HTTP.
+Set OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318. Spans carry a made-up fan.email that the Collector should hash."""
+import json, sys, time
+from opentelemetry import metrics, trace
+import stagedoor_otel
+tp, mp, _, _ = stagedoor_otel.setup("checkout")
+tracer, meter = trace.get_tracer("stagedoor.checkout"), metrics.get_meter("stagedoor.checkout")
+hist = meter.create_histogram("http.server.request.duration", unit="s")
+rows = [json.loads(l) for l in open(sys.argv[1])][:int(sys.argv[2]) if len(sys.argv) &gt; 2 else 300]
+for i, r in enumerate(rows):
+    with tracer.start_as_current_span("POST /checkout", kind=trace.SpanKind.SERVER, attributes={
+            "http.route": "/checkout", "stagedoor.region": r["region"], "stagedoor.app.version": r["app"], "http.response.status_code": r["status"],
+            "fan.email": f"fan{i}@stagedoor.example", "http.request.header.authorization": "Bearer demo-not-a-real-token"}):
+        pass
+    hist.record(r["ms"] / 1000, {"stagedoor.region": r["region"], "stagedoor.app.version": r["app"]})
+time.sleep(0.5); tp.force_flush(); mp.force_flush(); tp.shutdown(); mp.shutdown()
+print("sent", len(rows), "spans and as many measurements")</code></pre>
+<pre><code>#!/usr/bin/env bash
+# Lab 8: run the gateway Collector, send data, look at what came out; then run the failing-backend config.
+# Usage: bash ch08_run.sh /path/to/otelcol-lab checkout.jsonl
+COL=$1; DATA=$2; export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+rm -f out_traces.jsonl
+$COL --config ch08_gateway.yaml &gt; col.log 2&gt;&amp;1 &amp; PID=$!; sleep 3
+echo "== 1. Send 300 spans and 300 measurements"; python3 ch08_send.py "$DATA" 300; sleep 4
+echo; echo "== 2. What the debug exporter logged"; grep -a -o 'info.Traces.*' col.log | sed 's/{"resource.*"otelcol.component.id"/ ... "otelcol.component.id"/' | head -2
+echo; echo "== 3. One span in the file, after the processors (email hashed, token gone, cluster name added)"
+jq -c '.resourceSpans[0] | {resource: [.resource.attributes[] | select(.key|test("service.name|k8s.cluster")) | {(.key): .value.stringValue}], span: (.scopeSpans[0].spans[0] | {name, attributes: [.attributes[] | {(.key): (.value.stringValue // .value.intValue)}]})}' out_traces.jsonl | head -1 | jq .
+echo; echo "== 4. The Prometheus endpoint (histogram for Madrid on Android 5.3.0, selected lines)"
+curl -s 127.0.0.1:8889/metrics | grep 'http_server_request_duration_seconds' | grep 'ES-Madrid' | grep 'android-5.3.0' | grep -E '_count|le="1"|le="5"|le="\+Inf"' | sed -E 's/instance="[^"]*",//; s/otel_scope_[a-z_]*="[^"]*",//g'
+echo; echo "== 5. The Collector's own counters"
+curl -s 127.0.0.1:8888/metrics | grep -E '^otelcol_(receiver_accepted_spans|exporter_sent_spans|receiver_accepted_metric_points)' | sed 's/{.*}/ /; s/_total//'
+kill $PID; wait $PID 2&gt;/dev/null; sleep 1
+
+echo; echo "== 6. Same data, but the backend is down (queue_size 5, retries for 3 s)"
+$COL --config ch08_failing.yaml &gt; col2.log 2&gt;&amp;1 &amp; PID=$!; sleep 3
+for i in 1 2 3 4 5 6 7 8; do python3 ch08_send.py "$DATA" 20 &gt; /dev/null 2&gt;&amp;1; done; sleep 5
+curl -s 127.0.0.1:8888/metrics | grep -E '^otelcol_(receiver_accepted_spans|exporter_sent_spans|exporter_send_failed_spans|exporter_enqueue_failed_spans)' | sed 's/{.*}/ /; s/_total//'
+grep -c 'dropping data\|Exporting failed' col2.log | sed 's/^/log lines about failed exports: /'
+kill $PID; wait $PID 2&gt;/dev/null</code></pre></li>
+  <li><strong>Run it:</strong> <code>bash ch08_run.sh /path/to/otelcol-lab checkout.jsonl</code>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. Send 300 spans and 300 measurements
+sent 300 spans and as many measurements
+
+== 2. What the debug exporter logged
+info	Traces	 ... "otelcol.component.id": "debug", "otelcol.component.kind": "exporter", "otelcol.signal": "traces", "resource spans": 1, "spans": 300}
+
+== 3. One span in the file, after the processors (email hashed, token gone, cluster name added)
+{
+  "resource": [
+    {
+      "service.name": "checkout"
+    },
+    {
+      "k8s.cluster.name": "stagedoor-lab"
+    }
+  ],
+  "span": {
+    "name": "POST /checkout",
+    "attributes": [
+      {
+        "http.route": "/checkout"
+      },
+      {
+        "stagedoor.region": "PT-Lisbon"
+      },
+      {
+        "stagedoor.app.version": "ios-5.3.0"
+      },
+      {
+        "http.response.status_code": "200"
+      },
+      {
+        "fan.email": "3cda6e99e8d28c0acc40b53707dc3fd26a50cbbf7bcf9c2ef8fb9864a5a58eb7"
+      }
+    ]
+  }
+}
+
+== 4. The Prometheus endpoint (histogram for Madrid on Android 5.3.0, selected lines)
+http_server_request_duration_seconds_bucket{job="checkout",k8s_cluster_name="stagedoor-lab",service_name="checkout",stagedoor_app_version="android-5.3.0",stagedoor_region="ES-Madrid",le="1"} 0
+http_server_request_duration_seconds_bucket{job="checkout",k8s_cluster_name="stagedoor-lab",service_name="checkout",stagedoor_app_version="android-5.3.0",stagedoor_region="ES-Madrid",le="5"} 3
+http_server_request_duration_seconds_bucket{job="checkout",k8s_cluster_name="stagedoor-lab",service_name="checkout",stagedoor_app_version="android-5.3.0",stagedoor_region="ES-Madrid",le="+Inf"} 6
+http_server_request_duration_seconds_count{job="checkout",k8s_cluster_name="stagedoor-lab",service_name="checkout",stagedoor_app_version="android-5.3.0",stagedoor_region="ES-Madrid"} 6
+
+== 5. The Collector's own counters
+otelcol_exporter_sent_spans  300
+otelcol_exporter_sent_spans  300
+otelcol_receiver_accepted_metric_points  40
+otelcol_receiver_accepted_spans  300
+
+== 6. Same data, but the backend is down (queue_size 5, retries for 3 s)
+otelcol_exporter_send_failed_spans  160
+otelcol_exporter_sent_spans  0
+otelcol_receiver_accepted_spans  160
+log lines about failed exports: 18</code></pre></li>
+  <li><strong>Read the six parts.</strong> Part 1: the sender reports it sent 300 spans. Part 2: the debug exporter logged one batch of 300 spans, so the batch processor delivered them together. Part 3: a span as stored: the fake email is now a 64-character hash, the fake token is gone, and the resource carries <code>k8s.cluster.name</code> that no service set: policy applied once, in the middle. Part 4: the Madrid, Android 5.3.0 histogram as Prometheus would scrape it, with the resource labels added by the exporter configuration. Part 5: the Collector's own counters: 300 spans accepted, and 300 sent by each of its two exporters (the debug and the file exporter, hence two lines). Part 6: the failing backend: 160 spans accepted, none sent, 160 failed. The senders were never told.</li>
+  <li><strong>Break the order.</strong> Move <code>memory_limiter</code> after <code>batch</code> in the traces pipeline and start the Collector. It starts, but the limiter now sees data only after it has been batched: not an error, a weaker protection. Put it back. (Not run for this book: the point is that the Collector does not warn you.)</li>
+  <li><strong>Add a processor.</strong> Add a <code>filter</code> or <code>transform</code> processor that drops spans whose <code>http.route</code> is <code>/healthz</code> (the OpenTelemetry documentation has the OTTL expression), rebuild the Collector with that component if it is not in your binary, and send a span with that route. The binary the lab used has <code>transform</code> but not <code>filter</code>, which is why the build manifest is worth a minute of thought.</li>
+</ol>
+
+<h2 class="sec" id="s8-10"><span class="n">8.10</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">The Collector on AWS</p>
+<p>The AWS Distro for OpenTelemetry (ADOT) is AWS's supported build of the Collector, with exporters for X-Ray, CloudWatch (EMF), Amazon Managed Service for Prometheus (remote write) and others. On EKS, the Collector can be installed with the OpenTelemetry Operator or a Helm chart, and the Operator can also inject instrumentation (<a href="06-instrumenting-a-python-service.html">Chapter 6</a>). On ECS (where Stagedoor's payment service runs) a Collector runs as a sidecar container in the task. Azure and Google Cloud offer their own distributions and exporters. Whatever the platform, the pattern of Figure 8.1 is the same. None of the provider-specific exporters was run in this book's lab, and their option names change like the Prometheus exporter's did, so check the version you deploy.</p>
+</div>
+
+<h2 class="sec" id="s8-11"><span class="n">8.11</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 8.3 · Collector mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>No memory limiter</td><td>a surge ends in an out-of-memory kill and total loss of what was in memory</td><td><code>memory_limiter</code> first in every pipeline, below the container limit</td></tr>
+<tr><td>No batch processor</td><td>many tiny requests; the backend and the network work harder</td><td><code>batch</code> last before the exporters</td></tr>
+<tr><td>One Collector instance for everything</td><td>a single point of failure for all telemetry</td><td>at least three gateway replicas behind a Service</td></tr>
+<tr><td>Trusting the service's view of "sent"</td><td>the Collector accepted it and then dropped it</td><td>alert on the Collector's send-failed and refused counters</td></tr>
+<tr><td>Floating "latest" Collector version</td><td>a configuration that stops working after an upgrade</td><td>pin the version; test the upgrade in staging</td></tr>
+<tr><td>Contrib everywhere, unexamined</td><td>a large image with components you never use</td><td>build a distribution with only what you need</td></tr>
+<tr><td>Putting a liveness probe on the backend</td><td>a backend outage restarts every Collector</td><td>liveness checks the process only</td></tr>
+<tr><td>Exposing the receiver to the internet</td><td>anyone can send data or probe your cluster</td><td>keep it internal; use a separate hardened Collector at the edge</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum8">
+  <h2 class="sec" id="sum8"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>The <strong>Collector</strong> sits between services and backends: one place for policy, buffering, retries and destinations, so that changing a backend does not mean redeploying services.</li>
+    <li>It is configured with <strong>receivers, processors, exporters</strong> (and extensions) wired together in per-signal <strong>pipelines</strong>. Processors run in the order listed.</li>
+    <li>Standard order: <strong>memory_limiter first</strong>, then data-editing processors (resource, attributes, transform, filter), then <strong>batch</strong>.</li>
+    <li>Start with a <strong>gateway</strong> (a few stateless replicas); add per-node <strong>agents</strong> only for host metrics, node logs or local buffering. Tail sampling needs routing by trace ID.</li>
+    <li>Failure behaviour: the memory limiter refuses, exporters retry from a bounded queue then drop, and an optional persistent queue survives restarts. In the lab, a down backend gave 160 spans accepted and 160 failed, with no error to the senders.</li>
+    <li>Watch the Collector's own counters (accepted, refused, sent, send-failed, queue size). Pin versions: settings change between releases. Build a custom distribution with <code>ocb</code> for production.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Receiver</dt><dd>A Collector component that takes data in, such as OTLP over HTTP.</dd>
+    <dt>Processor</dt><dd>A component that transforms, filters, limits or batches data between receiving and exporting.</dd>
+    <dt>Exporter</dt><dd>A component that sends data out to another Collector or a backend.</dd>
+    <dt>Pipeline</dt><dd>A signal-specific chain of receivers, processors and exporters.</dd>
+    <dt>Gateway</dt><dd>A pool of Collectors that services send to; the central policy and export point.</dd>
+    <dt>Agent</dt><dd>A Collector running on each node, close to the applications.</dd>
+    <dt>Memory limiter</dt><dd>The processor that refuses data when memory is high, protecting the Collector from being killed.</dd>
+    <dt>Sending queue</dt><dd>A bounded buffer in an exporter that holds data while retrying a failed send.</dd>
+    <dt>OTTL</dt><dd>The OpenTelemetry Transformation Language used by the transform and filter processors.</dd>
+    <dt>ocb</dt><dd>The OpenTelemetry Collector Builder, which compiles a custom Collector from a manifest of chosen components.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why must <code>memory_limiter</code> come first in a pipeline? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It has to refuse data before any other processor spends memory on it. If it came later, the data would already have been received, copied and processed, and the surge could exhaust memory before the limiter acted.</p></details>
+    </li>
+    <li>
+      <p>The backend is down for ten minutes. What happens to spans in a gateway with the default in-memory queue, and how would you know? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Exporters retry with backoff up to the maximum elapsed time, hold data in a bounded queue, then drop what does not fit or has expired. The senders still see success. You would see <code>otelcol_exporter_send_failed_spans</code> rise and the queue size approach its capacity, and accepted spans exceed sent spans.</p></details>
+    </li>
+    <li>
+      <p>When would you add per-node agents to a gateway layout? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>When you need node-local collection (host and container metrics, log files on the node) or local buffering so that gateway disruptions are invisible to applications. If you only need to receive OTLP and apply policy, the gateway alone is enough.</p></details>
+    </li>
+    <li>
+      <p>You need to remove an attribute containing a fan's email from every span from every service. Where do you do it, and with which processor? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>In the gateway Collector, with the <code>attributes</code> processor (action <code>delete</code> or <code>hash</code>) in the traces pipeline, placed after the memory limiter and before batch. That covers every service at once, and it complements, rather than replaces, keeping the value out of the code.</p></details>
+    </li>
+    <li>
+      <p>An upgrade makes the Collector refuse to start with "invalid keys". What does this tell you, and what prevents a repeat? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>A setting was renamed, deprecated or removed between versions. Prevent a repeat by pinning the Collector version, reading release notes, and running the new version with the real configuration in staging before production.</p></details>
+    </li>
+    <li>
+      <p>Why is it a problem to judge pipeline health by whether services report successful exports? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A Collector acknowledges data when it accepts it, before the backend has stored it, so services see success even while the Collector later fails to send. Health must be judged from the Collector's own metrics, such as send-failed counts and queue size.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>OpenTelemetry: <a href="https://opentelemetry.io/docs/collector/">Collector documentation</a>, <a href="https://opentelemetry.io/docs/collector/configuration/">configuration</a>, <a href="https://opentelemetry.io/docs/collector/internal-telemetry/">internal telemetry</a> and the <a href="https://opentelemetry.io/docs/collector/custom-collector/">Builder guide</a>.</li>
+    <li>Chapter 9 sends telemetry from the fan's own device; chapter 20 adds tail sampling to the gateway.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="07-traces-across-services.html">7 · Traces across services and queues</a></div>
+  <div><span>Next</span><a href="09-the-fans-view.html">9 · The fan's view: browsers, apps and synthetic checks</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 8 · Observability from Scratch</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

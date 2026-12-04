@@ -1,6 +1,6 @@
 # Handoff: Handbook 8 · Observability from Scratch
 
-Status as of **2026-12-04**: **Part I (ch. 1–4) written.** Outline (24 chapters, appendices A–C by hand, D and E generated), registration, cover and shelf card are done; `next=5` in `book.py`. Read first: `docs/HANDOFF-handbooks.md` §1–2 (voice, building blocks, look),
+Status as of **2026-12-04**: **Parts I and II (ch. 1–9) written.** Outline (24 chapters, appendices A–C by hand, D and E generated), registration, cover and shelf card are done; `next=10` in `book.py`. Read first: `docs/HANDOFF-handbooks.md` §1–2 (voice, building blocks, look),
 `docs/HANDOFF-handbooks-next.md` §0 (mechanics) and §7 (the original sketch), and `docs/HANDOFF-handbook-7-postgres.md` §5–7 (method and lab helpers).
 
 ## 1. Decisions
@@ -60,7 +60,8 @@ figures checked at 1280 and 375 px in light and dark. Reuse the lab helpers from
 1. [x] Outline, registration, cover, shelf card (2026-12-04). Contents page checked at 1280 px.
 2. [x] Casebook section 8 and owner answers (2026-12-04).
 3. [x] Part I (ch. 1–4) written 2026-12-04. Labs run for real (Python 3.13, `prometheus-client` 0.26.0, `jq` 1.7); outputs pasted by `docs/obs-lab/build.py`, which expands `{{src:}}`, `{{out:}}` and `{{raw:}}` markers (sources in `docs/obs-lab/book/`, lab scripts in `docs/obs-lab/`, outputs in `docs/obs-lab/out/`). It expects `/var/tmp/obslab/{lab,out,book}`: copy them back. `checkout.jsonl` (the shared sample, 60,000 requests, seed 2028) is made by `checkout_data.py`; `ch01_fig.py` makes Figure 1.2. Checks done: no unclosed tags or duplicate ids, markers resolved, no overflow at 1280 and 375 px in light and dark on all pages, figures looked at. Not run: real Prometheus (ch. 4 re-implements `histogram_quantile` in Python and says so); CloudWatch statements in the provider boxes are general and carry no prices or limits (to be checked, with a "checked on" date, in ch. 13 and Appendix B).
-4. [ ] Part II (ch. 5–9) · [ ] Part III (ch. 10–14) · [ ] Part IV (ch. 15–18) · [ ] Part V (ch. 19–22) · [ ] Part VI (ch. 23–24) · [ ] Appendices A–C
+4. [x] Part II (ch. 5–9) written 2026-12-04. Labs run for real: ch. 5 (SDK, all three signals), ch. 6 (FastAPI + requests, in-memory), ch. 7 (four processes, three modes; the urllib fix and the span-link variant were also run), ch. 8 (a Collector **built with `ocb` 0.166.0**, manifest in `docs/obs-lab/otelcol/builder.yaml`; the binary is not committed, rebuild with `go install go.opentelemetry.io/collector/cmd/builder@latest` then `builder --config builder.yaml`, about two minutes), ch. 9 (a client-side **model**, and a real probe including a failing variant). Needed packages: fastapi, uvicorn, requests, opentelemetry-sdk, -exporter-otlp-proto-http, -instrumentation-fastapi/-requests/-urllib/-logging (0.66b3). Checks: tags, ids, overflow at 1280/375 px light and dark on all pages, new figures looked at. Not run: `opentelemetry-instrument` zero-code, the OpenTelemetry Operator, any AWS exporter, a real browser or mobile SDK, Collector `filter` processor, `file_storage` persistent queue, the Collector with a memory spike (the story only). Chapter 8 step 6 (move the memory limiter) is marked not run.
+5. [ ] Part III (ch. 10–14) · [ ] Part IV (ch. 15–18) · [ ] Part V (ch. 19–22) · [ ] Part VI (ch. 23–24) · [ ] Appendices A–C
 
 ## 8. Notes for the next session
 
@@ -68,3 +69,6 @@ figures checked at 1280 and 375 px in light and dark. Reuse the lab helpers from
 - Forward promises made in Part I are listed at the end of casebook §8. Chapter cross-references use outline numbers (ch. 19 debugging, ch. 20 sampling and cost, ch. 23 rollout).
 - Ch. 1's story promises a cause for the Madrid slowness in ch. 19; the invented cause must fit the facts in the lab data: only Madrid and only Android 5.3.0, median 4.8 s, 3% errors, not time-dependent over the half hour. Suggestion to review with the owner before ch. 9 (the fan's view chapter hints at it).
 - The two chapters' shared sample is a model, not Rafaela's real export; say so wherever it appears (done in chs. 1 and 4).
+
+- **Part II notes:** Appendix C must carry the `ocb` manifest, the package list above and the lab folder layout (`stagedoor_otel.py` is shared by chs. 6–9; ch. 8's scripts need `OTEL_EXPORTER_OTLP_ENDPOINT`). Appendix A: the Collector's own metric names (Table 8.2), OTEL_* variables (Table 5.2), `traceparent` format. The chapter 7 check ("traces that do not start at an expected entry point") reappears in ch. 17 (alerts) and ch. 23 (rollout). Ch. 10 promises to repeat the ch. 4 lab on a real Prometheus: try `go install github.com/prometheus/prometheus/cmd/prometheus@latest` (needs the web UI assets: may fail; `promtool` is easier) or `pip install` nothing; if neither works, say so and keep the Python model.
+- The collector's Prometheus exporter option names changed in 0.166.0 (see ch. 8); re-verify configs before publishing.

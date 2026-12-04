@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Traces across services and queues · Observability from Scratch</title>
+<meta name="description" content="Context propagation over HTTP, through a message queue and into a background job.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 8</a> · <a href="index.html">Observability from Scratch</a></span><span>Part II · Chapter 7</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · OpenTelemetry in practice</p>
+  <p class="chno">7</p>
+  <h1>Traces across services and queues</h1>
+  <p class="promise">A trace is only useful if it stays in one piece. The moment one service forgets to pass the trace identifier along, the picture splits in two and the half you need is in the wrong trace. This chapter explains how the identifier travels over HTTP and through a message queue, what breaks it, and how to detect a broken trace automatically. The lab runs four separate processes and breaks the chain on purpose, twice.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Read a <code>traceparent</code> header and say what each part is for.</li><li>List the usual ways context propagation breaks, and fix each.</li><li>Pass trace context through a queue message, and choose between a parent and a link.</li><li>Write a check that finds traces that do not start where they should.</li><li>Explain what baggage is, and why to keep it small and harmless.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="02-the-three-signals.html">Chapter 2</a> (spans, trace IDs) and <a href="06-instrumenting-a-python-service.html">Chapter 6</a> (instrumentation).</li><li>For the lab: the packages from Chapter 6 and <code>ch07_services.py</code>, <code>ch07_run.py</code>, <code>stagedoor_otel.py</code> (<a href="index.html#appC">Appendix C</a>).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes, run for real with Python 3.13: four processes, three runs</dd>
+      <dt>Provider</dt><dd>SQS, load balancers and API gateways</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Wednesday 6 December 2028. Checkout's traces are in good shape; now Tiago wants to see one purchase from the gateway to the confirmation email. He picks a staging checkout and follows it. The gateway span has a child in checkout, and checkout has a child that calls payments, and then the trace simply ends: the payment span is not there. He searches for it by the order ID attribute and finds it, alone, in a trace of its own with the payments service as its root. A second search finds the same thing for the confirmation worker, which sends a "your tickets are here" email from a queue: its span is also a one-span trace.</p>
+<p>The gaps have two different causes. Checkout calls payments through a small internal client library that someone wrote in 2027 on top of Python's built-in <code>urllib</code>, which no instrumentation covers; and the code that puts confirmation messages on the queue does not put anything about the trace into them. Thursday and Friday go on fixing both. On Friday Tiago adds one panel to the platform dashboard, the number of traces that do not start at the gateway, and watches it fall to zero. "Now," says Rafaela, "I'd like that number never to be non-zero without someone knowing."</p>
+</aside>
+
+<h2 class="sec" id="s7-1"><span class="n">7.1</span>How a trace crosses a boundary</h2>
+<p class="lead">A span knows its trace ID and its own ID. A service that receives a request has neither, unless the caller sends them. <span class="term">Context propagation</span> is the act of sending them: the caller puts the IDs into the request, and the receiver reads them and makes its own spans children of the caller's.</p>
+<p>The standard way is the W3C <span class="term">Trace Context</span> specification, which defines one HTTP header, <code>traceparent</code>:</p>
+<pre><code>traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             │  └──────── trace id (32 hex) ─────┘ └─ parent span id ─┘ └─ flags
+             └ version</code></pre>
+<p>The trace ID is shared by every span in the trace. The next field is the <em>caller's span ID</em>, which becomes the <strong>parent</strong> of the receiver's span: that is how the tree is built. The last byte is flags, and its lowest bit says "this trace is sampled", so that every service in the chain makes the same decision about keeping it (<a href="index.html#ch20">Chapter 20</a>). A second header, <code>tracestate</code>, carries optional vendor data and can be ignored here.</p>
+<p>Instrumented HTTP clients <strong>inject</strong> the header; instrumented servers <strong>extract</strong> it. In Chapter 6, <code>RequestsInstrumentor</code> and <code>FastAPIInstrumentor</code> did exactly that, which is why Lab 6 showed payments' server span inside checkout's trace. Nothing in your handler code changes.</p>
+
+<h3>Baggage: values that travel with the trace</h3>
+<p><span class="term">Baggage</span> is a second, separate header (<code>baggage</code>) that carries key-value pairs along the whole request chain, for example <code>stagedoor.region=ES-Madrid</code>. Services can read the values and copy them onto their own spans, so every service can know the region without a new header. Two cautions. Baggage is sent on <strong>every outgoing call</strong>, including calls to third parties such as the payment provider, so never put anything in it that you would not mail to them. And it is <strong>not</strong> recorded automatically: a value in baggage appears in telemetry only if some code copies it onto a span. Use it sparingly.</p>
+
+<h2 class="sec" id="s7-2"><span class="n">7.2</span>What breaks propagation</h2>
+<p>When a trace splits, one of a small number of things has happened. Knowing the list shortens the hunt.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 7.1 · Why a trace breaks, and the fix</caption>
+<thead><tr><th>Cause</th><th>Symptom</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><td><strong>An uninstrumented HTTP client</strong> (the internal <code>urllib</code> wrapper, an old library)</td><td>the callee's spans form a new trace; the caller has no client span for that call</td><td>instrument the library (<code>opentelemetry-instrumentation-urllib</code>, <code>-httpx</code>, <code>-aiohttp-client</code>), or inject the header by hand</td></tr>
+<tr><td><strong>A proxy, gateway or CDN that drops unknown headers</strong></td><td>traces start fresh after a hop</td><td>allow <code>traceparent</code> and <code>tracestate</code> through; check the configuration at each hop</td></tr>
+<tr><td><strong>Work moved to another thread or process</strong> (thread pools, background tasks, multiprocessing)</td><td>spans created in the worker are orphans</td><td>capture the context before the hand-off and attach it in the worker; use the threading or asyncio instrumentation</td></tr>
+<tr><td><strong>A message queue</strong> with no context in the message</td><td>consumer spans form a new trace</td><td>inject the context into message attributes when publishing and extract it when consuming (Section 7.3)</td></tr>
+<tr><td><strong>A third party</strong> that does not join the trace</td><td>the trace has a client span and then a long gap</td><td>accept it; measure the provider as a dependency (<a href="index.html#ch22">Chapter 22</a>)</td></tr>
+<tr><td><strong>Sampling decided separately in each service</strong></td><td>some services have the trace and others do not</td><td>parent-based sampling: honour the caller's flag (<a href="index.html#ch20">Chapter 20</a>)</td></tr>
+<tr><td><strong>Different propagation formats</strong> (a service that still speaks only the AWS X-Ray header)</td><td>traces break at that service</td><td>configure both formats (<code>OTEL_PROPAGATORS=tracecontext,baggage,xray</code>) during migration</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s7-3"><span class="n">7.3</span>Through a queue</h2>
+<p class="lead">A queue is the interesting case, because there is no request to carry a header. The only thing that crosses is the message, so the context must go inside it.</p>
+<p>The pattern is the same everywhere and is only a few lines:</p>
+<pre><code># producer: when publishing
+carrier = {}
+propagate.inject(carrier)                  # carrier now holds {"traceparent": "00-…"}
+message["attributes"] = carrier
+
+# consumer: when processing
+ctx = propagate.extract(message["attributes"])
+with tracer.start_as_current_span("process confirmation", context=ctx, kind=SpanKind.CONSUMER): ...</code></pre>
+<p>On the producer side, wrap the publish in a span of kind <code>PRODUCER</code>; on the consumer side, use kind <code>CONSUMER</code>. For Amazon SQS the context goes in the <strong>message attributes</strong>; SQS allows a small fixed number of them per message (ten, at the time of writing), so spend one on <code>traceparent</code> and leave the rest for your own needs. For SNS, EventBridge and Kafka the same idea applies with their own header or attribute mechanisms.</p>
+<h3>A parent, or a link?</h3>
+<p>Should the consumer's span be a <strong>child</strong> of the producer's span, or merely <strong>linked</strong> to it? The answer depends on the shape of the work.</p>
+<ul>
+<li><strong>One message, one unit of work:</strong> make the consumer span a child. The trace reads naturally: checkout published a message and the worker handled it. The cost is that the trace's <em>duration</em> now includes the time the message waited in the queue, which is real and is the part you often care about.</li>
+<li><strong>A batch of messages handled together</strong>, or <strong>one message that fans out to many</strong> consumers: use <span class="term">span links</span>. A link says "this span is related to that one" without claiming a parent. The consumer starts its own trace (or continues one) and records a link to each producer span. Trying to make a batch span the child of fifty different parents is impossible.</li>
+</ul>
+<p>Whichever you choose, record the <strong>time the message waited</strong> as an attribute (the lab's <code>stagedoor.queue.wait_ms</code>), because it is the number that tells you the queue is the problem, and it is not visible in the span's own duration.</p>
+
+<h2 class="sec" id="s7-4"><span class="n">7.4</span>Finding broken traces automatically</h2>
+<p>Staring at one trace finds one gap. What you want is an alarm that says "propagation broke somewhere". A broken trace has a signature: <strong>a trace whose root is not an entry point.</strong> Every trace at Stagedoor should start at one of a few places: the gateway, or a scheduled job, or the client app (<a href="09-the-fans-view.html">Chapter 9</a>). A <em>server</em> span for payments with no parent, in a trace with no gateway span, can only mean its caller failed to pass the context.</p>
+<p>The lab's analysis does just that, and the same idea can be a query in any tracing backend: count traces where the root span's service is not in the list of expected entry points, and graph it by service. Three refinements are worth making in real life:</p>
+<ol>
+<li>Group the orphans by <em>root service and span name</em>, so the graph tells you which hop is broken.</li>
+<li>Expect a small, constant number from health checks and cron jobs, and exclude them by name, rather than alerting on "greater than zero".</li>
+<li>Alert on a <em>change</em> in the ratio of orphans to traces, not on the absolute number, because a legitimate new entry point should not page anyone.</li>
+</ol>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>A trace that is <em>almost</em> complete is worse than none, because you trust it. Treat propagation as something to test: count the traces that do not start where they should, and keep that number on a dashboard.</p>
+</div>
+
+<h2 class="sec" id="s7-5"><span class="n">7.5</span>Lab: four processes, one trace, two breaks</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 7 · Follow a checkout from gateway to worker, then break it</p>
+<p><strong>You'll</strong> run a gateway, a checkout service and a payments service as separate processes (HTTP between them), plus a worker that reads a message queue file. Each process writes its own span file; a script joins the files into traces. You'll run it three times: healthy, then with an uninstrumented client between checkout and payments, then with no context in the queue messages. <strong>You need</strong> the packages from Chapter 6 and the files below in one folder. <strong>Cost:</strong> nothing; processes listen on 127.0.0.1, ports 8201 to 8203. <strong>Clean-up:</strong> the driver stops the servers; delete the <code>run_*</code> folders.</p>
+<p><strong>Run for real</strong> with Python 3.13. The "queue" is a file, which keeps the lab free; what matters is the pattern, which is identical for SQS. Durations are real wall-clock times in milliseconds, so yours will differ slightly. The slow part is not modelled here: this lab is about the shape of traces.</p>
+</div>
+<ol class="steps">
+  <li><strong>The four roles.</strong> Save as <code>ch07_services.py</code>:
+<pre><code>"""Chapter 7 lab: four small processes (gateway, checkout, payments, worker), each writing its own span file.
+  python3 ch07_services.py ROLE OUTDIR      ROLE is gateway | checkout | payments | worker
+Set BREAK=payments to make checkout call payments with a client that is not instrumented (no traceparent header),
+or BREAK=queue to make checkout publish messages without the trace context. Slowness is built in (a toy)."""
+import json, os, sys, time, urllib.request
+os.environ["OTEL_SEMCONV_STABILITY_OPT_IN"] = "http"
+role, outdir = sys.argv[1], sys.argv[2]
+import requests, uvicorn
+from fastapi import FastAPI, Header
+from opentelemetry import trace, propagate, context
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.instrumentation.requests import RequestsInstrumentor
+from opentelemetry.trace import Link, SpanKind
+import stagedoor_otel
+
+PORTS = dict(gateway=8201, checkout=8202, payments=8203)
+QUEUE = os.path.join(outdir, "queue.jsonl")
+stagedoor_otel.setup(role, span_file=os.path.join(outdir, f"spans_{role}.jsonl"))
+tracer = trace.get_tracer("stagedoor." + role)
+RequestsInstrumentor().instrument()
+app = FastAPI()
+BREAK = os.environ.get("BREAK", "")
+
+@app.post("/checkout")
+def checkout(body: dict, x_region: str = Header("PT-Lisbon"), x_synthetic: str = Header("")):
+    trace.get_current_span().set_attribute("stagedoor.region", x_region)
+    if x_synthetic: trace.get_current_span().set_attribute("stagedoor.synthetic", True)       # probe traffic is marked (chapter 9)
+    if role == "gateway":
+        return requests.post(f"http://127.0.0.1:{PORTS['checkout']}/checkout", json=body, headers={"x-region": x_region, "x-synthetic": x_synthetic}).json()
+    with tracer.start_as_current_span("hold seat"):
+        time.sleep(0.005)
+    if BREAK == "payments":                                   # a client library nobody instrumented
+        req = urllib.request.Request(f"http://127.0.0.1:{PORTS['payments']}/charge", data=b"{}", headers={"content-type": "application/json"})
+        urllib.request.urlopen(req).read()
+    else:
+        requests.post(f"http://127.0.0.1:{PORTS['payments']}/charge", json={})
+    with tracer.start_as_current_span("publish confirmation", kind=SpanKind.PRODUCER) as span:
+        carrier = {}
+        if BREAK != "queue": propagate.inject(carrier)        # puts traceparent into the message attributes
+        msg = dict(order=body["order"], attributes=carrier, sent_ms=int(time.time() * 1000))
+        with open(QUEUE, "a") as f: f.write(json.dumps(msg) + "\n")
+    return {"ok": True}
+
+@app.post("/charge")
+def charge(body: dict):
+    time.sleep(0.02); return {"status": "authorised"}
+
+if role in PORTS:
+    FastAPIInstrumentor.instrument_app(app, exclude_spans=["receive", "send"])
+    uvicorn.run(app, port=PORTS[role], log_level="error")
+else:                                                          # worker: consume the queue once, then exit
+    for line in open(QUEUE):
+        msg = json.loads(line)
+        ctx = propagate.extract(msg["attributes"])             # empty context if no traceparent was sent
+        with tracer.start_as_current_span("process confirmation", context=ctx, kind=SpanKind.CONSUMER,
+                attributes={"messaging.system": "aws_sqs", "messaging.operation.type": "process", "stagedoor.queue.wait_ms": int(time.time() * 1000) - msg["sent_ms"]}):
+            time.sleep(0.01)</code></pre></li>
+  <li><strong>The driver and the analysis.</strong> Save as <code>ch07_run.py</code>. It starts the processes, sends six checkouts, runs the worker, then reads the span files and prints the first trace and the count of traces that do not start at the gateway:
+<pre><code>"""Runs the four processes of Lab 7 once, in a given mode (ok | payments | queue), and prints what the span files hold."""
+import json, os, shutil, subprocess, sys, time, glob
+import requests
+mode = sys.argv[1]; out = f"run_{mode}"; shutil.rmtree(out, ignore_errors=True); os.makedirs(out)
+env = dict(os.environ, BREAK="" if mode == "ok" else mode)
+procs = [subprocess.Popen([sys.executable, "ch07_services.py", r, out], env=env) for r in ("payments", "checkout", "gateway")]
+time.sleep(3)
+for i in range(6):
+    requests.post("http://127.0.0.1:8201/checkout", json={"order": 1000 + i}, headers={"x-region": "ES-Madrid" if i % 3 == 2 else "PT-Lisbon"})
+time.sleep(1.5)
+subprocess.run([sys.executable, "ch07_services.py", "worker", out], env=env)
+for p in procs: p.terminate()
+for p in procs: p.wait()
+
+spans = [json.loads(l) for f in sorted(glob.glob(f"{out}/spans_*.jsonl")) for l in open(f)]
+traces = {}
+for s in spans: traces.setdefault(s["trace_id"], []).append(s)
+print(f"mode={mode}: {len(spans)} spans in {len(traces)} traces (6 checkouts were sent)")
+def show(ss, indent=2):
+    by = {}
+    for s in ss: by.setdefault(s["parent_id"], []).append(s)
+    ids = {s["span_id"] for s in ss}
+    roots = [s for s in ss if s["parent_id"] not in ids]
+    def walk(s, d):
+        print(f"{' ' * indent}{'  ' * d}{s['service']:&lt;9} {s['name']:&lt;24} {s['ms']:6.1f} ms  {s['kind']}")
+        for c in sorted(by.get(s["span_id"], []), key=lambda x: x["start_ms"]): walk(c, d + 1)
+    for r in sorted(roots, key=lambda x: x["start_ms"]): walk(r, 0)
+first = min(traces.values(), key=lambda ss: min(s["start_ms"] for s in ss) if any(s["service"] == "gateway" for s in ss) else 1e18)
+print("first checkout's trace:"); show(first)
+orph = [t for t in traces.values() if not any(s["service"] == "gateway" for s in t)]
+print(f"traces that do not start at the gateway: {len(orph)}")
+for t in orph[:1]: print("  one of them:"); show(t, 4)</code></pre></li>
+  <li><strong>Run it healthy:</strong> <code>python3 ch07_run.py ok</code>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>mode=ok: 48 spans in 6 traces (6 checkouts were sent)
+first checkout's trace:
+  gateway   POST /checkout             70.9 ms  SERVER
+    gateway   POST                       59.4 ms  CLIENT
+      checkout  POST /checkout             55.6 ms  SERVER
+        checkout  hold seat                   5.1 ms  INTERNAL
+        checkout  POST                       34.5 ms  CLIENT
+          payments  POST /charge               32.3 ms  SERVER
+        checkout  publish confirmation        0.1 ms  PRODUCER
+          worker    process confirmation       10.1 ms  CONSUMER
+traces that do not start at the gateway: 0</code></pre>
+  Six checkouts make six traces of eight spans each, one trace per request across four services. The worker's span is a child of the checkout's <code>publish confirmation</code> span.</li>
+  <li><strong>Break the HTTP hop:</strong> <code>python3 ch07_run.py payments</code> makes checkout call payments with <code>urllib</code>.
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>mode=payments: 42 spans in 12 traces (6 checkouts were sent)
+first checkout's trace:
+  gateway   POST /checkout             73.8 ms  SERVER
+    gateway   POST                       60.2 ms  CLIENT
+      checkout  POST /checkout             57.7 ms  SERVER
+        checkout  hold seat                   5.1 ms  INTERNAL
+        checkout  publish confirmation        0.2 ms  PRODUCER
+          worker    process confirmation       10.2 ms  CONSUMER
+traces that do not start at the gateway: 6
+  one of them:
+    payments  POST /charge               30.9 ms  SERVER</code></pre>
+  There are now twelve traces. In the first checkout's tree the payments call is missing, and there is no client span for it either (nothing instrumented that call). Six extra traces, each a lone payments server span, do not start at the gateway: the check found them.</li>
+  <li><strong>Break the queue:</strong> <code>python3 ch07_run.py queue</code> publishes without the context.
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>mode=queue: 48 spans in 12 traces (6 checkouts were sent)
+first checkout's trace:
+  gateway   POST /checkout             70.8 ms  SERVER
+    gateway   POST                       57.7 ms  CLIENT
+      checkout  POST /checkout             55.4 ms  SERVER
+        checkout  hold seat                   5.1 ms  INTERNAL
+        checkout  POST                       37.2 ms  CLIENT
+          payments  POST /charge               34.7 ms  SERVER
+        checkout  publish confirmation        0.1 ms  PRODUCER
+traces that do not start at the gateway: 6
+  one of them:
+    worker    process confirmation       10.1 ms  CONSUMER</code></pre>
+  The checkout tree ends at <code>publish confirmation</code>. The worker's spans are six one-span traces. The orphan count is again six, but the surviving root is a different service: this is why the check groups orphans by root service.</li>
+  <li><strong>Fix the HTTP break the real way.</strong> In <code>ch07_services.py</code>, install <code>opentelemetry-instrumentation-urllib</code>, add <code>from opentelemetry.instrumentation.urllib import URLLibInstrumentor</code> and call <code>URLLibInstrumentor().instrument()</code> next to <code>RequestsInstrumentor().instrument()</code>, then run <code>python3 ch07_run.py payments</code> again. Run for this book: the <code>urllib</code> call becomes a client span, the output is back to 6 traces of 8 spans, and the orphan count is 0. This is the fix Tiago chose, so that the internal client needed no code change.</li>
+  <li><strong>Make the worker a link.</strong> In the worker branch, pass <code>links=[Link(trace.get_current_span(ctx).get_span_context())]</code> and drop <code>context=ctx</code>. Run for this book with mode <code>ok</code>: the worker's spans now start six traces of their own, each with a <code>links</code> entry pointing at the producer's span, and the orphan count goes back to 6. That is correct for a link, and a reminder that the check in Section 7.4 must allow queue consumers as entry points once you choose links.</li>
+</ol>
+
+<h2 class="sec" id="s7-6"><span class="n">7.6</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">Load balancers, gateways and SQS</p>
+<p>AWS load balancers add their own <code>X-Amzn-Trace-Id</code> header to requests, in the X-Ray format rather than W3C Trace Context; they pass <code>traceparent</code> through but do not create spans of their own in your OpenTelemetry traces, so a trace starts at your first instrumented service. API Gateway and CloudFront have their own tracing options and header rules; check what each forwards before blaming a service for a break. For SQS, AWS can carry its own trace header as a system attribute (<code>AWSTraceHeader</code>) which X-Ray uses, but the OpenTelemetry pattern above, with W3C context in a message attribute, works regardless. During a migration, configuring more than one propagator (<code>tracecontext</code> with <code>xray</code>) lets old and new services share traces. These services change; check the current documentation of each before relying on a behaviour. None of them was exercised in the lab.</p>
+</div>
+
+<h2 class="sec" id="s7-7"><span class="n">7.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 7.2 · Propagation mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Trusting that "we use OpenTelemetry" means traces connect</td><td>silent gaps at every uninstrumented hop</td><td>test propagation end to end; count orphan traces</td></tr>
+<tr><td>Writing an HTTP client wrapper without instrumenting it</td><td>every call through it is invisible and breaks the trace</td><td>build on an instrumented client, or instrument the wrapper</td></tr>
+<tr><td>Starting a background thread and losing the context</td><td>work done for a request appears in no trace</td><td>pass the context explicitly across the hand-off</td></tr>
+<tr><td>Publishing messages with no context</td><td>consumers cannot be tied to what caused them</td><td>inject on publish, extract on consume, always</td></tr>
+<tr><td>Making a batch consumer the child of one message</td><td>a misleading tree; the other messages vanish</td><td>use span links for batches and fan-out</td></tr>
+<tr><td>Putting sensitive values in baggage</td><td>they are sent to every downstream service and third party</td><td>baggage only for harmless routing hints, and copy them onto spans deliberately</td></tr>
+<tr><td>Ignoring queue wait time</td><td>the queue looks fast because the consumer span is short</td><td>record the wait as an attribute and chart it</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum7">
+  <h2 class="sec" id="sum7"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Context propagation</strong> sends the trace ID and the caller's span ID to the next service. The W3C <code>traceparent</code> header carries version, trace ID, parent span ID and flags (including "sampled").</li>
+    <li>Instrumented HTTP clients inject the header and instrumented servers extract it, with no handler code. <strong>Baggage</strong> carries key-value pairs along the chain, to every service and third party: keep it small and harmless.</li>
+    <li>Traces break for a short list of reasons: an uninstrumented client, a proxy dropping headers, work moved to another thread, a queue message without context, a third party, per-service sampling, or mixed propagation formats.</li>
+    <li>For a queue, inject the context into <strong>message attributes</strong> and extract it in the consumer. Use a <strong>child</strong> for one message and <strong>links</strong> for batches and fan-out; record the queue wait time.</li>
+    <li>Detect breaks by counting traces whose root is not an expected entry point, grouped by root service, and alert on a change in the ratio.</li>
+    <li>In the lab, a healthy run made 6 traces of 8 spans; each break doubled the count to 12 traces with 6 orphans.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Context propagation</dt><dd>Passing trace identifiers from caller to callee so their spans join one trace.</dd>
+    <dt>Trace Context</dt><dd>The W3C standard that defines the <code>traceparent</code> and <code>tracestate</code> headers.</dd>
+    <dt>traceparent</dt><dd>The header carrying version, trace ID, parent span ID and flags.</dd>
+    <dt>Baggage</dt><dd>Key-value pairs propagated with a request, readable by every service, and not recorded unless copied to spans.</dd>
+    <dt>Inject / extract</dt><dd>Writing the current context into a carrier such as headers, and reading it back from one.</dd>
+    <dt>Span link</dt><dd>A reference from a span to another span in the same or a different trace, without a parent-child relationship.</dd>
+    <dt>Producer / consumer span</dt><dd>Span kinds for publishing a message and for processing it.</dd>
+    <dt>Orphan trace</dt><dd>A trace whose root is not an expected entry point, usually a sign of broken propagation.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What do the four parts of <code>00-4bf9…4736-00f0…02b7-01</code> mean? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Version (<code>00</code>); the trace ID shared by all spans of the trace; the span ID of the caller, which becomes the parent of the receiver's span; and flags, whose lowest bit (<code>01</code>) says the trace is sampled.</p></details>
+    </li>
+    <li>
+      <p>A payments span appears in a trace of its own, with no parent. List the likely causes in the order you would check them. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>(1) The caller uses an HTTP client that is not instrumented, so no header is sent. (2) A proxy, gateway or load balancer between them drops the header. (3) The call is made from a thread or task that lost the context. (4) The caller uses a different propagation format. The orphan has no caller span for that call, which points to (1) or (3).</p></details>
+    </li>
+    <li>
+      <p>When is a span link better than a parent for a queue consumer? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>When a consumer handles a batch of messages together, or one message leads to many independent consumers. A span has only one parent, so it cannot be the child of many producers; links relate it to each producer span without a parent-child claim.</p></details>
+    </li>
+    <li>
+      <p>Why record the message wait time as an attribute? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The consumer span measures only the time spent processing. If the queue is backed up, the messages may wait minutes while the processing is fast, so the span looks healthy. The wait attribute exposes the delay, which is what users feel.</p></details>
+    </li>
+    <li>
+      <p>You are asked to put the fan's email address in baggage so that every service can log it. What do you say? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>No. Baggage is sent on every outgoing call, including to third-party providers, so personal data would be disclosed to them and to anything logging headers. Use an internal fan ID if a downstream service needs one, and keep baggage for non-sensitive routing hints.</p></details>
+    </li>
+    <li>
+      <p>Design a check that warns when propagation breaks, without paging for health checks or cron jobs. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Count traces whose root span is not from an allowed entry point (the gateway, named cron jobs, the client app), grouped by root service and span name. Exclude known health-check and scheduled-job names. Alert on a rise in the ratio of such traces to all traces over a window, and use the grouping to find which hop is broken.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://www.w3.org/TR/trace-context/">W3C Trace Context</a>, and OpenTelemetry's <a href="https://opentelemetry.io/docs/concepts/context-propagation/">context propagation</a> and <a href="https://opentelemetry.io/docs/specs/semconv/messaging/">messaging semantic conventions</a>.</li>
+    <li>Chapter 8 moves the exporter's job into a Collector; chapter 9 starts traces at the fan's device.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="06-instrumenting-a-python-service.html">6 · Instrumenting a Python service</a></div>
+  <div><span>Next</span><a href="08-the-collector.html">8 · The OpenTelemetry Collector</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 8 · Observability from Scratch</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
