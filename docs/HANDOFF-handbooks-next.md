@@ -295,3 +295,10 @@ Handbook 6 (`cloudflare`) took the next number while the outlines below were sti
 ## Handbook 7 · PostgreSQL (started 2026-12-03)
 
 The PostgreSQL book (§6 above) is now **Handbook 7**, key `postgres`: registered, outline in `content/handbooks/postgres/book.py`, no chapters yet. Handoff: `docs/HANDOFF-handbook-7-postgres.md`.
+
+
+## Handbook 8 · Observability (started 2026-12-04)
+
+The observability sketch (§7 above) is now **Handbook 8**, key `observability`: registered, full 24-chapter outline in `content/handbooks/observability/book.py`, no chapters yet. CI/CD becomes **Handbook 9**. Handoff: `docs/HANDOFF-handbook-8-observability.md`.
+
+**Update 2026-12-04:** Handbook 8 (Observability from Scratch) is complete: 24 chapters, appendices A–E. Handoff: `docs/HANDOFF-handbook-8-observability.md`, including a pre-publication review list.

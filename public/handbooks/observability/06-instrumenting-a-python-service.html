@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Instrumenting a Python service · Observability from Scratch</title>
+<meta name="description" content="Auto-instrumentation first, then the spans and metrics only you can add.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 8</a> · <a href="index.html">Observability from Scratch</a></span><span>Part II · Chapter 6</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · OpenTelemetry in practice</p>
+  <p class="chno">6</p>
+  <h1>Instrumenting a Python service</h1>
+  <p class="promise">Instrumentation libraries give you a span for every HTTP request, in and out, for almost no work. That is the first ten minutes. The next hour goes on what only you can add: the region and app version on a request, a span around a business step, a counter for seats sold, and an exception that lands on the right span. This chapter covers both, and the judgement about how much is enough.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Turn on automatic instrumentation for a FastAPI service and say what it emits.</li><li>Enrich an automatic span with your own attributes, and choose which attributes are safe.</li><li>Add a custom span and a custom metric, with names that stay low-cardinality.</li><li>Record an error on the right span, and know when a 4xx response is an error.</li><li>Tell when a service has too many spans, and cut them.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="05-opentelemetry-in-one-picture.html">Chapter 5</a>.</li><li>For the lab: Python 3.9 or newer and <code>pip install fastapi uvicorn requests opentelemetry-sdk opentelemetry-instrumentation-fastapi opentelemetry-instrumentation-requests</code> (<a href="appendix-c-lab-setup.html">Appendix C</a>).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes, run for real with Python 3.13, FastAPI 0.165, instrumentation 0.66b3</dd>
+      <dt>Provider</dt><dd>injecting instrumentation on Kubernetes</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Tuesday 28 November 2028. Tiago has two days to put OpenTelemetry into the checkout service on the staging cluster. He starts with the instrumentation packages for FastAPI and <code>requests</code>, a dozen lines of set-up, and the first trace appears within the hour: a gateway span, a checkout span, a call to payments. It looks like the pictures in the documentation. Then he opens one real staging trace and finds it has 41 spans, and most of them are called things like <code>POST /checkout http send</code>. "That's the framework telling you about every message it sends," Rafaela says. "True, and useless. Turn it off before anyone sees it, or nobody will read a trace again."</p>
+<p>By Friday 1 December the checkout trace is tidy: eleven spans, each one worth looking at. One surprise comes from it. The request makes seven database queries; Sasha had believed it made three. No one asked for that finding. It simply fell out of the picture, the way the first honest trace of a system often does.</p>
+</aside>
+
+<h2 class="sec" id="s6-1"><span class="n">6.1</span>Start with automatic instrumentation</h2>
+<p class="lead">Almost every web request does the same few things: arrive, call a database, call another service, answer. Libraries already know how to time those, so you do not write that code.</p>
+<p>In Python there are two ways to switch it on. The <strong>zero-code</strong> way is a command that wraps your program: install <code>opentelemetry-distro</code>, run <code>opentelemetry-bootstrap -a install</code> to add the instrumentation packages that match what you have installed, and start the service with <code>opentelemetry-instrument python app.py</code>. The SDK is configured from the <code>OTEL_*</code> environment variables in <a href="05-opentelemetry-in-one-picture.html">Table 5.2</a>, with no change to your code. (This chapter's lab does not use that command; it wires the same libraries by hand so that every step is visible.) The <strong>explicit</strong> way is a few lines at start-up:</p>
+<pre><code>FastAPIInstrumentor.instrument_app(app, exclude_spans=["receive", "send"])
+RequestsInstrumentor().instrument()</code></pre>
+<p>The first line instruments the FastAPI application: for every incoming request it creates a <strong>server span</strong> named after the method and route (<code>POST /checkout</code>), sets the standard HTTP attributes, and records the duration into a histogram. The second instruments the <code>requests</code> library: every outgoing call becomes a <strong>client span</strong>, and, importantly, the library <strong>adds the <code>traceparent</code> header</strong> so the next service can continue the trace (<a href="07-traces-across-services.html">Chapter 7</a>). Database drivers, queues and cloud SDKs have their own instrumentation packages in the same family.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>Automatic instrumentation tells you <em>that</em> a request happened and <em>how long each call took</em>. It does not know your business. Treat it as the skeleton of every trace, and add the meat yourself.</p>
+</div>
+<h3>The noise to remove</h3>
+<p>FastAPI is built on ASGI, where a response is sent as several messages. By default the instrumentation emits an internal span for every message received and sent. In the lab those spans are more than half of all spans: 12 requests produced 127 spans with them and 58 without. The setting <code>exclude_spans=["receive", "send"]</code> removes them. The lesson is general: <strong>look at a real trace before you ship instrumentation</strong>, and cut anything you would not want to read at 3 a.m.</p>
+
+<h2 class="sec" id="s6-2"><span class="n">6.2</span>Enrich the span you already have</h2>
+<p class="lead">Friday's question was about region and app version. The instrumentation could not know about either; a header carried them. One line puts them on the span:</p>
+<pre><code>span = trace.get_current_span()          # the server span the instrumentation made
+span.set_attribute("stagedoor.region", x_region)
+span.set_attribute("stagedoor.app.version", x_app_version)</code></pre>
+<p>Which attributes to add? The same discipline as for logs (<a href="03-structured-logs.html">Chapter 3</a>) and labels (<a href="04-metrics-and-histograms.html">Chapter 4</a>) applies, with one difference: spans can carry <strong>high-cardinality</strong> values safely, because a span is stored individually, not added up. That makes spans the right home for <code>stagedoor.event.id</code>, an order number, a seat. It does not make them safe for personal data:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 6.1 · What belongs on a span</caption>
+<thead><tr><th>Attribute</th><th>Verdict</th></tr></thead>
+<tbody>
+<tr><td><code>stagedoor.region</code>, <code>stagedoor.app.version</code></td><td>yes: they separate groups of fans (and later become metric labels)</td></tr>
+<tr><td><code>stagedoor.event.id</code>, <code>stagedoor.order.id</code></td><td>yes: high-cardinality identifiers are what spans are good for</td></tr>
+<tr><td>a stable internal <code>fan.id</code></td><td>yes, if your privacy policy allows; it lets support find a fan's trace</td></tr>
+<tr><td>email, name, address, phone</td><td>no: see <a href="03-structured-logs.html">Chapter 3</a>; scrubbing in the Collector (<a href="21-telemetry-pipelines-in-production.html">Chapter 21</a>) is a safety net</td></tr>
+<tr><td>request or response body</td><td>no: size and sensitivity</td></tr>
+<tr><td>the raw URL with IDs in it</td><td>no: the instrumentation already records the <code>http.route</code> template</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s6-3"><span class="n">6.3</span>Custom spans: business steps</h2>
+<p>A custom span marks a piece of work that the instrumentation cannot see but that you will want to see in a trace. The lab adds one around the seat hold:</p>
+<pre><code>with tracer.start_as_current_span("hold seat", attributes={"stagedoor.event.id": body["event"], ...}):
+    ...</code></pre>
+<p>Three rules keep custom spans useful:</p>
+<ol>
+<li><strong>Name them for the operation, not the instance.</strong> <code>hold seat</code>, not <code>hold seat A1 for fan 4821</code>. Span names are what you group by; a name with an ID in it creates a new group per request. Put the seat in an attribute.</li>
+<li><strong>Add a span where something can be slow, fail or cross a boundary.</strong> A database call, a network call, a lock, a queue publish, a significant calculation. Not every function.</li>
+<li><strong>Do not add a span just to add a log line.</strong> A span with no duration worth reading is a log. Use an <em>event</em> on the current span (<code>span.add_event("seat released")</code>) for a point in time.</li>
+</ol>
+<p>A useful budget is <strong>fewer than about twenty spans for a typical request</strong>, across all services. More than that and traces become hard to read and expensive to store. If a request legitimately makes 200 calls (a loop), do not give each call a span: summarise them in one span with a count attribute, or let sampling thin them (<a href="20-sampling-and-cost.html">Chapter 20</a>).</p>
+
+<h2 class="sec" id="s6-4"><span class="n">6.4</span>Custom metrics</h2>
+<p>The automatic instrumentation already records the RED metrics from <a href="04-metrics-and-histograms.html">Chapter 4</a>: <code>http.server.request.duration</code> (a histogram, in seconds), request and response body sizes, and active requests. What it cannot record is what the business cares about. The lab adds a counter:</p>
+<pre><code>seats_sold = meter.create_counter("stagedoor.seats.sold", unit="{seat}", description="Seats sold")
+seats_sold.add(1, {"stagedoor.region": x_region})</code></pre>
+<p>Notes: the unit goes in curly braces for "countable things" (<code>{seat}</code>), a convention of the metrics specification; metric names use dots in OpenTelemetry and are rewritten with underscores by Prometheus (and a <code>_total</code> suffix for counters); and the attribute is <code>stagedoor.region</code>, exactly the <strong>low-cardinality group label</strong> of Chapter 4. Never put an order or fan ID on a metric.</p>
+<p>The histogram's bucket boundaries are not set where the metric is recorded: they are set by a <strong>view</strong> in the SDK configuration (the lab's <code>stagedoor_otel.setup</code> sets Stagedoor's agreed buckets for the HTTP duration metric). That is the right place, because it is one decision for all services, not twenty.</p>
+
+<h2 class="sec" id="s6-5"><span class="n">6.5</span>Errors</h2>
+<p>A failed operation should be marked on the span where it failed, in a way a backend can find. Two calls do it: <code>span.record_exception(exc)</code> attaches the exception type, message and stack trace as an event, and <code>span.set_status(Status(StatusCode.ERROR, message))</code> marks the span as failed. The lab does both on <code>hold seat</code> when a seat does not exist, and you can see the exception event in the output.</p>
+<p>One point surprises people. The <strong>server span for a 4xx response is not marked as an error</strong>, by design: for a server, a 404 or a 409 means "the client asked for something wrong", not "the server failed". The lab shows this: the checkout request that returned 409 has span status <code>UNSET</code> and <code>http.response.status_code = 409</code>, while the inner <code>hold seat</code> span, where you chose to say "this failed", is an ERROR. A 5xx response does mark the server span as an error. When you write alerts (<a href="16-error-budgets-and-burn-rate.html">Chapter 16</a>), count by status code, not only by span status.</p>
+
+<h2 class="sec" id="s6-6"><span class="n">6.6</span>Logs that join the trace</h2>
+<p>In <a href="03-structured-logs.html">Chapter 3</a> the request and trace IDs came from a context variable that the program set itself. With OpenTelemetry the trace ID is already in the context, so the log formatter can read it from the current span:</p>
+<pre><code>ctx = trace.get_current_span().get_span_context()
+record["trace_id"] = format(ctx.trace_id, "032x") if ctx.is_valid else None</code></pre>
+<p>(This is a sketch and was not run. Lab 5 showed the SDK's own logging handler doing the same.) The OpenTelemetry logging instrumentation, <code>opentelemetry-instrumentation-logging</code>, can also inject the IDs into Python's standard log records for you. Either way, the rule from Chapter 3 holds: <strong>one field name, on every line</strong>, so that a log line and a trace open each other.</p>
+
+<h2 class="sec" id="s6-7"><span class="n">6.7</span>Lab: instrument a checkout and a payments service</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 6 · Automatic spans, custom spans, a custom metric and an error</p>
+<p><strong>You'll</strong> run a small checkout service and a payments service (two FastAPI apps in one process, on ports 8101 and 8102), instrument them, send twelve requests, and print the spans, a trace tree and the metrics. <strong>You need</strong> Python 3.9 or newer and the packages in the "before you start" box; the helper <code>stagedoor_otel.py</code> (shown in the lab folder and used by the later labs). <strong>Cost:</strong> nothing; the services listen only on 127.0.0.1. <strong>Clean-up:</strong> the script's threads end with it.</p>
+<p><strong>Run for real</strong> with Python 3.13, FastAPI 0.165.1, uvicorn 0.54, opentelemetry-sdk 1.45.3 and the instrumentation packages at 0.66b3. Everything is exported to memory and printed. The slow payment for Madrid on Android 5.3.0 is a <strong>toy</strong> built into the lab to make a trace worth reading; it is not the cause of Friday's problem. The twelve requests the script sends are themselves traced (the script runs in the same process), which is why you see 23 client spans for 11 payment calls.</p>
+</div>
+<ol class="steps">
+  <li><strong>The shared set-up.</strong> Save as <code>stagedoor_otel.py</code> (the later labs use it too):
+<pre><code>"""Shared set-up for the Part II labs: one function that configures traces, metrics and logs for a service.
+SPAN_FILE: write each finished span as one JSON line (chapter 7). OTEL_EXPORTER_OTLP_ENDPOINT: send OTLP/HTTP (chapters 8, 9).
+Otherwise spans and metrics are kept in memory so a lab can print them."""
+import json, logging, os
+from opentelemetry import metrics, trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, BatchSpanProcessor, SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader, PeriodicExportingMetricReader
+from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
+
+DURATION_BOUNDS = (.1, .2, .3, .5, .75, 1, 1.5, 2, 3, 5, 8, 12, 20)   # the platform template's agreed buckets (chapter 4)
+
+class JsonLineSpanExporter(SpanExporter):
+    """One JSON object per finished span, appended to a file: easy to read back, and each service has its own file."""
+    def __init__(self, path): self.path = path
+    def export(self, spans):
+        with open(self.path, "a") as f:
+            for s in spans:
+                f.write(json.dumps(dict(service=s.resource.attributes["service.name"], name=s.name, kind=s.kind.name,
+                    trace_id=format(s.context.trace_id, "032x"), span_id=format(s.context.span_id, "016x"),
+                    parent_id=format(s.parent.span_id, "016x") if s.parent else None,
+                    links=[format(l.context.span_id, "016x") for l in s.links],
+                    start_ms=s.start_time // 1_000_000, ms=(s.end_time - s.start_time) / 1e6,
+                    status=s.status.status_code.name, attributes={k: v for k, v in s.attributes.items()}), separators=(",", ":")) + "\n")
+        return SpanExportResult.SUCCESS
+
+def setup(service, version="2028.11.2", span_file=None):
+    res = Resource.create({"service.name": service, "service.version": version, "deployment.environment.name": "lab"})
+    tp = TracerProvider(resource=res)
+    mem = None
+    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+    if endpoint:
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+        tp.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint + "/v1/traces"), schedule_delay_millis=500))
+        reader = PeriodicExportingMetricReader(OTLPMetricExporter(endpoint + "/v1/metrics"), export_interval_millis=2000)
+    else:
+        reader = InMemoryMetricReader()
+    if span_file: tp.add_span_processor(SimpleSpanProcessor(JsonLineSpanExporter(span_file)))
+    if not endpoint and not span_file:
+        mem = InMemorySpanExporter(); tp.add_span_processor(SimpleSpanProcessor(mem))
+    mp = MeterProvider(resource=res, metric_readers=[reader], views=[
+        View(instrument_name="http.server.request.duration", aggregation=ExplicitBucketHistogramAggregation(DURATION_BOUNDS)),
+        View(instrument_name="http.server.duration", aggregation=ExplicitBucketHistogramAggregation(tuple(b * 1000 for b in DURATION_BOUNDS)))])
+    trace.set_tracer_provider(tp); metrics.set_meter_provider(mp)
+    return tp, mp, mem, reader</code></pre></li>
+  <li><strong>The services and the run.</strong> Save as <code>ch06_service.py</code> and run <code>python3 ch06_service.py</code>:
+<pre><code>"""Chapter 6 lab: a small checkout service and a payments service, instrumented with OpenTelemetry.
+Automatic: spans and metrics for every HTTP request in and out. By hand: seat-hold span, region and app version
+on the server span, a seats-sold counter, and an exception recorded on a span. Needs fastapi, uvicorn, requests and
+opentelemetry-instrumentation-fastapi / -requests. The slow payment for Madrid on Android 5.3.0 is a built-in toy, not Friday's cause."""
+import json, os, sys, threading, time
+os.environ["OTEL_SEMCONV_STABILITY_OPT_IN"] = "http"     # emit the stable HTTP names (http.server.request.duration, http.response.status_code)
+import requests, uvicorn
+from fastapi import FastAPI, Header, HTTPException
+from opentelemetry import metrics, trace
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.instrumentation.requests import RequestsInstrumentor
+from opentelemetry.trace import Status, StatusCode
+import stagedoor_otel
+
+tp, mp, mem, reader = stagedoor_otel.setup("checkout")      # one process plays both services here, so one provider
+tracer, meter = trace.get_tracer("stagedoor.checkout"), metrics.get_meter("stagedoor.checkout")
+seats_sold = meter.create_counter("stagedoor.seats.sold", unit="{seat}", description="Seats sold")
+
+payments = FastAPI(); checkout = FastAPI()
+
+@payments.post("/charge")
+def charge(body: dict):
+    time.sleep(0.40 if body["slow"] else 0.02)            # the toy: a slow provider call for one group
+    return {"status": "authorised"}
+
+@checkout.post("/checkout")
+def do_checkout(body: dict, x_region: str = Header("PT-Lisbon"), x_app_version: str = Header("web")):
+    span = trace.get_current_span()                        # the server span the instrumentation already made
+    span.set_attribute("stagedoor.region", x_region); span.set_attribute("stagedoor.app.version", x_app_version)
+    with tracer.start_as_current_span("hold seat", attributes={"stagedoor.event.id": body["event"], "stagedoor.seat": body["seat"]}) as s:
+        time.sleep(0.005)
+        if body["seat"] == "Z99":                          # a seat that does not exist
+            exc = ValueError("unknown seat Z99")
+            s.record_exception(exc); s.set_status(Status(StatusCode.ERROR, str(exc)))
+            raise HTTPException(status_code=409, detail="unknown seat")
+    slow = x_region == "ES-Madrid" and x_app_version == "android-5.3.0"
+    r = requests.post("http://127.0.0.1:8102/charge", json={"slow": slow})
+    seats_sold.add(1, {"stagedoor.region": x_region})
+    return {"ok": r.status_code == 200}
+
+FastAPIInstrumentor.instrument_app(checkout, exclude_spans=["receive", "send"])      # drop the per-message internal spans
+FastAPIInstrumentor.instrument_app(payments, exclude_spans=["receive", "send"]); RequestsInstrumentor().instrument()
+for app, port in ((checkout, 8101), (payments, 8102)):
+    threading.Thread(target=uvicorn.run, args=(app,), kwargs=dict(port=port, log_level="error"), daemon=True).start()
+time.sleep(1.5)
+
+plan = [("PT-Lisbon", "web", "A1")] * 6 + [("ES-Madrid", "android-5.3.0", "B7")] * 3 + [("ES-Madrid", "ios-5.3.0", "B8")] * 2 + [("PT-Porto", "web", "Z99")]
+for region, app, seat in plan:
+    requests.post("http://127.0.0.1:8101/checkout", json={"event": "vela-norte", "seat": seat}, headers={"x-region": region, "x-app-version": app})
+time.sleep(0.3)
+
+spans = mem.get_finished_spans()
+print("== 1. Spans created with no custom code, and by hand (%d requests -&gt; %d spans)" % (len(plan), len(spans)))
+from collections import Counter
+for (name, kind), n in sorted(Counter((s.name, s.kind.name) for s in spans).items()): print(f"  {n:&gt;3}  {kind:&lt;8} {name}")
+
+def tree(trace_id):
+    ss = sorted([s for s in spans if s.context.trace_id == trace_id], key=lambda s: s.start_time)
+    byparent = {}
+    for s in ss: byparent.setdefault(s.parent.span_id if s.parent else None, []).append(s)
+    def show(pid, depth):
+        for s in byparent.get(pid, []):
+            extra = ""
+            if s.name.startswith("POST /checkout") or s.name == "POST /checkout": extra = f"  region={s.attributes.get('stagedoor.region')} app={s.attributes.get('stagedoor.app.version')}"
+            print(f"  {'  ' * depth}{s.name:&lt;28} {(s.end_time - s.start_time) / 1e6:7.1f} ms  {s.kind.name:&lt;8}{extra}")
+            show(s.context.span_id, depth + 1)
+    show(None, 0)
+slow = next(s for s in spans if s.attributes.get("stagedoor.app.version") == "android-5.3.0")
+print("\n== 2. One slow trace (Madrid, Android 5.3.0)")
+tree(slow.context.trace_id)
+bad = next(s for s in spans if s.name == "hold seat" and s.status.status_code == StatusCode.ERROR)
+print("\n== 3. The failed request: the hold seat span carries the exception")
+tree(bad.context.trace_id)
+ev = bad.events[0]
+print("  event:", ev.name, {k: v for k, v in ev.attributes.items() if k in ("exception.type", "exception.message")})
+srv = next(s for s in spans if s.context.trace_id == bad.context.trace_id and s.name == "POST /checkout")
+print("  server span status:", srv.status.status_code.name, "| http status:", srv.attributes.get("http.response.status_code"))
+
+print("  server span attributes:", json.dumps({k: v for k, v in srv.attributes.items()}))
+print("\n== 4. Metrics: names, units and number of series")
+for m in reader.get_metrics_data().resource_metrics[0].scope_metrics:
+    for met in m.metrics:
+        dp = met.data.data_points
+        print(f"  {m.scope.name.split('.')[-1]:&lt;10} {met.name:&lt;34} unit={met.unit!r:&lt;8} series={len(dp)}")
+for met in (x for sm in reader.get_metrics_data().resource_metrics[0].scope_metrics for x in sm.metrics):
+    if met.name == "stagedoor.seats.sold":
+        print("  seats sold by region:", {dict(p.attributes)["stagedoor.region"]: p.value for p in met.data.data_points})</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. Spans created with no custom code, and by hand (12 requests -&gt; 58 spans)
+   23  CLIENT   POST
+   11  SERVER   POST /charge
+   12  SERVER   POST /checkout
+   12  INTERNAL hold seat
+
+== 2. One slow trace (Madrid, Android 5.3.0)
+  POST                           410.9 ms  CLIENT  
+    POST /checkout                 409.4 ms  SERVER    region=ES-Madrid app=android-5.3.0
+      hold seat                        5.1 ms  INTERNAL
+      POST                           402.8 ms  CLIENT  
+        POST /charge                   401.3 ms  SERVER  
+
+== 3. The failed request: the hold seat span carries the exception
+  POST                             9.2 ms  CLIENT  
+    POST /checkout                   7.5 ms  SERVER    region=PT-Porto app=web
+      hold seat                        5.9 ms  INTERNAL
+  event: exception {'exception.type': 'ValueError', 'exception.message': 'unknown seat Z99'}
+  server span status: UNSET | http status: 409
+  server span attributes: {"url.scheme": "http", "server.address": "127.0.0.1:8101", "server.port": 8101, "network.protocol.version": "1.1", "url.path": "/checkout", "http.request.method": "POST", "user_agent.original": "python-requests/2.34.2", "client.address": "127.0.0.1", "client.port": 57876, "http.route": "/checkout", "stagedoor.region": "PT-Porto", "stagedoor.app.version": "web", "http.response.status_code": 409}
+
+== 4. Metrics: names, units and number of series
+  fastapi    http.server.active_requests        unit='{request}' series=1
+  fastapi    http.server.request.duration       unit='s'      series=3
+  fastapi    http.server.response.body.size     unit='By'     series=3
+  fastapi    http.server.request.body.size      unit='By'     series=3
+  requests   http.client.request.duration       unit='s'      series=3
+  checkout   stagedoor.seats.sold               unit='{seat}' series=2
+  seats sold by region: {'PT-Lisbon': 6, 'ES-Madrid': 5}</code></pre></li>
+  <li><strong>Read the four parts.</strong> Part 1 counts spans by what made them: <code>SERVER</code> spans for each request in, <code>CLIENT</code> spans for each call out, and the one custom <code>hold seat</code> span per request. Part 2 is the slow trace as a tree: gateway-side client span, checkout server span with its region and app version, the <code>hold seat</code> span, and the call to payments with its own server span. Part 3 is the failed request: the <code>hold seat</code> span carries the exception event, the server span's status stays unset, and the HTTP status is 409. Part 4 lists the metrics: the automatic HTTP ones (named with the stable convention, thanks to the opt-in variable at the top of the script) and our <code>stagedoor.seats.sold</code>, with the sale counted by region.</li>
+  <li><strong>See the noise.</strong> Remove <code>exclude_spans=["receive", "send"]</code> from both <code>instrument_app</code> calls and run again. The count in Part 1 rises from 58 to 127.</li>
+  <li><strong>See the old names.</strong> Delete the line that sets <code>OTEL_SEMCONV_STABILITY_OPT_IN</code> and run again. The metrics are now <code>http.server.duration</code> in milliseconds, and the server span's status code is under <code>http.status_code</code> (so the "http status" printed in Part 3 shows <code>None</code>). This is the renaming of Section 5.4 in action.</li>
+  <li><strong>Break the span name.</strong> Change <code>"hold seat"</code> to <code>f"hold seat {body['seat']}"</code> and count distinct span names in Part 1. Each seat becomes a separate name: a cardinality problem in a place with no warning light.</li>
+</ol>
+
+<h2 class="sec" id="s6-8"><span class="n">6.8</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">Instrumentation on Kubernetes and on AWS</p>
+<p>On Kubernetes you do not have to change images to add instrumentation. The <strong>OpenTelemetry Operator</strong> can inject automatic instrumentation for several languages, including Python, into pods that carry an annotation, and can also run the Collector (<a href="08-the-collector.html">Chapter 8</a>) as a sidecar or daemon set. This book does not rely on it, because explicit instrumentation in the platform template is easier to reason about, but it is a quick way to see traces from a service you have not touched. On AWS, container platforms such as ECS and Lambda have their own ways to run a Collector alongside the application, and the AWS Distro for OpenTelemetry packages instrumentation and a Collector together. None of this was run in this book's labs.</p>
+</div>
+
+<h2 class="sec" id="s6-9"><span class="n">6.9</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 6.2 · Instrumentation mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Leaving the framework's per-message spans on</td><td>half the spans are noise; traces cost more and read worse</td><td>exclude them; read a real trace before shipping</td></tr>
+<tr><td>IDs inside span names</td><td>every request has a unique name; nothing groups</td><td>name the operation; put the ID in an attribute</td></tr>
+<tr><td>A span for every function</td><td>hundreds of spans per request</td><td>spans for slow, failing or boundary-crossing work</td></tr>
+<tr><td>Personal data as attributes</td><td>a privacy problem copied to every backend</td><td>internal IDs only; scrub in the Collector as well</td></tr>
+<tr><td>Not recording exceptions on the failing span</td><td>an error shows up as a slow or red parent with no cause</td><td><code>record_exception</code> and <code>set_status</code> where it fails</td></tr>
+<tr><td>Treating span status as the only error signal</td><td>4xx responses are invisible; client mistakes mixed with real faults</td><td>alert on status codes and on your own definition of failure</td></tr>
+<tr><td>Metric labels from request data</td><td>cardinality explosion</td><td>low-cardinality group labels only (<a href="04-metrics-and-histograms.html">Chapter 4</a>)</td></tr>
+<tr><td>Not testing in a real environment</td><td>staging looks fine and production is empty because the endpoint is wrong</td><td>a smoke check that the service's spans arrive at the backend</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum6">
+  <h2 class="sec" id="sum6"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Automatic instrumentation</strong> (zero-code with <code>opentelemetry-instrument</code>, or explicit calls) makes server spans for each request in, client spans for each call out, HTTP metrics, and propagates the trace header. It is the skeleton of every trace.</li>
+    <li>Remove the noise before shipping: in the lab the FastAPI per-message spans were 69 of 127 spans.</li>
+    <li><strong>Enrich</strong> the automatic span with <code>stagedoor.region</code> and <code>stagedoor.app.version</code>. Spans can hold high-cardinality IDs but never personal data.</li>
+    <li><strong>Custom spans</strong> name an operation (not an instance), go where work can be slow, fail or cross a boundary, and stay under about twenty per request. Use span events for points in time.</li>
+    <li><strong>Custom metrics</strong> count business events with low-cardinality attributes and brace-style units; bucket boundaries come from a view in the SDK set-up, once for all services.</li>
+    <li>Record exceptions and set ERROR status on the failing span. A 4xx server span is not an error by convention; a 5xx is. Put the trace ID in logs, from the current span.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Automatic instrumentation</dt><dd>Telemetry produced by libraries that wrap frameworks and clients, with no change to your own code.</dd>
+    <dt>Zero-code instrumentation</dt><dd>Automatic instrumentation switched on by wrapping the program's start-up command.</dd>
+    <dt>Server span</dt><dd>A span for handling an incoming request.</dd>
+    <dt>Client span</dt><dd>A span for making an outgoing call to another service.</dd>
+    <dt>Custom span</dt><dd>A span created in your own code around a business operation.</dd>
+    <dt>Span event</dt><dd>A timestamped note on a span, for a point in time such as an exception.</dd>
+    <dt>Span status</dt><dd>Whether a span is unset, ok or error.</dd>
+    <dt>Instrumentation scope</dt><dd>The name and version of the library that produced a span or metric.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What do the FastAPI and requests instrumentations each give you? Which one makes cross-service traces possible, and how? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>FastAPI: a server span and HTTP metrics for each incoming request. requests: a client span for each outgoing call. The client instrumentation makes cross-service traces possible by adding the <code>traceparent</code> header to the outgoing request, which the next service's server instrumentation reads.</p></details>
+    </li>
+    <li>
+      <p>Why is <code>hold seat A1</code> a poor span name, and what should you do instead? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Span names are used to group and count operations; a name containing the seat makes a new name per seat. Use <code>hold seat</code> as the name and put the seat in an attribute such as <code>stagedoor.seat</code>.</p></details>
+    </li>
+    <li>
+      <p>A checkout request returns 409 for an unknown seat. Which spans should be marked as errors, and why is the server span not? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The inner operation where you decided the request failed (<code>hold seat</code>) should be recorded with the exception and ERROR status. The server span stays unset because, by convention, a 4xx is the client's mistake, not a server failure; its HTTP status code still shows 409. A 5xx would mark it as an error.</p></details>
+    </li>
+    <li>
+      <p>Where is it safe to put an order ID: a metric label, a span attribute or a log field? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>A span attribute and a log field are safe, because each is stored individually. A metric label is not, because every order would create a new time series.</p></details>
+    </li>
+    <li>
+      <p>Your traces for one request have 160 spans. Name three ways to reduce them without losing the ability to debug. <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>Exclude noisy framework spans (such as per-message ASGI spans); replace per-iteration spans in loops with one span carrying a count attribute; and sample, keeping slow and failed traces (Chapter 20). Also remove custom spans that wrap fast, uninteresting functions.</p></details>
+    </li>
+    <li>
+      <p>After a library upgrade, a dashboard's p95 panel goes blank. What is the likely cause and the fix? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The library now emits the stable metric name (<code>http.server.request.duration</code>, in seconds) in place of the old one (<code>http.server.duration</code>, in milliseconds), or the other way round. Check which name is being exported, update the query (and its units), and pin versions or the opt-in variable so it does not change silently.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>OpenTelemetry Python: <a href="https://opentelemetry.io/docs/zero-code/python/">zero-code instrumentation</a>, <a href="https://opentelemetry.io/docs/languages/python/instrumentation/">manual instrumentation</a>, and the <a href="https://opentelemetry.io/docs/specs/semconv/http/http-spans/">HTTP span conventions</a>.</li>
+    <li>Chapter 7 follows a trace across services and through a queue.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="05-opentelemetry-in-one-picture.html">5 · OpenTelemetry in one picture</a></div>
+  <div><span>Next</span><a href="07-traces-across-services.html">7 · Traces across services and queues</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 8 · Observability from Scratch</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

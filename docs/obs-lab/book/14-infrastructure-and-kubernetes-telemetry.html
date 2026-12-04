@@ -1,0 +1,250 @@
+<!-- Handbook 8 · Observability from Scratch · Chapter 14. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part III · Storing and viewing telemetry</p>
+  <p class="chno">14</p>
+  <h1>Infrastructure and Kubernetes telemetry</h1>
+  <p class="promise">Application telemetry says what fans experienced. Infrastructure telemetry says what the machines, the cluster, the database and the queues were doing while they did. The two are only useful together, and what joins them is not a tool but a set of agreed labels. This chapter covers the sources (node, container, Kubernetes objects, control plane, database, queues), the USE method for resources, and the PromQL join that attaches a team and a version to a container's CPU. The lab reads a real node exporter and then does the join on a hand-written Kubernetes sample.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Name the standard exporters and what each measures: node, cAdvisor, kube-state-metrics, the control plane.</li><li>Apply the USE method to CPU, memory, disk and network, and write the queries.</li><li>Join object metadata (team, version, requests) to resource usage with <code>on</code> and <code>group_left</code>.</li><li>Choose label conventions that match across layers.</li><li>Pick the infrastructure alerts worth keeping, and leave the rest.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch4">Chapter 4</a> (USE) and <a href="#ch10">Chapter 10</a> (PromQL). Handbook 4 covers the cluster itself.</li><li>For the lab: Prometheus and the node exporter binaries (<a href="#appC">Appendix C</a>), <code>curl</code>, <code>jq</code>, Python 3.9 or newer.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes: a real node exporter; the Kubernetes data is a <strong>hand-written sample</strong></dd>
+      <dt>Provider</dt><dd>EKS control plane, RDS and Container Insights</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Wednesday 7 February 2029. Diogo Ramos asks a question that sounds simple: "Which of our namespaces is using the most CPU, and is it more than it asked for?" Tiago has all the pieces. cAdvisor, built into the kubelet, reports each container's CPU. kube-state-metrics reports what each pod requested. The dashboards for nodes and for workloads exist. But the three disagree about what to call things: cAdvisor says <code>pod</code> and <code>namespace</code>, the node exporter says <code>instance</code> with an IP address, and the platform team's own metrics say <code>kubernetes_node</code>. Putting one pod next to its node needs a translation nobody has written down.</p>
+<p>Rafaela's answer takes an afternoon and is mostly agreement, not code: the labels <code>namespace</code>, <code>pod</code>, <code>node</code> and <code>team</code> mean the same thing everywhere, <code>team</code> comes from a label on the namespace and is copied onto every series by the Collector or by relabelling, and one recording rule per question replaces a query nobody remembers. By evening, Diogo has his answer: the Fans namespaces use about half of what they request, and two of them ask for four times what they need.</p>
+</aside>
+
+<h2 class="sec" id="s14-1"><span class="n">14.1</span>The layers, and who reports each</h2>
+<p class="lead">A request passes through layers, and each layer has a standard source of metrics. Knowing which is which saves hours of looking in the wrong place.</p>
+<figure class="wide" id="fig14-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 330" role="img" aria-labelledby="fig14-1-t fig14-1-d">
+      <title id="fig14-1-t">The layers under a request and their usual metric sources</title>
+      <desc id="fig14-1-d">Five stacked layers from the application at the top down to the node. Application: OpenTelemetry metrics, with route and region labels. Container: cAdvisor, with namespace, pod and container labels. Kubernetes objects: kube-state-metrics, with namespace, pod, node and the team label. Node: the node exporter, with instance. Managed services: CloudWatch for RDS, queues and load balancers. A bracket on the right shows that namespace, pod and team are the labels that join the layers.</desc>
+      <rect class="pub" x="10" y="14" width="520" height="52" rx="6"/><text class="t-label" x="24" y="36">Application</text><text class="t-small" x="24" y="54">OpenTelemetry metrics: route, region, app_version</text>
+      <rect class="priv" x="10" y="76" width="520" height="52" rx="6"/><text class="t-label" x="24" y="98">Container</text><text class="t-small" x="24" y="116">cAdvisor in the kubelet: CPU, memory, throttling, network · namespace, pod, container</text>
+      <rect class="priv" x="10" y="138" width="520" height="52" rx="6"/><text class="t-label" x="24" y="160">Kubernetes objects</text><text class="t-small" x="24" y="178">kube-state-metrics: pods, requests, restarts, replicas · namespace, pod, node, team</text>
+      <rect class="priv" x="10" y="200" width="520" height="52" rx="6"/><text class="t-label" x="24" y="222">Node</text><text class="t-small" x="24" y="240">node exporter: CPU, memory, disk, network of the machine · instance (node)</text>
+      <rect class="ext" x="10" y="262" width="520" height="52" rx="6"/><text class="t-label" x="24" y="284">Managed services</text><text class="t-small" x="24" y="302">CloudWatch: RDS, SQS, load balancers · dimension names of its own</text>
+      <path d="M548 24V304" stroke="currentColor" stroke-width="2" fill="none"/><path d="M540 24H548M540 304H548" stroke="currentColor" stroke-width="2"/>
+      <text class="t-label" x="562" y="140">The joins:</text><text class="t-small" x="562" y="160">namespace</text><text class="t-small" x="562" y="178">pod</text><text class="t-small" x="562" y="196">node</text><text class="t-small" x="562" y="214">team</text><text class="t-small" x="562" y="238">same names,</text><text class="t-small" x="562" y="254">every layer</text>
+    </svg>
+  </div>
+  <figcaption>Figure 14.1 · The layers under a request. Each has a standard source; what lets you move between them is agreeing the label names.</figcaption>
+</figure>
+<div class="table-wrap">
+<table>
+<caption>Table 14.1 · The standard sources</caption>
+<thead><tr><th>Source</th><th>What it reports</th><th>Run as</th><th>Typical series</th></tr></thead>
+<tbody>
+<tr><td><strong>node exporter</strong></td><td>the machine: CPU by mode, memory, filesystems, disk I/O, network, load</td><td>a DaemonSet on every node</td><td><code>node_cpu_seconds_total</code>, <code>node_memory_MemAvailable_bytes</code>, <code>node_filesystem_avail_bytes</code></td></tr>
+<tr><td><strong>cAdvisor</strong></td><td>each container: CPU, memory, throttling, network</td><td>built into the kubelet, scraped from each node</td><td><code>container_cpu_usage_seconds_total</code>, <code>container_memory_working_set_bytes</code></td></tr>
+<tr><td><strong>kube-state-metrics</strong></td><td>the state of Kubernetes objects: pods, deployments, requests, restarts</td><td>one Deployment per cluster</td><td><code>kube_pod_info</code>, <code>kube_pod_container_resource_requests</code>, <code>kube_deployment_status_replicas_available</code></td></tr>
+<tr><td><strong>Control plane</strong></td><td>API server and scheduler health: request latency, queue depth</td><td>on EKS, the API server's metrics endpoint; the rest is managed</td><td><code>apiserver_request_duration_seconds</code></td></tr>
+<tr><td><strong>Database and queues</strong></td><td>connections, replication lag, queue depth and age</td><td>CloudWatch for RDS and SQS, or an exporter (<code>postgres_exporter</code>)</td><td>RDS <code>DatabaseConnections</code>, SQS <code>ApproximateAgeOfOldestMessage</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>On Kubernetes the usual way to install the first three, plus Prometheus, Alertmanager and Grafana with sensible dashboards, is the <strong>kube-prometheus-stack</strong> Helm chart, which Stagedoor already runs. This chapter is about what to do with what it collects.</p>
+
+<h2 class="sec" id="s14-2"><span class="n">14.2</span>USE for resources</h2>
+<p>For anything that gets used up, <a href="#ch4">Chapter 4</a> gave the <strong>USE</strong> method: <strong>U</strong>tilisation (how busy), <strong>S</strong>aturation (how much is waiting), <strong>E</strong>rrors. Table 14.2 gives the queries for a node, with the lab's values for the container this book was written on.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 14.2 · USE for a machine, with PromQL (lab values in the last column)</caption>
+<thead><tr><th>Resource</th><th>Utilisation</th><th>Saturation</th><th>Lab values</th></tr></thead>
+<tbody>
+<tr><td>CPU</td><td><code>sum(rate(node_cpu_seconds_total{mode!="idle"}[1m])) / count(node_cpu_seconds_total{mode="idle"})</code></td><td><code>node_load1 / scalar(count(node_cpu_seconds_total{mode="idle"}))</code> (load per core)</td><td>0.24 busy while one of four cores was kept busy; load 0.21 per core</td></tr>
+<tr><td>Memory</td><td><code>1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes</code></td><td>swap activity, <code>node_vmstat_pgmajfault</code> (page faults that read disk)</td><td>0.06 used</td></tr>
+<tr><td>Disk space</td><td><code>1 - node_filesystem_avail_bytes / node_filesystem_size_bytes</code></td><td><code>predict_linear(node_filesystem_avail_bytes[6h], 4*3600) &lt; 0</code> (will it fill within four hours?)</td><td>0.83 used; 45.8 GB still free in four hours at the current rate</td></tr>
+<tr><td>Disk I/O</td><td><code>rate(node_disk_io_time_seconds_total[1m])</code></td><td><code>rate(node_disk_io_time_weighted_seconds_total[1m])</code> (queue depth)</td><td>not queried in the lab</td></tr>
+<tr><td>Network</td><td><code>rate(node_network_transmit_bytes_total[1m])</code> against the link's capacity</td><td>drops and retransmits: <code>node_network_transmit_drop_total</code></td><td>not queried in the lab</td></tr>
+</tbody>
+</table>
+</div>
+<p>Two points. <strong>High utilisation is not a problem; saturation is.</strong> A CPU at 90 per cent with nothing waiting is well used; a CPU at 60 per cent with a long run queue is in trouble. And <strong>the best infrastructure alert is a prediction</strong>: "this disk will fill in four hours" gives you time to act, where "disk is 90 per cent full" gives you either too much or too little warning depending on how fast it fills (Handbook 3 told the story of two disks that filled in under an hour). The lab's query 5 is that rule.</p>
+
+<h2 class="sec" id="s14-3"><span class="n">14.3</span>Containers and Kubernetes</h2>
+<p>For containers, the same ideas apply with two additions that matter on Kubernetes:</p>
+<ul>
+<li><strong>Usage against requests and limits.</strong> A container asks for CPU and memory (its <em>request</em>, which the scheduler uses to place it) and may have a <em>limit</em>. The ratio of usage to request tells you whether the pod is over- or under-provisioned; usage close to a memory limit warns of an out-of-memory kill; <strong>CPU throttling</strong> (<code>container_cpu_cfs_throttled_periods_total</code>) shows a container held back by its CPU limit, which looks like mysterious slowness from the application's side. Handbook 4 covered how to choose these values; this chapter is where you see whether you were right.</li>
+<li><strong>Object state.</strong> Restarts (<code>kube_pod_container_status_restarts_total</code>), pods waiting (<code>kube_pod_status_phase{phase="Pending"}</code>), and desired against available replicas show why a service is short of capacity.</li>
+</ul>
+<p>The set of infrastructure alerts worth keeping is small, and every one should be about something a person must do. A reasonable starting list, with the rule that the application SLO alerts of <a href="#ch16">Chapter 16</a> take priority:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 14.3 · Infrastructure alerts worth keeping</caption>
+<thead><tr><th>Alert</th><th>Idea</th><th>Page or ticket?</th></tr></thead>
+<tbody>
+<tr><td>Disk will fill within 4 hours</td><td><code>predict_linear</code> as above, for node and persistent volumes</td><td>page if production, ticket otherwise</td></tr>
+<tr><td>Target missing</td><td><code>up == 0</code> for 5 minutes</td><td>ticket; page for the telemetry pipeline itself</td></tr>
+<tr><td>Pod crash-looping</td><td>restarts increasing steadily over 15 minutes</td><td>ticket, unless it breaks an SLO</td></tr>
+<tr><td>Pods pending too long</td><td>pending for more than 10 minutes</td><td>ticket; page before an on-sale</td></tr>
+<tr><td>Node not ready</td><td><code>kube_node_status_condition{condition="Ready",status="true"} == 0</code></td><td>ticket</td></tr>
+<tr><td>Database connections near the limit</td><td>from CloudWatch or an exporter</td><td>page if rising toward the cap during traffic</td></tr>
+<tr><td>Queue age growing</td><td>age of the oldest message beyond what the consumer can recover from</td><td>page if user-visible (confirmation emails late)</td></tr>
+</tbody>
+</table>
+</div>
+<p>Notice what is missing: "CPU above 80 per cent" and "memory above 80 per cent". They fire often, tell you nothing about fans, and train people to ignore the pager (<a href="#ch17">Chapter 17</a>). Show them on a dashboard; do not page on them.</p>
+
+<h2 class="sec" id="s14-4"><span class="n">14.4</span>Joining the layers with labels</h2>
+<p class="lead">A container's CPU is a number with <code>namespace</code> and <code>pod</code>. Whose is it, and which version is it running? That information is in <em>another</em> metric. PromQL's answer is the <strong>join</strong>.</p>
+<p>Kubernetes object metadata is exposed as <strong>info metrics</strong>: series whose value is always 1 and whose labels carry the facts. <code>kube_pod_labels{namespace, pod, label_team, label_app_kubernetes_io_version}</code> says which team and version a pod belongs to. To attach those labels to another metric, you multiply by the info metric, matching on the labels they share and copying the extra ones across:</p>
+<pre><code>sum by (namespace, pod) (rate(container_cpu_usage_seconds_total[5m]))
+  * on (namespace, pod) group_left (label_team, label_app_kubernetes_io_version)
+    kube_pod_labels</code></pre>
+<p>Read it from the middle. <code>on (namespace, pod)</code> says which labels must match; <code>group_left (...)</code> says the left side has many series for each series on the right, and copies the listed labels from the right to the result. The multiplication by 1 changes no values. The same shape computes usage against request, dividing by <code>kube_pod_container_resource_requests</code>, and summarises per team by joining then aggregating with <code>sum by (label_team)</code>.</p>
+<h3>Agree the labels first</h3>
+<p>The join works only if the layers use the same names. Stagedoor's convention, in Table 14.4, is the result of the argument on 7 February; most of the work is relabelling at scrape time or in the Collector so that every series has the same four labels, whatever tool produced it.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 14.4 · Label names that match across layers</caption>
+<thead><tr><th>Meaning</th><th>Label</th><th>Where it comes from</th></tr></thead>
+<tbody>
+<tr><td>Kubernetes namespace</td><td><code>namespace</code></td><td>cAdvisor, kube-state-metrics; OpenTelemetry's <code>k8s.namespace.name</code> becomes <code>namespace</code> in the Collector</td></tr>
+<tr><td>Pod</td><td><code>pod</code></td><td>the same</td></tr>
+<tr><td>Node</td><td><code>node</code></td><td>kube-state-metrics; relabel the node exporter's <code>instance</code> to the node name</td></tr>
+<tr><td>Owning team</td><td><code>team</code></td><td>a label on the namespace, copied to every series by relabelling</td></tr>
+<tr><td>Service</td><td><code>service_name</code> (OpenTelemetry <code>service.name</code>)</td><td>the application's resource</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box box-warn">
+<p class="label">{{warn}}Watch out: joins fail silently and many-to-many matches fail loudly</p>
+<p>If the labels you join on do not match, the result is empty, with no error: the same blank-panel trap as Chapter 10. If the right-hand side has more than one series for the same labels (two <code>kube_pod_labels</code> series for one pod, say, after a pod was renamed), PromQL refuses with a "many-to-many matching" error. Both are fixed at the source, by keeping label names and uniqueness under control, not by clever queries.</p>
+</div>
+
+<h2 class="sec" id="s14-5"><span class="n">14.5</span>The managed parts: control plane, database, queues</h2>
+<ul>
+<li><strong>The EKS control plane</strong> is run by AWS. You cannot see its machines, but you can scrape the API server's metrics endpoint for request latency and error rates, and enable control-plane logging (audit, API, scheduler) to CloudWatch Logs. Watch API-server latency during an on-sale: a slow control plane delays autoscaling and pod starts.</li>
+<li><strong>RDS</strong> reports CPU, connections, free storage, IOPS, replica lag and more to CloudWatch; Enhanced Monitoring and Performance Insights add operating-system and query-level views. For the questions of Handbook 7 (locks, connections, replication) the database's own statistics views, exposed with an exporter, are richer than CloudWatch's. For alerts, the application-side signal usually comes first: connection-pool wait time and query latency as the application sees them, which the traces carry.</li>
+<li><strong>SQS and other queues</strong> report depth and, more usefully, the <em>age of the oldest message</em>. A queue that is deep but draining is fine; one whose oldest message keeps ageing is a stuck consumer, and <a href="#ch22">Chapter 22</a> builds alerts on exactly that.</li>
+</ul>
+<p>Bring them into Grafana by adding CloudWatch as a data source, or into Prometheus with an exporter that polls CloudWatch (YACE, or the CloudWatch exporter), which gives you PromQL and the same label conventions at the price of API-call charges. Choose by whether you need to join these metrics with application ones: if so, the exporter route and the agreed labels pay for themselves.</p>
+
+<h2 class="sec" id="s14-6"><span class="n">14.6</span>Lab: USE on a real machine, and a join on a Kubernetes sample</h2>
+<div class="box box-lab">
+<p class="label">{{labicon}}Lab 14 · Scrape a node exporter, apply USE, and join pod metadata to container CPU</p>
+<p><strong>You'll</strong> run a real node exporter and a Prometheus on this machine, keep one CPU core busy for about 30 seconds, and read the USE metrics; then run a small server that exposes a hand-written sample of cAdvisor and kube-state-metrics series for three pods, and do the joins of Section 14.4. <strong>You need</strong> Prometheus and a node exporter binary, Python 3.9 or newer, <code>curl</code>, <code>jq</code>. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the script stops all of its processes; delete <code>kdata</code>.</p>
+<p><strong>What is real and what is not.</strong> The node exporter is <strong>real</strong>, built from its Go module and scraped for real; the numbers are this cloud container's. There was no Kubernetes cluster, so the container and object metrics are a <strong>hand-written sample</strong> of the series <code>kube_pod_info</code>, <code>kube_pod_labels</code>, <code>kube_pod_container_resource_requests</code> and <code>container_cpu_usage_seconds_total</code> for three invented pods; the CPU counters are made to grow at fixed rates (0.2, 0.15 and 0.9 cores). The PromQL is real and would run unchanged against the real exporters, but the sample says nothing about a real cluster.</p>
+</div>
+<ol class="steps">
+  <li><strong>The sample and its server.</strong> Save <code>ch14_kube_sample.prom</code>, <code>ch14_sample_server.py</code> and <code>ch14_prometheus.yml</code>:
+<pre><code>{{src:ch14_kube_sample.prom}}</code></pre>
+<pre><code>{{src:ch14_sample_server.py}}</code></pre>
+<pre><code>{{src:ch14_prometheus.yml}}</code></pre></li>
+  <li><strong>Run the queries.</strong> Save as <code>ch14_run.sh</code> and run <code>bash ch14_run.sh /path/to/prometheus /path/to/node_exporter</code> (it takes about 40 seconds):
+<pre><code>{{src:ch14_run.sh}}</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>{{out:ch14_run.txt}}</code></pre></li>
+  <li><strong>Read the USE half.</strong> With one of four cores busy, CPU utilisation is 0.24 (about a quarter) and the load average per core 0.21: utilisation and saturation, two different numbers. Memory is 6 per cent used. The root filesystem is 83 per cent full, yet the prediction says 45.8 GB will still be free in four hours: a number to alert on, where the 83 per cent would only worry you. (A <code>predict_linear</code> over 20 seconds is far too short for real use; use hours.)</li>
+  <li><strong>Read the join half.</strong> Query 6 is the raw CPU by pod: 0.2, 0.15 and 0.9 cores. Query 7 attaches the team and version by joining with <code>kube_pod_labels</code>. Query 8 divides by the CPU request: the checkout pods use 40 and 30 per cent of what they asked for, payments 90 per cent. Query 9 sums requests per team through the same join: one core each. This is Diogo's question from the story, answered with an agreed set of labels.</li>
+  <li><strong>Break the join</strong> (not run for this book). In <code>ch14_kube_sample.prom</code>, rename <code>pod</code> to <code>pod_name</code> in the <code>kube_pod_labels</code> lines only, and rerun: queries 7 and 9 return nothing, with no error. Then add a duplicate <code>kube_pod_labels</code> line for one pod and see the "many-to-many" refusal.</li>
+  <li><strong>Add a rule</strong> (not run for this book). Write the <code>predict_linear</code> rule of Table 14.3 as an alert rule file and check it with <code>promtool check rules</code>. (Chapter 16 tests alerts properly.)</li>
+</ol>
+
+<h2 class="sec" id="s14-7"><span class="n">14.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">Containers and clusters on the clouds</p>
+<p><strong>On AWS</strong>, CloudWatch Container Insights collects node and container metrics and logs for EKS and ECS; its OpenTelemetry-based metrics were priced per GB at the time of writing (an AWS page read on 2026-12-04 gave $0.08 per GB), which makes it much cheaper than per-metric pricing for the same data. <strong>Amazon Managed Service for Prometheus</strong> with a scraper handles the kube-prometheus-stack part without running storage. <strong>On Azure</strong>, Container insights and the managed Prometheus service do the same job for AKS; <strong>on Google Cloud</strong>, GKE has built-in system and workload metrics through Managed Service for Prometheus. EKS control-plane logs go to CloudWatch Logs when enabled and are billed there. None of these services was run in this book's lab, and the numbers above are list prices, not measurements; check them as in <a href="#ch13">Chapter 13</a>.</p>
+</div>
+
+<h2 class="sec" id="s14-8"><span class="n">14.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 14.5 · Infrastructure telemetry mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Paging on CPU or memory percentages</td><td>constant noise; people stop trusting the pager</td><td>show them on dashboards; page on user-facing symptoms</td></tr>
+<tr><td>Alerting on "disk 90% full"</td><td>too late for fast-filling disks, too early for slow ones</td><td>predict time to full with <code>predict_linear</code></td></tr>
+<tr><td>Different label names per layer</td><td>no way to join a pod to its node, team or version</td><td>one convention, applied by relabelling</td></tr>
+<tr><td>Ignoring CPU throttling</td><td>unexplained slowness that dashboards do not show</td><td>chart throttled periods against limits</td></tr>
+<tr><td>No requests, so no usage-to-request ratio</td><td>over-provisioning nobody can see (Handbook 4's idle cost)</td><td>require requests; report usage against them per team</td></tr>
+<tr><td>Joins without checking uniqueness</td><td>empty results, or many-to-many errors during churn</td><td>keep info-metric series unique; test joins on real data</td></tr>
+<tr><td>Trusting averages over nodes</td><td>one hot node hidden by nine idle ones</td><td>look at the maximum and the distribution by node</td></tr>
+<tr><td>Watching the database only from CloudWatch</td><td>misses connection-pool waits and slow queries</td><td>add application-side signals and the database's own statistics</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum14">
+  <h2 class="sec" id="sum14"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Each layer has a standard source: <strong>node exporter</strong> for the machine, <strong>cAdvisor</strong> for containers, <strong>kube-state-metrics</strong> for object state, the API server's endpoint for the control plane, and CloudWatch or exporters for managed services.</li>
+    <li>Apply <strong>USE</strong>: utilisation, saturation, errors. Saturation (load per core, queue depth, throttling) matters more than percent-busy. Predict problems: <code>predict_linear</code> for disks.</li>
+    <li>Compare usage with <strong>requests and limits</strong> and watch CPU throttling and restarts.</li>
+    <li>Join metadata to usage with <code>* on (labels) group_left (extra labels) info_metric</code>. In the lab, query 8 showed checkout pods using 30–40 per cent of their request and payments 90 per cent.</li>
+    <li>Joins need <strong>agreed label names</strong> (<code>namespace</code>, <code>pod</code>, <code>node</code>, <code>team</code>) applied by relabelling; mismatches give empty results silently and duplicates give many-to-many errors.</li>
+    <li>Keep few infrastructure alerts, each about an action; dashboards, not pages, for CPU and memory percentages.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>node exporter</dt><dd>A Prometheus exporter that reports a machine's CPU, memory, disk and network metrics.</dd>
+    <dt>cAdvisor</dt><dd>The container metrics collector built into the kubelet.</dd>
+    <dt>kube-state-metrics</dt><dd>A service that turns Kubernetes objects' state into metrics.</dd>
+    <dt>Info metric</dt><dd>A series whose value is always 1 and whose labels carry facts, used for joins.</dd>
+    <dt>Request / limit</dt><dd>The resources a container asks Kubernetes to reserve, and the ceiling it may use.</dd>
+    <dt>CPU throttling</dt><dd>Holding a container back when it reaches its CPU limit.</dd>
+    <dt><code>group_left</code></dt><dd>The PromQL modifier that lets one side of a join have many series per match and copies labels from the other.</dd>
+    <dt>predict_linear</dt><dd>A PromQL function that extrapolates a gauge's trend to a future time.</dd>
+    <dt>kube-prometheus-stack</dt><dd>A Helm chart that installs Prometheus, Alertmanager, Grafana and the standard Kubernetes exporters and dashboards.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is "CPU above 90%" a poor page, and what would you watch instead? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>High utilisation alone is not harm: a busy CPU with nothing waiting is efficient. What hurts users is saturation (run-queue length, throttling) and its effect on latency, so alert on the user-facing symptom and use saturation as a diagnostic on a dashboard.</p></details>
+    </li>
+    <li>
+      <p>Write the idea of a disk alert that gives four hours' warning. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>predict_linear(node_filesystem_avail_bytes{mountpoint="/"}[6h], 4*3600) &lt; 0</code>: extrapolate the last six hours of free space four hours ahead and alert if it goes below zero.</p></details>
+    </li>
+    <li>
+      <p>What does <code>on (namespace, pod) group_left (label_team)</code> do in a join? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It matches series on <code>namespace</code> and <code>pod</code>, allows many series on the left for each on the right, and copies the <code>label_team</code> label from the right-hand (info) metric onto the result.</p></details>
+    </li>
+    <li>
+      <p>A join returns nothing. Name two likely causes. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The matching labels have different names or values on the two sides (for example <code>pod</code> against <code>pod_name</code>), or one side's series has been dropped or is stale. Check the label names and values of both sides separately before joining.</p></details>
+    </li>
+    <li>
+      <p>A pod uses 30% of its CPU request. What do you do, and what do you check first? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>Check that the sample covers busy periods such as on-sales (usage at peak, not the average); if peaks are also low, lower the request, as unused requests cost money and block scheduling. Keep headroom for sales and for the slowest-starting pods.</p></details>
+    </li>
+    <li>
+      <p>Why is the age of the oldest message a better queue signal than its depth? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A deep queue that is draining is healthy, while a short queue whose oldest message keeps ageing means a consumer is stuck. Age measures what users feel: how late the work is.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://github.com/prometheus/node_exporter">node_exporter</a>, <a href="https://github.com/kubernetes/kube-state-metrics">kube-state-metrics</a> and the <a href="https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack">kube-prometheus-stack</a> chart; Brendan Gregg's <a href="https://www.brendangregg.com/usemethod.html">USE method</a>; Prometheus docs on <a href="https://prometheus.io/docs/prometheus/latest/querying/operators/#many-to-one-and-one-to-many-vector-matches">vector matching</a>.</li>
+    <li>Part IV turns these signals into objectives and alerts, starting with SLIs and SLOs.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch13">13 · CloudWatch and the managed options compared</a></div>
+  <div><span>Next</span><a href="#ch15">15 · SLIs and SLOs</a></div>
+</nav>

@@ -1,0 +1,364 @@
+<!-- Handbook 8 · Observability from Scratch · Chapter 22. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part V · Debugging and the cost of telemetry</p>
+  <p class="chno">22</p>
+  <h1>Dependencies, queues and background jobs</h1>
+  <p class="promise">Not everything a system does is a request. It calls a payment provider that it does not control, drains queues that nobody is waiting on, and runs jobs at three in the morning. Each of these fails in the quiet way: nothing errors, nothing is slow, and the harm shows up days later. This chapter gives each a signal you can alert on: your own measurement of a dependency, the age of a queue's oldest message, and a job's proof of useful work. The lab tests an alert for each, including the payment provider's slow minutes on Maré day.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Measure a third-party dependency from your own side, and alert on what you see rather than on its status page.</li><li>Choose queue signals (age, not just depth) and write a freshness objective for asynchronous work.</li><li>Make a scheduled job report that it ran, that it succeeded, and that it did something.</li><li>Alert on a job or metric that has stopped reporting.</li><li>Test each of those alerts with <code>promtool</code>.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch7">Chapter 7</a> (queues and traces), <a href="#ch15">Chapter 15</a> (freshness SLIs) and <a href="#ch16">Chapter 16</a> (testing alerts).</li><li>For the lab: <code>promtool</code>, a node exporter with the textfile collector, Python 3.9 or newer.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes, run for real: a node exporter textfile heartbeat and five alert tests (the input series are invented)</dd>
+      <dt>Provider</dt><dd>SQS and scheduler metrics on AWS</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 26 March 2029. Inês Carvalho, the Venues lead, calls Tiago. Sixty-one venues were not paid on Friday: the nightly payouts job, which pays them from the ticket sales, ran at 03:00 and finished without an error. Nothing paged, because nothing was wrong that any alert could see. By Wednesday's review the cause is plain and almost funny: a configuration migration on Thursday had changed a default, and the job's list of venues to pay came back empty. It processed zero venues, logged "done", and exited with status 0. A check that the job "ran" passed every night.</p>
+<p>The same week, Rafaela puts two older stories next to this one. In October, on Maré day, the payment provider was slow for six minutes while its own status page said <em>operational</em>; Stagedoor found out from a person watching the checkout dashboard. And in the winter, the confirmation emails had backed up behind a stuck consumer for forty minutes, with a queue that was shallow all the while. "Three failures," she says, "and not one of them was a request that errored."</p>
+</aside>
+
+<h2 class="sec" id="s22-1"><span class="n">22.1</span>Not everything is a request</h2>
+<p class="lead">The tools of the earlier chapters assume a request: it arrives, takes some time, succeeds or fails, and the fan sees the result. Three kinds of work do not fit, and each fails differently.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 22.1 · Three kinds of work that fail quietly</caption>
+<thead><tr><th>Kind</th><th>Example</th><th>How it fails</th><th>What to measure</th></tr></thead>
+<tbody>
+<tr><td><strong>A dependency you call</strong></td><td>the payment provider, the maps API, an identity service</td><td>slow or wrong, while its status page says fine</td><td>your own client-side rate, errors and latency per provider</td></tr>
+<tr><td><strong>A queue you drain</strong></td><td>confirmation emails, posters to resize, the outbox</td><td>a stuck or slow consumer; messages wait, nothing errors</td><td>the age of the oldest message; dead letters; the wait from publish to done</td></tr>
+<tr><td><strong>A scheduled job</strong></td><td>nightly payouts, reports, data loads</td><td>does not run, fails, or runs and does nothing</td><td>the last successful run, and the work it did</td></tr>
+</tbody>
+</table>
+</div>
+<p>What they share is that the <em>absence</em> of an event is the failure. A request that never arrives, a message that is never processed, a job that never ran: no error is raised because no code runs. You detect these by watching for something that <strong>should have happened and did not</strong>.</p>
+
+<h2 class="sec" id="s22-2"><span class="n">22.2</span>Dependencies: measure from your side</h2>
+<p>A dependency's own status page and metrics are the vendor's view, delayed and averaged over all customers. Yours is a different thing: <em>how it behaves for the calls you make</em>. Instrument every outgoing call to a third party with the RED metrics of <a href="#ch4">Chapter 4</a>, labelled by provider and operation, and with the <strong>outcome</strong> as a label:</p>
+<pre><code>provider_requests_total{provider="paymentco", operation="authorize", outcome="success|declined|error|timeout"}
+provider_request_duration_seconds_bucket{provider="paymentco", operation="authorize", le="..."}</code></pre>
+<p>Separate <em>declined</em> (a valid answer: the card was refused) from <em>error</em> and <em>timeout</em> (the dependency failed); mixing them makes a busy day of declines look like an outage. Record a client span for each call too (<a href="#ch6">Chapter 6</a>) with the provider and operation as attributes, so traces show the call as a box you do not control, and so that the slow time in <a href="#ch19">Chapter 19</a>'s method is visibly "waiting for the provider".</p>
+<p>What to alert on is how <em>your</em> fans are affected: the provider's p95 as you measure it, and the share of calls that error or time out, over a few minutes. The lab's test replays Maré day: the provider is fine for ten minutes, then every call takes two to five seconds for six minutes, then recovers. The <code>ProviderSlow</code> alert (p95 over 2 s for two minutes) is quiet at minute 9, firing at minute 14 and quiet again by minute 30. Nothing in it depended on the provider telling Stagedoor anything.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: the top bucket hides slow calls</p>
+<p>To get that alert to fire, the test needed a histogram bucket at 5 seconds. Remove it, so that the slow calls land only in the <code>+Inf</code> bucket, and the alert never fires: <code>histogram_quantile</code> cannot interpolate beyond the highest finite bound, so it returns that bound (2 s) and <code>&gt; 2</code> is false. The lab's second run shows the test failing. Choose buckets that extend well beyond the longest delay you care about (<a href="#ch4">Chapter 4</a>), and add a bucket at the timeout value.</p>
+</div>
+<p>Three practices keep a dependency from taking you down with it: a <strong>timeout</strong> on every call, shorter than your own request budget; <strong>retries with limits</strong> (a retry that succeeds hides the failure, as the Madrid fault did, so count retries); and a <strong>circuit breaker or fallback</strong> that stops calling a dependency that is clearly down and degrades gracefully. They are covered with the patterns in the distributed-design notebooks; here the point is to make each one observable. And account for the dependency in your objectives (<a href="#ch15">Chapter 15</a>): a hard dependency on a 99.9 per cent service caps what you can promise.</p>
+
+<h2 class="sec" id="s22-3"><span class="n">22.3</span>Queues: age, not depth</h2>
+<p>The natural queue metric is depth, the number of messages waiting. It is a poor alarm. A deep queue draining quickly is healthy (a sale just ended); a shallow queue whose consumer is stuck is not (a single message has waited an hour). What users feel is lateness, which is the <strong>age of the oldest message</strong>. The set to watch:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 22.2 · Queue signals</caption>
+<thead><tr><th>Signal</th><th>Meaning</th><th>Alert?</th></tr></thead>
+<tbody>
+<tr><td><strong>Age of the oldest message</strong></td><td>how late the slowest work is</td><td>yes: tied to a freshness objective</td></tr>
+<tr><td>Depth (messages visible)</td><td>backlog size</td><td>no, except as context; combine with age</td></tr>
+<tr><td>Messages in flight</td><td>work being processed now</td><td>no; a diagnostic for stuck consumers</td></tr>
+<tr><td><strong>Dead-letter queue depth</strong></td><td>messages that failed repeatedly and were set aside</td><td>yes: any non-zero is a ticket</td></tr>
+<tr><td>Consumer error rate and processing time</td><td>health of the consumer itself</td><td>as part of its own RED metrics</td></tr>
+</tbody>
+</table>
+</div>
+<p>The objective that ties it together is a <strong>freshness SLI</strong>: for confirmation emails, "99 per cent are sent within five minutes of purchase". It is measured end to end, from the publish time to the moment the email is accepted by the sending service, by recording that wait as a histogram, the same number that <a href="#ch7">Chapter 7</a> recorded as <code>stagedoor.queue.wait_ms</code> on the consumer span. The lab's <code>ConfirmationsLate</code> alert is the simplest form: oldest message over 300 seconds for five minutes. In the test the oldest message's age starts to climb at minute 10, passes 300 seconds at minute 15, and with the five-minute wait the page fires at about minute 20 (the test checks that it is quiet at minute 12 and firing at minute 22). A burn-rate form (<a href="#ch16">Chapter 16</a>) is better for a busy queue.</p>
+
+<h2 class="sec" id="s22-4"><span class="n">22.4</span>Scheduled jobs: proof of useful work</h2>
+<p class="lead">A job that runs at 03:00 does not announce itself. If it does not run, nothing happens. If it fails, the error goes wherever the job writes, which may be nowhere anyone looks (Handbook 3's cron story: errors in <code>/var/mail/root</code>). And, as the Friday payouts showed, if it runs and does nothing, every simple check passes.</p>
+<p>A job should report, at the end of each run, three facts:</p>
+<ol>
+<li><strong>When it last ran</strong> (<code>last_run_timestamp</code>), whatever the result.</li>
+<li><strong>When it last succeeded</strong> (<code>last_success_timestamp</code>), updated only on success, and <em>never erased by a failed run</em>.</li>
+<li><strong>What it did</strong> (<code>items_processed</code>, and where useful the duration and the number of failures): the proof that it did the thing it exists to do.</li>
+</ol>
+<p>Then three alerts cover it, each in the lab's tests:</p>
+<ul>
+<li><strong>Stale:</strong> <code>time() - last_success_timestamp &gt; 26 * 3600</code>, for a daily job with a two-hour grace. Last success 20 hours ago: fine; 28 hours: a ticket.</li>
+<li><strong>Never reported:</strong> <code>absent(last_success_timestamp)</code>, for when the metric has vanished entirely (the job was deleted, the file never written). A stale-time rule needs a series; only <code>absent()</code> notices there is none.</li>
+<li><strong>Ran but did nothing:</strong> <code>items_processed == 0</code> shortly after a run. For payouts this is a page, because zero venues paid is almost never right. Choose the threshold from what the job normally does: a minimum, or a drop of more than half against the last week.</li>
+</ul>
+<p>Short-lived processes cannot be scraped, because they end before Prometheus arrives. Three ways to report from them: write a file for the node exporter's <strong>textfile collector</strong> (the lab's route: write to a temporary file and rename it, so the exporter never reads half a file); push to a <strong>Pushgateway</strong> (it keeps the last value of every push, including jobs that are gone, so delete a series when a job is retired); or send OTLP metrics from the job and flush before it exits (<a href="#ch5">Chapter 5</a>). For cron-style jobs with no instrumentation at all, hosted "check-in" monitors that expect a ping and alert when it does not come are a simple, separate system, which is a virtue (<a href="#ch21">Chapter 21</a>).</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>For anything that happens in the background, alert on the <strong>absence of the expected result</strong>, not on an error: the last success is too old, the oldest message is too old, the series has disappeared, or the work done is zero. And always include a measure of <em>work done</em>, because "ran without error" is the weakest claim a job can make.</p>
+</div>
+
+<h2 class="sec" id="s22-5"><span class="n">22.5</span>The same ideas in data pipelines</h2>
+<p>The same checks apply to data pipelines (loads, transformations, reports): the freshness of each table, the volume of rows loaded against what you expect, and whether the output is plausible. The deep dive on data quality and pipeline observability, and the Data Pipelines notebook, cover these in depth; the pattern here carries over unchanged: <strong>freshness, volume, and a plausibility check, each with an alert on absence</strong>.</p>
+
+<h2 class="sec" id="s22-6"><span class="n">22.6</span>Lab: a job's heartbeat, and five tested alerts</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 22 · Report from a job through the node exporter, and test alerts for jobs, a queue and a dependency</p>
+<p><strong>You'll</strong> run a node exporter with the textfile collector, have a script write a job's heartbeat in three situations (a good run, a failed run, an empty run), and then check and test five alert rules with <code>promtool</code>. <strong>You need</strong> a node exporter binary, <code>curl</code>, Python 3.9 or newer, and <code>promtool</code>. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the script stops the exporter; delete the <code>tf</code> folder.</p>
+<p><strong>What is real and what is made up.</strong> The textfile heartbeat is real: the node exporter really serves what the script writes. The alert tests use <strong>invented input series</strong> (a 100-requests-a-minute provider, a queue whose oldest message ages, a job that stops reporting); there was no real queue, SQS or provider in the lab. The metric names for SQS follow what a CloudWatch exporter would produce and may differ in yours.</p>
+</div>
+<ol class="steps">
+  <li><strong>The heartbeat.</strong> Save <code>ch22_job.py</code> and <code>ch22_textfile.sh</code>, and run <code>bash ch22_textfile.sh /path/to/node_exporter</code>:
+<pre><code>"""Lab 22: what a scheduled job should report. Writes a textfile that the node exporter's textfile collector serves.
+Usage: ch22_job.py DIR JOBNAME ITEMS_PROCESSED [fail]   (a nightly payouts run that pays ITEMS_PROCESSED venues)"""
+import os, sys, tempfile, time
+d, job, items = sys.argv[1], sys.argv[2], int(sys.argv[3]); failed = len(sys.argv) &gt; 4
+now = time.time()
+lines = [f'# HELP stagedoor_job_last_run_timestamp_seconds When the job last ran, whatever the result.',
+         '# TYPE stagedoor_job_last_run_timestamp_seconds gauge',
+         f'stagedoor_job_last_run_timestamp_seconds{{job="{job}"}} {now:.0f}',
+         '# HELP stagedoor_job_items_processed Items the last run processed.', '# TYPE stagedoor_job_items_processed gauge',
+         f'stagedoor_job_items_processed{{job="{job}"}} {items}']
+path = os.path.join(d, f"{job}.prom"); last_ok = None
+if os.path.exists(path):                                            # carry the previous success time forward: a failed run must not erase it
+    for l in open(path):
+        if l.startswith("stagedoor_job_last_success_timestamp_seconds"): last_ok = float(l.split()[-1])
+if not failed: last_ok = now
+if last_ok is not None:
+    lines += ['# HELP stagedoor_job_last_success_timestamp_seconds When the job last finished successfully.', '# TYPE stagedoor_job_last_success_timestamp_seconds gauge',
+              f'stagedoor_job_last_success_timestamp_seconds{{job="{job}"}} {last_ok:.0f}']
+fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+with os.fdopen(fd, "w") as f: f.write("\n".join(lines) + "\n")
+os.rename(tmp, path)                      # atomic: the exporter never reads half a file
+print(f"{job}: wrote {len(lines)} lines ({'failed' if failed else 'ok'}, {items} items)")</code></pre>
+<pre><code>#!/usr/bin/env bash
+# Lab 22, part 1: a job reports through the node exporter's textfile collector. Usage: bash ch22_textfile.sh /path/to/node_exporter
+mkdir -p tf &amp;&amp; rm -f tf/*.prom
+$1 --web.listen-address=127.0.0.1:9100 --collector.disable-defaults --collector.textfile --collector.textfile.directory=$PWD/tf &gt; node22.log 2&gt;&amp;1 &amp; N=$!
+sleep 2
+echo "== 1. The payouts job runs and reports"
+python3 ch22_job.py tf payouts 412
+sleep 1; curl -s 127.0.0.1:9100/metrics | grep -E '^stagedoor_job' | awk '{printf "  %-62s %.0f\n", $1, $2}'
+sleep 3
+echo; echo "== 2. A run that fails: the success timestamp is not refreshed (the old success time is carried forward; the run time moves on)"
+python3 ch22_job.py tf payouts 0 fail
+sleep 1; curl -s 127.0.0.1:9100/metrics | grep -E '^stagedoor_job' | awk '{printf "  %-62s %.0f\n", $1, $2}'
+echo; echo "== 3. A run that 'succeeds' but processed nothing (an empty config): the case freshness alone cannot see"
+python3 ch22_job.py tf payouts 0
+sleep 1; curl -s 127.0.0.1:9100/metrics | grep -E '^stagedoor_job_items'
+kill $N; wait $N 2&gt;/dev/null</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. The payouts job runs and reports
+payouts: wrote 9 lines (ok, 412 items)
+  stagedoor_job_items_processed{job="payouts"}                   412
+  stagedoor_job_last_run_timestamp_seconds{job="payouts"}        1796381760
+  stagedoor_job_last_success_timestamp_seconds{job="payouts"}    1796381760
+
+== 2. A run that fails: the success timestamp is not refreshed (the old success time is carried forward; the run time moves on)
+payouts: wrote 9 lines (failed, 0 items)
+  stagedoor_job_items_processed{job="payouts"}                   0
+  stagedoor_job_last_run_timestamp_seconds{job="payouts"}        1796381764
+  stagedoor_job_last_success_timestamp_seconds{job="payouts"}    1796381760
+
+== 3. A run that 'succeeds' but processed nothing (an empty config): the case freshness alone cannot see
+payouts: wrote 9 lines (ok, 0 items)
+stagedoor_job_items_processed{job="payouts"} 0</code></pre>
+  Run 1 reports 412 venues paid and both timestamps. In run 2 (a failure) the run time moves on but the success time stays: the script carries it forward. The first version of this script did not, and the success metric <em>disappeared</em> after a failed run, so a stale-time alert had nothing to evaluate. In run 3 the job "succeeds" with zero items: both timestamps are fresh, and only the items metric shows it.</li>
+  <li><strong>The alerts.</strong> Save <code>ch22_alerts.yml</code> and <code>ch22_test.yml</code>:
+<pre><code># Lab 22: alerts for things that are not requests: a scheduled job, a queue, and a dependency.
+groups:
+  - name: jobs-queues-dependencies
+    rules:
+      # --- scheduled job (nightly payouts at 03:00): freshness of SUCCESS, and proof that it did something ---
+      - alert: PayoutsStale
+        expr: time() - stagedoor_job_last_success_timestamp_seconds{job="payouts"} &gt; 26 * 3600     # a 24 h job plus a 2 h grace
+        labels: {severity: ticket, team: venues}
+      - alert: PayoutsNeverReported
+        expr: absent(stagedoor_job_last_success_timestamp_seconds{job="payouts"})
+        for: 30m
+        labels: {severity: ticket, team: venues}
+      - alert: PayoutsProcessedNothing
+        expr: stagedoor_job_items_processed{job="payouts"} == 0 and (time() - stagedoor_job_last_run_timestamp_seconds{job="payouts"}) &lt; 3600
+        labels: {severity: page, team: venues}
+        annotations: {summary: "The payouts job ran and paid nobody"}
+      # --- queue: freshness of the confirmation emails (objective: 99% within 5 minutes) and the dead-letter queue ---
+      - alert: ConfirmationsLate
+        expr: aws_sqs_approximate_age_of_oldest_message_maximum{queue_name="confirmations"} &gt; 300
+        for: 5m
+        labels: {severity: page, team: fans}
+      - alert: DeadLetterNotEmpty
+        expr: aws_sqs_approximate_number_of_messages_visible{queue_name="confirmations-dlq"} &gt; 0
+        for: 2m
+        labels: {severity: ticket, team: fans}
+      # --- dependency: the payment provider, seen from OUR side of the call ---
+      - alert: ProviderSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(provider_request_duration_seconds_bucket{provider="paymentco"}[5m]))) &gt; 2
+        for: 2m
+        labels: {severity: page, team: checkout}
+        annotations: {summary: "The payment provider's p95 is over 2 s as we measure it"}
+      - alert: ProviderErrors
+        expr: sum(rate(provider_requests_total{provider="paymentco",outcome="error"}[5m])) / sum(rate(provider_requests_total{provider="paymentco"}[5m])) &gt; 0.05
+        for: 2m
+        labels: {severity: page, team: checkout}</code></pre>
+<pre><code>rule_files: [ch22_alerts.yml]
+evaluation_interval: 1m
+tests:
+  - name: "1. payouts last succeeded 27 hours ago: stale; 20 hours ago: fine"
+    interval: 1h
+    input_series:
+      - series: 'stagedoor_job_last_success_timestamp_seconds{job="payouts"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 20h, alertname: PayoutsStale, exp_alerts: []}
+      - {eval_time: 28h, alertname: PayoutsStale, exp_alerts: [{exp_labels: {severity: ticket, team: venues, job: payouts}}]}
+  - name: "2. the job stops reporting at all"
+    interval: 1m
+    input_series:
+      - series: 'up{job="node"}'
+        values: '1x90'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: PayoutsNeverReported, exp_alerts: []}
+      - {eval_time: 40m, alertname: PayoutsNeverReported, exp_alerts: [{exp_labels: {severity: ticket, team: venues, job: payouts}}]}
+  - name: "3. the job 'succeeds' every night but processed zero venues: freshness is fine, the page fires"
+    interval: 1m
+    input_series:
+      - series: 'stagedoor_job_last_success_timestamp_seconds{job="payouts"}'
+        values: '1000000x120'
+      - series: 'stagedoor_job_last_run_timestamp_seconds{job="payouts"}'
+        values: '1000000x120'
+      - series: 'stagedoor_job_items_processed{job="payouts"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: PayoutsProcessedNothing
+        exp_alerts:
+          - exp_labels: {severity: page, team: venues, job: payouts}
+            exp_annotations: {summary: "The payouts job ran and paid nobody"}
+      - {eval_time: 5m, alertname: PayoutsStale, exp_alerts: []}
+  - name: "4. the confirmation queue's oldest message ages past five minutes: page after the wait; a dead-letter message: ticket"
+    interval: 1m
+    input_series:
+      - series: 'aws_sqs_approximate_age_of_oldest_message_maximum{queue_name="confirmations"}'
+        values: '5x10 60+60x20'
+      - series: 'aws_sqs_approximate_number_of_messages_visible{queue_name="confirmations-dlq"}'
+        values: '0x10 3x20'
+    alert_rule_test:
+      - {eval_time: 12m, alertname: ConfirmationsLate, exp_alerts: []}
+      - {eval_time: 22m, alertname: ConfirmationsLate, exp_alerts: [{exp_labels: {severity: page, team: fans, queue_name: confirmations}}]}
+      - {eval_time: 14m, alertname: DeadLetterNotEmpty, exp_alerts: [{exp_labels: {severity: ticket, team: fans, queue_name: confirmations-dlq}}]}
+  - name: "5. the payment provider is slow for six minutes (as on 13 October 2028): paged on our own measurement, cleared afterwards"
+    interval: 1m
+    input_series:
+      # 100 requests a minute. Fast ones finish within 0.5 s; during the slow window every request takes 2-5 s.
+      - series: 'provider_request_duration_seconds_bucket{provider="paymentco",le="0.5"}'
+        values: '0+100x10 1000+0x6 1000+100x20'
+      - series: 'provider_request_duration_seconds_bucket{provider="paymentco",le="2"}'
+        values: '0+100x10 1000+0x6 1000+100x20'
+      - series: 'provider_request_duration_seconds_bucket{provider="paymentco",le="5"}'
+        values: '0+100x10 1000+100x6 1600+100x20'          # the slow requests land in the 2-5 s bucket
+      - series: 'provider_request_duration_seconds_bucket{provider="paymentco",le="+Inf"}'
+        values: '0+100x10 1000+100x6 1600+100x20'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: ProviderSlow, exp_alerts: []}
+      - {eval_time: 14m, alertname: ProviderSlow, exp_alerts: [{exp_labels: {severity: page, team: checkout}, exp_annotations: {summary: "The payment provider's p95 is over 2 s as we measure it"}}]}
+      - {eval_time: 30m, alertname: ProviderSlow, exp_alerts: []}</code></pre></li>
+  <li><strong>Check and test them:</strong> <code>promtool check rules ch22_alerts.yml</code> then <code>promtool test rules ch22_test.yml</code>:
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>Processing test file: ch22_test.yml
+  SUCCESS</code></pre>
+  All five pass. They say: a payouts success 28 hours ago is stale and one 20 hours ago is not; a job whose metric is absent for 40 minutes raises <code>PayoutsNeverReported</code>; a job that "succeeds" nightly with zero items pages while the staleness alert stays quiet; the confirmations queue pages when its oldest message passes five minutes, and a dead-letter message raises a ticket; the provider alert is quiet at minute 9, fires at 14 and has cleared by 30.</li>
+  <li><strong>Lose the top bucket.</strong> In test 5 delete the <code>le="5"</code> series and run again:
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>  FAILED:
+    name: 5. the payment provider is slow for six minutes (as on 13 October 2028): paged on our own measurement, cleared afterwards,
+    alertname: ProviderSlow, time: 14m, 
+              Labels:{alertname="ProviderSlow", severity="page", team="checkout"}</code></pre>
+  The test fails: with the slow calls only in <code>+Inf</code>, the quantile cannot exceed the highest finite bucket and the alert never fires. This is the Watch-out box of Section 22.2, demonstrated.</li>
+  <li><strong>Check the three-day case.</strong> Add a test where the job succeeds with 412 items for three nights, then runs with 0 for two, and confirm which of the three alerts fires on which night. Decide whether a page after the <em>first</em> empty night is right (the lab's rule) or a ticket is enough.</li>
+  <li><strong>Add the job to a burn-rate view.</strong> Count failed or empty nights as bad events over 30 days and write the SLI for "payouts on time". It is a window-based SLI (<a href="#ch15">Chapter 15</a>) with one event a day, so its budget is measured in days.</li>
+</ol>
+
+<h2 class="sec" id="s22-7"><span class="n">22.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">Queues and schedulers on AWS</p>
+<p>Amazon SQS reports <code>ApproximateAgeOfOldestMessage</code>, <code>ApproximateNumberOfMessagesVisible</code> and related metrics to CloudWatch without any setup, which is why age alerts are easy there; CloudWatch alarms can page on them directly, or a CloudWatch exporter can bring them into Prometheus under names like those in the lab. Dead-letter queues are an SQS feature you configure with a maximum receive count, and they should always be set up and watched. Scheduled work on AWS runs as EventBridge Scheduler or scheduled ECS tasks and Lambda functions, which report invocation and error metrics (an invocation that did nothing is still a success, as in the lab); use the same three-fact heartbeat from inside the job. Azure Service Bus and Google Pub/Sub have the equivalent age and dead-letter signals. None of these services was used in the lab, and metric names and features change; check the current documentation.</p>
+</div>
+
+<h2 class="sec" id="s22-8"><span class="n">22.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 22.3 · Mistakes with dependencies, queues and jobs</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Trusting a provider's status page</td><td>you learn of its slowness from your fans</td><td>measure every outgoing call from your side; alert on that</td></tr>
+<tr><td>Mixing declines with errors</td><td>a busy day of declines looks like an outage, or an outage like declines</td><td>separate outcomes: success, declined, error, timeout</td></tr>
+<tr><td>Histogram with no bucket above the timeout</td><td>slow calls fall in <code>+Inf</code>; percentile alerts never fire</td><td>buckets beyond the longest delay, including the timeout value</td></tr>
+<tr><td>Alerting on queue depth</td><td>noise during a sale; silence when a consumer is stuck</td><td>alert on the oldest message's age</td></tr>
+<tr><td>No dead-letter queue, or one nobody watches</td><td>failing messages are lost or retried forever</td><td>a DLQ with an alert on any message</td></tr>
+<tr><td>A job alert that checks only "ran without error"</td><td>a job that does nothing passes (the empty payouts)</td><td>report items processed and alert on zero or a drop</td></tr>
+<tr><td>A failed run that erases the last-success time</td><td>the stale alert has no series to evaluate</td><td>carry the last success forward; add <code>absent()</code></td></tr>
+<tr><td>Only <code>== 0</code> rules for things that may vanish</td><td>when the series disappears nothing fires</td><td>pair with <code>absent()</code></td></tr>
+<tr><td>Letting a short-lived job try to be scraped</td><td>the metrics are never collected</td><td>textfile collector, Pushgateway or OTLP with a flush at exit</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum22">
+  <h2 class="sec" id="sum22"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Dependencies, queues and scheduled jobs fail <strong>quietly</strong>: the absence of an expected event is the failure. Alert on what <em>should have happened and did not</em>.</li>
+    <li><strong>Dependencies:</strong> measure every outgoing call from your side, with outcome (success, declined, error, timeout); alert on your own p95 and error share, not the vendor's status page. Include a bucket at and above the timeout.</li>
+    <li><strong>Queues:</strong> alert on the <strong>age of the oldest message</strong>, tied to a freshness objective; watch dead-letter queues; depth is context, not an alarm.</li>
+    <li><strong>Jobs:</strong> report <strong>last run, last success and items processed</strong>. Alert on stale success, on <code>absent()</code>, and on zero work. Carry the last success forward on failure. Use the textfile collector, a Pushgateway or OTLP for short-lived jobs.</li>
+    <li>All five alerts in the lab passed <code>promtool</code> tests, and removing the 5-second bucket made the provider alert fail its test, because <code>histogram_quantile</code> cannot exceed the highest finite bucket.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Dependency</dt><dd>An external service your system calls and relies on.</dd>
+    <dt>Outcome label</dt><dd>A metric label separating success, decline, error and timeout of a call.</dd>
+    <dt>Dead-letter queue</dt><dd>A queue that receives messages that failed processing repeatedly.</dd>
+    <dt>Age of oldest message</dt><dd>How long the longest-waiting message in a queue has been there.</dd>
+    <dt>Freshness SLI</dt><dd>The share of work completed within a time limit of being requested.</dd>
+    <dt>Heartbeat</dt><dd>A signal a job emits to prove it ran, succeeded and did useful work.</dd>
+    <dt>Textfile collector</dt><dd>A node exporter feature that serves metrics from files written by other programs.</dd>
+    <dt>Pushgateway</dt><dd>A Prometheus component that holds the last values pushed by short-lived jobs.</dd>
+    <dt>absent()</dt><dd>A PromQL function that returns a value only when no matching series exists.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is the provider's own status page not enough to know whether to alert? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It reflects the vendor's view, averaged over all customers and delayed. Your calls may be slower or failing in ways it does not show. Measure each call from your side and alert on that.</p></details>
+    </li>
+    <li>
+      <p>Why alert on a queue's oldest message age rather than its depth? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Depth does not say whether work is late: a deep queue may be draining fast, and a shallow one may hold a message that has waited an hour behind a stuck consumer. Age measures lateness, which is what users feel.</p></details>
+    </li>
+    <li>
+      <p>A nightly job exits 0 every night but paid nobody. Which signal catches it, and which does not? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Items processed (zero) catches it. "Ran without error", a fresh last-run or last-success timestamp, and an exit code all pass.</p></details>
+    </li>
+    <li>
+      <p>A job's last-success metric disappears. Which alert notices, and why not a stale-time rule? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>An <code>absent()</code> alert. A rule such as <code>time() - metric &gt; N</code> needs a series to evaluate; with none, it returns nothing and cannot fire.</p></details>
+    </li>
+    <li>
+      <p>Your provider p95 alert never fired although calls took 4 s. What is the likely cause? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>The histogram has no finite bucket above the delay, so the slow calls land in <code>+Inf</code> and <code>histogram_quantile</code> returns the highest finite bound, below the threshold. Add buckets beyond the longest delay, including the timeout.</p></details>
+    </li>
+    <li>
+      <p>Why separate "declined" from "error" in a payment provider metric? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A decline is a valid answer (the card was refused), while an error or timeout is the dependency failing. Combining them makes ordinary declines look like an outage, or hides a real outage inside normal decline noise.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Prometheus documentation on <a href="https://prometheus.io/docs/practices/pushing/">when to use the Pushgateway</a> and the <a href="https://github.com/prometheus/node_exporter#textfile-collector">textfile collector</a>; AWS documentation on SQS CloudWatch metrics and dead-letter queues.</li>
+    <li>Part VI puts everything together: a rollout across twenty-five services, and an on-sale seen end to end.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch21">21 · Telemetry pipelines in production</a></div>
+  <div><span>Next</span><a href="#ch23">23 · Rolling it out across twenty-five services</a></div>
+</nav>

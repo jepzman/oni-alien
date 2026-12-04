@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Backends for logs and traces · Observability from Scratch</title>
+<meta name="description" content="Loki, Tempo and the alternatives, and how they are indexed and priced differently.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 8</a> · <a href="index.html">Observability from Scratch</a></span><span>Part III · Chapter 12</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · Storing and viewing telemetry</p>
+  <p class="chno">12</p>
+  <h1>Backends for logs and traces</h1>
+  <p class="promise">Metrics are small and Prometheus handles them. Logs and traces are large, and the way a backend stores them decides what it costs and which questions it answers quickly. This chapter compares the two designs for logs (index the text, or index only labels), shows Loki and its query language on Friday's data, explains how Tempo stores and searches traces, and covers how to keep logs and traces joined. The Loki lab is real; the Tempo search is a labelled model, because Tempo could not be run here, and the chapter says why.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain why a label-only index is cheaper than a full-text one, and what you give up.</li><li>Choose labels for a log stream, and say what goes in the line or in structured metadata instead.</li><li>Write LogQL to filter, parse, count and compute a percentile from logs.</li><li>Describe how Tempo finds a trace by ID and by TraceQL, and what makes it cheap.</li><li>Set up the links that move you between a metric, a log line and a trace.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="03-structured-logs.html">Chapter 3</a> (structured logs), <a href="07-traces-across-services.html">Chapter 7</a> (traces) and <a href="10-prometheus-and-promql.html">Chapter 10</a>.</li><li>For the lab: a Loki binary, <code>curl</code>, <code>jq</code>, Python 3.9 or newer (<a href="appendix-c-lab-setup.html">Appendix C</a>: Loki was built from source for this book).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes: Loki run for real; trace search is a <strong>model</strong> (Tempo not run)</dd>
+      <dt>Provider</dt><dd>OpenSearch, CloudWatch Logs, X-Ray and managed Grafana</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 22 January 2029. The platform group has two things to decide: where logs go (CloudWatch Logs, at 14 days' retention, is too short and too slow to query across services) and where traces go (nowhere yet; Chapters 6 to 8 sent them to files). Rafaela asks Tiago to write down what each choice would cost in <em>the questions it answers</em>, not in dollars first. He compares four options on one page. The choice, signed off on Friday, is Loki for logs and Tempo for traces, with Grafana in front: both store data in object storage, so keeping 30 days of request logs costs far less than keeping it indexed in a search engine.</p>
+<p>The first mistake arrives within the week. On Wednesday 24 January a developer on the Fans team, wanting to find one fan's requests in staging, adds the fan's ID as a log <em>label</em>. Loki starts refusing writes with "maximum active stream limit exceeded", and the Fans team's staging logs go quiet. Tiago's first reaction is to raise the limit. Rafaela's is to ask why it exists. They put the fan ID in the log line instead, and write the lesson on the wiki: <em>labels are for groups; identifiers go in the line.</em></p>
+</aside>
+
+<h2 class="sec" id="s12-1"><span class="n">12.1</span>Two ways to store logs</h2>
+<p class="lead">Every log system must answer a query such as "show me the lines from checkout in the last hour that mention Madrid". It can do that by <strong>looking things up in an index</strong> or by <strong>scanning the data</strong>. The balance between the two is the whole design.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 12.1 · Full-text index against label-only index</caption>
+<thead><tr><th></th><th>Index every word (Elasticsearch, OpenSearch, most commercial platforms)</th><th>Index only labels (Loki)</th></tr></thead>
+<tbody>
+<tr><td>What is indexed</td><td>the text of every line, or every field</td><td>a few labels per stream (service, environment, level)</td></tr>
+<tr><td>Query on a word you have never searched</td><td>fast: look it up</td><td>slower: pick streams by label, then scan their chunks</td></tr>
+<tr><td>Index size</td><td>often as large as the data, or larger</td><td>very small</td></tr>
+<tr><td>Cost to ingest</td><td>high: build the index</td><td>low: compress and append</td></tr>
+<tr><td>Storage</td><td>fast disks, cluster</td><td>cheap object storage (S3)</td></tr>
+<tr><td>Good for</td><td>ad-hoc search across everything, analytics on text</td><td>"all the logs for this service in this window, then filter"; incidents</td></tr>
+<tr><td>Weak at</td><td>cost at volume; operating the cluster</td><td>needle-in-a-haystack across all services over a long period</td></tr>
+</tbody>
+</table>
+</div>
+<p>Neither is better. Stagedoor's access pattern decides: logs are read mostly during incidents, for one service, in a recent window, usually after a metric or trace has narrowed the search. That favours label-only indexing. A company that runs ad-hoc security searches over a year of everything would choose otherwise.</p>
+
+<h2 class="sec" id="s12-2"><span class="n">12.2</span>Loki: streams, labels and LogQL</h2>
+<h3>Streams and labels</h3>
+<p>In Loki, a <span class="term">stream</span> is the set of log lines that share the same labels. Each distinct label combination is a stream, which makes labels exactly as cost-sensitive as metric labels in Prometheus (<a href="02-the-three-signals.html">Chapter 2</a>): <strong>every stream has an index entry and its own in-memory buffer</strong>. The lab shows the failure mode. Pushing 5,000 lines, each as its own stream because <code>request_id</code> was a label, was refused part-way through: Loki's default limit of 5,000 active streams per tenant was reached, and it answered "maximum active stream limit exceeded" with HTTP 429. The limit exists to protect the index, and is a feature.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 12.2 · Where each piece of a log line goes</caption>
+<thead><tr><th>Value</th><th>Put it in</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><code>service</code>, <code>environment</code>, <code>namespace</code>, <code>level</code></td><td>labels</td><td>few values; they select the streams to read</td></tr>
+<tr><td><code>region</code>, <code>app</code>, <code>status</code>, <code>ms</code></td><td>the line (JSON), parsed at query time</td><td>moderate to high cardinality, queried by filter, not index</td></tr>
+<tr><td><code>trace_id</code>, <code>request_id</code></td><td><strong>structured metadata</strong></td><td>a high-cardinality value that rides with each line without becoming a label</td></tr>
+<tr><td><code>fan_id</code>, <code>order_id</code></td><td>the line, or structured metadata</td><td>never a label</td></tr>
+</tbody>
+</table>
+</div>
+<p><span class="term">Structured metadata</span> is Loki's answer to the identifiers problem: key-value pairs attached to a line, stored beside it, not indexed as labels, and filterable at query time. The lab pushes <code>trace_id</code> that way, which is how a log line is tied to its trace without paying for a stream per trace.</p>
+
+<h3>LogQL</h3>
+<p>LogQL has two forms. A <strong>log query</strong> returns lines: a <em>stream selector</em> in braces, then a pipeline of filters and parsers. A <strong>metric query</strong> wraps a log query in a function and returns numbers.</p>
+<pre><code>{service="checkout"} | json | region="ES-Madrid" | app="android-5.3.0" | ms &gt; 14000
+sum by (region) (count_over_time({service="checkout"} | json | ms &gt; 3000 [31m]))
+quantile_over_time(0.99, {service="checkout"} | json | unwrap ms [31m]) by (service)</code></pre>
+<p>The first returns the slowest Madrid lines. The second counts slow requests by region: logs turned into a metric. The third takes a field out of each line with <code>unwrap</code> and computes a percentile over <em>all the raw values</em>, so it is exact where a histogram is estimated. The lab runs all three. The important habit is that <strong>the selector comes first and should be narrow</strong>: it chooses which chunks are read, and everything after it is a scan.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>In Loki, labels choose <em>which logs to read</em>; everything else is a filter applied while reading. Keep labels few and stable, and make selectors specific, and Loki is fast and cheap. Put an identifier in a label and you have rebuilt the cost of a full-text index in the wrong place.</p>
+</div>
+
+<h2 class="sec" id="s12-3"><span class="n">12.3</span>Tempo: cheap traces, found by ID or by TraceQL</h2>
+<p><strong>Grafana Tempo</strong> stores traces in object storage, in a columnar format, with almost no index. The original design finds a trace <em>by its ID</em> (fast, because the ID tells it which block to open); more recent versions add <span class="term">TraceQL</span>, a query language that searches the stored spans themselves by attribute, duration and structure. That is what makes it usable for the question "show me slow traces for Madrid on Android 5.3.0" without an index of every attribute.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 12.3 · TraceQL, by example (written, not run; see the lab note)</caption>
+<thead><tr><th>You want</th><th>TraceQL</th></tr></thead>
+<tbody>
+<tr><td>Slow requests at the gateway</td><td><code>{ resource.service.name = "gateway" &amp;&amp; duration &gt; 3s }</code></td></tr>
+<tr><td>A slice, by span attributes</td><td><code>{ span.stagedoor.region = "ES-Madrid" &amp;&amp; span.stagedoor.app.version = "android-5.3.0" }</code></td></tr>
+<tr><td>Structure: a gateway span with a slow payments descendant</td><td><code>{ resource.service.name = "gateway" } &gt;&gt; { resource.service.name = "payments" &amp;&amp; duration &gt; 3s }</code></td></tr>
+<tr><td>Errors</td><td><code>{ status = error }</code></td></tr>
+<tr><td>Aggregate over matches</td><td><code>{ resource.service.name = "checkout" } | count() &gt; 5</code> (traces with more than five checkout spans)</td></tr>
+<tr><td>Metrics from traces</td><td><code>{ resource.service.name = "gateway" } | quantile_over_time(duration, .99) by (span.stagedoor.app.version)</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Tempo can also <strong>generate metrics from traces</strong>: a "metrics-generator" turns spans into request-rate, error and duration series (and a service graph), which Prometheus then stores. That gives you RED metrics for services that have traces but no metrics instrumentation, at the price that the metrics see only the spans that were kept, so sampling distorts them (<a href="20-sampling-and-cost.html">Chapter 20</a>).</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: backends change shape, so check before you adopt</p>
+<p>Tempo's architecture changed substantially in its 3.x line, which moved ingestion behind a Kafka-compatible queue. When this lab built Tempo from the main branch and ran it as a single process, the process started and reported ready, and the distributor received the spans, but nothing could be stored or searched, because no Kafka-compatible service was available to carry them. A trace backend is a distributed system; read its current architecture page and its "single binary" requirements before you promise a laptop demo or a small deployment. This is why the trace search in the lab below is a model.</p>
+</div>
+
+<h2 class="sec" id="s12-4"><span class="n">12.4</span>Keeping logs, traces and metrics joined</h2>
+<p>Three backends are only worth running if you can move between them in a click. The pieces are all ones you have already met:</p>
+<ol>
+<li><strong>Logs to traces.</strong> The log line has <code>trace_id</code> (structured metadata). In Grafana, a <em>derived field</em> on the Loki data source turns that value into a link that opens the trace in Tempo.</li>
+<li><strong>Traces to logs.</strong> The Tempo data source can be told how to build a Loki query for a span: same <code>service.name</code> label, a time window around the span, and the trace ID. The trace view then shows "logs for this span".</li>
+<li><strong>Metrics to traces.</strong> Exemplars (<a href="11-grafana-dashboards.html">Chapter 11</a>) on histogram buckets link a point on a graph to a sampled trace.</li>
+<li><strong>Traces to metrics, and back through attributes.</strong> The trace's attributes (<code>stagedoor.region</code>) match the metric labels and the log fields, so "this span is in Madrid" becomes a query on the other two.</li>
+</ol>
+<p>None of that works unless the <strong>names agree</strong>: the same <code>service.name</code> on logs and traces, the same attribute names on all three (<a href="02-the-three-signals.html">Chapter 2</a>, <a href="23-rollout-across-services.html">Chapter 23</a>). The Grafana configuration that wires the links is short; the discipline behind it is the work.</p>
+
+<h2 class="sec" id="s12-5"><span class="n">12.5</span>Retention, tiers and cost</h2>
+<p>Telemetry loses value fast. A trace from last week is rarely opened; a log line from last year is read only for an audit or a legal request. So store it in tiers:</p>
+<ul>
+<li><strong>Recent</strong> (days to weeks): fully queryable, on local disk or fast storage.</li>
+<li><strong>Older</strong> (weeks to months): in object storage, still queryable but slower. For Loki and Tempo this is the same storage as the recent data, which is their main cost advantage.</li>
+<li><strong>Archive</strong> (months to years): only what a rule requires, compressed, in cold storage; <em>audit</em> trails belong here and are kept separate from operational logs.</li>
+</ul>
+<p>Stagedoor's decision, to be reviewed in <a href="20-sampling-and-cost.html">Chapter 20</a> with real numbers: request logs 30 days; error and warning logs 90 days; traces 7 days for sampled and 30 days for kept error and slow traces; archive only the audit log. The lab's rough numbers show the shape: 60,000 request lines were stored in two streams, and after the ingester flushed them the chunk directory held 4.7 MB (including the 4,500 tiny one-line streams of the label experiment, which dominate it) and the index about 0.8 MB.</p>
+
+<h2 class="sec" id="s12-6"><span class="n">12.6</span>Lab: Loki on Friday's logs, and a model of trace search</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 12 · Push Friday's requests into Loki, query them with LogQL, break it with a label, and search traces (modelled)</p>
+<p><strong>You'll</strong> run a single Loki process, push the 60,000 requests as JSON log lines (two streams: labels <code>service</code> and <code>level</code>, with <code>trace_id</code> as structured metadata), ask eight LogQL questions, and then deliberately create 5,000 streams to hit the limit. Then you'll run a Python model of the trace searches of Table 12.3. <strong>You need</strong> a Loki binary (3.x), Python 3.9 or newer, <code>curl</code>, <code>jq</code> and <code>checkout.jsonl</code> from Lab 1. <strong>Cost:</strong> nothing; Loki uses a local directory. <strong>Clean-up:</strong> stop Loki and delete <code>loki-data</code>.</p>
+<p><strong>What was and was not run.</strong> Loki: <strong>run for real</strong>, built from the Go module v3.7.11 (the module needed one small fix to build outside its repository: its nested <code>pkg/push</code> module had to be fetched separately), single process, filesystem storage, real 2028 timestamps (the limits are relaxed in the configuration so that "future" lines are accepted). Tempo: <strong>built and started but could not store traces</strong> (see the warning in Section 12.3), so no TraceQL ran; part 3 is a Python <strong>model</strong> that builds the same 400 traces in memory and prints the TraceQL it stands for, unrun. In the model, the slow time is placed in the payments span only to make the tree readable; it is not a finding about Friday's cause.</p>
+</div>
+<ol class="steps">
+  <li><strong>Configure and start Loki.</strong> Save as <code>ch12_loki.yaml</code> and run <code>loki -config.file=ch12_loki.yaml</code>; wait about 30 seconds for <code>/ready</code>:
+<pre><code># Lab 12: a single Loki process with local-disk storage. Fine for a lab, not for production.
+auth_enabled: false
+server:
+  http_listen_address: 127.0.0.1
+  http_listen_port: 3100
+  grpc_listen_address: 127.0.0.1
+  grpc_listen_port: 9096
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: ./loki-data
+  storage:
+    filesystem:
+      chunks_directory: ./loki-data/chunks
+      rules_directory: ./loki-data/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+schema_config:
+  configs:
+    - from: 2020-10-24
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+limits_config:
+  reject_old_samples: false              # the lab pushes Friday's real 2028 timestamps
+  creation_grace_period: 100000h
+  allow_structured_metadata: true
+  max_query_length: 0h
+  ingestion_rate_mb: 64                  # the default (4 MB/s) rejects a lab that pushes an hour of logs in seconds
+  ingestion_burst_size_mb: 128
+ingester:
+  chunk_idle_period: 1m
+analytics:
+  reporting_enabled: false</code></pre>
+  Two defaults had to be raised for the lab: the 4 MB/s ingestion rate (the first attempt, pushing an hour of logs in a second, was refused) and the date limits. The stream limit of 5,000 was left alone on purpose.</li>
+  <li><strong>Push the logs.</strong> Save as <code>ch12_push.py</code> and run <code>python3 ch12_push.py checkout.jsonl</code>:
+<pre><code>"""Chapter 12 lab: pushes Friday's 60,000 requests to Loki as JSON log lines, with real 2028 timestamps.
+Labels (indexed): service, level. Everything else is in the line (region, app, ms...), and trace_id goes in as structured metadata.
+Also pushes 5,000 lines a second way, with request_id as a LABEL, to show what that costs."""
+import hashlib, json, sys, time, urllib.error, urllib.request
+rows = [json.loads(l) for l in open(sys.argv[1])]
+BASE = 1858068000                                          # 2028-11-17T10:00:00Z
+def push(streams):
+    req = urllib.request.Request("http://127.0.0.1:3100/loki/api/v1/push", data=json.dumps({"streams": streams}).encode(), headers={"Content-Type": "application/json"})
+    urllib.request.urlopen(req).read()
+def line(i, r):
+    tid = hashlib.md5(str(i).encode()).hexdigest()
+    body = json.dumps({"event": "request done", "route": "/checkout", "region": r["region"], "app": r["app"], "status": r["status"], "ms": r["ms"]}, separators=(",", ":"))
+    return str(int((BASE + r["t"]) * 1e9) + i % 1000), body, {"trace_id": tid}
+t0 = time.time()
+by_level = {"info": [], "error": []}
+for i, r in enumerate(rows):
+    by_level["error" if r["status"] &gt;= 500 else "info"].append(line(i, r))
+for lvl, vals in by_level.items():
+    for k in range(0, len(vals), 5000):
+        push([{"stream": {"service": "checkout", "level": lvl}, "values": [list(v) for v in vals[k:k + 5000]]}])
+print(f"pushed {len(rows)} lines into 2 streams (service, level) in {time.time() - t0:.1f} s")
+t0 = time.time()
+hc = [dict(stream={"service": "checkout-hc", "request_id": hashlib.md5(str(i).encode()).hexdigest()[:12]}, values=[[line(i, r)[0], line(i, r)[1]]]) for i, r in enumerate(rows[:5000])]
+accepted, why = 0, ""
+for k in range(0, len(hc), 500):
+    try:
+        push(hc[k:k + 500]); accepted += 500
+    except urllib.error.HTTPError as e:
+        why = e.read().decode().strip().splitlines()[0][:230]; break
+print(f"pushed {accepted} of 5000 lines (one stream each, request_id as a label) in {time.time() - t0:.1f} s")
+if why: print("Loki refused the rest with HTTP 429:", why)</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>pushed 60000 lines into 2 streams (service, level) in 0.7 s
+pushed 4500 of 5000 lines (one stream each, request_id as a label) in 0.2 s
+Loki refused the rest with HTTP 429: maximum active stream limit exceeded when trying to create stream {request_id="54fe976ba170", service="checkout-hc", service_name="checkout-hc"}, reduce the number of active streams (reduce labels or reduce label values), or conta</code></pre></li>
+  <li><strong>Query it.</strong> Save as <code>ch12_run.sh</code> and run <code>bash ch12_run.sh</code>:
+<pre><code>#!/usr/bin/env bash
+# Lab 12: ask Loki about Friday with LogQL. Loki must be running on 127.0.0.1:3100 and ch12_push.py must have run.
+L=http://127.0.0.1:3100; T=2028-11-17T10:30:30Z
+inst() { echo; echo "# $1"; curl -s -G "$L/loki/api/v1/query" --data-urlencode "query=$2" --data-urlencode "time=$T" \
+         | jq -r '.data.result[] | "  " + ((.metric | to_entries | map(.value) | join(" / ")) // "") + "  =&gt;  " + .value[1]'; }
+inst "1. how many log lines, in all?"                                  'sum(count_over_time({service="checkout"}[31m]))'
+inst "2. requests over 3 s, by region (parse the JSON at query time)"  'sum by (region) (count_over_time({service="checkout"} | json | ms &gt; 3000 [31m]))'
+inst "3. the exact p99 in ms, straight from the logs"                  'quantile_over_time(0.99, {service="checkout"} | json | unwrap ms [31m]) by (service)'
+inst "4. the same p99 for the slice: Madrid on android-5.3.0"          'quantile_over_time(0.99, {service="checkout"} | json | region="ES-Madrid" | app="android-5.3.0" | unwrap ms [31m]) by (service)'
+inst "5. 5xx lines by region and app (level label is indexed)"        'sum by (region, app) (count_over_time({service="checkout", level="error"} | json [31m]))'
+echo; echo "# 6. three of the slowest Madrid / android-5.3.0 lines (the raw log lines, with their trace ids as structured metadata)"
+curl -s -G "$L/loki/api/v1/query_range" --data-urlencode 'query={service="checkout"} | json | region="ES-Madrid" | app="android-5.3.0" | ms &gt; 14000' \
+     --data-urlencode "start=2028-11-17T10:00:00Z" --data-urlencode "end=$T" --data-urlencode "limit=3" --data-urlencode "direction=forward" \
+     | jq -r '.data.result[] | .stream.trace_id as $t | .values[] | "  " + .[1] + "   trace_id=" + $t' | head -3
+TID=$(curl -s -G "$L/loki/api/v1/query_range" --data-urlencode 'query={service="checkout"} | json | region="ES-Madrid" | app="android-5.3.0" | ms &gt; 14000' --data-urlencode "start=2028-11-17T10:00:00Z" --data-urlencode "end=$T" --data-urlencode "limit=1" --data-urlencode "direction=forward" | jq -r '.data.result[0].stream.trace_id')
+echo; echo "# 7. find that one request again by its trace id (structured metadata: filtered after the index, no extra index)"
+curl -s -G "$L/loki/api/v1/query_range" --data-urlencode "query={service=\"checkout\"} | trace_id=\"$TID\"" --data-urlencode "start=2028-11-17T10:00:00Z" --data-urlencode "end=$T" \
+     | jq -r '.data.result[].values[] | "  " + .[1]'
+echo; echo "# 8. cost of labels: active streams in the ingester, and the label that broke it"
+curl -s $L/metrics | grep -E '^loki_ingester_memory_streams\{' | sed 's/^/  /'
+curl -s -G "$L/loki/api/v1/series" --data-urlencode 'match[]={service=~"checkout.*"}' --data-urlencode "start=2028-11-17T10:00:00Z" --data-urlencode "end=$T" | jq -r '"  series returned for service=~checkout.*: " + (.data | length | tostring)'</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>
+# 1. how many log lines, in all?
+    =&gt;  60000
+
+# 2. requests over 3 s, by region (parse the JSON at query time)
+  ES-Madrid  =&gt;  1046
+
+# 3. the exact p99 in ms, straight from the logs
+  checkout  =&gt;  4829.040000000008
+
+# 4. the same p99 for the slice: Madrid on android-5.3.0
+  checkout  =&gt;  14774.120000000003
+
+# 5. 5xx lines by region and app (level label is indexed)
+  android-5.2.4 / ES-Madrid  =&gt;  1
+  android-5.2.4 / PT-Lisbon  =&gt;  1
+  android-5.2.4 / PT-Porto  =&gt;  2
+  android-5.2.4 / other  =&gt;  2
+  android-5.3.0 / ES-Madrid  =&gt;  38
+  android-5.3.0 / PT-Lisbon  =&gt;  3
+  android-5.3.0 / PT-Porto  =&gt;  4
+  ios-5.3.0 / ES-Madrid  =&gt;  1
+  ios-5.3.0 / PT-Lisbon  =&gt;  3
+  ios-5.3.0 / PT-Porto  =&gt;  5
+  ios-5.3.0 / other  =&gt;  1
+  web / ES-Barcelona  =&gt;  6
+  web / ES-Madrid  =&gt;  2
+  web / PT-Lisbon  =&gt;  12
+  web / PT-Porto  =&gt;  6
+  web / other  =&gt;  3
+
+# 6. three of the slowest Madrid / android-5.3.0 lines (the raw log lines, with their trace ids as structured metadata)
+  {"event":"request done","route":"/checkout","region":"ES-Madrid","app":"android-5.3.0","status":200,"ms":15017}   trace_id=6e04df31f1bbb1c02666d0dfa3638f76
+  {"event":"request done","route":"/checkout","region":"ES-Madrid","app":"android-5.3.0","status":200,"ms":15687}   trace_id=8c5b18cbdfd35320a10729d3aaf1343b
+  {"event":"request done","route":"/checkout","region":"ES-Madrid","app":"android-5.3.0","status":200,"ms":18244}   trace_id=3e1fb9297735057d44263e674078a7fd
+
+# 7. find that one request again by its trace id (structured metadata: filtered after the index, no extra index)
+  {"event":"request done","route":"/checkout","region":"ES-Madrid","app":"android-5.3.0","status":200,"ms":15687}
+
+# 8. cost of labels: active streams in the ingester, and the label that broke it
+  loki_ingester_memory_streams{tenant="fake"} 5000
+  series returned for service=~checkout.*: 5000</code></pre></li>
+  <li><strong>Read the answers.</strong> Query 1: all 60,000 lines are there. Query 2: 1,046 requests over three seconds, all of them in Madrid, matching the Prometheus histogram's 1.75 per cent. Query 3: the p99 computed from the raw values is 4,829 ms, within 15 ms of the histogram's 4.84 s, which is the histogram's estimation error made visible. Query 4: for the slice, 14,774 ms. Query 5: 5xx lines by region and app, found through the indexed <code>level</code> label; 38 of the 90 are Madrid on Android 5.3.0. Query 6 returns raw lines for the slow slice with their trace IDs; Query 7 finds one request again by its ID, with no extra index. Query 8: 5,000 active streams, the limit, and the 5,000 series returned for the experiment.</li>
+  <li><strong>The model of trace search.</strong> Save as <code>ch12_traceql_model.py</code> and run <code>python3 ch12_traceql_model.py checkout.jsonl</code>:
+<pre><code>"""Chapter 12 lab, part 3: a MODEL of trace search. Tempo 3 built and started here, but its ingest path needs a Kafka-compatible queue that this
+environment does not have, so no traces could be stored in it. This script builds the same 400 traces as ch12_tempo_send.py in memory and answers the
+searches of Section 12.4 with plain Python, in the shape TraceQL would express them (the TraceQL text is printed next to each answer, unrun)."""
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+slow = [r for r in rows if r["region"] == "ES-Madrid" and r["app"] == "android-5.3.0"][:60]
+rest = [r for r in rows if not (r["region"] == "ES-Madrid" and r["app"] == "android-5.3.0")][:340]
+traces = []
+for i, r in enumerate(sorted(slow + rest, key=lambda r: r["t"])):
+    d = r["ms"]; a = {"stagedoor.region": r["region"], "stagedoor.app.version": r["app"]}
+    traces.append(dict(id=f"{i:032x}", spans=[
+        dict(svc="gateway", name="POST /checkout", parent=None, ms=d, attrs=a), dict(svc="checkout", name="POST /checkout", parent=0, ms=d - 4, attrs=a),
+        dict(svc="checkout", name="hold seat", parent=1, ms=5, attrs={}), dict(svc="payments", name="POST /charge", parent=1, ms=d - 20, attrs={})]))
+def anc(t, i):                                      # indexes of all ancestors of span i
+    out, p = [], t["spans"][i]["parent"]
+    while p is not None: out.append(p); p = t["spans"][p]["parent"]
+    return out
+print(f"{len(traces)} traces, {sum(len(t['spans']) for t in traces)} spans\n")
+def show(label, traceql, hits): print(f"{label}\n   TraceQL (not run): {traceql}\n   matching traces: {len(hits)}")
+show("1. root took longer than 3 s", '{ resource.service.name = "gateway" &amp;&amp; duration &gt; 3s }',
+     [t for t in traces if t["spans"][0]["ms"] &gt; 3000])
+show("2. touched Madrid on android-5.3.0", '{ span.stagedoor.region = "ES-Madrid" &amp;&amp; span.stagedoor.app.version = "android-5.3.0" }',
+     [t for t in traces if any(s["attrs"].get("stagedoor.region") == "ES-Madrid" and s["attrs"].get("stagedoor.app.version") == "android-5.3.0" for s in t["spans"])])
+show("3. a gateway span with a descendant payments span over 3 s", '{ resource.service.name = "gateway" } &gt;&gt; { resource.service.name = "payments" &amp;&amp; duration &gt; 3s }',
+     [t for t in traces if any(s["svc"] == "payments" and s["ms"] &gt; 3000 and 0 in anc(t, i) for i, s in enumerate(t["spans"]))])
+show("4. Lisbon requests over 3 s (nothing expected)", '{ span.stagedoor.region = "PT-Lisbon" &amp;&amp; duration &gt; 3s }',
+     [t for t in traces if any(s["attrs"].get("stagedoor.region") == "PT-Lisbon" and s["ms"] &gt; 3000 for s in t["spans"])])
+by = {}
+for t in traces: by.setdefault(t["spans"][0]["attrs"]["stagedoor.app.version"], []).append(t["spans"][0]["ms"])
+print("5. p99 of the root span's duration by app version\n   TraceQL metrics (not run): { resource.service.name = \"gateway\" } | quantile_over_time(duration, .99) by (span.stagedoor.app.version)")
+for k, v in sorted(by.items()):
+    v.sort(); print(f"   {k:&lt;15} {v[min(len(v) - 1, int(len(v) * .99))] / 1000:6.2f} s   ({len(v)} traces)")
+slowest = max(traces, key=lambda t: t["spans"][0]["ms"])
+print("6. the slowest trace as a tree")
+for i, s in enumerate(slowest["spans"]): print("   " + "  " * len(anc(slowest, i)) + f"{s['svc']}  {s['name']}  {s['ms']} ms")</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>400 traces, 1600 spans
+
+1. root took longer than 3 s
+   TraceQL (not run): { resource.service.name = "gateway" &amp;&amp; duration &gt; 3s }
+   matching traces: 52
+2. touched Madrid on android-5.3.0
+   TraceQL (not run): { span.stagedoor.region = "ES-Madrid" &amp;&amp; span.stagedoor.app.version = "android-5.3.0" }
+   matching traces: 60
+3. a gateway span with a descendant payments span over 3 s
+   TraceQL (not run): { resource.service.name = "gateway" } &gt;&gt; { resource.service.name = "payments" &amp;&amp; duration &gt; 3s }
+   matching traces: 52
+4. Lisbon requests over 3 s (nothing expected)
+   TraceQL (not run): { span.stagedoor.region = "PT-Lisbon" &amp;&amp; duration &gt; 3s }
+   matching traces: 0
+5. p99 of the root span's duration by app version
+   TraceQL metrics (not run): { resource.service.name = "gateway" } | quantile_over_time(duration, .99) by (span.stagedoor.app.version)
+   android-5.2.4     1.21 s   (60 traces)
+   android-5.3.0     9.92 s   (114 traces)
+   ios-5.3.0         0.96 s   (62 traces)
+   web               1.12 s   (164 traces)
+6. the slowest trace as a tree
+   gateway  POST /checkout  11741 ms
+     checkout  POST /checkout  11737 ms
+       checkout  hold seat  5 ms
+       payments  POST /charge  11721 ms</code></pre>
+  Of 400 traces, 52 have a root over three seconds; 60 touch Madrid on Android 5.3.0 (the 60 we put in); none of Lisbon's are slow; and the p99 by app version again puts Android 5.3.0 at about ten seconds against about one for the others. The numbers repeat the data; what the model teaches is the <em>shape</em> of the three kinds of search: by attribute, by duration, and by structure.</li>
+  <li><strong>Try your own.</strong> In <code>ch12_run.sh</code>, change query 2 to group <code>by (app)</code> and then to <code>by (region, app, status)</code>. The second returns many more series: cardinality again, now at query time.</li>
+  <li><strong>Break it on purpose.</strong> In <code>ch12_push.py</code>, change <code>{"service": "checkout", "level": lvl}</code> to include <code>"app": r["app"]</code> by creating one stream per app version. Four times as many streams, nothing else changes. Then try <code>"ms": str(r["ms"])</code> and watch the stream limit appear.</li>
+</ol>
+
+<h2 class="sec" id="s12-7"><span class="n">12.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">Other places to put logs and traces</p>
+<p><strong>On AWS</strong>: CloudWatch Logs with Logs Insights (full-featured, pay per GB ingested, stored and scanned; good for what AWS emits and for teams that do not want to run storage), and AWS X-Ray for traces (which can receive OpenTelemetry data through the Collector). <strong>Amazon OpenSearch Service</strong> is the managed full-text option, and it suits ad-hoc search at the cost of running and sizing a cluster. <strong>Grafana Cloud</strong> and Amazon Managed Grafana host Loki and Tempo for you. <strong>Azure</strong> has Log Analytics and Application Insights; <strong>Google Cloud</strong> has Cloud Logging and Cloud Trace. Jaeger remains a widely used open-source trace store with a different design. The decision is the one in Table 12.1 plus operating cost: who will run it at 3 a.m.? A managed service moves that job to a vendor and moves its price into the monthly bill (<a href="13-cloudwatch-and-managed-options.html">Chapter 13</a>). None of these was run in the lab; check each for a current feature and price comparison with a "checked on" date in <a href="appendix-b-managed-translation.html">Appendix B</a>.</p>
+</div>
+
+<h2 class="sec" id="s12-8"><span class="n">12.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 12.4 · Mistakes with logs and traces storage</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Identifiers as Loki labels</td><td>millions of streams; refusals at the limit; a huge index</td><td>structured metadata or the line</td></tr>
+<tr><td>Raising the stream limit to make an error go away</td><td>the cost moves to memory and the index, silently</td><td>fix the labels; keep limits as guard rails</td></tr>
+<tr><td>Broad selectors such as <code>{env="prod"}</code> over a long range</td><td>slow queries that scan everything</td><td>always select a service and a window first</td></tr>
+<tr><td>Choosing a full-text index for logs read only in incidents</td><td>paying for an index nobody uses</td><td>match the design to the access pattern</td></tr>
+<tr><td>Different <code>service.name</code> in logs and traces</td><td>the links between them do not work</td><td>one name, set once in the resource</td></tr>
+<tr><td>One retention for everything</td><td>cost, or data deleted too soon</td><td>tiers; separate audit logs</td></tr>
+<tr><td>Metrics derived from sampled traces treated as exact</td><td>rates and errors wrong by the sampling ratio</td><td>use metrics from instrumentation for counts</td></tr>
+<tr><td>Assuming a backend runs on a laptop because it has a "single binary" mode</td><td>a demo that cannot ingest</td><td>read its current architecture page before committing</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum12">
+  <h2 class="sec" id="sum12"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Logs are stored either with a <strong>full-text index</strong> (fast ad-hoc search, expensive) or a <strong>label-only index</strong> (cheap, scan after selecting streams). Choose by how the logs are read.</li>
+    <li>In <strong>Loki</strong>, labels define <strong>streams</strong>; keep them few and stable. Moderate-cardinality fields stay in the JSON line; identifiers such as <code>trace_id</code> go in <strong>structured metadata</strong>. In the lab, Loki refused writes at 5,000 active streams.</li>
+    <li><strong>LogQL</strong> has log queries (selector, filters, parsers) and metric queries (<code>count_over_time</code>, <code>quantile_over_time</code> with <code>unwrap</code>). A narrow selector first; the rest is a scan. The p99 from raw logs (4,829 ms) matched the histogram's estimate (4.84 s) within 15 ms.</li>
+    <li><strong>Tempo</strong> stores traces cheaply in object storage and finds them by ID or <strong>TraceQL</strong> (attributes, duration, structure, metrics). Its architecture changed in 3.x; here it started but could not ingest without a Kafka-compatible queue, so the search was modelled.</li>
+    <li>Join the signals with <code>trace_id</code> in logs (derived fields), trace-to-logs links, exemplars, and identical attribute and service names.</li>
+    <li>Tier retention: recent and fast, older and cheap, archive only what is required, and keep audit logs separate.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Stream (Loki)</dt><dd>The log lines that share one combination of labels.</dd>
+    <dt>Structured metadata</dt><dd>Key-value pairs stored with a Loki log line but not indexed as labels, suited to identifiers.</dd>
+    <dt>LogQL</dt><dd>Loki's query language: stream selectors, filters and parsers, and metric functions over logs.</dd>
+    <dt>Unwrap</dt><dd>A LogQL stage that turns a field of each line into a number for metric functions.</dd>
+    <dt>TraceQL</dt><dd>Tempo's query language for searching traces by span attributes, duration and structure.</dd>
+    <dt>Derived field</dt><dd>A Grafana setting that turns a value in a log line, such as a trace ID, into a link.</dd>
+    <dt>Metrics-generator</dt><dd>A Tempo component that derives request, error and duration metrics from spans.</dd>
+    <dt>Retention tier</dt><dd>A stage of storage with its own cost, speed and keep-time.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is a label-only log index cheaper than a full-text one, and when is it the wrong choice? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It indexes only a few labels per stream, so the index is tiny and ingestion is cheap; data sits compressed in object storage. It is the wrong choice when you need fast ad-hoc searches for arbitrary words across all services and long periods, which would force big scans.</p></details>
+    </li>
+    <li>
+      <p>Where would you put <code>region</code>, <code>level</code> and <code>trace_id</code> in a Loki log line, and why? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>level</code> as a label (few values, used to select streams); <code>region</code> in the JSON line, parsed and filtered at query time (or a label only if it has few values and you query it constantly); <code>trace_id</code> as structured metadata, because it has unbounded values and must not create streams.</p></details>
+    </li>
+    <li>
+      <p>Loki returns "maximum active stream limit exceeded". What do you do, and what do you not do? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Find the label with too many values and remove it from the label set, moving the value into the line or structured metadata. Do not simply raise the limit, which hides the problem and raises memory and index cost.</p></details>
+    </li>
+    <li>
+      <p>Compare the p99 from <code>quantile_over_time</code> over logs with <code>histogram_quantile</code> over a histogram. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>The log version computes over every raw value and is exact (4,829 ms in the lab), but costs a scan of the logs for the window. The histogram version is an interpolated estimate (4.84 s) from cheap pre-aggregated buckets. Use the histogram for dashboards and alerts, and logs for an exact answer in an investigation.</p></details>
+    </li>
+    <li>
+      <p>Write the TraceQL (or describe) for "traces where a payments span longer than 3 s was below a gateway span". <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>{ resource.service.name = "gateway" } &gt;&gt; { resource.service.name = "payments" &amp;&amp; duration &gt; 3s }</code>: the descendant operator <code>&gt;&gt;</code> relates the two span selections within one trace.</p></details>
+    </li>
+    <li>
+      <p>What must be true for a click from a log line to the right trace to work? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The log line must carry the trace ID (as structured metadata or a parsed field), Grafana must have a derived field linking that value to the trace data source, and the trace must have been kept by the trace backend (sampling may have dropped it).</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Grafana documentation: <a href="https://grafana.com/docs/loki/latest/get-started/labels/">Loki labels</a>, <a href="https://grafana.com/docs/loki/latest/query/">LogQL</a>, <a href="https://grafana.com/docs/loki/latest/get-started/labels/structured-metadata/">structured metadata</a>, <a href="https://grafana.com/docs/tempo/latest/traceql/">TraceQL</a> and <a href="https://grafana.com/docs/tempo/latest/">the Tempo architecture</a>.</li>
+    <li>Chapter 13 compares managed options and what they cost.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="11-grafana-dashboards.html">11 · Dashboards that answer a question</a></div>
+  <div><span>Next</span><a href="13-cloudwatch-and-managed-options.html">13 · CloudWatch and the managed options compared</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 8 · Observability from Scratch</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Sampling and the cost of telemetry · Observability from Scratch</title>
+<meta name="description" content="Head and tail sampling, retention, cardinality limits, and what each signal costs.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 8</a> · <a href="index.html">Observability from Scratch</a></span><span>Part V · Chapter 20</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part V · Debugging and the cost of telemetry</p>
+  <p class="chno">20</p>
+  <h1>Sampling and the cost of telemetry</h1>
+  <p class="promise">Keeping every trace, every log line and every label is affordable only in a small system. Past that, telemetry needs a budget and a policy: which traces to keep, which labels to allow, how long to hold each signal. The goal is to spend where it pays, which means keeping the failed and slow requests the debugging method of Chapter 19 depends on, and dropping most of the ordinary ones. This chapter covers head and tail sampling, cardinality budgets and retention, and the lab runs a real tail-sampling Collector over 3,000 traces.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain head sampling and tail sampling, and what each can and cannot keep.</li><li>Configure a tail-sampling policy that keeps errors and slow traces plus a share of the rest.</li><li>Say what sampling does to metrics derived from traces, and avoid the trap.</li><li>Set a cardinality budget per service and find what is breaking it.</li><li>Choose retention per signal, and estimate what the result costs.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="08-the-collector.html">Chapter 8</a> (the Collector), <a href="13-cloudwatch-and-managed-options.html">Chapter 13</a> (pricing models) and <a href="19-a-debugging-method.html">Chapter 19</a>.</li><li>For the lab: the Collector binary built with the tail-sampling processor (<a href="appendix-c-lab-setup.html">Appendix C</a>), <code>promtool</code>, Python 3.9 or newer with the OpenTelemetry packages from Chapter 6.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes, run for real with Collector 0.166.0 and promtool</dd>
+      <dt>Provider</dt><dd>sampling controls in AWS X-Ray and commercial platforms</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 12 March 2029. Tiago is writing up Friday's incident for the review, and a detail bothers him. Production traces have been sampled at ten per cent since February, a setting copied from an example. The fifteen-minute diagnosis worked because Rafaela's pre-sale checklist includes a step, "raise checkout's trace sampling to 100 per cent for the sale", and she had done it on Thursday. Without it, the Madrid group's traces would have been roughly one in ten: nine instead of eighty-seven. The method of Chapter 19 might still have worked, more slowly. "That was luck, and a checklist item that depends on my memory," Rafaela says.</p>
+<p>The new rule is simple to state and was the subject of an afternoon to build: <strong>keep every trace that failed or was slow, and a tenth of the rest</strong>. It needs the decision to be made at the end of the request, not the start, which means a tail-sampling Collector in front of the trace backend. At the same meeting Tiago presents the other half of the problem: the recording rules written in February have added more series than the metrics they summarise. "Telemetry is a thing we pay for in four currencies," he writes on the whiteboard: <em>bytes, series, retention and attention.</em></p>
+</aside>
+
+<h2 class="sec" id="s20-1"><span class="n">20.1</span>Why sample, and what must survive</h2>
+<p class="lead">Chapter 13's calculator put numbers on it: at Stagedoor's assumed volumes, keeping every span would be about 720 GB a month, against about 94 GB with a sensible policy. Most of those bytes are ordinary requests that behaved normally and that nobody will ever open.</p>
+<p>Sampling is the practice of keeping a <em>subset</em>. The art is choosing the subset so that the questions you will ask can still be answered. For traces, those questions are mostly about the unusual: the failed request, the slow one, the one in a segment under investigation. A good policy therefore has two parts:</p>
+<ul>
+<li><strong>Keep what you will certainly need:</strong> every trace with an error, every trace slower than a threshold, probe traffic if you debug the probe, and traces from any segment currently being investigated.</li>
+<li><strong>Keep a fair sample of the rest</strong> (about one in ten here), so that you have a baseline to compare against (<a href="19-a-debugging-method.html">Chapter 19</a>, Section 19.3).</li>
+</ul>
+<p>Logs and metrics are sampled less (metrics are already aggregated; logs are usually reduced by level and retention, <a href="03-structured-logs.html">Chapter 3</a>), so this chapter's sampling is mostly about traces, and its budgets are about series and retention.</p>
+
+<h2 class="sec" id="s20-2"><span class="n">20.2</span>Head sampling: decide at the start</h2>
+<p><span class="term">Head sampling</span> decides whether to record a trace <em>when it begins</em>, at the first service. The usual rule is probabilistic: keep a fixed fraction, chosen from the trace ID so that every service makes the same decision for the same trace (<code>parentbased_traceidratio</code> in the SDK, <a href="05-opentelemetry-in-one-picture.html">Chapter 5</a>). The decision travels in the <code>traceparent</code> header's sampled flag (<a href="07-traces-across-services.html">Chapter 7</a>), so downstream services follow it.</p>
+<p>Head sampling is cheap, because unsampled requests produce no spans at all, and simple, because it needs no extra component. Its weakness is built in: <strong>it decides before it knows how the request will turn out.</strong> It cannot say "keep this one because it failed". In the lab, a ten per cent head sample of the 3,000 traces kept 7 of the 87 slow ones, 8 per cent: it is blind to which ones matter. For a rare event, the chance of having any trace at all is poor.</p>
+<p>Two refinements help a little. <strong>Per-route or per-service rates</strong> keep more of what is important (100 per cent for checkout during a sale, as Rafaela's checklist did, 1 per cent for health checks). And <strong>always-on sampling for a small, known set</strong> (probes, a flagged segment) can be done by an attribute-based sampler. These are better than a flat rate and still blind to outcome.</p>
+
+<h2 class="sec" id="s20-3"><span class="n">20.3</span>Tail sampling: decide at the end</h2>
+<p><span class="term">Tail sampling</span> waits until a trace is complete and then decides, with the whole trace in view: its duration, its status, the attributes on any span. The Collector's <code>tail_sampling</code> processor holds the spans of each trace in memory for a configured wait, then applies a list of <strong>policies</strong>; a trace is kept if any policy says so. The lab's configuration:</p>
+<pre><code>tail_sampling:
+  decision_wait: 5s
+  num_traces: 50000
+  policies:
+    - {name: keep-errors, type: status_code, status_code: {status_codes: [ERROR]}}
+    - {name: keep-slow,   type: latency,     latency: {threshold_ms: 3000}}
+    - {name: sample-the-rest, type: probabilistic, probabilistic: {sampling_percentage: 10}}</code></pre>
+<p>Replaying the 3,000 traces through it, the Collector's own counters show each policy's votes: <strong>keep-errors 119, keep-slow 87, sample-the-rest 303</strong>. The result, compared with head sampling at the same nominal rate:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 20.1 · Head and tail sampling over the same 3,000 traces (lab output)</caption>
+<thead><tr><th>Kind of trace</th><th>All</th><th>Head 10% kept</th><th>Tail kept</th></tr></thead>
+<tbody>
+<tr><td>Slow (over 3 s)</td><td>87</td><td>7 (8%)</td><td><strong>87 (100%)</strong></td></tr>
+<tr><td>Fast, with an error span (a declined card)</td><td>32</td><td>4 (12%)</td><td><strong>32 (100%)</strong></td></tr>
+<tr><td>Ordinary</td><td>2,881</td><td>298 (10%)</td><td>297 (10%)</td></tr>
+<tr><td><strong>Total stored</strong></td><td>3,000</td><td>309</td><td>416</td></tr>
+</tbody>
+</table>
+</div>
+<p>The tail sampler stored 416 traces, 35 per cent more than the head sampler's 309, and the extra 107 are exactly the ones you need. Notice the economics: keeping every failed and slow trace cost about four per cent of the traces, and still left a ten per cent baseline. When 3 per cent of requests are bad, tail sampling costs a modest premium; if half your requests were slow it would cost far more, and the answer would be to fix the system.</p>
+<h3>What tail sampling costs</h3>
+<ul>
+<li><strong>Memory.</strong> Every trace waits in memory for <code>decision_wait</code> seconds. Memory needed is about (spans per second × wait × bytes per span). At 5,000 spans a second, a 10-second wait and 500 bytes a span, that is 25 MB, small; at 500,000 spans a second it is 2.5 GB. <code>num_traces</code> caps it, and when the cap is hit the oldest are decided early or dropped.</li>
+<li><strong>A decision window shorter than the slowest request.</strong> A trace whose last span arrives after the wait is decided on partial information. Set the wait above your longest legitimate request, and treat very long traces (queues, background jobs) separately: they are better linked than waited for (<a href="07-traces-across-services.html">Chapter 7</a>).</li>
+<li><strong>All spans of a trace must reach the same Collector.</strong> With more than one gateway replica, spans from different services of one trace may arrive at different replicas, and no one sees the whole trace. The standard fix is a first tier that routes by trace ID (the Collector's load-balancing exporter) to a second tier that does the sampling. The lab ran a single instance, so this was not exercised, and a production deployment must plan for it.</li>
+<li><strong>It adds a component whose failure loses data.</strong> Monitor it with the counters of <a href="08-the-collector.html">Chapter 8</a>; the tail sampler has its own, such as <code>otelcol_processor_tail_sampling_count_traces_sampled</code>, used in the lab.</li>
+</ul>
+
+<h2 class="sec" id="s20-4"><span class="n">20.4</span>What sampling does to numbers</h2>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: never compute rates or percentages from sampled traces</p>
+<p>A tail sampler deliberately over-represents the bad: in the lab 100 per cent of the slow traces were kept but only 10 per cent of the ordinary ones. Count error traces in the store and divide by traces stored, and you will report an error rate of about 29 per cent when the truth is 4 per cent. The same applies to any metric built from the kept spans. <strong>Take rates, error ratios and percentiles from the metrics the application records for every request</strong> (<a href="04-metrics-and-histograms.html">Chapter 4</a>), which are not sampled. Use traces for explanation, not for counting.</p>
+</div>
+<p>If you need counts from traces (a RED dashboard for a service that has traces but no metrics), compute the metrics <em>before</em> sampling: the Collector's <code>spanmetrics</code> connector turns spans into request-rate, error and duration metrics inside the pipeline, ahead of the tail sampler. (It was not built into the lab binary and was not run.) Where a sampler records the sample rate on each trace, counts can be re-weighted by it, but that is fragile; prefer metrics.</p>
+
+<h2 class="sec" id="s20-5"><span class="n">20.5</span>Cardinality budgets</h2>
+<p class="lead">For metrics, the cost is series, and the control is cardinality (<a href="02-the-three-signals.html">Chapter 2</a>). The practical tool is a <strong>budget</strong>: each service may have so many active series, and someone is told when it is approached.</p>
+<p>Start by looking. <code>promtool tsdb analyze</code> ranks a Prometheus data directory by label and metric cardinality. On Friday's data from Chapter 10 it says:</p>
+<pre><code>Total Series: 876
+
+Highest cardinality labels:        Highest cardinality metric names:
+14 le                              504 http_server_request_duration_seconds_bucket
+ 5 region                          280 region_app:http_server_request_duration_seconds_bucket:rate1m
+ 4 app_version                      36 http_server_request_duration_seconds_count
+ 2 status_class                     36 http_server_request_duration_seconds_sum
+ 1 route                            20 region_app:http_server_request_duration_seconds:p99_1m</code></pre>
+<p>Two things stand out. The <code>le</code> label, one value per bucket, multiplies every histogram by 14, which is why a histogram with several labels is the biggest consumer of series in nearly every installation. And <strong>the recording rules added 300 series, more than half as many as the metric they summarise</strong>, because they keep the labels <code>region</code> and <code>app_version</code> and the <code>le</code> label. A recording rule is not free; it should <em>reduce</em> series (aggregating labels away) or earn its place by saving query time on a dashboard people use.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 20.2 · Ways to keep cardinality inside a budget</caption>
+<thead><tr><th>Control</th><th>Where</th><th>Effect</th></tr></thead>
+<tbody>
+<tr><td>Choose labels with few values; cap open-ended ones (<code>app_version</code> to the latest four plus <code>other</code>)</td><td>the application or SDK <em>view</em></td><td>prevents the series being created</td></tr>
+<tr><td>Drop a label or a whole metric</td><td><code>metric_relabel_configs</code> in the scrape job, or an attribute filter in the Collector</td><td>removes it at ingestion; cheap, easy to do too bluntly</td></tr>
+<tr><td>Limit a scrape job's series or label sizes</td><td><code>sample_limit</code>, <code>label_limit</code>, <code>label_value_length_limit</code> in the scrape configuration</td><td>a scrape that exceeds the limit is rejected whole: a guard rail, and a loud failure</td></tr>
+<tr><td>Alert on growth</td><td><code>prometheus_tsdb_head_series</code> and per-job <code>scrape_samples_scraped</code></td><td>tells you before the bill or the memory does</td></tr>
+<tr><td>Review the top metrics monthly</td><td><code>tsdb analyze</code> or a topk query</td><td>finds the label that crept in</td></tr>
+</tbody>
+</table>
+</div>
+<p>A budget works because it turns an invisible, gradual cost into a visible, owned number. Stagedoor's: 50,000 active series per service as a soft limit (an alert to the owning team), 100,000 as a hard limit enforced with <code>sample_limit</code>, and a monthly look at the top five metrics. The Chapter 4 histogram, at 33,600 series, fits one service comfortably; a second histogram with the same labels would not.</p>
+
+<h2 class="sec" id="s20-6"><span class="n">20.6</span>Retention, and the four currencies</h2>
+<p>Each signal has its own <strong>retention</strong>, and the right value depends on how far back you look. A short rule: keep data for as long as you will plausibly ask a question about it, and no longer. Stagedoor's settings, which came out of the Chapter 12 decision and this chapter:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 20.3 · Retention by signal (decided 12 March 2029; review in July)</caption>
+<thead><tr><th>Signal</th><th>Retention</th><th>Reason</th></tr></thead>
+<tbody>
+<tr><td>Metrics, raw (15 s)</td><td>15 days in Prometheus; remote-write copy at 5-minute resolution for 13 months</td><td>recent detail for debugging; a year for comparing with the same on-sale last year</td></tr>
+<tr><td>Logs, request lines</td><td>30 days</td><td>the window of nearly all investigations</td></tr>
+<tr><td>Logs, errors and warnings</td><td>90 days</td><td>rarer and more valuable</td></tr>
+<tr><td>Traces, baseline sample</td><td>7 days</td><td>for comparison in the days after a release</td></tr>
+<tr><td>Traces, kept errors and slow</td><td>30 days</td><td>enough for the review and its follow-up</td></tr>
+<tr><td>Audit log</td><td>as required by the rule, in cold storage, separate</td><td>not part of operational telemetry</td></tr>
+</tbody>
+</table>
+</div>
+<p>Telemetry costs in four currencies, and a good budget names all of them: <strong>bytes</strong> (logs and traces, per GB), <strong>series</strong> (metrics, by cardinality), <strong>retention</strong> (how long each is kept) and <strong>attention</strong> (the engineers' time to run it, and the alerts that cost people sleep). Cutting one often raises another: dropping a label saves series and costs a question you can no longer answer.</p>
+
+<h2 class="sec" id="s20-7"><span class="n">20.7</span>Lab: tail sampling for real, and a cardinality audit</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 20 · Replay 3,000 traces through a tail-sampling Collector, and rank Friday's series</p>
+<p><strong>You'll</strong> run a Collector with a tail-sampling processor, replay the traces of Lab 19 through it over OTLP, and compare what it kept with a simulated head sample; then run <code>promtool tsdb analyze</code> on the Friday data directory. <strong>You need</strong> a Collector binary that includes the <code>tail_sampling</code> processor and the file exporter (<a href="appendix-c-lab-setup.html">Appendix C</a>), the Python packages of Chapter 6 with <code>opentelemetry-exporter-otlp-proto-http</code>, <code>promtool</code>, <code>curl</code>, and the files from Lab 19 and Lab 10. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> delete <code>out_sampled.jsonl</code>.</p>
+<p><strong>Run for real</strong> with the Collector built from the 0.166.0 release and Python 3.13. The traces are the generated ones of Lab 19 (a model), sent from one process per service with their original durations; each root span carries an extra attribute with the original trace id so the analysis can tell which traces were kept. The head sample is a seeded coin flip in Python, not an SDK run. One Collector instance was used, so trace-ID routing between tiers was not exercised.</p>
+</div>
+<ol class="steps">
+  <li><strong>The configuration, the sender and the analysis.</strong> Save <code>ch20_tail.yaml</code>, <code>ch20_send.py</code>, <code>ch20_analyse.py</code> and <code>ch20_run.sh</code>:
+<pre><code># Lab 20: a gateway Collector that keeps every error and every slow trace, plus 10% of the rest (tail sampling).
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 400
+    spike_limit_mib: 100
+  tail_sampling:
+    decision_wait: 5s                 # how long to wait for the rest of a trace before deciding (production: 10-30 s)
+    num_traces: 50000                 # traces held in memory while waiting
+    policies:
+      - name: keep-errors
+        type: status_code
+        status_code: {status_codes: [ERROR]}
+      - name: keep-slow
+        type: latency
+        latency: {threshold_ms: 3000}
+      - name: sample-the-rest
+        type: probabilistic
+        probabilistic: {sampling_percentage: 10}
+  batch: {}
+exporters:
+  file/kept:
+    path: out_sampled.jsonl
+service:
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus: {host: 127.0.0.1, port: 8888}
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, tail_sampling, batch]
+      exporters: [file/kept]</code></pre>
+<pre><code>"""Lab 20: replays the 3,000 traces of ch19_traces.jsonl to a Collector over OTLP, as three services (gateway, checkout, payments),
+with start times placed just before now. Each trace's spans are sent with their original durations."""
+import json, sys, time
+from collections import defaultdict
+from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.trace import Status, StatusCode
+spans = [json.loads(l) for l in open(sys.argv[1])]
+by = defaultdict(list)
+for s in spans: by[s["trace_id"]].append(s)
+def provider(name):
+    tp = TracerProvider(resource=Resource.create({"service.name": name}))
+    tp.add_span_processor(BatchSpanProcessor(OTLPSpanExporter("http://127.0.0.1:4318/v1/traces"), max_export_batch_size=512, schedule_delay_millis=200))
+    return tp
+tps = {n: provider(n) for n in ("gateway", "checkout", "payments")}
+base = int(time.time() * 1e9) - 60 * 10**9
+for tid, ss in by.items():
+    ctxs = {}
+    for s in sorted(ss, key=lambda s: (s["parent_id"] is not None, s["start_ms"])):
+        t0 = base + int(s["start_ms"] * 1e6)
+        parent = ctxs.get(s["parent_id"])
+        sp = tps[s["service"]].get_tracer("lab").start_span(s["name"], context=parent, start_time=t0, attributes={**s["attributes"], "lab.source_trace": tid})
+        if s["status"] == "ERROR": sp.set_status(Status(StatusCode.ERROR))
+        sp.end(end_time=t0 + int(s["ms"] * 1e6))
+        ctxs[s["span_id"]] = trace.set_span_in_context(sp)
+for tp in tps.values(): tp.force_flush(); tp.shutdown()
+print(f"sent {len(by)} traces, {len(spans)} spans")</code></pre>
+<pre><code>"""Lab 20: compare three ways to keep about a tenth of the traces: head sampling (a coin flip at the start), tail sampling as run by the Collector (read from its output file),
+and what is lost. Reads the original traces (for the truth) and the Collector's file exporter output."""
+import json, random, sys
+from collections import defaultdict
+orig = defaultdict(list)
+for l in open(sys.argv[1]):
+    s = json.loads(l); orig[s["trace_id"]].append(s)
+root = {t: next(s for s in ss if s["parent_id"] is None) for t, ss in orig.items()}
+def kind(t):
+    r = root[t]
+    if r["ms"] &gt; 3000: return "slow (over 3 s)"
+    if any(s["status"] == "ERROR" for s in orig[t]): return "fast, with an error span"
+    return "ordinary"
+truth = defaultdict(int)
+for t in orig: truth[kind(t)] += 1
+rnd = random.Random(1)
+head = defaultdict(int)
+for t in orig:
+    if rnd.random() &lt; .10: head[kind(t)] += 1
+# what the Collector kept: every span carries lab.source_trace, the id the trace had in the original file
+kept = set()
+for l in open(sys.argv[2]):
+    d = json.loads(l)
+    for rs in d.get("resourceSpans", []):
+        for ss in rs["scopeSpans"]:
+            for s in ss["spans"]:
+                for at in s.get("attributes", []):
+                    if at["key"] == "lab.source_trace": kept.add(at["value"]["stringValue"])
+tail = defaultdict(int)
+for t in kept: tail[kind(t)] += 1
+kept_roots = kept
+print(f"\n{'kind of trace':&lt;30}{'all':&gt;7}{'head 10%':&gt;10}{'  kept':&gt;7}{'tail (Collector)':&gt;19}{'  kept':&gt;7}")
+for k in ("slow (over 3 s)", "fast, with an error span", "ordinary"):
+    print(f"{k:&lt;30}{truth[k]:&gt;7}{head[k]:&gt;10}{100 * head[k] / max(truth[k], 1):&gt;6.0f}%{tail[k]:&gt;19}{100 * tail[k] / max(truth[k], 1):&gt;6.0f}%")
+tot_h, tot_t = sum(head.values()), len(kept_roots)
+print(f"{'total traces stored':&lt;30}{sum(truth.values()):&gt;7}{tot_h:&gt;10}{'':&gt;7}{tot_t:&gt;19}")</code></pre>
+<pre><code>#!/usr/bin/env bash
+# Lab 20: run the tail-sampling Collector, replay 3,000 traces through it, and see which traces were kept. Usage: bash ch20_run.sh /path/to/otelcol-lab ch19_traces.jsonl
+COL=$1; DATA=$2; export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+rm -f out_sampled.jsonl
+$COL --config ch20_tail.yaml &gt; col20.log 2&gt;&amp;1 &amp; PID=$!; sleep 3
+python3 ch20_send.py "$DATA" 2&gt;&amp;1 | tail -1
+sleep 14
+echo; echo "== What the Collector's tail sampler decided (its own counters)"
+curl -s 127.0.0.1:8888/metrics | grep -E '^otelcol_processor_tail_sampling_count_traces_sampled.*decision="sampled"' | sed -E 's/.*policy="([^"]*)".*\} ([0-9]+)/  policy \1: \2 traces voted to keep/'
+kill $PID; wait $PID 2&gt;/dev/null
+python3 ch20_analyse.py "$DATA" out_sampled.jsonl</code></pre></li>
+  <li><strong>Run it:</strong> <code>bash ch20_run.sh /path/to/otelcol-lab ch19_traces.jsonl</code> (about 30 seconds):
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>sent 3000 traces, 18087 spans
+
+== What the Collector's tail sampler decided (its own counters)
+  policy keep-errors: 119 traces voted to keep
+  policy keep-slow: 87 traces voted to keep
+  policy sample-the-rest: 303 traces voted to keep
+
+kind of trace                     all  head 10%   kept   tail (Collector)   kept
+slow (over 3 s)                    87         7     8%                 87   100%
+fast, with an error span           32         4    12%                 32   100%
+ordinary                         2881       298    10%                297    10%
+total traces stored              3000       309                       416</code></pre>
+  The three counters are the policies' votes. The table is Table 20.1: head sampling kept 7 of the 87 slow traces; tail sampling kept all 87 and all 32 fast error traces, plus about a tenth of the ordinary ones.</li>
+  <li><strong>Break the wait.</strong> Set <code>decision_wait</code> to <code>1s</code> and run again. The sender emits each trace's spans over a few hundred milliseconds in batches, so some traces may be decided before their last span arrives, and the counts shift (not run for this book). In production the same effect appears with slow requests and a short wait.</li>
+  <li><strong>Change the policy.</strong> Raise the latency threshold to 5,000 ms: the slow traces whose errors were not already voted for are lost to <code>keep-slow</code>, but here every slow trace also has an error span, so <code>keep-errors</code> still keeps them. Then remove the status policy and see how many of the 87 survive on the latency policy and the 10 per cent alone.</li>
+  <li><strong>Audit the series.</strong> Save as <code>ch20_cardinality.sh</code> and run <code>bash ch20_cardinality.sh /path/to/promtool pdata</code>:
+<pre><code>#!/usr/bin/env bash
+# Lab 20, part 2: where do the series come from? promtool reads the Friday data directory (Lab 10, with the recording rules of the same lab) and ranks them.
+# Usage: bash ch20_cardinality.sh /path/to/promtool pdata
+OUT=$($1 tsdb analyze $2 2&gt;&amp;1)
+echo "$OUT" | grep -E "^Total Series"
+echo; echo "$OUT" | sed -n '/^Highest cardinality labels/,/^$/p' | sed '/^$/d'
+echo; echo "$OUT" | sed -n '/^Highest cardinality metric names/,/^$/p' | sed '/^$/d'</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>Total Series: 876
+
+Highest cardinality labels:
+14 le
+5 __name__
+5 region
+4 app_version
+2 status_class
+1 route
+
+Highest cardinality metric names:
+504 http_server_request_duration_seconds_bucket
+280 region_app:http_server_request_duration_seconds_bucket:rate1m
+36 http_server_request_duration_seconds_count
+36 http_server_request_duration_seconds_sum
+20 region_app:http_server_request_duration_seconds:p99_1m</code></pre>
+  Total 876 series; the histogram's buckets are 504 and the recording rules 300.</li>
+  <li><strong>Set a guard rail.</strong> Add <code>sample_limit: 600</code> to a scrape job that exposes a metric with more series than that and watch Prometheus reject the whole scrape (not run for this book). Decide what a rejected scrape should do to your alerts.</li>
+</ol>
+
+<h2 class="sec" id="s20-8"><span class="n">20.8</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">Sampling and ingestion controls on the clouds</p>
+<p>AWS X-Ray has its own <strong>sampling rules</strong>, set centrally and evaluated per request (a reservoir of a fixed number of traces a second plus a percentage of the rest), which is head sampling; the OpenTelemetry route puts tail sampling in a Collector (the AWS Distro includes the processor). Commercial platforms offer "ingestion controls" or "retention filters" that choose what to index and keep after the data has reached them, which usually means you have already paid to send it. Where a vendor charges per span or per GB ingested, sampling in your own Collector is the only way to control the bill before it is generated (<a href="13-cloudwatch-and-managed-options.html">Chapter 13</a>). Managed tracing backends may restrict trace length or the wait they allow for late spans, so check how a tail sampler's decision wait interacts with theirs. None of these was used in the lab, and their features change; check the current documentation.</p>
+</div>
+
+<h2 class="sec" id="s20-9"><span class="n">20.9</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 20.4 · Sampling and cost mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>A flat head-sampling rate copied from an example</td><td>the rare failing requests are the ones you lose</td><td>tail sampling: keep errors and slow traces, sample the rest</td></tr>
+<tr><td>Raising sampling by hand before a sale</td><td>works until someone forgets</td><td>a policy that does not depend on memory</td></tr>
+<tr><td>Computing error rates from stored traces</td><td>wildly wrong, because the sample is biased on purpose</td><td>take rates from unsampled metrics</td></tr>
+<tr><td>Multiple gateway replicas with a tail sampler and no trace-ID routing</td><td>traces split across instances; partial decisions</td><td>a routing tier in front, by trace ID</td></tr>
+<tr><td>A decision wait shorter than the slowest request</td><td>decisions on incomplete traces</td><td>wait longer than the longest normal request; link long jobs</td></tr>
+<tr><td>Recording rules that keep every label</td><td>more series than the metric they summarise</td><td>aggregate labels away; justify each rule</td></tr>
+<tr><td>No series budget</td><td>cardinality creeps until the bill or the memory complains</td><td>budgets per service, alerts on growth, <code>sample_limit</code></td></tr>
+<tr><td>One retention for all signals</td><td>too much of what you never read, too little of what you do</td><td>retention by signal and by value</td></tr>
+<tr><td>Optimising only the invoice</td><td>cuts that remove the labels you need to debug</td><td>weigh bytes, series, retention and attention together</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum20">
+  <h2 class="sec" id="sum20"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Sample traces</strong> to control cost, keeping what debugging needs: every error, every slow trace, and a fair baseline of the rest. Full tracing at the lab's assumed volumes is about 720 GB a month against about 94 GB with a policy.</li>
+    <li><strong>Head sampling</strong> decides at the start, is cheap and blind to outcome: in the lab it kept 7 of 87 slow traces. <strong>Tail sampling</strong> decides at the end, in a Collector: it kept all 87 slow and all 32 fast error traces, plus 10% of 2,881 ordinary ones, 416 in all.</li>
+    <li>Tail sampling costs memory (spans per second × decision wait × bytes), needs the decision wait above your slowest request, and needs all spans of a trace on one instance (route by trace ID).</li>
+    <li><strong>Never compute rates from sampled traces</strong>; use unsampled metrics, or derive metrics before sampling with the spanmetrics connector.</li>
+    <li>Set a <strong>cardinality budget</strong> per service, with an alert on growth and a hard limit. Rank series with <code>promtool tsdb analyze</code>: in the lab, histogram buckets were 504 of 876 series and recording rules added 300.</li>
+    <li>Set <strong>retention by signal</strong>, and budget in four currencies: bytes, series, retention and attention.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Head sampling</dt><dd>Deciding at the start of a trace whether to record it, before its outcome is known.</dd>
+    <dt>Tail sampling</dt><dd>Deciding after a trace completes, with its whole content in view.</dd>
+    <dt>Sampling policy</dt><dd>A rule, such as "keep errors", used by a tail sampler to vote on a trace.</dd>
+    <dt>Decision wait</dt><dd>How long a tail sampler holds a trace before deciding.</dd>
+    <dt>Cardinality budget</dt><dd>A cap on the number of active series a service may create, with alerts as it is approached.</dd>
+    <dt>spanmetrics connector</dt><dd>A Collector component that derives request, error and duration metrics from spans.</dd>
+    <dt>Retention</dt><dd>How long a type of telemetry is kept.</dd>
+    <dt>sample_limit</dt><dd>A Prometheus scrape setting that rejects a scrape producing more series than allowed.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why can head sampling not "keep every failed request"? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It decides when the trace begins, before the outcome is known; a failed request looks the same as any other at that moment. Only a decision made after the trace completes can use the outcome.</p></details>
+    </li>
+    <li>
+      <p>A tail-sampled store shows 30% of its traces with errors. The real error rate is 4%. Why, and where do you get the real rate? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The sampler keeps all error traces and only a tenth of the rest, so errors are over-represented. Take the rate from application metrics, which count every request, not from the store.</p></details>
+    </li>
+    <li>
+      <p>You run three gateway Collectors with a tail sampler and see many traces decided on partial data. What is wrong and what is the fix? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Spans of one trace arrive at different instances, so none sees the whole trace. Add a first tier that routes spans by trace ID (load-balancing exporter) to the sampling tier, so that each trace lands on one instance.</p></details>
+    </li>
+    <li>
+      <p>Estimate the memory for tail sampling at 20,000 spans a second, a 15 s wait and 500 bytes a span. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>20,000 × 15 × 500 bytes = 150 MB for the spans themselves, before overheads, so plan for a multiple (two to three times) and set <code>num_traces</code> accordingly.</p></details>
+    </li>
+    <li>
+      <p>A recording rule produces more series than the metric it summarises. What went wrong? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>It kept too many labels, including <code>le</code>, so it does not aggregate anything away. A recording rule should reduce series, or save enough query time on a heavily used dashboard to justify its cost; otherwise remove it or aggregate more.</p></details>
+    </li>
+    <li>
+      <p>Name the four currencies of telemetry cost and one trade-off between them. <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Bytes, series, retention and attention. For example, dropping a label saves series but removes a question you can answer; longer retention helps year-on-year comparison but costs bytes.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>OpenTelemetry documentation on <a href="https://opentelemetry.io/docs/concepts/sampling/">sampling</a>; the Collector contrib <code>tailsamplingprocessor</code> and <code>loadbalancingexporter</code> READMEs; Prometheus documentation on <a href="https://prometheus.io/docs/prometheus/latest/configuration/configuration/#scrape_config">scrape limits</a>.</li>
+    <li>Chapter 21 secures and scales the pipeline that all of this passes through.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="19-a-debugging-method.html">19 · A debugging method</a></div>
+  <div><span>Next</span><a href="21-telemetry-pipelines-in-production.html">21 · Telemetry pipelines in production</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 8 · Observability from Scratch</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
