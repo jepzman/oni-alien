@@ -1,0 +1,410 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 24. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part VI · Running it</p>
+  <p class="chno">24</p>
+  <h1>Incident playbook</h1>
+  <p class="promise">At 3 a.m. nobody designs; they follow a list. This chapter is that list for the four things that take PostgreSQL down most often: a full disk, a replica or slot out of control, a runaway query, and transaction-id wraparound. Each entry was rehearsed in a lab where it could be: the disk really filled, the slot really held WAL, the query really ran away. The last section is the template for writing the incident up afterwards.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Triage an unknown database incident in a fixed order.</li><li>Recover from a full data volume, and prepare so that it is a 5-minute event.</li><li>Find and drop an abandoned replication slot, and say what it costs to be wrong.</li><li>Cancel, then terminate, a runaway session, and know the difference.</li><li>Explain wraparound, what holds the horizon back, and how to avoid ever meeting it.</li><li>Write a blameless post-incident report.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li>Chapters <a href="#ch9">9</a>, <a href="#ch10">10</a>, <a href="#ch11">11</a>, <a href="#ch13">13</a> to <a href="#ch15">15</a> and <a href="#ch22">22</a>: this chapter points back into each.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Lab</dt><dd>four drills, 45 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>what you can and cannot do on a managed service, in Section 24.7</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Thursday 20 July 2028, 15:05. The alert Rafaela and Tiago wrote in March finally fires for real: <em>data volume will be full in 4 hours at the current rate</em>. Rafaela is on call; Tiago is shadowing. The graph is a straight line up since 11:00. "What changed at eleven?" she asks aloud, and then, because the runbook says so, she does not answer from memory. Five minutes later they know: a replica rebuild started at 10:55 left behind a replication slot, the new replica never connected, and the primary has been keeping every WAL segment since. The fix takes one command. Choosing to run it, and being sure, takes the rest of the chapter.</p>
+</aside>
+
+<h2 class="sec" id="s24-1"><span class="n">24.1</span>Triage order</h2>
+<p class="lead">When something is wrong and you do not know what, ask the same questions in the same order. The order is by how often each is the cause and how cheap each is to check.</p>
+<ol class="steps">
+<li><strong>What changed?</strong> A deploy, a migration (Chapter 17), a setting, a scheduled job, a traffic spike, a provider maintenance event. Most incidents are caused by the last change.</li>
+<li><strong>Is the database up and reachable?</strong> Can you connect? Are there connection errors (Chapter 11)? Is the disk full? If clients get <code>too many clients</code>, go to Chapter 11 first.</li>
+<li><strong>Who is waiting for whom?</strong> Open transactions and lock waits (queries 2 and 3 of Chapter 22). A blocked checkout is usually a lock queue (Chapter 9).</li>
+<li><strong>What is running now?</strong> The active queries, longest first. Anything far longer than it should be?</li>
+<li><strong>Is a resource exhausted?</strong> Disk space and WAL (24.2, 24.3), CPU, memory, connections.</li>
+<li><strong>Is replication or backup stuck?</strong> Slots, lag, archiver (Chapter 22 query 7).</li>
+<li><strong>Only then, deeper:</strong> plans, statistics, vacuum, bloat.</li>
+</ol>
+<p>Two habits matter more than any command. <strong>Stabilise before diagnosing:</strong> if checkout is down and a runaway report is the cause, kill the report first and understand it afterwards. <strong>Write down what you do, as you do it</strong>, in the incident channel, with times. You will need it for the report, and a second pair of eyes catches the mistake. Do not run destructive commands (<code>DROP</code>, <code>DELETE</code>, removing files in the data directory, <code>pg_resetwal</code>) in a hurry, and never delete WAL files by hand.</p>
+
+<h2 class="sec" id="s24-2"><span class="n">24.2</span>Playbook 1: the disk is full</h2>
+<p><strong>Why it hurts.</strong> PostgreSQL needs to write to the data directory to do nearly anything, and to the WAL directory to commit. When the volume is full, writes fail. In the worst case, when the WAL volume runs out while a commit needs to write, the server PANICs and shuts down, and cannot restart until there is room.</p>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Drill 24a · Fill the disk on purpose</p>
+<p><strong>You'll</strong> make a throw-away PostgreSQL cluster whose whole volume is a 160 MB memory-backed filesystem, keep a 20 MB ballast file on it, fill the table until the volume is full, and recover. <strong>Cost:</strong> 160 MB of memory, released at the end. <strong>Needs:</strong> root, to mount; never do this on a real server. <strong>Clean-up:</strong> the script unmounts the volume.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15.</p>
+</div>
+<pre><code># Disk-full drill on a throw-away cluster whose whole volume is a 160 MB tmpfs. Run as root (mount), the cluster runs as postgres.
+V=/var/tmp/pglab/small; BIN=/usr/lib/postgresql/16/bin
+pg() { runuser -u postgres -- env PGPORT=5444 PGHOST=/tmp "$@"; }
+umount $V 2&gt;/dev/null; mkdir -p $V; mount -t tmpfs -o size=160m tmpfs $V; chown postgres $V
+pg $BIN/initdb -D $V/data -A trust &gt;/dev/null
+pg $BIN/pg_ctl -D $V/data -o "-p 5444 -k /tmp" -l $V/server.log start -w &gt;/dev/null
+echo "== 1. before the trouble: a 20 MB ballast file: it does nothing but hold space on the same volume"
+dd if=/dev/zero of=$V/ballast.dat bs=1M count=20 status=none; df -h $V | tail -1 | awk '{print "volume: "$2" total, "$3" used, "$4" free"}'
+echo "== 2. a table grows until the volume is full"
+pg psql -qd postgres -c "create table filler(id bigserial, pad text)"
+for i in $(seq 1 40); do
+  out=$(pg psql -qd postgres -c "insert into filler(pad) select repeat('x',500) from generate_series(1,20000)" 2&gt;&amp;1) || { echo "insert $i failed:"; echo "$out" | head -2 | sed 's/^/   /'; break; }
+done
+df -h $V | tail -1 | awk '{print "volume: "$3" used, "$4" free ("$5" full)"}'
+echo "== 3. what the server says"
+grep -E "PANIC|FATAL|ERROR.*space|could not|No space" $V/server.log | head -3 | sed 's/^[0-9-]* [0-9:.]* [A-Z]* \[[0-9]*\] /   /'
+pg $BIN/pg_ctl -D $V/data status | head -1
+echo "== 4. the fix: delete the ballast, then check and restart"
+rm $V/ballast.dat
+pg $BIN/pg_ctl -D $V/data -o "-p 5444 -k /tmp" -l $V/server.log restart -w &gt;/dev/null 2&gt;&amp;1; pg $BIN/pg_ctl -D $V/data status | head -1
+pg psql -Atd postgres -c "select 'rows in filler: '||count(*) from filler"
+pg psql -qd postgres -c "drop table filler"; pg psql -Atd postgres -c "checkpoint" &gt;/dev/null
+df -h $V | tail -1 | awk '{print "volume after dropping the table: "$3" used, "$4" free"}'
+pg $BIN/pg_ctl -D $V/data stop -m fast &gt;/dev/null; umount $V</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. before the trouble: a 20 MB ballast file: it does nothing but hold space on the same volume
+volume: 160M total, 59M used, 102M free
+== 2. a table grows until the volume is full
+insert 6 failed:
+   ERROR:  could not extend file "base/5/16385": No space left on device
+   HINT:  Check free disk space.
+volume: 160M used, 0 free (100% full)
+== 3. what the server says
+   ERROR:  could not extend file "base/5/16385": No space left on device
+pg_ctl: server is running (PID: 9553)
+== 4. the fix: delete the ballast, then check and restart
+pg_ctl: server is running (PID: 9612)
+rows in filler: 100000
+volume after dropping the table: 87M used, 74M free</code></pre>
+<ol class="steps">
+<li><strong>The failure is an error, not (yet) a crash.</strong> The sixth batch failed with <code>could not extend file "base/5/16385": No space left on device</code>, and the volume read 100% full. The server stayed up: <code>pg_ctl</code> still reported it running. Reads worked, writes did not. That is the common case when <em>data</em> files hit the limit. It can turn into a PANIC if the WAL needs space it cannot get, which in this lab did not happen, because the WAL segments were already allocated; do not count on that.</li>
+<li><strong>The ballast file bought the time.</strong> Deleting the 20 MB file, placed on the same volume while there was room, gave the server space to checkpoint, and the restart succeeded with all 100,000 filler rows intact. Without it, you would have to find something else to delete under pressure: that is how people end up removing files from <code>pg_wal</code> and corrupting a cluster.</li>
+<li><strong>The real fix is to make room properly:</strong> grow the volume (on a managed service, increase the storage, Chapter 21) or remove data you understand, such as dropping a table or partition (Chapter 19). Here, dropping the table brought usage from 160 MB to 87 MB.</li>
+</ol>
+<div class="table-wrap">
+<table>
+<caption>Table 24.1 · A full volume: causes, checks, actions</caption>
+<thead><tr><th>Cause</th><th>How to see it</th><th>Action</th></tr></thead>
+<tbody>
+<tr><td>An abandoned or lagging replication slot holds WAL</td><td><code>pg_replication_slots</code>: inactive, large retained WAL (Playbook 2)</td><td>drop the slot if its consumer is gone</td></tr>
+<tr><td>Failing <code>archive_command</code>: WAL cannot be recycled</td><td><code>pg_stat_archiver.failed_count</code> rising (Chapter 13)</td><td>fix the command or the destination</td></tr>
+<tr><td>Temporary files from huge sorts or hashes</td><td><code>temp_bytes</code> in <code>pg_stat_database</code>, <code>log_temp_files</code> (Chapter 12)</td><td>cancel the query (Playbook 3), fix its plan</td></tr>
+<tr><td>A table or index growing without bound</td><td>sizes by relation; bloat (Chapter 10)</td><td>fix the writer; partition or archive (Chapter 19)</td></tr>
+<tr><td>A huge backfill or migration</td><td>WAL volume, a long transaction</td><td>stop it; batch it (Chapter 17)</td></tr>
+<tr><td>Logs filling the same volume</td><td><code>du</code> on the log directory</td><td>rotate, compress, move logs off the data volume</td></tr>
+<tr><td>Core files or backups stored on the data volume</td><td><code>du</code> outside <code>PGDATA</code></td><td>keep these on another volume</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Prepare:</strong> the alert "will fill within hours" (Chapter 22), WAL and data on volumes that can be grown online, a ballast file, and a runbook line that says <em>never delete anything in <code>pg_wal</code> or <code>pg_xact</code></em>.</p>
+
+<h2 class="sec" id="s24-3"><span class="n">24.3</span>Playbook 2: replication lag and slots</h2>
+<p><strong>Two different problems share a name.</strong> A replica that is behind (Chapter 15) is a reads-and-failover problem. A <em>slot</em> that retains WAL is a primary-disk problem, which is what happened at Stagedoor, and it is usually the more urgent one.</p>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Drill 24b · The forgotten slot</p>
+<p><strong>You'll</strong> create a replication slot that no replica uses, generate WAL, read the monitoring query, and drop the slot. <strong>Cost:</strong> about 400 MB of WAL for a moment. <strong>Clean-up:</strong> the script drops the slot and the table.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15, with <code>max_slot_wal_keep_size</code> at its default (unlimited), which is what lets the slot hold everything.</p>
+</div>
+<pre><code># Replication lag and slots: an abandoned slot makes the primary keep WAL. Find it, measure it, drop it.
+psql -qAtc "select pg_drop_replication_slot('forgotten') from pg_replication_slots where slot_name='forgotten'" &gt;/dev/null
+psql -qAtc "select pg_create_physical_replication_slot('forgotten', true)" &gt;/dev/null
+echo "== 1. a slot created for a replica that never connected; the primary now keeps WAL for it"
+psql -qAtc "create table if not exists wal_burn(pad text)"
+for i in 1 2 3; do psql -qAtc "insert into wal_burn select repeat('x',200) from generate_series(1,400000); delete from wal_burn; select pg_switch_wal()" &gt;/dev/null; done
+echo "== 2. what the monitoring query of chapter 22 shows"
+psql -X &lt;&lt;'SQL'
+SELECT slot_name, active, wal_status, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained_wal
+FROM pg_replication_slots;
+SQL
+echo "== 3. the fix, once you are sure nobody needs the slot: drop it, then checkpoint so old segments are removed"
+psql -qAtc "select pg_drop_replication_slot('forgotten')" &gt;/dev/null
+psql -qAtc "checkpoint"
+psql -Atc "select 'WAL the server must keep after the checkpoint and the drop: '||pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), redo_lsn)) from pg_control_checkpoint()"
+psql -Atc "select 'slots left: '||count(*) from pg_replication_slots"
+psql -qAtc "drop table wal_burn"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. a slot created for a replica that never connected; the primary now keeps WAL for it
+== 2. what the monitoring query of chapter 22 shows
+ slot_name | active | wal_status | retained_wal 
+-----------+--------+------------+--------------
+ forgotten | f      | reserved   | 384 MB
+(1 row)
+
+== 3. the fix, once you are sure nobody needs the slot: drop it, then checkpoint so old segments are removed
+WAL the server must keep after the checkpoint and the drop: 176 bytes
+slots left: 0</code></pre>
+<ol class="steps">
+<li><strong>The slot is invisible until you look.</strong> No replica, no error, no alert, and the primary quietly keeps WAL: the monitoring query shows <code>forgotten</code> with <code>active = f</code>, status <code>reserved</code>, and <strong>384 MB retained</strong> after three modest bursts. At the peak rate of Chapter 23 (1.4 MB/s) the same slot would hold 5 GB an hour.</li>
+<li><strong>Dropping it frees the primary.</strong> After <code>pg_drop_replication_slot</code> and a checkpoint, the WAL the server must keep fell to 176 bytes, and the slot count to zero. (The files in <code>pg_wal</code> do not vanish at once: the server recycles old segments up to <code>max_wal_size</code>, so check the retained amount and not the directory size.)</li>
+</ol>
+<div class="table-wrap">
+<table>
+<caption>Table 24.2 · Replication problems</caption>
+<thead><tr><th>Symptom</th><th>Check</th><th>Action</th></tr></thead>
+<tbody>
+<tr><td>Disk growing, <code>pg_wal</code> large</td><td>slots: <code>active</code>, retained size; archiver failures</td><td>drop a slot you are <em>certain</em> is abandoned; fix the archiver. Dropping a slot a live replica needs forces a rebuild of that replica</td></tr>
+<tr><td>Replica far behind</td><td>replica load, a long query with conflicts (Chapter 15), network, write burst</td><td>wait if it is a burst and recovering; cancel the long replica query; rebuild if hopelessly behind</td></tr>
+<tr><td>Replica says <code>requested WAL segment has already been removed</code></td><td>the primary no longer has the WAL (no slot, or the slot was invalidated by <code>max_slot_wal_keep_size</code>)</td><td>restore from the WAL archive with <code>restore_command</code>, or rebuild from a base backup (Chapter 14)</td></tr>
+<tr><td>Failover needed but replica is behind</td><td>how many bytes and seconds, and the RPO (Chapter 13)</td><td>an explicit decision: wait for catch-up if the primary is alive, accept the loss if it is not, and write the lost window in the incident log</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Prepare:</strong> set <code>max_slot_wal_keep_size</code> so that a slot cannot fill the disk (a replica then needs rebuilding, which is a better failure), alert on retained WAL and inactive slots (Chapter 22), and have a documented, tested replica rebuild (Chapter 15 took 1.5 s in the lab and hours in production).</p>
+
+<h2 class="sec" id="s24-4"><span class="n">24.4</span>Playbook 3: the runaway query</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Drill 24c · Cancel, then terminate</p>
+<p><strong>You'll</strong> start a deliberately expensive join, find it, cancel it, and then show the case where a cancel is not enough. <strong>Cost:</strong> some CPU for a few seconds. <strong>Clean-up:</strong> nothing remains.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. The slow query is a join of 3,000 tickets against 200,000 with an <code>md5</code> per pair, which would run for minutes.</p>
+</div>
+<pre><code># A runaway query: find it, cancel it politely, then terminate it.
+psql -qc "SELECT pg_stat_statements_reset()" &gt;/dev/null
+( psql -q -c "SELECT count(*) FROM tickets a JOIN tickets b ON a.id &lt; 3000 AND b.id &lt; 200000 WHERE length(md5(a.id::text || b.id::text)) &gt; 0" &gt; /dev/null 2&gt;&amp;1; echo "   (the runaway's client returned)" ) &amp;
+sleep 2
+echo "== 1. find it"
+psql -X &lt;&lt;'SQL'
+SELECT pid, state, clock_timestamp() - query_start AS running_for, wait_event_type, left(query, 55) AS query
+FROM pg_stat_activity WHERE backend_type = 'client backend' AND state = 'active' AND pid &lt;&gt; pg_backend_pid() AND query LIKE '%md5%';
+SQL
+PID=$(psql -Atc "SELECT pid FROM pg_stat_activity WHERE backend_type='client backend' AND state='active' AND query LIKE '%md5%' AND pid &lt;&gt; pg_backend_pid()")
+echo "== 2. cancel it: the query stops (psql exits on the error, so this client also disconnects; a pooled connection would stay open)"
+psql -Atc "SELECT pg_cancel_backend($PID)"
+sleep 1
+psql -Atc "SELECT 'backend $PID exists after the cancel: '||count(*) FROM pg_stat_activity WHERE pid = $PID"
+wait
+echo "== 3. a session that ignores the cancel because it is idle in a transaction: terminate it"
+( printf 'BEGIN;\nLOCK TABLE venues IN ACCESS EXCLUSIVE MODE;\n\\! sleep 30\n' | psql -q &gt; /dev/null 2&gt;&amp;1 ) &amp;
+sleep 1
+PID=$(psql -Atc "SELECT pid FROM pg_stat_activity WHERE state='idle in transaction'")
+psql -Atc "SELECT 'cancel returned: '||pg_cancel_backend($PID)"
+psql -Atc "SELECT 'still there after cancel: '||count(*)||' ('||string_agg(state,'')||')' FROM pg_stat_activity WHERE pid=$PID"
+psql -Atc "SELECT 'terminate returned: '||pg_terminate_backend($PID)"
+sleep 1
+psql -Atc "SELECT 'still there after terminate: '||count(*) FROM pg_stat_activity WHERE pid=$PID"
+psql -Atc "SELECT 'venues readable again: '||count(*) FROM venues"
+wait 2&gt;/dev/null</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. find it
+ pid | state  |   running_for   | wait_event_type |                          query                          
+-----+--------+-----------------+-----------------+---------------------------------------------------------
+ 309 | active | 00:00:02.003841 |                 | SELECT count(*) FROM tickets a JOIN tickets b ON a.id &lt;
+(1 row)
+
+== 2. cancel it: the query stops (psql exits on the error, so this client also disconnects; a pooled connection would stay open)
+t
+   (the runaway's client returned)
+backend 309 exists after the cancel: 0
+== 3. a session that ignores the cancel because it is idle in a transaction: terminate it
+cancel returned: true
+still there after cancel: 1 (idle in transaction)
+terminate returned: true
+still there after terminate: 0
+venues readable again: 50</code></pre>
+<ol class="steps">
+<li><strong>Find it.</strong> One client backend, active for 2 seconds, with its query text. Parallel workers also appear in <code>pg_stat_activity</code>: my first attempt listed three rows and the next call failed on a list of ids, so the script filters on <code>backend_type = 'client backend'</code>. Always pick the leader.</li>
+<li><strong>Cancel first.</strong> <code>pg_cancel_backend(pid)</code> returned <code>t</code>, the query was cancelled and the client returned. <strong>Cancel stops the current query and leaves the session</strong>, the polite option: a pooled application connection stays usable. (In the drill the client was <code>psql -c</code>, which exits on the error, so its backend went away too; the application case differs.)</li>
+<li><strong>Cancel does nothing to an idle session.</strong> A session that is <code>idle in a transaction</code> and holding an <code>ACCESS EXCLUSIVE</code> lock has no running query, so <code>pg_cancel_backend</code> returned <code>true</code> and the session was <strong>still there, still idle in transaction, still holding the lock</strong>. <code>pg_terminate_backend(pid)</code> ended it, the lock was released, and the table became readable again. Terminate is stronger: it drops the connection and rolls back its open transaction, so use it knowingly (a long data load will roll back).</li>
+</ol>
+<p>The rule: <strong>cancel what is running, terminate what is stuck or idle while holding locks</strong>, and always read the query text and the user before you do either. Then find out why it ran (a report with no timeout, a missing index, a bad plan after an upgrade), and fix that with <code>statement_timeout</code> on the role (Chapter 12), not by relying on a person with a console. Do not kill the autovacuum workers or the WAL sender: they are doing important work, and cancelling an anti-wraparound vacuum is the way to turn a problem into an outage.</p>
+
+<h2 class="sec" id="s24-5"><span class="n">24.5</span>Playbook 4: transaction-id wraparound</h2>
+<p><strong>The rule behind it.</strong> Every transaction that writes gets a 32-bit transaction id. Row visibility compares ids, so ids are only meaningful within about two billion of the current one. To keep old rows visible forever, <strong>vacuum freezes</strong> them, marking them as older than every transaction (Chapter 10). If the oldest unfrozen row gets too old, PostgreSQL protects the data by refusing new write transactions, which is wraparound protection, and the fix is a long vacuum with writes off. According to the documentation the server starts warning when about 40 million transactions remain and stops accepting commands that assign new ids at about 3 million. I did not (and could not) run a database to that point: the following drill is about the numbers you watch and what freezing does.</p>
+<pre><code># Wraparound: what holds back the freeze horizon, and what freezing does. (The real limit is 2 billion transactions: not reachable in a lab.)
+echo "== 1. the oldest unfrozen transaction, per table (top 3)"
+psql -X &lt;&lt;'SQL'
+SELECT c.relname, age(c.relfrozenxid) AS xid_age
+FROM pg_class c WHERE c.relkind = 'r' AND c.relnamespace = 'public'::regnamespace ORDER BY 2 DESC LIMIT 3;
+SQL
+echo "== 2. what can hold the horizon back: a session with an old snapshot, a slot, a replica with feedback"
+( printf 'BEGIN ISOLATION LEVEL REPEATABLE READ;\nSELECT count(*) FROM venues;\n\\! sleep 8\n' | psql -q &gt; /dev/null 2&gt;&amp;1 ) &amp;
+sleep 1
+psql -X &lt;&lt;'SQL'
+SELECT 'open transaction' AS holder, pid::text AS id, age(backend_xmin) AS xmin_age FROM pg_stat_activity WHERE backend_xmin IS NOT NULL AND pid &lt;&gt; pg_backend_pid()
+UNION ALL SELECT 'replication slot', slot_name, age(xmin) FROM pg_replication_slots WHERE xmin IS NOT NULL
+UNION ALL SELECT 'prepared transaction', gid, age(transaction) FROM pg_prepared_xacts;
+SQL
+wait
+echo "== 3. freezing resets a table's age"
+psql -qAtc "select 'tickets xid_age before: '||age(relfrozenxid) from pg_class where relname='tickets'"
+TIMEFORMAT="   VACUUM (FREEZE) tickets took %R s"; time psql -qc "VACUUM (FREEZE) tickets"
+psql -qAtc "select 'tickets xid_age after:  '||age(relfrozenxid) from pg_class where relname='tickets'"
+echo "== 4. the settings that decide when autovacuum freezes, and when the server starts refusing"
+psql -Atc "select name||' = '||setting from pg_settings where name in ('autovacuum_freeze_max_age','vacuum_freeze_min_age','vacuum_failsafe_age')"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. the oldest unfrozen transaction, per table (top 3)
+     relname      | xid_age 
+------------------+---------
+ seat_sales       |  772299
+ seat_sales_naive |  772295
+ capacity         |  772269
+(3 rows)
+
+== 2. what can hold the horizon back: a session with an old snapshot, a slot, a replica with feedback
+      holder      | id  | xmin_age 
+------------------+-----+----------
+ open transaction | 523 |        0
+(1 row)
+
+== 3. freezing resets a table's age
+tickets xid_age before: 772211
+   VACUUM (FREEZE) tickets took 2.626 s
+tickets xid_age after:  0
+== 4. the settings that decide when autovacuum freezes, and when the server starts refusing
+autovacuum_freeze_max_age = 200000000
+vacuum_failsafe_age = 1600000000
+vacuum_freeze_min_age = 50000000</code></pre>
+<ol class="steps">
+<li><strong>The age is per table.</strong> The oldest tables were 772,299 transactions old. The limit that triggers an anti-wraparound autovacuum is <code>autovacuum_freeze_max_age = 200,000,000</code>, so these tables are at 0.4% of it, and the hard stop is around ten times further.</li>
+<li><strong>What holds the horizon back.</strong> An open transaction with an old snapshot, a replication slot, a replica with <code>hot_standby_feedback</code>, a forgotten <em>prepared transaction</em> (<code>pg_prepared_xacts</code>, Chapter 20). The query lists them. The drill's open transaction is brand new (age 0), so it is not holding anything back yet; in an incident you look for large ages. Any of them prevents vacuum from freezing, no matter how often vacuum runs.</li>
+<li><strong>Freezing resets the age.</strong> <code>VACUUM (FREEZE) tickets</code> took 2.6 s on the 345 MB table, and its age went from 772,211 to <strong>0</strong>. On a multi-terabyte table that takes hours, which is why wraparound is an emergency to avoid, and not one to meet.</li>
+<li><strong>The settings:</strong> <code>vacuum_freeze_min_age</code> 50 million, <code>autovacuum_freeze_max_age</code> 200 million, and <code>vacuum_failsafe_age</code> 1.6 billion, the point at which vacuum drops its politeness (cost delays and index cleanup) to finish quickly.</li>
+</ol>
+<div class="table-wrap">
+<table>
+<caption>Table 24.3 · If the alert fires</caption>
+<thead><tr><th>Step</th><th>Action</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Find the oldest tables and databases by age (Chapter 22 query 6 and the lab's first query).</td></tr>
+<tr><td>2</td><td>Find and remove what holds the horizon back: terminate the old transaction, drop the abandoned slot, roll back the prepared transaction, turn off replica feedback.</td></tr>
+<tr><td>3</td><td>Make sure an anti-wraparound autovacuum is running on the worst table, and do not cancel it. If it is not, run <code>VACUUM (FREEZE, VERBOSE)</code> on that table yourself, with a generous <code>maintenance_work_mem</code> (Chapter 12).</td></tr>
+<tr><td>4</td><td>If the server is already refusing writes (the message names the database and tells you to vacuum), follow the documentation: stop traffic and vacuum in single-user mode if you cannot connect. This is the situation to prevent.</td></tr>
+<tr><td>5</td><td>Afterwards: why was vacuum behind? A long transaction, a slot, a setting too timid for the write rate, a table too big for its schedule (Chapters 10, 19).</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s24-6"><span class="n">24.6</span>Other playbook pages worth writing</h2>
+<ul>
+<li><strong>"Too many clients" (Chapter 11):</strong> look at connections by state, find the application pool that grew, check the pooler's waiting clients.</li>
+<li><strong>"A migration is stuck" (Chapters 9, 17):</strong> find it in the lock queue, cancel it (it holds nothing yet), and retry with <code>lock_timeout</code>.</li>
+<li><strong>"Slow after an upgrade" (Chapter 18):</strong> was statistics gathered? Compare plans of the top queries.</li>
+<li><strong>"A table was dropped or deleted by mistake" (Chapter 14):</strong> point-in-time recovery to a copy, and repair, do not replace.</li>
+<li><strong>"A credential leaked" (Chapter 16):</strong> rotate first, then check the logs and what the role could do.</li>
+<li><strong>"The primary is gone" (Chapter 15):</strong> fence it, promote the best replica, redirect clients, rebuild the old one as a replica.</li>
+</ul>
+<p>Each page has the same shape: <em>symptom</em>, <em>how to confirm</em> (a query), <em>first safe action</em>, <em>what not to do</em>, <em>who to tell</em>, <em>follow-up</em>. Keep it short enough to read while stressed.</p>
+
+<h2 class="sec" id="s24-7"><span class="n">24.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>On a managed service you cannot log in to the machine, delete files, or run <code>pg_ctl</code>, so some playbook steps change shape. <strong>Full disk:</strong> you grow the storage through the console or API (check whether the instance can be modified while it is under pressure, and that storage changes have a cooldown before the next one), instead of deleting a ballast file; many services can autoscale storage up to a limit you set, and can also stop accepting writes at a threshold, so find out your service's behaviour in a drill. <strong>Slots:</strong> SQL works unchanged; some services show retained WAL as a metric, and a few cap it for you. <strong>Terminating sessions:</strong> <code>pg_terminate_backend</code> works for sessions of your own role, and an admin role can usually terminate others; check which role can do what, <em>before</em> the incident. <strong>Wraparound:</strong> the views and the vacuum are yours, and some providers add their own alerting and warn in their consoles; Aurora and others document their own settings and behaviours. <strong>Failover and restore</strong> are provider operations (Chapters 14 and 15) with their own timing, which you measure. The translation table is in <a href="#appB">Appendix B</a>.</p>
+</div>
+
+<h2 class="sec" id="s24-8"><span class="n">24.8</span>After the incident: the report</h2>
+<p>A post-incident report exists to change the system, not to find someone to blame. Use the same template every time so that people learn to read it:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 24.4 · A post-incident report template</caption>
+<thead><tr><th>Section</th><th>Contents</th></tr></thead>
+<tbody>
+<tr><td>Summary</td><td>two sentences: what broke, who was affected, for how long</td></tr>
+<tr><td>Impact</td><td>customers, orders, money, data lost (against the RPO), duration (against the RTO)</td></tr>
+<tr><td>Timeline</td><td>times in one time zone: when it started, when it was detected, each action and its result, when it ended</td></tr>
+<tr><td>Detection</td><td>how did we find out? Could the monitoring have told us sooner? (Chapter 22)</td></tr>
+<tr><td>Causes</td><td>the chain, not one cause: trigger, and the conditions that let it become an incident</td></tr>
+<tr><td>What went well, what did not</td><td>luck included: where did we get lucky?</td></tr>
+<tr><td>Actions</td><td>each with an owner and a date; at least one that removes a class of problem, not just this instance</td></tr>
+</tbody>
+</table>
+</div>
+<p>Run the drills of this chapter once a quarter, with a new on-call engineer driving. An incident rehearsed in a lab is a five-minute event on the night.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: the forgotten slot</p>
+<p>Rafaela's timeline, in her report: 10:55 replica rebuild started; 11:00 the slot began to retain WAL; 15:05 the disk alert fires (the projection said 19:00); 15:08 the oldest slot found, <code>replica_2b</code>, inactive since 10:57; 15:11 she asks the team channel whether anyone needs it, and Tiago finds the rebuild ticket, which had failed on a typo in <code>primary_conninfo</code>; 15:14 slot dropped; 15:16 retained WAL falls from 71 GB to a few MB and the disk graph turns; 15:40 the replica is rebuilt properly. <strong>Impact:</strong> none for customers; the volume reached 78% full. <strong>Detection:</strong> the March alert did its job, seven hours before a full disk. <strong>Actions:</strong> <code>max_slot_wal_keep_size</code> set to 40 GB, owner Rafaela, by Friday; the rebuild script now drops its slot if it fails, owner Tiago; the drill for the full disk added to the quarterly schedule. Under <em>where we got lucky</em> she writes: <em>it happened on a Thursday afternoon, not on a Friday of an on-sale.</em></p>
+</aside>
+
+<h2 class="sec" id="s24-9"><span class="n">24.9</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 24.5 · Incident mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Deleting files from <code>pg_wal</code> to free space</td><td>a corrupted cluster that cannot start</td><td>drop slots, fix archiving, grow the volume</td></tr>
+<tr><td>Diagnosing while the outage continues</td><td>longer downtime</td><td>stabilise first (cancel, terminate, failover), diagnose after</td></tr>
+<tr><td>Terminating when a cancel would do</td><td>rolled-back work, dropped pooled connections</td><td>cancel first, terminate if it persists or is idle in a transaction</td></tr>
+<tr><td>Killing an anti-wraparound autovacuum</td><td>the wraparound problem comes back, closer</td><td>leave it running; remove what blocks it</td></tr>
+<tr><td>Dropping a slot without checking its consumer</td><td>a replica that must be rebuilt</td><td>ask, look at the slot's name and history, then drop</td></tr>
+<tr><td>No ballast, no growable volume</td><td>no safe way to make room</td><td>a ballast file, online growth, a threshold alert</td></tr>
+<tr><td>Not writing things down during the incident</td><td>a reconstructed timeline and a repeated mistake</td><td>a running log with times in the channel</td></tr>
+<tr><td>A report that finds a person to blame</td><td>people hide the next problem</td><td>blameless, actions with owners and dates</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum24">
+  <h2 class="sec" id="sum24"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Triage in order:</strong> what changed; is it up and reachable; who waits for whom; what is running; is a resource exhausted; is replication or backup stuck; then deeper. Stabilise first, write down everything.</li>
+    <li><strong>Disk full:</strong> in the drill the writes failed with <code>could not extend file … No space left on device</code> while the server stayed up; a ballast file bought the room to recover. Common causes: slots, archiver failures, temp files, growth. Never delete from <code>pg_wal</code>.</li>
+    <li><strong>Slots:</strong> an unused slot retained 384 MB from three bursts and drops to nothing once dropped. Alert on retained WAL, and cap it with <code>max_slot_wal_keep_size</code>.</li>
+    <li><strong>Runaway queries:</strong> <code>pg_cancel_backend</code> stops the query and keeps the session; it does nothing to an idle-in-transaction session holding a lock, which needs <code>pg_terminate_backend</code>. Pick the leader process, not a parallel worker.</li>
+    <li><strong>Wraparound:</strong> ids are 32-bit, vacuum freezes rows; the server protects itself by refusing writes near the limit (documented, not run). Watch age per table; find what holds the horizon back; <code>VACUUM (FREEZE)</code> took 2.6 s and reset a 772,211-old table to 0.</li>
+    <li>Write playbook pages with the same shape, run the drills quarterly, and write blameless reports with owners and dates.</li>
+    <li>On managed services the steps change (grow storage, not delete files; check who may terminate sessions) and need a drill of their own.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Triage</dt><dd>Deciding quickly where to look first, in a fixed order, during an incident.</dd>
+    <dt>Ballast file</dt><dd>A file kept on a volume only to be deleted in an emergency to create free space.</dd>
+    <dt>Retained WAL</dt><dd>WAL that the server must keep for a slot or the archive; it grows when they stall.</dd>
+    <dt>pg_cancel_backend</dt><dd>Stops a session's current query and leaves the session open.</dd>
+    <dt>pg_terminate_backend</dt><dd>Ends a session, rolling back its open transaction.</dd>
+    <dt>Freezing</dt><dd>Marking old rows as visible to everyone so transaction ids can be reused.</dd>
+    <dt>Wraparound protection</dt><dd>The server refusing write transactions when old unfrozen rows approach the id limit.</dd>
+    <dt>Post-incident report</dt><dd>A blameless write-up of an incident with a timeline, causes and actions.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>The volume is full and someone proposes deleting the oldest files in <code>pg_wal</code>. Why is that dangerous, and what do you do instead? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Those files may be needed for crash recovery, replicas or the archive; removing them can make the cluster unable to start. Free space by dropping an abandoned slot, fixing the archiver, deleting a ballast file or unrelated data, or growing the volume.</p></details>
+    </li>
+    <li>
+      <p>You call <code>pg_cancel_backend</code> on a session holding a lock, and the lock is still held. Why, and what next? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The session is idle in a transaction, so there is no running query to cancel. Use <code>pg_terminate_backend</code> after checking who it is, accepting that its transaction rolls back.</p></details>
+    </li>
+    <li>
+      <p>Retained WAL for slot <code>replica_2b</code> is 71 GB and growing, and the replica has been down for hours. What do you check before dropping it? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>That nobody needs it: the rebuild ticket or owner, whether the replica is expected to come back, and that its loss only costs a rebuild. Then drop it, confirm retained WAL falls, and rebuild properly.</p></details>
+    </li>
+    <li>
+      <p>Wraparound age is rising although autovacuum runs often. What are the usual causes? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Something holds the horizon back, so vacuum cannot freeze: a long-open transaction or old snapshot, an abandoned replication slot, a replica with feedback, or a forgotten prepared transaction. Find it with the horizon-holder query and remove it.</p></details>
+    </li>
+    <li>
+      <p>Why is the first action in the triage list "what changed?" <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Most incidents are caused by the most recent change (a deploy, a migration, a setting, a job, a traffic shift), so checking it is cheap and usually decisive.</p></details>
+    </li>
+    <li>
+      <p>Write the five lines of the playbook page for "disk will fill within hours". <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Symptom: the projection alert. Confirm: sizes of <code>pg_wal</code>, slots with retained WAL, archiver failures, temp bytes. First safe action: drop an abandoned slot or fix the archiver, or grow the volume. Do not: delete files from the data or WAL directories. Tell: the channel and the owner of any slot or job; follow up with a cap on slot WAL.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/routine-vacuuming.html#VACUUM-FOR-WRAPAROUND">preventing transaction ID wraparound failures</a>, <a href="https://www.postgresql.org/docs/16/functions-admin.html#FUNCTIONS-ADMIN-SIGNAL">server signaling functions</a>, and <a href="https://www.postgresql.org/docs/16/warm-standby.html#STREAMING-REPLICATION-SLOTS">replication slots</a>.</li>
+    <li>Any public collection of post-incident reviews, for the habit of reading them; the best are blameless and specific.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch23">23 · Capacity planning and cost</a></div>
+  <div><span>Next</span><a href="#ch25">25 · Capstone: Stagedoor's databases end to end</a></div>
+</nav>

@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Splitting a database · Running PostgreSQL in Production</title>
+<meta name="description" content="Payments on their own, and what you lose when a transaction cannot span two databases.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 7</a> · <a href="index.html">Running PostgreSQL in Production</a></span><span>Part V · Chapter 20</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part V · Change and scale</p>
+  <p class="chno">20</p>
+  <h1>Splitting a database</h1>
+  <p class="promise">At some point someone says "payments should have its own database". It is sometimes right, and always more expensive than it sounds, because a transaction cannot span two databases, a foreign key cannot cross them, and a join becomes a network call. This chapter shows exactly what stops working, then the two patterns that replace it: the outbox for consistency and the foreign table for reading.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Decide when a database should be split, and for which reasons.</li><li>Name what you lose: cross-database joins, foreign keys and atomic transactions.</li><li>Use the outbox pattern and idempotency keys to keep two databases consistent.</li><li>Use <code>postgres_fdw</code> for reads, and recognise the plan that drags a whole table across.</li><li>Explain, in a page, what sharding is and why it is the last resort.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="02-transactions-and-isolation.html">Chapter 2</a> (transactions), <a href="03-types-and-constraints.html">Chapter 3</a> (constraints) and <a href="18-major-upgrades.html">Chapter 18</a> (logical replication).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>35 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>one instance or several, in Section 20.7</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Tuesday 8 February 2028. Inês Carvalho, who came from a bank's payments team, brings Sasha a proposal: the payment service should have its own database, its own access list, its own backups and its own release schedule, so that a bug in the ticketing schema can never touch a card reference and an auditor can be shown one small system. Sasha agrees with every reason on the list. "Now tell me what you will give up," she says. "Every query that joins orders to payments. The foreign key from payment to order. And the idea that an order and its payment either both exist or neither does." Inês has thought about the first two. Nobody has thought about the third.</p>
+</aside>
+
+<h2 class="sec" id="s20-1"><span class="n">20.1</span>Reasons that survive the cost</h2>
+<p class="lead">A separate database buys isolation. Good reasons for it are ones where isolation is the thing you want:</p>
+<ul>
+<li><strong>Security and compliance scope.</strong> Fewer people, roles and networks touch the sensitive data, and an audit covers one system (Chapter 16).</li>
+<li><strong>Blast radius.</strong> A runaway query, a bad migration or a lock queue (Chapter 9) in one service cannot stall the other.</li>
+<li><strong>Different workloads.</strong> A write-heavy event stream beside a read-heavy catalogue needs different settings, instance sizes and vacuum behaviour.</li>
+<li><strong>Different owners and release cadence.</strong> One team owns the schema end to end.</li>
+</ul>
+<p>Bad reasons: "microservices should not share a database" as a slogan, or "the database is slow" (look at the plans first, Chapters 5 to 7), or "we might need to scale one day" (vertical scaling and replicas go a long way, Chapter 15). The cost of splitting is paid forever, so the benefit has to be concrete. A cheaper intermediate step is to split by <em>schema</em> and <em>role</em> inside one database: separate owners, grants and search paths (Chapter 16), no operational change, and you keep joins and transactions.</p>
+
+<h2 class="sec" id="s20-2"><span class="n">20.2</span>What stops working</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 20 · Two databases, side by side</p>
+<p><strong>You'll</strong> create a <code>stagedoor_payments</code> database beside <code>stagedoor</code> in the same cluster, seed it with 100,000 payments for existing orders, and try to use the two together. <strong>Cost:</strong> little disk. <strong>Clean-up:</strong> <code>lab/ch20_cleanup.sh</code> drops the database, the outbox table and the two test orders.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. Both databases live in one cluster, which is the cheapest place to practise: it changes nothing about the rules, since a database is the boundary, not the server.</p>
+</div>
+<pre><code># a payments database beside the ticketing one, in the same cluster
+psql -qc "DROP DATABASE IF EXISTS stagedoor_payments" 2&gt;/dev/null
+psql -qc "CREATE DATABASE stagedoor_payments"
+psql -q -d stagedoor_payments &lt;&lt;'SQL'
+CREATE TABLE payments (
+  id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  order_id        bigint NOT NULL,            -- an order in the ticketing database: no foreign key is possible
+  amount          numeric(10,2) NOT NULL CHECK (amount &gt; 0),
+  idempotency_key text NOT NULL UNIQUE,       -- the same request twice is one charge
+  status          text NOT NULL DEFAULT 'captured',
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+SQL
+psql -q -d stagedoor &lt;&lt;'SQL'
+DROP TABLE IF EXISTS outbox;
+CREATE TABLE outbox (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  order_id bigint NOT NULL, amount numeric(10,2) NOT NULL,
+  idempotency_key text NOT NULL UNIQUE,
+  sent_at timestamptz
+);
+SQL
+psql -Atc "select datname from pg_database where datname like 'stagedoor%' order by 1"
+# seed 100,000 payments for orders that exist in the ticketing database (copied through a file: the databases cannot see each other)
+psql -d stagedoor -c "\copy (select id, total, 'seed-'||id from orders where id &lt;= 100000) to '/var/tmp/pglab/out/ch20_seed.csv' csv"
+psql -d stagedoor_payments -c "\copy payments(order_id, amount, idempotency_key) from '/var/tmp/pglab/out/ch20_seed.csv' csv"
+psql -d stagedoor_payments -Atc "select 'payments seeded: '||count(*) from payments"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>stagedoor
+stagedoor_payments
+COPY 100000
+COPY 100000
+payments seeded: 100000</code></pre>
+<p>Note the payments table: <code>order_id</code> has no foreign key (it cannot), and <code>idempotency_key</code> is <code>UNIQUE</code>, for a reason Section 20.4 explains. Now try to use the two databases together:</p>
+<pre><code>\pset pager off
+\echo == 1. two databases are two worlds: no cross-database query
+SELECT count(*) FROM stagedoor_payments.public.payments;
+\echo == 2. so no join, no foreign key and no transaction spans them
+\c stagedoor_payments
+SELECT count(*) FROM stagedoor.public.orders;
+\c stagedoor
+\echo == 3. two-phase commit is the textbook answer, and it is off by default
+SHOW max_prepared_transactions;
+BEGIN;
+PREPARE TRANSACTION 'x';
+ROLLBACK;
+\echo == 4. postgres_fdw: read the other database as foreign tables (for reports, not for consistency)
+CREATE EXTENSION IF NOT EXISTS postgres_fdw;
+DROP SERVER IF EXISTS pay_srv CASCADE;
+CREATE SERVER pay_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host '/tmp', port '5433', dbname 'stagedoor_payments');
+CREATE USER MAPPING FOR CURRENT_USER SERVER pay_srv OPTIONS (user 'postgres');
+CREATE SCHEMA IF NOT EXISTS pay;
+IMPORT FOREIGN SCHEMA public LIMIT TO (payments) FROM SERVER pay_srv INTO pay;
+SELECT o.id AS order_id, o.total, p.amount, p.status
+FROM orders o JOIN pay.payments p ON p.order_id = o.id
+WHERE o.id BETWEEN 10 AND 13 ORDER BY o.id;
+\echo -- what the foreign table asks the other database to do
+EXPLAIN (VERBOSE, COSTS OFF) SELECT sum(amount) FROM pay.payments WHERE status = 'captured';
+EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF) SELECT o.id FROM orders o JOIN pay.payments p ON p.order_id = o.id WHERE o.id BETWEEN 10 AND 13;
+DROP SCHEMA pay CASCADE;
+DROP SERVER pay_srv CASCADE;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>Pager usage is off.
+== 1. two databases are two worlds: no cross-database query
+ERROR:  cross-database references are not implemented: "stagedoor_payments.public.payments"
+LINE 1: SELECT count(*) FROM stagedoor_payments.public.payments;
+                             ^
+== 2. so no join, no foreign key and no transaction spans them
+You are now connected to database "stagedoor_payments" as user "postgres".
+ERROR:  cross-database references are not implemented: "stagedoor.public.orders"
+LINE 1: SELECT count(*) FROM stagedoor.public.orders;
+                             ^
+You are now connected to database "stagedoor" as user "postgres".
+== 3. two-phase commit is the textbook answer, and it is off by default
+ max_prepared_transactions 
+---------------------------
+ 0
+(1 row)
+
+BEGIN
+ERROR:  prepared transactions are disabled
+HINT:  Set max_prepared_transactions to a nonzero value.
+WARNING:  there is no transaction in progress
+ROLLBACK
+== 4. postgres_fdw: read the other database as foreign tables (for reports, not for consistency)
+NOTICE:  extension "postgres_fdw" already exists, skipping
+CREATE EXTENSION
+NOTICE:  server "pay_srv" does not exist, skipping
+DROP SERVER
+CREATE SERVER
+CREATE USER MAPPING
+CREATE SCHEMA
+IMPORT FOREIGN SCHEMA
+ order_id | total | amount |  status  
+----------+-------+--------+----------
+       10 | 25.00 |  25.00 | captured
+       11 | 25.00 |  25.00 | captured
+       12 | 25.00 |  25.00 | captured
+       13 | 25.00 |  25.00 | captured
+(4 rows)
+
+-- what the foreign table asks the other database to do
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: (sum(amount))
+   Relations: Aggregate on (pay.payments)
+   Remote SQL: SELECT sum(amount) FROM public.payments WHERE ((status = 'captured'))
+ Query Identifier: 2463274981909952226
+(5 rows)
+
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Hash Join (actual rows=4 loops=1)
+   Output: o.id
+   Inner Unique: true
+   Hash Cond: (p.order_id = o.id)
+   -&gt;  Foreign Scan on pay.payments p (actual rows=100000 loops=1)
+         Output: p.id, p.order_id, p.amount, p.idempotency_key, p.status, p.created_at
+         Remote SQL: SELECT order_id FROM public.payments
+   -&gt;  Hash (actual rows=4 loops=1)
+         Output: o.id
+         Buckets: 1024  Batches: 1  Memory Usage: 9kB
+         -&gt;  Index Only Scan using orders_pkey on public.orders o (actual rows=4 loops=1)
+               Output: o.id
+               Index Cond: ((o.id &gt;= 10) AND (o.id &lt;= 13))
+               Heap Fetches: 0
+ Query Identifier: -8793846737340698471
+ Planning Time: 0.183 ms
+ Execution Time: 67.588 ms
+(17 rows)
+
+NOTICE:  drop cascades to foreign table pay.payments
+DROP SCHEMA
+NOTICE:  drop cascades to user mapping for postgres on server pay_srv
+DROP SERVER</code></pre>
+<ol class="steps">
+<li><strong>No cross-database queries.</strong> <code>cross-database references are not implemented</code>, from either side. Even in the same cluster, a connection belongs to one database. Joins, subqueries and foreign keys across the boundary are impossible.</li>
+<li><strong>No atomic transaction across them.</strong> A transaction is a property of one connection to one database. The textbook answer, two-phase commit (<code>PREPARE TRANSACTION</code>), is switched off by default: <code>max_prepared_transactions</code> is 0 and the statement fails with <code>prepared transactions are disabled</code>. It can be turned on, but a prepared transaction that nobody finishes holds locks and blocks vacuum indefinitely, and it needs a transaction manager outside PostgreSQL to be safe. Most teams choose a different design (Section 20.4) instead.</li>
+<li><strong><code>postgres_fdw</code> lets one database <em>read</em> the other</strong> as foreign tables. The four-row join of orders to payments worked and returned the matching amounts. This is the tool for reports and ad-hoc checks, not for application logic, because it is a network call with no shared transaction.</li>
+<li><strong>The plan to watch for.</strong> A simple aggregate is pushed down: the remote server received <code>SELECT sum(amount) FROM public.payments WHERE status = 'captured'</code> and sent back one row. But the join with a filter on <code>orders</code> was <em>not</em> pushed down: the remote query was <code>SELECT order_id FROM public.payments</code>, and the foreign scan returned <strong>100,000 rows</strong> to find four matches (67 ms for a query that should be a lookup). A foreign table is only as good as the part of the query it can send over. Check <code>EXPLAIN (VERBOSE)</code> for <code>Remote SQL:</code> every time, and put filters on the foreign table's own columns.</li>
+</ol>
+
+<h2 class="sec" id="s20-3"><span class="n">20.3</span>How to split</h2>
+<p>Moving a service's tables out has the same shape as the migration (Chapter 17) and the upgrade (Chapter 18):</p>
+<ol class="steps">
+<li><strong>Draw the boundary on the data.</strong> List the payment service's tables, and every query and foreign key that crosses it. Each crossing is something to remove, replace by an API call, or replicate.</li>
+<li><strong>Break the foreign keys first,</strong> while it is still one database. Keep an index on the referencing column; keep the rule in the application and check it with a periodic query.</li>
+<li><strong>Move the access path.</strong> Make the payment service the only writer of its tables, and everything else call it through its API or read through a view (Chapter 16).</li>
+<li><strong>Copy the data</strong> with logical replication (Chapter 18), a dump (Chapter 13) for a small table, or a batched copy (Chapter 17), keeping it in step until the cutover.</li>
+<li><strong>Cut over the writer,</strong> then the readers. Keep the old tables, read-only, for a while before dropping them.</li>
+</ol>
+<p>Two things to avoid. A <strong>shared "reference" table</strong> that both sides read creates a hidden coupling: replicate it or expose it as an API. And a split done in one weekend, with no way back, is the sort of migration that makes the case for staying together.</p>
+
+<h2 class="sec" id="s20-4"><span class="n">20.4</span>Staying consistent: the outbox and idempotency</h2>
+<p>The third thing Sasha mentioned is the hard one. An order is created in the ticketing database, and a payment must then be created in the payments database. With one database that was one transaction. With two it is two operations, and a process can die between them. Lab 20b shows the failure and the fix.</p>
+<pre><code># Orders and payments in two databases: what a crash between the two writes does, and the outbox that fixes it.
+M="psql -d stagedoor -Atc"; PAY="psql -d stagedoor_payments -Atc"
+$PAY "truncate payments restart identity" &gt;/dev/null
+$M "truncate outbox restart identity" &gt;/dev/null
+echo "== 1. the naive way: commit the order, then call payments; the process dies in between"
+FAN=$($M "select id from fans limit 1"); EV=$($M "select id from events limit 1")
+ORDER_ID=$($M "insert into orders(fan_id, event_id, status, total) values ($FAN, $EV, 'pending', 80.00) returning id" | head -1)
+echo "   order $ORDER_ID committed in the ticketing database. (crash)   payments rows: $($PAY "select count(*) from payments where order_id=$ORDER_ID")"
+echo "   -&gt; a pending order nobody will ever charge, and no row anywhere says so"
+echo "== 2. with an outbox: the order and the intent to charge commit together"
+$M "begin; insert into orders(fan_id, event_id, status, total) values ($FAN, $EV, 'pending', 80.00); insert into outbox(order_id, amount, idempotency_key) select currval(pg_get_serial_sequence('orders','id')), 80.00, 'order-'||currval(pg_get_serial_sequence('orders','id')); commit;" &gt;/dev/null
+$M "select 'outbox rows waiting: '||count(*) from outbox where sent_at is null"
+echo "== 3. the worker sends them, and crashes after the payment but before marking sent; it runs again"
+worker() {
+  $M "select order_id||'|'||amount||'|'||idempotency_key from outbox where sent_at is null order by id" | while IFS='|' read o a k; do
+    $PAY "insert into payments(order_id, amount, idempotency_key) values ($o, $a, '$k') on conflict (idempotency_key) do nothing returning 'charged order '||order_id" | grep -v '^INSERT' || echo "   payment for order $o already exists, not charged again"
+    [ "$1" = crash ] &amp;&amp; { echo "   (worker crashes before marking the row sent)"; return; }
+    $M "update outbox set sent_at = now() where idempotency_key = '$k'" &gt;/dev/null
+  done
+}
+worker crash
+echo "   -- the retry:"
+worker ok
+$PAY "select 'payments rows for the order: '||count(*) from payments where idempotency_key like 'order-%'"
+$M "select 'outbox rows still waiting: '||count(*) from outbox where sent_at is null"
+echo "== 4. the safety net: the same request twice cannot charge twice"
+$PAY "insert into payments(order_id, amount, idempotency_key) values (1, 80, 'order-dup')" &gt;/dev/null
+$PAY "insert into payments(order_id, amount, idempotency_key) values (1, 80, 'order-dup')" 2&gt;&amp;1 | head -2</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. the naive way: commit the order, then call payments; the process dies in between
+   order 1019158 committed in the ticketing database. (crash)   payments rows: 0
+   -&gt; a pending order nobody will ever charge, and no row anywhere says so
+== 2. with an outbox: the order and the intent to charge commit together
+outbox rows waiting: 1
+== 3. the worker sends them, and crashes after the payment but before marking sent; it runs again
+charged order 1019159
+   (worker crashes before marking the row sent)
+   -- the retry:
+   payment for order 1019159 already exists, not charged again
+payments rows for the order: 1
+outbox rows still waiting: 0
+== 4. the safety net: the same request twice cannot charge twice
+ERROR:  duplicate key value violates unique constraint "payments_idempotency_key_key"
+DETAIL:  Key (idempotency_key)=(order-dup) already exists.</code></pre>
+<ol class="steps">
+<li><strong>The naive way loses a payment silently.</strong> The order committed, the process "died", and the payments table has 0 rows for it: a pending order that no code will ever look at again. No error was raised anywhere.</li>
+<li><strong>The outbox pattern</strong> makes the <em>intent</em> part of the first transaction: the order and a row in an <code>outbox</code> table commit together (one database, so they are atomic). Nothing is lost: there is now a durable record that a payment is owed ("outbox rows waiting: 1").</li>
+<li><strong>A worker delivers it.</strong> It reads unsent outbox rows, calls the payments database, and then marks the row sent. If it crashes between the last two steps (as it did here after charging order 1019159), the row stays unsent and the worker will try again. <strong>Delivery is therefore at least once, not exactly once.</strong></li>
+<li><strong>Idempotency makes "at least once" safe.</strong> The retry sent the same request with the same <code>idempotency_key</code>, and <code>INSERT … ON CONFLICT (idempotency_key) DO NOTHING</code> found it: "payment for order 1019159 already exists, not charged again". The table holds one payment, and the outbox is empty.</li>
+<li><strong>The unique constraint is the backstop.</strong> Even a bug that bypasses the <code>ON CONFLICT</code> cannot create a second charge: the database rejects it with <code>duplicate key value violates unique constraint "payments_idempotency_key_key"</code>. A constraint is a rule the database enforces (Chapter 3).</li>
+</ol>
+<p>The same key is what you send to an external payment provider (most of them accept an idempotency key header) so that a retry after a timeout does not charge the card twice. Three rules make the pattern work: <strong>write the outbox row in the same transaction as the business change; deliver with retries; make every receiver idempotent.</strong> The other half of a payment, the failure case (the charge fails, so the order must be cancelled), is a <em>saga</em>: a sequence of steps each with a compensating action, which is application design and not a database feature. I did not run a saga in the lab. Also not run: a change-data-capture setup (reading the outbox through logical decoding, with a tool such as Debezium) instead of a polling worker, which is the usual way to scale the pattern.</p>
+
+<h2 class="sec" id="s20-5"><span class="n">20.5</span>Reading across: foreign tables and replicas</h2>
+<p>For reports, the finance team wants orders and payments together. Options, in order of how much trouble they cause:</p>
+<ul>
+<li><strong>A replica or warehouse that copies both</strong> (logical replication, Chapter 18, from each database into a reporting database; or an export to a warehouse). The reporting database can join them, and queries do not touch production.</li>
+<li><strong><code>postgres_fdw</code></strong> for small, filtered queries, with the pushdown caveat of Lab 20a. Give it a read-only role on the remote side, and put a <code>statement_timeout</code> on it.</li>
+<li><strong>An API call</strong> from the service that needs the data, with its own caching.</li>
+</ul>
+<p>Whatever you choose, the reporting copy is <em>eventually</em> consistent with production: define how stale it may be and say so on the report.</p>
+
+<h2 class="sec" id="s20-6"><span class="n">20.6</span>Sharding in one page</h2>
+<p>Splitting by <em>service</em> gives each service its own database. <strong>Sharding</strong> splits <em>one</em> table's rows across many databases by a key (for example, the venue id), so that each database holds a fraction of the data and handles a fraction of the traffic. It is the answer when a single primary can no longer take the write load or hold the data, and it is expensive in every dimension: every query needs the shard key or must visit every shard; transactions and joins across shards are the same problem as in this chapter; rebalancing data when you add a shard is hard; and every operation in this handbook now has to be done per shard.</p>
+<p>Before sharding: add indexes and fix queries (Chapters 5 to 7); partition (Chapter 19); use bigger hardware (storage and memory first); add replicas for reads (Chapter 15); move cold data out. Most companies never need it. If you do, the options are application-level sharding (you choose the shard in code), a PostgreSQL extension such as Citus, or a different distributed database. I did not run any of these, and this section is a map and not a recommendation.</p>
+
+<h2 class="sec" id="s20-7"><span class="n">20.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>A "database" here means a PostgreSQL <em>database</em> inside an instance, and the isolation rules of Section 20.2 are the same on every provider. The provider question is whether the new database lives in the <strong>same instance</strong> or a <strong>new one</strong>. Same instance: nothing to pay or operate, the two share CPU, memory, connections and the failure domain, so a runaway query in one still slows the other. This gets you schema ownership and access control, but not blast-radius isolation. New instance: real isolation, its own backups, its own settings and its own bill (including a minimum cost, Chapter 23), and one more thing to patch, monitor and fail over. Check what your provider allows for extensions such as <code>postgres_fdw</code> and for cross-instance networking (they usually permit it, and it needs the right security-group or firewall rules). The ticketing database and the payments database stay on Amazon RDS for Stagedoor, as separate instances. The translation table is in <a href="appendix-b-managed-translation.html">Appendix B</a>.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: what they decide</p>
+<p>The decision record, written by Sasha and signed by Inês on Tuesday 15 March 2028, is two pages. They <strong>split</strong>: payments get their own RDS instance, because of the audit scope and the venue chain's questionnaire, and not for speed. They <strong>give up</strong> the foreign key (replaced by a nightly query that lists payments whose order does not exist, expected to return nothing, with a page if it does not) and the joins (finance gets a reporting replica that copies both databases). They <strong>add</strong> an outbox in the ticketing database and an idempotency key on every payment request, including the ones sent to the payment provider. The first crash test, in April, kills the worker between the charge and the mark; the retry does nothing, as designed. Tiago's question at the review: "And if the payment is declined?" Sasha: "Then the order is cancelled by the next step, and that step can fail too. That's the part we will write a runbook for." Chapter 24 has it.</p>
+</aside>
+
+<h2 class="sec" id="s20-8"><span class="n">20.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 20.1 · Splitting mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Splitting because it sounds modern</td><td>joins, constraints and transactions lost for nothing</td><td>a concrete isolation reason; or schemas and roles first</td></tr>
+<tr><td>Calling the second database after the commit, with no outbox</td><td>a crash leaves an order with no payment, silently</td><td>write the intent in the same transaction</td></tr>
+<tr><td>Retrying without idempotency</td><td>double charges</td><td>idempotency key, unique constraint, <code>ON CONFLICT DO NOTHING</code></td></tr>
+<tr><td>Using <code>postgres_fdw</code> joins in the request path</td><td>a whole remote table dragged over the network (100,000 rows for 4)</td><td>filter on the remote side; replicate for reporting; an API call</td></tr>
+<tr><td>Turning on two-phase commit without a transaction manager</td><td>stuck prepared transactions hold locks and block vacuum</td><td>outbox and sagas</td></tr>
+<tr><td>Dropping the foreign key and not checking the rule</td><td>orphans accumulate unnoticed</td><td>a scheduled consistency query that alerts</td></tr>
+<tr><td>Two services writing the same tables</td><td>the split exists only on paper</td><td>one writer per table, others through an API</td></tr>
+<tr><td>Sharding early</td><td>the cost of every future change multiplied by the shard count</td><td>indexes, partitioning, replicas, bigger machine first</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum20">
+  <h2 class="sec" id="sum20"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Split a database for <strong>isolation</strong> (security scope, blast radius, different workloads, ownership), not for fashion or speed. Splitting by schema and role is a cheaper first step.</li>
+    <li>Across databases there are <strong>no joins, foreign keys or transactions</strong>: <code>cross-database references are not implemented</code>. Two-phase commit is off by default (<code>max_prepared_transactions = 0</code>) and risky.</li>
+    <li>The <strong>outbox pattern</strong> records the intent in the same transaction as the business change; a worker delivers it at least once; <strong>idempotency keys</strong> with a unique constraint make retries safe. In the lab a retry created no second payment.</li>
+    <li><code>postgres_fdw</code> reads another database; check <code>Remote SQL</code> in the plan. An unfiltered join pulled all 100,000 payments for four matches. Prefer a reporting replica for joins.</li>
+    <li>Plan the move like a migration: draw the boundary, drop foreign keys first, one writer per table, copy with replication or batches, cut over writer then readers.</li>
+    <li>Sharding splits one table across databases; it is the last resort, after indexes, partitioning, replicas and bigger hardware. Not run here.</li>
+    <li>On a managed service decide: same instance (cheap, shared fate) or a new instance (real isolation, more to run).</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Outbox pattern</dt><dd>Writing a message to a table in the same transaction as a change, and delivering it afterwards with retries.</dd>
+    <dt>Idempotency key</dt><dd>A unique identifier of a request that lets the receiver recognise and ignore a repeat.</dd>
+    <dt>At-least-once delivery</dt><dd>A guarantee that a message is delivered one or more times, never lost, possibly repeated.</dd>
+    <dt>Two-phase commit</dt><dd>A protocol to commit one transaction across several databases, via <code>PREPARE TRANSACTION</code>.</dd>
+    <dt>Foreign data wrapper</dt><dd>A mechanism to query external data, such as another database, as if it were local tables.</dd>
+    <dt>postgres_fdw</dt><dd>The foreign data wrapper for other PostgreSQL databases.</dd>
+    <dt>Saga</dt><dd>A sequence of local transactions, each with a compensating action to undo it if a later step fails.</dd>
+    <dt>Sharding</dt><dd>Splitting one table's rows across several databases by a key.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Name the three things a team gives up when moving payments to a separate database. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Joins across the boundary, foreign keys across it, and atomic transactions that include both databases.</p></details>
+    </li>
+    <li>
+      <p>In Lab 20b the worker crashed after the charge but before marking the outbox row sent. Why was nobody charged twice? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The retry used the same idempotency key, and the payments table's unique constraint with <code>ON CONFLICT DO NOTHING</code> recognised it as a repeat. Delivery is at least once; idempotency turns that into an effect of exactly one charge.</p></details>
+    </li>
+    <li>
+      <p>A report joins <code>orders</code> to a foreign table and takes 60 seconds. What do you look at in the plan, and what are two fixes? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The <code>Remote SQL</code> line: it probably fetches the whole remote table because the join and filter were not pushed down. Fix by filtering on the foreign table's own columns, or by replicating both databases into a reporting database and joining there.</p></details>
+    </li>
+    <li>
+      <p>Why isn't "turn on two-phase commit" the usual answer to cross-database consistency? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>A prepared transaction holds its locks and blocks vacuum until it is finished, and if the coordinator dies it can be stuck for a long time; it needs an external transaction manager to be safe. The outbox plus idempotency is simpler and more robust for most systems.</p></details>
+    </li>
+    <li>
+      <p>The foreign key from payments to orders cannot exist any more. How do you still protect the rule? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Enforce it in the code that creates payments (the order exists when the request is accepted), and run a scheduled consistency query that lists payments whose order does not exist, expecting no rows, with an alert if it finds some.</p></details>
+    </li>
+    <li>
+      <p>Write the case against sharding the tickets table in 2028 in three sentences. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>One primary with replicas has plenty of headroom, and the cheaper steps (indexes, partitioning, more memory and storage, moving cold data) are not exhausted. Sharding adds cross-shard transactions and joins, rebalancing and per-shard operations to every task. Until measurements show the primary cannot carry the write load, the cost is not justified.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/postgres-fdw.html">postgres_fdw</a>, <a href="https://www.postgresql.org/docs/16/sql-prepare-transaction.html">PREPARE TRANSACTION</a> and <a href="https://www.postgresql.org/docs/16/sql-insert.html">INSERT … ON CONFLICT</a>.</li>
+    <li>Pattern write-ups on the transactional outbox and sagas; the Citus project's documentation if sharding is on the table.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="19-partitioning.html">19 · Partitioning and archiving</a></div>
+  <div><span>Next</span><a href="21-managed-postgres.html">21 · Managed PostgreSQL compared</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 7 · Running PostgreSQL in Production</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

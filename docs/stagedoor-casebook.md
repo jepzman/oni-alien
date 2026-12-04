@@ -534,3 +534,65 @@ the platform group only on Mon 6 Mar 2028, Handbook 4).
   bucket deleted), recovery drill (Mon 6 Dec, 22 minutes), change freeze Mon 6 – Mon 13 Dec enforced by the apply
   job; the on-sale on **Fri 10 Dec 2027** (Handbook 4, chapter 1): the infrastructure held; the six slow minutes
   were scaling, which Handbook 4 tells.
+
+## 7. Handbook 7 · Running PostgreSQL in Production (2026–2028)
+
+Outline and plan: `docs/HANDOFF-handbook-7-postgres.md`. Facts below are canon once a chapter is written. Already canon from other
+books: see section 3 of that handoff. Lab scripts: `docs/postgres-lab/`. Dates are checked against a calendar.
+
+### Parts I–II (ch. 1–8), written 2026-12-03
+
+- **Ch. 1 (Thu 12 Mar 2026):** Sasha starts Tiago's database education on a whiteboard; `door-1` runs PostgreSQL 13 (community support ended
+  Nov 2025). Tiago runs a scratch cluster on his laptop on port 5433. The seat-holds table is bigger than it should be: vacuum behind since a
+  long report the month before. Wiki line: *a row is a list of versions; if a table is big and shrinks nothing, ask who is holding the garbage.*
+- **Ch. 2 (Fri 24 Apr 2026, 10:00 on-sale; found Sat 9 May):** Quinta Dourada at Teatro Aliança, Coimbra (fictional): 411 tickets in nine
+  minutes. At the door on 9 May two fans hold row C, seat 14; the two orders are 31 ms apart (check-then-insert in the app, no constraint). Mon 11 May:
+  nine double-sold seats found, one buyer per seat refunded, then three changes: a partial unique index (one live ticket per seat per event) with
+  insert-first and a "seat just taken" message; seat holds with `FOR UPDATE SKIP LOCKED`; a retry loop for serialization failures and deadlocks only
+  (three tries, 0–50 ms random delay). Sasha rejects `SERIALIZABLE` everywhere: *a constraint is a rule the database enforces.*
+- **Ch. 3 (Wed 17 Feb 2027, Spain launch weeks away):** Tiago (venue tools team) sees opening night at Sala Cobre, Madrid (fictional) shown as
+  doors 20:00 instead of 21:00: `starts_at` was a `timestamp` and the Lisbon-time app read it as Lisbon time. The 2023 venues table also allowed
+  capacity 0 and a CSV import left `country = 'Portugal'`. Fri 19 Feb: one migration (timestamptz, `venues.timezone`, two CHECKs). Wiki: *if it's a
+  rule of the business, it belongs in the schema, with a name.* Ch. 17 tells how the type change was done online.
+- **Ch. 4 (Mon 8 Mar 2027, two weeks; whiteboard review Fri 19 Mar):** schema version 2 (venues, seats, events, fans, orders, tickets, seat_holds;
+  `docs/postgres-lab/schema.sql`). Two known gaps written down: a ticket or hold can name a seat from a different venue than its event.
+- **Ch. 5 (Tue 4 May 2027):** Diogo Ramos (Fans lead) reports the "My tickets" page collapsing during on-sales. The query takes 160 ms on staging,
+  reads 19,050 pages for four rows; Sasha: 300 page loads a second means 48 cores. Team habit: a pull request that touches a query shows its plan.
+- **Ch. 6 (Thu 6 May 2027):** the two indexes (0.08 ms, 26 pages). Measured write cost: 100,000 inserts about 17 times slower with five indexes than
+  with none (50 ms against 850). Staging had one unread index and one duplicate. Rule: every new index goes in with the plan that needs it; every
+  quarter someone reads `pg_stat_user_indexes`.
+- **Ch. 7 (Tue 18 May 2027):** Inês Carvalho (just joined, Venues lead): the venue dashboard takes four seconds; the ORM issues 25 queries. Tiago's
+  one-join version was 23 times slower (53.6 ms against 2.3 ms) because `door-4` still has `random_page_cost = 4.0`; at 1.1 the join takes 2.4 ms.
+  Sasha changes it cluster-wide in the next maintenance window; Tiago's join ships because the app will be on RDS (round trips cost more there).
+  Rule: *sort by total time; prove the fix with the same numbers.*
+- **Ch. 8 (Wed 9 Jun 2027; fixes Fri 11 Jun):** venue orders list moves from OFFSET to keyset on `(created_at, id)`; the dashboard header ("12,408,331
+  tickets sold") reads the planner's estimate hourly; the settlement report becomes materialized view `daily_sales`, refreshed concurrently at 04:00
+  Lisbon time from a role with a 5-minute timeout and 64 MB `work_mem`. Reports still run on the primary: a gap closed in ch. 15.
+
+### Parts III–IV (ch. 9–16), written 2026-12-03
+
+All on `door-4` (self-managed PostgreSQL 16, 16 cores); the RDS move is still ahead (Handbooks 5 and 6 own it).
+
+- **Ch. 9 (Tue 29 Jun 2027, 14:10):** a migration (`ALTER TABLE`) waits behind a long report and checkout queues behind the migration. Rules: `lock_timeout` on every migration, no long transactions on the primary, watch the lock queue.
+- **Ch. 10 (Fri 9 Jul 2027):** bloat on the seat-holds table; open snapshots hold back vacuum; HOT updates and fillfactor 70 (376,257 HOT updates against 324).
+- **Ch. 11 (Fri 16 Jul 2027, 10:00 on-sale):** `FATAL: sorry, too many clients already` with 8 app servers x 40 connections against `max_connections = 200`, CPU at 35%. Fix by Sasha: PgBouncer, transaction mode, pool 40, app pools cut to 8; the 6 Aug on-sale peaks at 310 waiting clients for two seconds. Two breakages: a session advisory lock (now `pg_advisory_xact_lock`), a plain `SET` of the time zone (now a role setting).
+- **Ch. 12 (Mon 2 Aug 2027):** Tiago is told to "tune Postgres"; Sasha's rule: no setting without a symptom and a before/after measurement. Seven changes (`random_page_cost = 1.1`, app-role timeouts, `work_mem` 64 MB for `reporting_ro` only, slow-query and lock-wait logging, `max_wal_size = 8GB`); two had no measurable effect and were removed.
+- **Ch. 13 (Thu 12 Aug 2027, 14:07):** a support agent runs a cleanup query on production; the only backup is the 03:00 `pg_dump` (eleven hours lost). Repaired by hand in four hours by two people. Targets written down: **RPO 5 minutes, RTO 1 hour**; WAL archiving to object storage, daily base backup, nightly dump.
+- **Ch. 14 (Mon 16 Aug 2027; drill Fri 20 Aug, 14:00):** Diogo drives, Tiago takes notes. First drill 74 minutes (credentials only on the production host; one night's archive gap; time zone missing from the runbook), second drill 41. (The outline's "four hours became fifteen minutes" is left to the capstone.)
+- **Ch. 15 (Sat 28 Aug 2027, 21:40):** the hypervisor under `door-4` fails during a sold-out scan-in; Rafaela starts the 41-minute restore; the gate runs from the offline scan list. September: streaming replica in the second data centre, slot capped by `max_slot_wal_keep_size`, lag alarm at 30 s; reports and venue partner pages move to it (closes the chapter 8 gap). First failover test: four minutes to leave the old address (the pooler's DNS cache); next test 52 s.
+- **Ch. 16 (Wed 15 Sep 2027):** a researcher reports a staging connection string with a password in a public code sample, pointing at an internet-reachable host holding last month's production data. Nothing taken as far as the logs show. Fixes: rotation, private network, masked staging data, roles `stagedoor_app` / `stagedoor_readonly` / owner role, `pg_hba.conf` with a final `reject`, TLS `verify-full`, row-level security for venue partners with `SET LOCAL`, secret manager.
+
+### Parts V–VI (ch. 17–25), written 2026-12-04
+
+Timeline fix agreed with Handbook 5: production RDS exists in Terraform by Sep 2027 as the *destination* (Handbook 5 ch. 19–20); `door-4` (PostgreSQL 13) stays primary until the cutover in ch. 18.
+
+- **Ch. 17 (Tue 28 Sep 2027, three deploys to Tue 26 Oct):** door team's `scans.scanned_at` is `timestamp` (the Feb mistake again); Sasha: rehearse on a copy. Expand/migrate/contract with a trigger and batched backfill; the "instant" UTC conversion would have shifted local times by an hour. Wiki: *How we change a table*.
+- **Ch. 18 (Tue 5 Oct 2027; cutover Sat 6 Nov 2027, 04:00):** one move: PostgreSQL 13 on `door-4` to PostgreSQL 16 on RDS by logical replication (pg_upgrade --link rehearsed: 11 minutes). Rehearsal found 7 tables without primary keys, one extension missing on RDS, a door-team migration that stalled replication, forgotten sequences. Writes paused 38 s; old server read-only two weeks, off 20 Nov.
+- **Ch. 19 (Thu 18 Nov 2027):** two days after the Spain launch (Tue 16 Nov); Javier's nightly `DELETE` for 13-month scan retention ran three hours; rebuilt as monthly partitions, retention by dump, detach, drop.
+- **Ch. 20 (Tue 8 Feb 2028; decision Tue 15 Mar 2028):** Inês proposes a payments database; Sasha: the order/payment atomicity is what is lost. Payments on their own RDS instance; outbox in ticketing, idempotency keys, reporting replica, nightly orphan check. Crash test in April.
+- **Ch. 21 (Thu 11 Nov 2027; decision record Tue 16 Nov 2027):** after the cutover Joana asks why RDS; Sasha writes the decision record (RDS 16 Multi-AZ, not Aurora: write-spiky workload; exit path = nightly dump + logical replication; review Nov 2028). Aurora is one section.
+- **Ch. 22 (Tue 21 Mar 2028):** the replication-lag alert (183 of 211 pages) trained everyone to ignore it; Sat 18 Mar 02:40 a slot filled the disk to 97% and was seen at 05:15. Alerts rewritten (slot WAL, lag 60 s for 10 min, disk will fill in 4 h, archiver, backup age).
+- **Ch. 23 (Tue 18 Apr 2028):** capacity review for the Fri 14 Jul 2028 on-sale: measured per-purchase cost, 425 bytes and about 1.2 KB WAL; the recorded checkout mix reaches its knee at 1,900/s against a plan of 1,200/s; Sasha's margin rule (peak at half the knee) puts them one instance size up; scale up Thu 13 Jul, down Mon 17 Jul.
+- **Ch. 24 (Thu 20 Jul 2028, 15:05):** the disk alert fires for real: a replica rebuild left slot `replica_2b` retaining 71 GB; dropped 15:14. Rafaela on call, Tiago shadowing (his formal on-call week is Oct 2028, Handbook 4). `max_slot_wal_keep_size` 40 GB.
+- **Ch. 25 (Mon 2 Oct – Mon 16 Oct 2028):** readiness review for Maré (Fri 13 Oct, facts from Handbook 4 ch. 25); database list 31 lines, 26 green; restore drill Tue 3 Oct took 52 min (RTO 1 h); failover test Wed 4 Oct, 41 s; on the day: pooler waiting peak 140, primary CPU 58%, outbox backlog 9,000 during the provider's slow minutes, no double charges, no database page.
+

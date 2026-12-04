@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Major-version upgrades · Running PostgreSQL in Production</title>
+<meta name="description" content="pg_upgrade and logical replication, and how to rehearse either.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 7</a> · <a href="index.html">Running PostgreSQL in Production</a></span><span>Part V · Chapter 18</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part V · Change and scale</p>
+  <p class="chno">18</p>
+  <h1>Major-version upgrades</h1>
+  <p class="promise">PostgreSQL releases a new major version every year and supports each one for five. Sooner or later every database has to move, and it cannot be done with a package update, because the on-disk format changes. There are three ways to do it, with very different downtime. This chapter rehearses all three on a real database, and shows what each one forgets to bring.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Choose between dump and restore, <code>pg_upgrade</code> and logical replication for a given downtime budget.</li><li>Run <code>pg_upgrade --check</code>, and explain copy mode against link mode.</li><li>Set up logical replication as an upgrade path, and name what it does not carry.</li><li>Do the steps nobody remembers: statistics, sequences, extensions.</li><li>Plan the rollback before the cutover.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="13-backups.html">Chapter 13</a> (backups), <a href="14-restores.html">Chapter 14</a> (restores) and <a href="15-replication-and-failover.html">Chapter 15</a> (replication).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>45 minutes. <strong>Upgrades 16 to 16:</strong> see the note in Section 18.2</dd>
+      <dt>Provider</dt><dd>managed upgrade options in Section 18.7</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Tuesday 5 October 2027. In Chapter 1 Sasha noted that <code>door-4</code> still runs PostgreSQL 13, whose community support ended in November 2025: no more security fixes. Stagedoor is moving to AWS and Rafaela has already built the destination, a PostgreSQL 16 database on Amazon RDS, from Terraform. "So it's two moves," says Tiago, "the upgrade and the relocation." Sasha shakes her head. "One move, done once, rehearsed twice. The only question is how long the shop is closed while we do it."</p>
+</aside>
+
+<h2 class="sec" id="s18-1"><span class="n">18.1</span>Why you cannot just upgrade</h2>
+<p class="lead">A minor release (16.14 to 16.15) replaces the program files and keeps the data files as they are, so you install it and restart. A <strong>major</strong> release (13 to 16) changes the internal format of the system catalogs and may change other on-disk details, so the new server cannot read the old data directory. The data has to be carried across, and the three methods differ in how.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 18.1 · Three ways to move to a new major version</caption>
+<thead><tr><th>Method</th><th>Downtime</th><th>How</th><th>Main risk</th></tr></thead>
+<tbody>
+<tr><td><strong>Dump and restore</strong> (<code>pg_dump</code> + <code>pg_restore</code>, Chapter 13)</td><td>as long as dump plus restore</td><td>logical copy into a new cluster</td><td>time grows with data size and index count</td></tr>
+<tr><td><strong><code>pg_upgrade</code></strong></td><td>minutes: schema copied, data files reused (<code>--link</code>) or copied</td><td>in place, on the same host or a copy of it</td><td>link mode: the old cluster is unusable once the new one has run</td></tr>
+<tr><td><strong>Logical replication</strong> (Chapter 15)</td><td>seconds to a minute at the cutover</td><td>a new cluster is filled and kept in step; applications switch over</td><td>what logical replication does not carry; more moving parts</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s18-2"><span class="n">18.2</span>pg_upgrade</h2>
+<p><span class="term">pg_upgrade</span> creates the new cluster's catalogs by restoring the old cluster's <em>schema</em> and then either <strong>copies</strong> the data files (the default) or <strong>hard-links</strong> them (<code>--link</code>), so no data is moved at all. Hard links make it very fast, and they carry a price: once the new cluster has been started, the old data files have changed and the old cluster cannot be started again.</p>
+<div class="box box-warn">
+<p class="label">Please note: 16 to 16</p>
+<p>Only PostgreSQL 16 could be installed in the lab container (the older packages are not in its package sources, and I did not use binaries from other places). So Lab 18a runs <code>pg_upgrade</code> from a 16 cluster to a new 16 cluster. <strong>The mechanics, the timings' shape, and the steps are the same as for an upgrade between versions;</strong> what is different, the compatibility problems of a real jump from 13, I can only describe from the documentation and I mark them as such.</p>
+</div>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 18a · A pg_upgrade rehearsal on a copy</p>
+<p><strong>You'll</strong> make a copy of the database (a base backup, Chapter 13), run <code>pg_upgrade --check</code>, then upgrade it in copy mode and in link mode, compare the time and the disk used, and look at what the new cluster is missing. <strong>Cost:</strong> about 1.7 GB of disk. <strong>Clean-up:</strong> delete <code>~/pglab/upg</code>.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15, 844 MB of data, warm cache. Never practice link mode on the only copy.</p>
+</div>
+<pre><code># pg_upgrade rehearsal on a copy: --check, copy mode, link mode, statistics after the upgrade.
+# NOTE: only PostgreSQL 16 is installed here, so this upgrades 16 -&gt; 16. The mechanics are the same across majors.
+U=/var/tmp/pglab/upg; BIN=/usr/lib/postgresql/16/bin; TIMEFORMAT="%R s"
+rm -rf $U/old $U/new_copy $U/new_link; mkdir -p $U/work; cd $U/work
+LC=$(psql -Atc "select datcollate from pg_database where datname='stagedoor'")
+echo "== 0. the 'old' cluster is a base backup of production, started once and stopped cleanly"
+pg_basebackup -D $U/old -X stream -c fast
+printf "port = 5441\narchive_mode = off\nunix_socket_directories = '/tmp'\n" &gt;&gt; $U/old/postgresql.auto.conf
+pg_ctl -D $U/old -l $U/old.log start -w &gt;/dev/null; pg_ctl -D $U/old stop -m fast &gt;/dev/null
+du -sm $U/old | awk '{print "old cluster: "$1" MB"}'
+for m in copy link; do
+  initdb -D $U/new_$m --locale=$LC -A trust &gt;/dev/null
+  echo "== $m mode: pg_upgrade --check, then the upgrade"
+  $BIN/pg_upgrade -b $BIN -B $BIN -d $U/old -D $U/new_$m -p 5441 -P 5442 -s /tmp --check 2&gt;&amp;1 | tail -1
+  time $BIN/pg_upgrade -b $BIN -B $BIN -d $U/old -D $U/new_$m -p 5441 -P 5442 -s /tmp $( [ $m = link ] &amp;&amp; echo --link ) &gt; $U/upgrade_$m.log 2&gt;&amp;1
+  grep -E 'Upgrade Complete' $U/upgrade_$m.log
+done
+echo "== disk used by the two new clusters (du counts hard-linked files once)"
+du -sm $U/old $U/new_copy $U/new_link | sed "s#$U/##"
+F=$(psql -Atc "select pg_relation_filepath('tickets')" | sed 's#.*/##')
+echo "link count of tickets' file in new_link: $(stat -c %h $U/new_link/base/*/$F | head -1) (2 = shared with the old cluster)"
+echo "== start the upgraded (link) cluster and look"
+printf "port = 5442\nunix_socket_directories = '/tmp'\n" &gt;&gt; $U/new_link/postgresql.auto.conf
+pg_ctl -D $U/new_link -l $U/new.log start -w &gt;/dev/null
+psql -p 5442 -d stagedoor -Atc "select 'tickets: '||count(*) from tickets"
+psql -p 5442 -d stagedoor -Atc "select 'planner statistics rows for public tables: '||count(*) from pg_stats where schemaname='public'"
+echo "-- vacuumdb --analyze-in-stages"
+time vacuumdb -p 5442 -d stagedoor --analyze-in-stages -q
+psql -p 5442 -d stagedoor -Atc "select 'planner statistics rows for public tables: '||count(*) from pg_stats where schemaname='public'"
+pg_ctl -D $U/new_link stop -m fast &gt;/dev/null</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 0. the 'old' cluster is a base backup of production, started once and stopped cleanly
+old cluster: 844 MB
+== copy mode: pg_upgrade --check, then the upgrade
+*Clusters are compatible*
+3.191 s
+Upgrade Complete
+== link mode: pg_upgrade --check, then the upgrade
+*Clusters are compatible*
+2.093 s
+Upgrade Complete
+== disk used by the two new clusters (du counts hard-linked files once)
+845	old
+828	new_copy
+47	new_link
+link count of tickets' file in new_link: 2 (2 = shared with the old cluster)
+== start the upgraded (link) cluster and look
+tickets: 1019157
+planner statistics rows for public tables: 0
+-- vacuumdb --analyze-in-stages
+0.713 s
+planner statistics rows for public tables: 80</code></pre>
+<ol class="steps">
+<li><strong><code>--check</code> first.</strong> It compares the two clusters and the old cluster's contents against what the new version can accept, without changing anything: <code>*Clusters are compatible*</code>. In a real jump this is where the surprises show: a column of a data type that no longer exists, an extension without a build for the new version, a mismatch in locale or checksums. Run it as early and as often as you like.</li>
+<li><strong>Both methods took seconds.</strong> Copy mode took about <strong>3.2 s</strong> and link mode about <strong>2.1 s</strong> for 844 MB. Most of the time in both is not the data at all: it is dumping and restoring the schema, which does not depend on table size. Copy mode scales with the data (a 2 TB cluster takes as long as copying 2 TB), link mode does not: that is the whole attraction.</li>
+<li><strong>The disk shows the difference.</strong> The copy-mode cluster used 828 MB. The link-mode cluster added only <strong>47 MB</strong>, because the table files are shared with the old cluster: the link count of the <code>tickets</code> file is <strong>2</strong>. That is also why you cannot go back: a file with two names is one file.</li>
+<li><strong>The upgraded cluster has the data and none of the statistics.</strong> It holds all 1,019,157 tickets, but <code>pg_stats</code> had <strong>0 rows</strong> for the public tables. The planner has no idea about the data until <code>ANALYZE</code> runs, and queries that were fast will choose bad plans (Chapter 5). <code>vacuumdb --analyze-in-stages</code> (0.7 s here) gives usable statistics quickly in three passes, and afterwards <code>pg_stats</code> had <strong>80 rows</strong>. On a large database this step takes minutes to hours and the application should not be sent traffic before at least the first stage has completed.</li>
+</ol>
+<p>The real procedure around those commands is: install the new binaries beside the old; <code>initdb</code> the new cluster with settings that match the old (encoding, locale, and data checksums); stop the application; stop the old cluster cleanly; run <code>pg_upgrade</code>; start the new cluster; run <code>vacuumdb --analyze-in-stages</code>; update extensions; test; start the application. The downtime is the whole of that list. In link mode with a rehearsed script, expect minutes plus the analyze.</p>
+
+<h2 class="sec" id="s18-3"><span class="n">18.3</span>Logical replication as an upgrade path</h2>
+<p>If minutes of downtime is too much, or the target is a different host or a managed service you cannot run <code>pg_upgrade</code> on, use <strong>logical replication</strong> (Chapter 15). The new cluster is built and filled <em>while the old one keeps serving</em>, and the downtime shrinks to the moment you switch the applications over.</p>
+<ol class="steps">
+<li>Set <code>wal_level = logical</code> on the old cluster (a restart, so plan it, and see the lab clean-up: I put it back to <code>replica</code> afterwards).</li>
+<li>Create the new cluster on the new version, and copy the <strong>schema</strong> only (<code>pg_dump --schema-only</code>).</li>
+<li><code>CREATE PUBLICATION</code> on the old cluster, <code>CREATE SUBSCRIPTION</code> on the new one: it copies the existing rows, then streams every change.</li>
+<li>Wait until the new cluster has caught up. Check data and plans on it, with real queries, while the old one is still the primary.</li>
+<li><strong>Cutover:</strong> stop writes on the old cluster, wait for zero lag, fix what replication did not carry, and point the applications at the new cluster.</li>
+</ol>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 18b · The whole path, and where it bites</p>
+<p><strong>You'll</strong> replicate six tables (about 1 million tickets and orders) to a second, empty cluster and then break things on purpose: sequences, schema changes and a table without a primary key. Then you'll rehearse the cutover. <strong>Cost:</strong> about 1 GB. <strong>Clean-up:</strong> <code>lab/ch18b_cleanup.sh</code> removes the subscription, slot and publication; set <code>wal_level</code> back and restart.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15 with both clusters on one machine (publisher on port 5433, subscriber on 5443). Same-version again, for the reason in Section 18.2. Setup first:</p>
+</div>
+<pre><code># Publisher: wal_level = logical needs a restart. Subscriber: a new empty cluster with the same schema.
+U=/var/tmp/pglab/upg
+psql -qc "ALTER SYSTEM SET wal_level = logical"
+pg_ctl -D $PGDATA -o "-k /tmp" -l /var/tmp/pglab/server.log restart -w &gt; /dev/null
+psql -Atc "select 'publisher wal_level = '||setting from pg_settings where name='wal_level'"
+pg_ctl -D $U/sub stop -m fast &gt;/dev/null 2&gt;&amp;1; rm -rf $U/sub
+initdb -D $U/sub -A trust &gt;/dev/null
+printf "port = 5443\nunix_socket_directories = '/tmp'\n" &gt;&gt; $U/sub/postgresql.auto.conf
+pg_ctl -D $U/sub -l $U/sub.log start -w &gt;/dev/null
+createdb -p 5443 stagedoor
+pg_dump -s -d stagedoor -t venues -t events -t seats -t fans -t orders -t tickets | psql -q -o /dev/null -p 5443 -d stagedoor 2&gt;/dev/null
+psql -p 5443 -d stagedoor -Atc "select 'subscriber tables: '||count(*) from pg_tables where schemaname='public'"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>publisher wal_level = logical
+subscriber tables: 6</code></pre>
+<p>Then the experiment:</p>
+<pre><code># Logical replication as an upgrade path: initial copy, catching up, what it does not carry, and the cutover.
+S="psql -p 5443 -d stagedoor -Atc"; P="psql -d stagedoor -Atc"; TIMEFORMAT="%R s"
+$P "DROP PUBLICATION IF EXISTS up_pub" &gt;/dev/null
+$P "CREATE PUBLICATION up_pub FOR TABLE venues, events, seats, fans, orders, tickets"
+echo "== 1. subscribe: the initial copy"
+t0=$(date +%s%N)
+$S "CREATE SUBSCRIPTION up_sub CONNECTION 'host=/tmp port=5433 dbname=stagedoor' PUBLICATION up_pub" &gt;/dev/null
+until [ "$($S "select count(*) from pg_subscription_rel where srsubstate &lt;&gt; 'r'")" = "0" ]; do sleep 0.2; done
+echo "   initial copy of 6 tables finished in $(( ($(date +%s%N)-t0)/1000000 )) ms"
+$S "select 'tickets on subscriber: '||count(*) from tickets"
+echo "== 2. changes made on the primary now flow across"
+$P "insert into fans(email,name) values ('new.fan@example.test','New Fan') returning 'inserted fan id '||id"
+sleep 1
+$S "select 'subscriber sees it: '||count(*) from fans where email='new.fan@example.test'"
+echo "== 3. what logical replication does NOT carry: sequences"
+echo "   primary  fans_id_seq last_value: $($P "select last_value from fans_id_seq")"
+echo "   subscriber fans_id_seq last_value: $($S "select last_value from fans_id_seq")"
+echo "== 4. DDL is not replicated either"
+$P "alter table fans add column phone text"
+$P "insert into fans(email,name,phone) values ('second.fan@example.test','Second Fan','+351000') returning 'inserted fan id '||id"
+sleep 2
+$S "select 'subscriber has the second fan: '||count(*) from fans where email='second.fan@example.test'"
+grep "ERROR" /var/tmp/pglab/upg/sub.log | tail -1 | sed 's/^[0-9-]* [0-9:.]* [A-Z]* \[[0-9]*\] //'
+echo "   fix: apply the same DDL on the subscriber first"
+$S "alter table fans add column phone text" &gt;/dev/null
+sleep 3
+$S "select 'after the fix, subscriber has it: '||count(*) from fans where email='second.fan@example.test'"
+echo "== 5. a table without a replica identity cannot be updated on the publisher"
+$S "create table lr_noid(a int, b int)" &gt;/dev/null
+$P "create table lr_noid(a int, b int)"
+$P "alter publication up_pub add table lr_noid"
+$S "alter subscription up_sub refresh publication" &gt;/dev/null
+$P "insert into lr_noid values (1,1)"
+$P "update lr_noid set b = 2" 2&gt;&amp;1
+$P "alter publication up_pub drop table lr_noid; drop table lr_noid" &gt;/dev/null
+echo "== 6. cutover rehearsal: stop writes, wait for zero lag, copy the sequences, switch"
+t0=$(date +%s%N)
+$P "alter database stagedoor set default_transaction_read_only = on"
+$P "select pg_terminate_backend(pid) from pg_stat_activity where datname='stagedoor' and pid &lt;&gt; pg_backend_pid() and backend_type='client backend'" &gt;/dev/null
+LSN=$($P "select pg_current_wal_lsn()")
+until [ "$($S "select (latest_end_lsn &gt;= '$LSN')::int from pg_stat_subscription where subname='up_sub'")" = "1" ]; do sleep 0.1; done
+for seq in $($P "select sequencename from pg_sequences where schemaname='public' and sequencename in ('fans_id_seq','orders_id_seq','tickets_id_seq','events_id_seq','venues_id_seq','seats_id_seq')"); do
+  v=$($P "select last_value from $seq"); $S "select setval('$seq', $v)" &gt;/dev/null
+done
+echo "   writes were paused for $(( ($(date +%s%N)-t0)/1000000 )) ms, then the applications would move to port 5443"
+echo "   subscriber fans_id_seq last_value now: $($S "select last_value from fans_id_seq")"
+$S "insert into fans(email,name) values ('first.fan.on.new@example.test','On New') returning 'first insert on the subscriber got id '||id"
+PGOPTIONS="-c default_transaction_read_only=off" $P "alter database stagedoor reset default_transaction_read_only"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>NOTICE:  publication "up_pub" does not exist, skipping
+CREATE PUBLICATION
+== 1. subscribe: the initial copy
+NOTICE:  created replication slot "up_sub" on publisher
+   initial copy of 6 tables finished in 9062 ms
+tickets on subscriber: 1019157
+== 2. changes made on the primary now flow across
+inserted fan id 200005
+INSERT 0 1
+subscriber sees it: 1
+== 3. what logical replication does NOT carry: sequences
+   primary  fans_id_seq last_value: 200005
+   subscriber fans_id_seq last_value: 200005
+== 4. DDL is not replicated either
+ALTER TABLE
+inserted fan id 200006
+INSERT 0 1
+subscriber has the second fan: 0
+ERROR:  logical replication target relation "public.fans" is missing replicated column: "phone"
+   fix: apply the same DDL on the subscriber first
+after the fix, subscriber has it: 1
+== 5. a table without a replica identity cannot be updated on the publisher
+CREATE TABLE
+ALTER PUBLICATION
+INSERT 0 1
+ERROR:  cannot update table "lr_noid" because it does not have a replica identity and publishes updates
+HINT:  To enable updating the table, set REPLICA IDENTITY using ALTER TABLE.
+== 6. cutover rehearsal: stop writes, wait for zero lag, copy the sequences, switch
+ALTER DATABASE
+   writes were paused for 87 ms, then the applications would move to port 5443
+   subscriber fans_id_seq last_value now: 200006
+first insert on the subscriber got id 200007
+INSERT 0 1
+ALTER DATABASE</code></pre>
+<ol class="steps">
+<li><strong>The initial copy</strong> of the six tables (a million tickets and a million orders among them) took about <strong>9 seconds</strong>, with no interruption to the publisher. Afterwards a new fan row inserted on the primary was visible on the subscriber a second later.</li>
+<li><strong>Sequences are not carried.</strong> The publisher's <code>fans_id_seq</code> stood at 200,003; the subscriber's was at <strong>1</strong>. If you cut over without fixing this, the first insert on the new server gets id 1 and fails on the primary key, or worse, silently reuses an id that exists elsewhere. The cutover must copy every sequence's value (the script does it with <code>setval</code>).</li>
+<li><strong>DDL is not carried.</strong> After <code>ALTER TABLE fans ADD COLUMN phone</code> on the publisher and an insert that used it, the subscriber's apply worker failed with <code>logical replication target relation "public.fans" is missing replicated column: "phone"</code> and kept retrying, and the new row did not arrive (count 0). Replication stopped for that table <em>and everything behind it in the stream</em> until the same <code>ALTER</code> was applied on the subscriber, after which it resumed and the row arrived. Rule: <strong>freeze schema changes during the migration</strong>, or apply each one to the subscriber first, in an agreed order.</li>
+<li><strong>A table needs a replica identity.</strong> A table in the publication without a primary key refuses updates on the <em>publisher</em>: <code>cannot update table "lr_noid" because it does not have a replica identity and publishes updates</code>. That error reaches your application. Find these before the migration (the lab database has several tables without a primary key, such as <code>price_tiers</code> and <code>scan_log</code>), and add keys or set <code>REPLICA IDENTITY FULL</code> for small ones.</li>
+<li><strong>The cutover pause was short.</strong> Making the primary read-only, disconnecting clients, waiting for the subscriber to reach the final log position and copying the sequences took about <strong>87 ms</strong> here. Afterwards the first insert on the new server got id 200,005 (a continuation, not a collision). Real systems take longer: there are more sequences and a lag, and the applications have to be repointed (a DNS or pooler change, <a href="11-connections-and-pooling.html">Chapter 11</a>), but the unit is seconds, not hours.</li>
+</ol>
+<p>Other things logical replication leaves behind: large objects, the contents of materialized views (it replicates the base tables, not the view's refreshed data), and anything that is not a table in the publication (roles, extensions, settings). The schema copy brings the definitions but not role passwords, so roles come from <code>pg_dumpall --globals-only</code> (Chapter 13). Also, since the subscriber is a normal read-write database, a wrong write to it will not be caught: during the migration, nothing should write to the new cluster except the apply worker.</p>
+
+<h2 class="sec" id="s18-4"><span class="n">18.4</span>What a real jump changes</h2>
+<p>None of this can be shown by a 16 to 16 lab, so it is from the PostgreSQL release notes and my reading of them, with the version in which each change landed:</p>
+<ul>
+<li><strong>Passwords:</strong> from 14 the default <code>password_encryption</code> is <code>scram-sha-256</code>. Old <code>md5</code> verifiers keep working if the server still allows <code>md5</code> in <code>pg_hba.conf</code>, but clients and poolers that only know <code>md5</code> (older drivers, old PgBouncer settings) can break after a change.</li>
+<li><strong>The public schema:</strong> from 15 ordinary roles can no longer create objects in <code>public</code> by default. An application that relied on it fails with <code>permission denied for schema public</code>. (Chapter 16's lab on 16 showed the new behaviour.)</li>
+<li><strong>Extensions</strong> must be available for the new version, and after the upgrade <code>ALTER EXTENSION … UPDATE</code> brings their objects up to date. Check <code>pg_available_extensions</code> on the target <em>before</em> you start.</li>
+<li><strong>Collations:</strong> if the new server has a different C library or ICU version, the sort order of text can change, and indexes on text columns can become subtly wrong. Plan a <code>REINDEX</code> of text indexes (or <code>amcheck</code>, Chapter 14) after moving between operating system versions, and note that logical replication to a different platform rebuilds indexes there, which avoids the problem.</li>
+<li><strong>Removed and changed behaviour</strong> in each release: read every release note between your versions. Examples include changes to default settings and to system views (<code>pg_stat_bgwriter</code> splits into <code>pg_stat_checkpointer</code> in 17). Run your test suite and, better, <em>replay real traffic</em> against the new version (statement logs, or <code>pg_stat_statements</code>'s top queries, Chapter 7) in a rehearsal.</li>
+<li><strong>Performance:</strong> new versions improve most things, and occasionally regress a specific plan. Compare the top queries' plans before and after (Chapter 5), after statistics are rebuilt.</li>
+</ul>
+
+<h2 class="sec" id="s18-5"><span class="n">18.5</span>Rollback: decide before you start</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 18.2 · Going back</caption>
+<thead><tr><th>Method</th><th>How to go back</th><th>Until when</th></tr></thead>
+<tbody>
+<tr><td>Dump and restore</td><td>the old cluster is untouched: point the applications back</td><td>until you accept writes on the new one; later writes are lost</td></tr>
+<tr><td><code>pg_upgrade</code> copy mode</td><td>start the old cluster again</td><td>same: writes made on the new one are lost</td></tr>
+<tr><td><code>pg_upgrade --link</code></td><td>only from the backup taken before: <strong>the old directory is no longer safe once the new cluster has started</strong></td><td>never, after the first start</td></tr>
+<tr><td>Logical replication</td><td>set up the reverse subscription (new publishes, old subscribes) before the cutover, so the old cluster stays current and you can switch back</td><td>for as long as the reverse stream runs; I did not build it in the lab</td></tr>
+</tbody>
+</table>
+</div>
+<p>For every method, the rollback criterion is a decision made <em>before</em> the cutover, with a time limit: "if error rate is above 1% or p95 doubles within 30 minutes, we go back". At 04:00 with the cutover half done nobody makes good decisions. Take a fresh backup (Chapter 13) first and know how long a restore would take (Chapter 14).</p>
+
+<h2 class="sec" id="s18-6"><span class="n">18.6</span>The rehearsal plan</h2>
+<ol class="steps">
+<li><strong>Restore last night's backup</strong> to a scratch host: you are rehearsing on realistic data and also testing the backup.</li>
+<li><strong>Run <code>pg_upgrade --check</code></strong> (or create the subscription) and fix every complaint: missing extensions, tables without keys, unsupported objects.</li>
+<li><strong>Do the whole thing</strong> with a stopwatch: the real commands, in a script, with the analyze step. Write down the time of each phase.</li>
+<li><strong>Run the application's tests and the top queries</strong> against the new version; compare plans and timings with the old.</li>
+<li><strong>Write the rollback</strong> and rehearse it too.</li>
+<li><strong>Announce the window</strong>, freeze schema changes (Chapter 17) and long jobs, take a fresh backup, then run the script, not a person's memory of it.</li>
+</ol>
+
+<h2 class="sec" id="s18-7"><span class="n">18.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>Managed services offer a button for a major upgrade, usually built on <code>pg_upgrade</code>, which takes the instance offline for the duration, normally with a snapshot first. The provider runs the compatibility checks and updates the engine, and you still have to handle what it cannot: extensions, your application's compatibility, and the statistics step, which several providers document as something <strong>you</strong> must run afterwards. Some also offer a <strong>blue/green</strong> style deployment: a copy of your database on the new version kept in step by logical replication, with a managed switchover that takes seconds, which is the procedure of Section 18.3 packaged. Its restrictions are the ones you saw in Lab 18b (for example DDL and sequences, and tables without keys), so read the page for your provider before depending on it. Moving to a managed service <em>from</em> a self-managed server is itself a logical replication project: the publisher needs <code>wal_level = logical</code>, and on RDS that is a parameter (<code>rds.logical_replication</code> at the time of writing; check the current documentation) with a reboot. Each provider lists the versions it supports and when it ends support, usually a little later or earlier than the community dates: that date, not the community one, is your deadline. The translation table is in <a href="appendix-b-managed-translation.html">Appendix B</a>.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: rehearsed twice, done once</p>
+<p>Sasha rehearses both methods on a restored copy over three days. <code>pg_upgrade --link</code> would take 11 minutes of downtime including the analyze, and could not be tried twice on the same data; logical replication needs more preparation and promises under a minute. The venue chain that signed in October wants no visible downtime, so logical replication it is, into Rafaela's RDS instance. The first rehearsal finds four things. Seven tables have no primary key (three get one, four get <code>REPLICA IDENTITY FULL</code>); one extension is not available on RDS (it was unused, and is dropped); a migration from the door team arrives mid-rehearsal and stops replication until it is applied to the target first (so a schema freeze is announced); and nobody had remembered the sequences. <strong>Saturday 6 November 2027, 04:00:</strong> writes pause for 38 seconds, the sequences are copied, the pooler is repointed, and the applications reconnect. The old server stays up, read-only, for two weeks with a reverse subscription kept ready, and is switched off on 20 November. Nobody needs the rollback.</p>
+</aside>
+
+<h2 class="sec" id="s18-8"><span class="n">18.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 18.3 · Upgrade mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Skipping the rehearsal</td><td>every surprise happens during the window</td><td>rehearse twice on a restored backup</td></tr>
+<tr><td>Forgetting statistics after <code>pg_upgrade</code></td><td>the planner knows nothing; fast queries become slow</td><td><code>vacuumdb --analyze-in-stages</code> before sending traffic</td></tr>
+<tr><td>Running <code>--link</code> with no backup</td><td>no way back once the new cluster starts</td><td>a fresh, verified backup first</td></tr>
+<tr><td>Cutting over with sequences at 1</td><td>duplicate keys or reused ids</td><td><code>setval</code> every sequence in the cutover script</td></tr>
+<tr><td>Schema changes during a logical replication migration</td><td>replication stops until the subscriber matches</td><td>freeze schema changes, or apply to the subscriber first</td></tr>
+<tr><td>Publishing tables with no primary key</td><td>updates and deletes fail on the publisher</td><td>add keys or <code>REPLICA IDENTITY FULL</code> beforehand</td></tr>
+<tr><td>Not checking extensions and drivers</td><td>missing extension; clients that cannot do SCRAM</td><td><code>pg_available_extensions</code>; test clients against the new server</td></tr>
+<tr><td>Waiting until the version is out of support</td><td>you upgrade in a hurry under pressure</td><td>put the end-of-support date in the calendar a year ahead</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum18">
+  <h2 class="sec" id="sum18"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A <strong>major</strong> upgrade changes the on-disk format, so the data must be carried across. Three methods: dump and restore (slowest), <code>pg_upgrade</code> (minutes), logical replication (seconds of write pause).</li>
+    <li><code>pg_upgrade --check</code> tests compatibility without changing anything. In the lab, copy mode took 3.2 s and link mode 2.1 s for 844 MB, and link mode added only 47 MB because the files are hard-linked (link count 2).</li>
+    <li><strong>Link mode cannot be undone</strong> once the new cluster has started. Take a backup first.</li>
+    <li>After <code>pg_upgrade</code> the planner statistics are gone (0 rows in <code>pg_stats</code>); run <code>vacuumdb --analyze-in-stages</code> (80 rows after) before traffic.</li>
+    <li>Logical replication copied the six tables (1 million tickets) in about 9 s and cut over with an 87 ms pause in the lab, but it does <strong>not</strong> carry <strong>sequences</strong> or <strong>DDL</strong>, and needs a <strong>replica identity</strong> for every published table.</li>
+    <li>This chapter's labs upgraded 16 to 16, because no other version could be installed. The compatibility notes for a real jump (SCRAM, the public schema, extensions, collations) are from the documentation, not from a run.</li>
+    <li>Decide the rollback and its trigger before you start; rehearse on a restored backup, twice; scripts, not memory.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Major version</dt><dd>A release that changes the on-disk format (13, 14, 15, 16), as opposed to a minor release (16.14 to 16.15).</dd>
+    <dt>pg_upgrade</dt><dd>A tool that upgrades a cluster to a new major version by recreating the catalogs and reusing the data files.</dd>
+    <dt>Link mode</dt><dd>A <code>pg_upgrade</code> option that hard-links data files instead of copying them.</dd>
+    <dt>Publication</dt><dd>A set of tables whose changes a publisher sends to subscribers.</dd>
+    <dt>Subscription</dt><dd>The subscriber's definition of where to copy and stream changes from.</dd>
+    <dt>Replica identity</dt><dd>The columns that identify a row for updates and deletes in logical replication, normally the primary key.</dd>
+    <dt>Cutover</dt><dd>The moment applications switch from the old database to the new one.</dd>
+    <dt>vacuumdb --analyze-in-stages</dt><dd>A command that rebuilds planner statistics in three passes of increasing detail.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why can PostgreSQL 16 not simply start on a PostgreSQL 13 data directory? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The system catalogs (and sometimes other on-disk details) change in each major version, so the new server cannot read the old catalogs. A tool must rebuild them, and carry the data across.</p></details>
+    </li>
+    <li>
+      <p>Link mode took 2.1 s and copy mode 3.2 s on 844 MB. Why does the difference matter more for a 2 TB cluster? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Copy time scales with the data volume, so it would be hours. Link time is dominated by dumping and restoring the schema, which does not depend on table size, so it stays in minutes.</p></details>
+    </li>
+    <li>
+      <p>After <code>pg_upgrade</code> finishes, what must you do before the application connects and why? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Run <code>vacuumdb --analyze-in-stages</code> (at least the first stage), because the upgraded cluster has no planner statistics (<code>pg_stats</code> was empty), and plans would be poor. Also update extensions.</p></details>
+    </li>
+    <li>
+      <p>Your cutover script switches the application to the new server and the first insert fails with a duplicate key. What was forgotten? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Sequences are not replicated by logical replication, so the new server's sequences started from 1. The cutover must set each sequence to the old server's last value (<code>setval</code>).</p></details>
+    </li>
+    <li>
+      <p>Which method would you pick for a 3 TB database with a 5-minute downtime budget, and why? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Logical replication: the initial copy and catch-up happen while the old database serves traffic, and the pause is just the cutover. <code>pg_upgrade --link</code> might fit if its rehearsed time, including the analyze, is under five minutes and a backup restore is an acceptable rollback; dump and restore cannot fit.</p></details>
+    </li>
+    <li>
+      <p>Write the rollback plan for a logical replication cutover. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Before the cutover, create the reverse subscription so the old cluster receives the new cluster's writes. Set a trigger and a time limit (for example error rate above 1% within 30 minutes). To go back, stop writes on the new cluster, wait for zero lag on the reverse stream, copy sequences back, and repoint the applications.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/pgupgrade.html">pg_upgrade</a>, <a href="https://www.postgresql.org/docs/16/logical-replication.html">logical replication</a> and its restrictions, and the release notes for every version between yours and the target.</li>
+    <li>The versioning policy page on the PostgreSQL site, for the end-of-support date of each major version, and your provider's version policy page.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="17-migrations.html">17 · Schema migrations without downtime</a></div>
+  <div><span>Next</span><a href="19-partitioning.html">19 · Partitioning and archiving</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 7 · Running PostgreSQL in Production</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

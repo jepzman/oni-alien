@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Restores you have tested · Running PostgreSQL in Production</title>
+<meta name="description" content="A restore that took four hours, and the practice that made it fifteen minutes.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 7</a> · <a href="index.html">Running PostgreSQL in Production</a></span><span>Part IV · Chapter 14</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · Survival</p>
+  <p class="chno">14</p>
+  <h1>Restores you have tested</h1>
+  <p class="promise">A backup you have never restored is a hope, not a backup. This chapter runs the full drill on the Stagedoor database: take a base backup, let life go on, make the Chapter 13 mistake on purpose, then restore to the minute before it and repair production with only the rows that were lost. Then it turns the drill into a written runbook with a timed RTO.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Run a point-in-time recovery from a base backup and a WAL archive.</li><li>Choose and set a <code>recovery_target</code> and say what each option does.</li><li>Repair production from a restored copy instead of replacing it.</li><li>Measure an RTO honestly, and explain why a lab number is not one.</li><li>Write the runbook and schedule the drill.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="13-backups.html">Chapter 13</a>, with WAL archiving on and a base backup taken.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>restoring to a new instance, in Section 14.6</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 16 August 2027. Sasha puts a date in the calendar: <em>Friday, 14:00, restore drill</em>, with Diogo driving and Tiago taking notes. The rule is the same as for fire drills: the person who built the backup does not drive, because the person who built it fills in the gaps from memory without noticing. Diogo has the runbook, an empty server and a stopwatch. At 14:00 Sasha deletes a few hundred tickets on purpose.</p>
+</aside>
+
+<h2 class="sec" id="s14-1"><span class="n">14.1</span>Why the drill, and what it proves</h2>
+<p class="lead">A restore can fail in ways a backup job never reports.</p>
+<ul>
+<li>A segment is missing from the archive, because the command failed on Tuesday.</li>
+<li>The credentials to the backup store sit on the dead server.</li>
+<li>The backup is of the wrong cluster, or the right one with the wrong configuration.</li>
+<li>Nobody knows the steps, and the person who did leaves the company.</li>
+<li>The restore works but takes nine hours, not one.</li>
+</ul>
+<p>A drill finds all of these on a Friday afternoon, when they cost nothing.</p>
+
+<h2 class="sec" id="s14-2"><span class="n">14.2</span>The recovery steps</h2>
+<p>A point-in-time recovery has five steps. The first three need no PostgreSQL at all:</p>
+<ol class="steps">
+<li><strong>Stop the damage.</strong> Make sure the bad process cannot run again, and decide the <em>target</em>: the last moment you know was good.</li>
+<li><strong>Restore the base backup</strong> into an empty data directory on a new server (or the same one, with the broken directory moved aside, never deleted).</li>
+<li><strong>Tell it how to recover</strong>: create an empty <code>recovery.signal</code> file in the directory, and set <code>restore_command</code> (how to fetch an archived WAL segment) and a <code>recovery_target_*</code> setting.</li>
+<li><strong>Start PostgreSQL.</strong> It replays WAL from the archive until it reaches the target, then stops replaying.</li>
+<li><strong>Check, then use it.</strong> Verify the data, then promote it, or copy out what you need.</li>
+</ol>
+<div class="table-wrap">
+<table>
+<caption>Table 14.1 · Recovery targets</caption>
+<thead><tr><th>Setting</th><th>Stops at</th><th>When to use it</th></tr></thead>
+<tbody>
+<tr><td><code>recovery_target_time</code></td><td>a timestamp</td><td>"just before 14:06": the usual choice</td></tr>
+<tr><td><code>recovery_target_xid</code></td><td>a transaction id</td><td>you know the bad transaction (from logs or <code>pg_waldump</code>)</td></tr>
+<tr><td><code>recovery_target_lsn</code></td><td>a WAL position</td><td>exact, when you have the LSN</td></tr>
+<tr><td><code>recovery_target_name</code></td><td>a restore point made with <code>pg_create_restore_point()</code></td><td>before a risky migration, create one first</td></tr>
+<tr><td><code>recovery_target = 'immediate'</code></td><td>the first consistent point</td><td>restore the base backup as it was</td></tr>
+<tr><td>(none)</td><td>the end of the archive</td><td>full disaster recovery, as much as survives</td></tr>
+</tbody>
+</table>
+</div>
+<p>Two companion settings matter: <code>recovery_target_inclusive</code> (on by default: whether to include the transaction at the exact target) and <code>recovery_target_action</code> (<code>pause</code> by default, so you can look before committing, <code>promote</code> to open for writes, or <code>shutdown</code>).</p>
+
+<h2 class="sec" id="s14-3"><span class="n">14.3</span>The drill</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 14a · Point-in-time recovery</p>
+<p><strong>You'll</strong> take a base backup, write a marker row, record a target time, delete one event's tickets by mistake, and restore a copy to the moment before the mistake. <strong>You need</strong> the archive from Lab 13b. <strong>Cost:</strong> about 830 MB of disk for the backup and the restored copy. <strong>Clean-up:</strong> the script stops the restored server; delete <code>~/pglab/restore</code> when done.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15; the restored copy runs on port 5434 beside the primary on 5433. The container's clock reads 2026, so the timestamps in the output are not the story's dates.</p>
+</div>
+<pre><code># Point-in-time recovery drill. Run as the postgres user.
+B=/var/tmp/pglab/backup; R=/var/tmp/pglab/restore
+TIMEFORMAT="%R s"
+rm -rf $B/base $R; 
+echo "--- 1. base backup"
+time pg_basebackup -D $B/base -Fp -X stream -c fast
+du -sm $B/base | awk '{print $1" MB"}'
+echo "--- 2. life goes on, then a mistake"
+psql -Atc "select 'tickets before: '||count(*) from tickets"
+psql -qc "create table if not exists drill_marker(note text, at timestamptz default now())"
+psql -qc "insert into drill_marker(note) values ('good data written after the backup')"
+sleep 2
+T=$(psql -Atc "select to_char(now(),'YYYY-MM-DD HH24:MI:SS.US TZH')")
+echo "recovery target (just before the mistake): $T"
+sleep 2
+psql -Atc "with d as (delete from tickets where event_id = 1 returning 1) select 'accidentally deleted: '||count(*) from d"
+psql -Atc "select 'tickets after the mistake: '||count(*) from tickets"
+psql -qc "select pg_switch_wal()" &gt;/dev/null; sleep 2
+echo "--- 3. restore the base backup and replay WAL up to the target"
+mkdir -m 700 $R; 
+time cp -a $B/base/. $R/
+cat &gt;&gt; $R/postgresql.auto.conf &lt;&lt;CONF
+port = 5434
+restore_command = 'cp /var/tmp/pglab/archive/%f %p'
+recovery_target_time = '$T'
+recovery_target_action = 'promote'
+archive_mode = off
+CONF
+touch $R/recovery.signal
+time pg_ctl -D $R -o "-k /tmp" -l $B/restore.log start -w | tail -1
+echo "--- 4. check the restored copy"
+psql -p 5434 -Atc "select 'tickets in restored copy: '||count(*) from tickets"
+psql -p 5434 -Atc "select 'marker: '||note from drill_marker"
+psql -p 5434 -Atc "select 'in recovery: '||pg_is_in_recovery()"
+grep -E "recovery stopping|redo done|recovery ended|archive recovery complete" $B/restore.log | sed 's/^[0-9-]* [0-9:.]* [A-Z]* \[[0-9]*\] //'
+pg_ctl -D $R stop -m fast | tail -1</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>--- 1. base backup
+8.036 s
+828 MB
+--- 2. life goes on, then a mistake
+tickets before: 1019157
+recovery target (just before the mistake): 2026-12-03 23:19:48.066537 +00
+accidentally deleted: 828
+tickets after the mistake: 1018329
+--- 3. restore the base backup and replay WAL up to the target
+0.306 s
+server started
+0.911 s
+--- 4. check the restored copy
+tickets in restored copy: 1019157
+marker: good data written after the backup
+in recovery: false
+LOG:  recovery stopping before commit of transaction 1675, time 2026-12-03 23:19:50.078309+00
+LOG:  redo done at 1/7E048E58 system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.02 s
+LOG:  archive recovery complete
+server stopped</code></pre>
+<ol class="steps">
+<li><strong>The base backup</strong> of the running database took 8 seconds and was 828 MB. The database stayed online throughout.</li>
+<li><strong>The mistake.</strong> <code>delete from tickets where event_id = 1</code> removed <strong>828 rows</strong>, leaving 1,018,329 of the original 1,019,157. The script recorded a <strong>target time two seconds before the delete</strong> and wrote a marker row <em>before</em> that target, to prove the replay of WAL applies later changes too.</li>
+<li><strong>The recovery settings</strong> are four lines appended to <code>postgresql.auto.conf</code> plus an empty <code>recovery.signal</code>: <code>restore_command</code> (copy a segment from the archive), <code>recovery_target_time</code>, <code>recovery_target_action = 'promote'</code>, and a different <code>port</code> so the copy can run beside the primary.</li>
+<li><strong>The result.</strong> The server logged <code>recovery stopping before commit of transaction 1675</code>, the delete, then <code>archive recovery complete</code>. The restored copy has <strong>1,019,157 tickets</strong> (the full count, including event 1's 828) and the <strong>marker row</strong> written after the backup, which proves that WAL replay carried the database forward from the base backup to the target.</li>
+</ol>
+<p>That is the whole mechanism. Three honest caveats about the timings in that output. The 0.3-second file copy and the 0.9-second start are <strong>not an RTO</strong>: the files were in the operating system's cache on the same disk, and only a few archived segments had to be replayed. A real restore from remote storage of a multi-terabyte base backup, with a day of WAL to replay, takes hours. And the lab restored one small database, with no load on it. Use these numbers for the shape of the procedure, and take your RTO from your own drill.</p>
+
+<h2 class="sec" id="s14-4"><span class="n">14.4</span>Repair, don't replace</h2>
+<p>The restored copy is at the state of 14:06, but production has taken orders for the 40 minutes since. If you swapped the restored copy in as production, you would lose those 40 minutes. Often the better move, when the damage is limited, is to <strong>keep production and copy back only the lost rows</strong> from the restored copy, which is what Sasha and Diogo do here:</p>
+<pre><code># Repair production from the restored copy: only the rows that were deleted.
+R=/var/tmp/pglab/restore; B=/var/tmp/pglab/backup
+pg_ctl -D $R -o "-p 5434 -k /tmp" -l $B/restore2.log start -w &gt;/dev/null
+psql -Atc "select 'production now:  '||count(*)||' tickets, event 1 has '||count(*) filter (where event_id=1) from tickets"
+psql -p 5434 -Atc "select 'restored copy:  '||count(*)||' tickets, event 1 has '||count(*) filter (where event_id=1) from tickets"
+psql -p 5434 -c "\copy (select * from tickets where event_id = 1) to '$B/event1_tickets.csv' csv"
+psql -c "\copy tickets from '$B/event1_tickets.csv' csv"
+psql -Atc "select 'production after repair: '||count(*)||' tickets, event 1 has '||count(*) filter (where event_id=1) from tickets"
+pg_ctl -D $R stop -m fast | tail -1</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>production now:  1018329 tickets, event 1 has 0
+restored copy:  1019157 tickets, event 1 has 828
+COPY 828
+COPY 828
+production after repair: 1019157 tickets, event 1 has 828
+server stopped</code></pre>
+<p>Production went from 1,018,329 tickets to 1,019,157, and event 1 has its 828 tickets again. This needed care in a real system: the rows' identity values came along with the data, so any new rows created since would not collide; foreign keys needed the parent rows to still exist; and anything <em>derived</em> from those tickets (cached counts, search indexes, emails already sent) is not repaired by restoring them. When the damage is wide, replacing production with the restored copy (and replaying lost orders from other sources) is the right call. Decide in advance who may make that call.</p>
+<p>The corruption check is a different drill. <code>pg_amcheck</code> (the <code>amcheck</code> extension) reads tables and indexes looking for structural damage, which a restore can carry over from the source:</p>
+<pre><code>pg_verifybackup /var/tmp/pglab/backup/base
+psql -qc "CREATE EXTENSION IF NOT EXISTS amcheck"
+TIMEFORMAT="pg_amcheck: %R s"
+time pg_amcheck -d stagedoor --heapallindexed -j 4 &amp;&amp; echo "pg_amcheck: no corruption found"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>backup successfully verified
+pg_amcheck: 1.329 s
+pg_amcheck: no corruption found</code></pre>
+<p>The base backup verified against its manifest, and the amcheck run (with <code>--heapallindexed</code>, which also checks that every heap row is in its indexes) found no corruption. The lab server runs with <code>data_checksums</code> off (the default), so page-level checksums, which let PostgreSQL detect silent disk corruption on read, were not in play. For a production cluster, enable them at <code>initdb</code> time, or on an existing cluster with <code>pg_checksums</code> while it is stopped. I did not run <code>pg_checksums</code> for this chapter.</p>
+
+<h2 class="sec" id="s14-5"><span class="n">14.5</span>Measure the RTO, and write the runbook</h2>
+<p>The drill's real output is a stopwatch and a document. Time each phase separately, from the moment the decision is made:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 14.2 · The phases of a restore, to time one by one</caption>
+<thead><tr><th>Phase</th><th>Typical cost</th><th>How to shorten it</th></tr></thead>
+<tbody>
+<tr><td>Decide, find the runbook, get access</td><td>minutes to hours, the one nobody measures</td><td>a written runbook; credentials not on the failed host</td></tr>
+<tr><td>Provision a server</td><td>minutes (or none, with a standby)</td><td>infrastructure as code; a spare</td></tr>
+<tr><td>Copy the base backup</td><td>size ÷ network speed</td><td>a recent backup; parallel, compressed, same region</td></tr>
+<tr><td>Replay WAL</td><td>depends on the write rate since the backup</td><td>more frequent base backups; faster storage</td></tr>
+<tr><td>Verify and cut over</td><td>minutes</td><td>a scripted check, and a change to the connection string or DNS</td></tr>
+<tr><td>Warm-up</td><td>caches start cold</td><td>expect slow queries for a while; <code>pg_prewarm</code> exists</td></tr>
+</tbody>
+</table>
+</div>
+<p>The runbook should fit on a page and be usable by someone who is tired and has not seen it before. Stagedoor's has these headings, each with exact commands and the names of the people who hold access: <em>when to use it</em>; <em>who decides</em>; <em>find the target time</em>; <em>where the backups are and how to reach them</em>; <em>the restore commands</em>; <em>how to verify</em> (row counts, <code>pg_amcheck</code>, a smoke query for each important table); <em>how to switch over</em>; <em>how to tell the customers</em>; <em>the measured times from the last drill</em>.</p>
+<ol class="steps">
+<li><strong>Schedule it.</strong> Monthly at first, then quarterly; after every change to the backup setup, the major version or the hosting.</li>
+<li><strong>Rotate the driver.</strong> Anyone on call should have done it once.</li>
+<li><strong>Automate the verification.</strong> A job that restores last night's backup, replays the WAL, runs <code>pg_amcheck</code> and a few row-count checks, and pages on failure, gives you a drill every night.</li>
+<li><strong>Record the result</strong> in the runbook: the date, the time per phase, what broke, what was fixed.</li>
+</ol>
+
+<h2 class="sec" id="s14-6"><span class="n">14.6</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>On a managed service the restore is an operation of the service and not a set of files you handle. Point-in-time restore creates a <strong>new instance</strong> at the target time, with a new endpoint, and you then repair or switch over: the same "repair, don't replace" choice as in Section 14.4, but the lost rows travel between two instances with <code>pg_dump</code>, <code>COPY</code> or a foreign data wrapper. Things to find out during your first drill rather than during an incident: how long the new instance takes to be available at your database size (the provider's documentation does not give a number that holds for your case); whether it restores your parameter group, security groups and extensions, or leaves you to re-create them; whether you can restore into a different region or account; and what a restore costs. Some services also offer fast clones or snapshots that can stand in for a restore in some situations; check the current documentation for what your engine offers. I did not run any provider restore for this chapter. The translation table is in <a href="appendix-b-managed-translation.html">Appendix B</a>.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: the drill finds three things</p>
+<p>The first Friday drill takes 74 minutes against a target of 60, and finds three problems. The restore credentials were stored only on the production server's environment; the archive for one night had a gap (the archive command had failed for four hours, and the alert threshold was set to a day); and the runbook said <code>recovery_target_time</code> without saying <em>in which time zone</em>, so the first attempt stopped an hour early. Each one is fixed and written into the runbook. The second drill takes 41 minutes. Sasha puts the timings in the wiki next to the targets, and the date of the next drill in everyone's calendar. "Now," she says, "we have a backup."</p>
+</aside>
+
+<h2 class="sec" id="s14-7"><span class="n">14.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 14.3 · Restore mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Never testing a restore</td><td>the first restore is the real one</td><td>scheduled, timed drills</td></tr>
+<tr><td>Only the backup's author knows the steps</td><td>the outage waits for them to wake up</td><td>runbook; rotating drivers</td></tr>
+<tr><td>Restoring over the broken directory</td><td>the evidence is destroyed and a mistake in the target cannot be undone</td><td>restore to a new place; keep the old</td></tr>
+<tr><td>Target time in the wrong time zone</td><td>recovery stops hours early or late</td><td>give the time with an explicit offset, as the lab does</td></tr>
+<tr><td>Replacing production when a repair would do</td><td>everything since the target is lost</td><td>copy back the lost rows if the damage is limited</td></tr>
+<tr><td><code>recovery_target_action</code> left at <code>pause</code> unnoticed</td><td>the "restored" server is read-only and nobody knows why</td><td>use <code>promote</code> when you mean it; check <code>pg_is_in_recovery()</code></td></tr>
+<tr><td>Quoting a lab restore time as the RTO</td><td>an RTO of seconds that is really hours</td><td>time your own data, from your own storage</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum14">
+  <h2 class="sec" id="sum14"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A backup is only a backup once you have <strong>restored it and checked the data</strong>. Drills find the missing segment, the lost credentials and the unwritten step.</li>
+    <li>PITR: restore the base backup, add <code>recovery.signal</code>, <code>restore_command</code> and a <code>recovery_target_*</code>, start the server, verify.</li>
+    <li>In the lab, a delete of 828 tickets was undone: the restored copy had all 1,019,157 and the marker row written after the backup, and the log showed <code>recovery stopping before commit of transaction 1675</code>.</li>
+    <li>Often <strong>repair beats replace</strong>: restore a copy, then copy back only the lost rows (828 here), so the writes since the mistake are kept.</li>
+    <li><code>pg_verifybackup</code> and <code>pg_amcheck</code> check files and structure; neither replaces a restore. Turn on data checksums for new clusters.</li>
+    <li>The lab's restore times (a second or two) are not an RTO. Measure phases on your own data and storage; the decision and access phases are often the longest.</li>
+    <li>Write a one-page runbook, name who decides, schedule the drill, rotate the driver, and automate a verification restore if you can.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>recovery.signal</dt><dd>An empty file that makes a server start in archive recovery.</dd>
+    <dt>restore_command</dt><dd>The command that fetches an archived WAL segment during recovery.</dd>
+    <dt>recovery_target_time</dt><dd>The timestamp at which recovery stops replaying WAL.</dd>
+    <dt>recovery_target_action</dt><dd>What the server does at the target: pause, promote or shut down.</dd>
+    <dt>Restore point</dt><dd>A named WAL position made with <code>pg_create_restore_point()</code>.</dd>
+    <dt>amcheck</dt><dd>An extension (and <code>pg_amcheck</code> tool) that checks tables and indexes for corruption.</dd>
+    <dt>Data checksums</dt><dd>Page-level checksums that let PostgreSQL detect disk corruption when reading.</dd>
+    <dt>Runbook</dt><dd>A short, tested document that says exactly how to do a recovery.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the lab write a marker row <em>after</em> the base backup but <em>before</em> the target time? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It proves that WAL replay is carrying the database forward from the base backup: if the marker is in the restored copy, the changes made between the backup and the target were replayed, and the delete after the target was not.</p></details>
+    </li>
+    <li>
+      <p>The restored server starts but refuses writes. What do you check? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>SELECT pg_is_in_recovery()</code>. If true, recovery has paused at the target (the default <code>recovery_target_action</code>) or <code>recovery.signal</code> is still active. Use <code>pg_promote()</code> after you have checked the data, or set the action to <code>promote</code>.</p></details>
+    </li>
+    <li>
+      <p>The bad delete was 40 minutes ago and orders have come in since. Replace production or repair it? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>If the damage is limited to known rows, repair: restore a copy at the target time and copy back only the missing rows, which keeps the 40 minutes of new orders. If the damage is wide or unclear, replace, and replay the lost orders from other sources.</p></details>
+    </li>
+    <li>
+      <p>Your lab restore took two seconds. Why can't you write "RTO: 2 seconds" in the runbook? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The lab data was small, local and in cache, with little WAL to replay, and it excludes the time to decide, get access and provision a server. Measure on production-sized data from the real backup storage.</p></details>
+    </li>
+    <li>
+      <p>Name three ways a restore drill can fail that a "backup succeeded" message would never show. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Any three of: a gap in the WAL archive; credentials only on the failed host; a wrong or incomplete configuration; a missing step in the runbook; the wrong time zone in the target; or a restore time far beyond the RTO.</p></details>
+    </li>
+    <li>
+      <p>Design a monthly automated drill in four steps. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>(1) Restore the latest base backup to a scratch server, replaying WAL to a recent time. (2) Run <code>pg_amcheck</code> and row-count and smoke queries for key tables. (3) Record the phase times and compare them to the RTO. (4) Page on any failure, and tear the server down.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/continuous-archiving.html">recovering using a continuous archive backup</a>, <a href="https://www.postgresql.org/docs/16/runtime-config-wal.html#RUNTIME-CONFIG-WAL-RECOVERY-TARGET">recovery target settings</a>, <a href="https://www.postgresql.org/docs/16/app-pgamcheck.html">pg_amcheck</a>.</li>
+    <li>The restore section of your backup tool's documentation, run once on a test machine.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="13-backups.html">13 · Backups</a></div>
+  <div><span>Next</span><a href="15-replication-and-failover.html">15 · Replication and failover</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 7 · Running PostgreSQL in Production</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

@@ -1,0 +1,255 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 13. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Survival</p>
+  <p class="chno">13</p>
+  <h1>Backups</h1>
+  <p class="promise">A backup answers one question: <em>if the data is gone at 14:07, what is the most recent state we can get back, and how much have we lost?</em> PostgreSQL gives you two kinds of backup, and they answer it differently. This chapter takes both on the Stagedoor database, compares what they cost and what they cannot do, and sets up the continuous WAL archive that makes the next chapter's recovery possible.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Tell a <strong>logical</strong> backup (<code>pg_dump</code>) from a <strong>physical</strong> one (<code>pg_basebackup</code>) and pick by the job.</li><li>Take, restore and compare a custom-format dump, and speed the restore up with parallel jobs.</li><li>Turn on continuous WAL archiving and explain RPO and RTO in terms of it.</li><li>Verify a base backup with <code>pg_verifybackup</code> without restoring it.</li><li>Say what managed providers back up for you, and what they do not.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch1">Chapter 1</a> (WAL and checkpoints) and <a href="#ch12">Chapter 12</a> (reload versus restart).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>automated backups and snapshots in Section 13.6</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Thursday 12 August 2027. A support agent runs a cleanup query she was given for a test environment. It was not the test environment. By the time anyone notices, 40 minutes later, one event's tickets are gone from production. "We have backups," says Diogo, the engineer on call, with the confidence of a man who has never opened them. There is a nightly <code>pg_dump</code> from 03:00, and it is 14:07. That is eleven hours of orders, and a nightly dump cannot get them back. Sasha asks two questions nobody can answer: <em>how much data may we lose</em>, and <em>how long may we be down?</em> The rest of Part IV is the answer.</p>
+</aside>
+
+<h2 class="sec" id="s13-1"><span class="n">13.1</span>The two numbers: RPO and RTO</h2>
+<p class="lead">Before choosing a tool, choose targets. Two numbers drive every backup decision.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 13.1 · RPO and RTO</caption>
+<thead><tr><th>Term</th><th>Question</th><th>Stagedoor's answer</th><th>What it forces</th></tr></thead>
+<tbody>
+<tr><td><span class="term">RPO</span> (recovery point objective)</td><td>How much recent data may we lose?</td><td>a few minutes, not hours (it is a ticketing system: sold tickets must survive)</td><td>continuous WAL archiving, not just nightly backups</td></tr>
+<tr><td><span class="term">RTO</span> (recovery time objective)</td><td>How long may we be down?</td><td>under an hour for the main database</td><td>a restore that has been timed, and a plan that is written down (<a href="#ch14">Chapter 14</a>)</td></tr>
+</tbody>
+</table>
+</div>
+<p>A nightly dump gives an RPO of up to 24 hours. Continuous archiving can bring it to seconds. A bigger database makes the RTO longer, because restoring is mostly copying. Neither number is a technical decision. It is a business one, and the engineer's job is to say what each target costs.</p>
+
+<h2 class="sec" id="s13-2"><span class="n">13.2</span>Logical backups: pg_dump</h2>
+<p><span class="term">pg_dump</span> reads a database through SQL and writes out what it would take to <em>re-create</em> it: the schema as DDL and the data as <code>COPY</code> blocks. It takes a consistent snapshot using MVCC (<a href="#ch2">Chapter 2</a>), so writers are never blocked and the dump reflects one instant.</p>
+<ul>
+<li><strong>Formats.</strong> Plain SQL (<code>-Fp</code>, a text script for <code>psql</code>), <strong>custom</strong> (<code>-Fc</code>, compressed, and restorable selectively and in parallel by <code>pg_restore</code>), directory (<code>-Fd</code>, which allows a parallel <em>dump</em> with <code>-j</code>), and tar.</li>
+<li><strong>Strengths.</strong> Portable across PostgreSQL major versions and architectures; can restore a single table; small, because indexes are stored as definitions, not as data.</li>
+<li><strong>Limits.</strong> It restores to the instant of the dump, nothing later; it must rebuild every index on restore; and it takes time proportional to the data. It does not include <strong>roles</strong>, which live outside any one database: <code>pg_dumpall --globals-only</code> carries them.</li>
+</ul>
+
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 13a · Dump it, restore it, compare it</p>
+<p><strong>You'll</strong> dump the 789 MB Stagedoor database, restore it twice into a scratch database (once with one job, once with four) and compare row counts. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the script drops the scratch database.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15 on a 4-core container; the data is local and warm in cache, so the times show proportions, not what a network disk would give you.</p>
+</div>
+<pre><code># Logical backup: dump, restore, compare. Run as the postgres user.
+TIMEFORMAT="%R s"
+B=/var/tmp/pglab/backup
+rm -rf $B/dump_dir $B/stagedoor.dump; psql -qc "DROP DATABASE IF EXISTS stagedoor_copy"
+echo "--- pg_dump custom format"
+time pg_dump -Fc -d stagedoor -f $B/stagedoor.dump
+ls -l $B/stagedoor.dump | awk '{printf "%.0f MB\n", $5/1048576}'
+echo "--- pg_restore, one job"
+psql -qc "CREATE DATABASE stagedoor_copy"
+time pg_restore -d stagedoor_copy $B/stagedoor.dump
+echo "--- pg_restore, four jobs"
+psql -qc "DROP DATABASE stagedoor_copy"; psql -qc "CREATE DATABASE stagedoor_copy"
+time pg_restore -j 4 -d stagedoor_copy $B/stagedoor.dump
+echo "--- compare"
+for d in stagedoor stagedoor_copy; do echo -n "$d: "; psql -d $d -Atc "select (select count(*) from tickets)||' tickets, '||(select count(*) from orders)||' orders'"; done
+psql -d stagedoor_copy -Atc "select 'indexes on tickets: '||count(*) from pg_indexes where tablename='tickets'"
+echo "--- roles are not in a database dump; they come from pg_dumpall"
+pg_dumpall --globals-only | grep -c "^CREATE ROLE"
+psql -qc "DROP DATABASE stagedoor_copy"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>NOTICE:  database "stagedoor_copy" does not exist, skipping
+--- pg_dump custom format
+8.684 s
+76 MB
+--- pg_restore, one job
+11.243 s
+--- pg_restore, four jobs
+5.122 s
+--- compare
+stagedoor: 1019157 tickets, 1019157 orders
+stagedoor_copy: 1019157 tickets, 1019157 orders
+indexes on tickets: 6
+--- roles are not in a database dump; they come from pg_dumpall
+1</code></pre>
+<ol class="steps">
+<li><strong>The dump is small.</strong> The 789 MB database became a <strong>76 MB</strong> custom-format file in about 9 seconds. The data is compressed, and the six indexes on <code>tickets</code> are stored as a line of DDL each, not as data.</li>
+<li><strong>Restore is slower than dump, and jobs help.</strong> With one job the restore took about 11 to 13 seconds (I ran it twice: 13.1 and 11.2 s). With <code>-j 4</code> it took about <strong>5 seconds</strong> both times. Most of a restore is rebuilding indexes, which parallelise well.</li>
+<li><strong>The copy matches.</strong> Both databases hold 1,019,157 tickets and 1,019,157 orders, and the copy has all six indexes of <code>tickets</code>.</li>
+<li><strong>Roles are separate.</strong> A database dump holds no <code>CREATE ROLE</code>; <code>pg_dumpall --globals-only</code> produced the role definition (here, one: the <code>postgres</code> superuser). Restore the globals first on a new server, or the grants in the dump will fail.</li>
+</ol>
+<p>A dump is the right tool for copying a database to a test environment, upgrading across major versions (<a href="#ch18">Chapter 18</a>), restoring one table, or keeping a portable archive. As the <em>only</em> backup of a busy production database it has two weaknesses: a recovery point of "the last dump", and a restore time that grows with every index.</p>
+
+<h2 class="sec" id="s13-3"><span class="n">13.3</span>Physical backups and the WAL archive</h2>
+<p>A <strong>physical</strong> backup copies the data directory's files, then relies on the write-ahead log (<a href="#ch1">Chapter 1</a>) to make them consistent. A file copy taken while the server runs is internally inconsistent, but the WAL written <em>during</em> the copy repairs it, the same crash-recovery logic the server uses after a power cut. <code>pg_basebackup</code> does this safely: it tells the server a backup is starting, copies the files, streams the WAL generated meanwhile, and writes a manifest of checksums.</p>
+<p>That alone restores the database to <strong>the moment the backup finished</strong>. The big step is adding a <strong>WAL archive</strong>: a copy of every WAL segment, saved elsewhere as soon as it is complete. A base backup plus all the WAL since gives you <span class="term">point-in-time recovery</span> (PITR): restore the files, replay WAL, and <em>stop at any moment you choose</em>, such as 14:06, one minute before the bad query. The RPO becomes "since the last archived WAL segment", and you can bound that by also forcing a segment switch every few minutes (<code>archive_timeout</code>) or by streaming WAL to a second server (<a href="#ch15">Chapter 15</a>).</p>
+<div class="table-wrap">
+<table>
+<caption>Table 13.2 · Logical and physical backups compared</caption>
+<thead><tr><th></th><th>Logical (<code>pg_dump</code>)</th><th>Physical (<code>pg_basebackup</code> + WAL archive)</th></tr></thead>
+<tbody>
+<tr><td>What it stores</td><td>SQL to rebuild one database</td><td>the files of the whole cluster, plus the WAL</td></tr>
+<tr><td>Size (Stagedoor lab)</td><td>76 MB</td><td>828 MB base backup, plus WAL</td></tr>
+<tr><td>Restore to</td><td>the instant of the dump</td><td><strong>any point in time</strong> covered by the archive</td></tr>
+<tr><td>Restore speed</td><td>rebuilds all indexes: slower as data grows</td><td>copy the files and replay the WAL</td></tr>
+<tr><td>One table?</td><td>yes</td><td>no: the whole cluster (restore it elsewhere, then copy the table out)</td></tr>
+<tr><td>Across major versions</td><td>yes</td><td>no: same major version and architecture</td></tr>
+<tr><td>Typical use</td><td>copies, upgrades, small restores, archives</td><td>disaster recovery and PITR of production</td></tr>
+</tbody>
+</table>
+</div>
+<p>You usually want both. The physical backup and archive are the disaster-recovery tool; the logical dump is the portable copy for everything else.</p>
+
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 13b · Turn on WAL archiving</p>
+<p><strong>You'll</strong> switch on continuous archiving and watch segments arrive. <strong>Cost:</strong> disk, about 16 MB per WAL segment. <strong>Clean-up:</strong> set <code>archive_mode</code> off again when you finish the next chapter's drill.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15 with <code>archive_command</code> copying to a local directory. A local directory is for the lab only: an archive on the same disk as the database is not a backup.</p>
+</div>
+<pre><code># turn on continuous WAL archiving (archive_mode needs a restart)
+psql -qc "ALTER SYSTEM SET archive_mode = on"
+psql -qc "ALTER SYSTEM SET archive_command = 'test ! -f /var/tmp/pglab/archive/%f &amp;&amp; cp %p /var/tmp/pglab/archive/%f'"
+pg_ctl -D $PGDATA -l /var/tmp/pglab/server.log restart -w | tail -1
+psql -Atc "select name||' = '||setting from pg_settings where name in ('archive_mode','archive_command')"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>server started
+archive_command = test ! -f /var/tmp/pglab/archive/%f &amp;&amp; cp %p /var/tmp/pglab/archive/%f
+archive_mode = on</code></pre>
+<p><code>archive_mode</code> needs a restart (it is a <code>postmaster</code> setting, <a href="#ch12">Chapter 12</a>), which is why the script restarted the server, and <code>archive_command</code> only needs a reload. The command is a safety rule in one line: <code>test ! -f … &amp;&amp; cp …</code> refuses to overwrite a file that already exists, and PostgreSQL treats a non-zero exit code as "not archived yet" and keeps the segment and retries. By the time I had finished this part's labs the archive directory held about 2.2 GB of WAL segments. That growth is real, and it is a reason to use a tool built for retention.</p>
+<ul>
+<li><strong>The archive command must be reliable.</strong> If it fails, WAL piles up on the primary's disk, and the disk fills. Alert on the age of the oldest unarchived segment (<code>pg_stat_archiver</code>: <code>last_failed_time</code>, <code>failed_count</code>).</li>
+<li><strong>Use a backup tool, not a hand-made <code>cp</code>.</strong> <strong>pgBackRest</strong>, <strong>Barman</strong> and <strong>WAL-G</strong> handle parallelism, compression, encryption, remote storage (object stores), retention policy, incremental backups and verification. I did not install or run any of them for this handbook (none is in the lab container), so I describe what they offer from their documentation, not from my own measurements. The principles, and the PITR procedure in the next chapter, are the same.</li>
+<li><strong>Keep backups away from the database.</strong> A different disk, machine and failure domain, ideally another account or region, with write-only credentials from the database host, so a compromised server cannot delete its own backups (<a href="#ch16">Chapter 16</a>).</li>
+</ul>
+
+<h2 class="sec" id="s13-4"><span class="n">13.4</span>Check the backup without restoring it</h2>
+<p>Since PostgreSQL 13, <code>pg_basebackup</code> writes a <code>backup_manifest</code> listing every file with its size and checksum, and <code>pg_verifybackup</code> checks a backup against it. It also checks that the WAL needed to reach consistency is present:</p>
+<pre><code>$ pg_verifybackup ~/pglab/backup/base
+backup successfully verified</code></pre>
+<p>That output is from the lab's real base backup (the full run is in <a href="#ch14">Chapter 14</a>). It is a quick, cheap check that the files are intact and complete. It is <strong>not</strong> proof that PostgreSQL will start from them, and it says nothing about the data in them, which is why Chapter 14 exists. Treat it as a smoke test after each backup, not a replacement for a restore.</p>
+
+<h2 class="sec" id="s13-5"><span class="n">13.5</span>What to back up, and how often</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 13.3 · A starting backup policy</caption>
+<thead><tr><th>Item</th><th>How often</th><th>Kept for</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td>Continuous WAL archive</td><td>every segment, plus <code>archive_timeout</code> of a few minutes</td><td>as long as the oldest base backup you keep</td><td>the RPO</td></tr>
+<tr><td>Base backup</td><td>daily or weekly</td><td>7 to 30 days</td><td>more often means less WAL to replay</td></tr>
+<tr><td>Logical dump (<code>-Fc</code>)</td><td>daily</td><td>7 to 30 days, plus monthly for a year</td><td>portable copy; test and upgrade source</td></tr>
+<tr><td>Roles and globals (<code>pg_dumpall --globals-only</code>)</td><td>with every dump</td><td>same as dumps</td><td>roles are in no database dump</td></tr>
+<tr><td>Configuration (<code>postgresql.conf</code>, <code>pg_hba.conf</code>)</td><td>on every change</td><td>in version control</td><td>a restore with the wrong settings is a different server</td></tr>
+<tr><td>Restore test</td><td>monthly, automated if you can</td><td>log of the results</td><td><a href="#ch14">Chapter 14</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s13-6"><span class="n">13.6</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>Managed services run physical backups and WAL archiving for you, and expose point-in-time restore as a button or a command, usually to a <em>new instance</em> rather than over the old one. Typical shapes: <strong>Amazon RDS</strong> takes daily snapshots plus transaction logs, with a retention you set and point-in-time restore inside it; <strong>Aurora</strong> keeps continuous backup in its storage layer and also offers snapshots and a fast "clone"; <strong>Cloud SQL</strong>, <strong>AlloyDB</strong> and <strong>Azure Database for PostgreSQL</strong> offer automated backups and point-in-time recovery within a configurable retention window. Details differ, and they change: check the current retention limits, whether point-in-time restore is on by default, and the price for the storage. What you should <em>not</em> assume is that the automatic backup is enough: it normally lives in the same account and region as the database, it is deleted when you delete the instance unless you keep a final snapshot, and nobody has tested restoring it to your standards. A <code>pg_dump</code> or a cross-region or cross-account copy you control is still worth having. The translation table is in <a href="#appB">Appendix B</a>.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: eleven hours became two minutes</p>
+<p>That afternoon the only backup is the 03:00 dump, so the choice is between losing eleven hours of orders and an improvised repair. Sasha does the second: they restore the dump into a scratch database, copy back the missing event's tickets from it, and replay the day's orders for that event by hand from the payment provider's records. It takes four hours and two people. By the end of the week Sasha has written the targets on the wiki (RPO five minutes, RTO one hour), turned on WAL archiving to object storage with a backup tool, scheduled a daily base backup and a nightly <code>pg_dump</code>, and set an alarm on <code>pg_stat_archiver.failed_count</code>. The next chapter is what she does with Diogo to make sure it works.</p>
+</aside>
+
+<h2 class="sec" id="s13-7"><span class="n">13.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 13.4 · Backup mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>A nightly dump is the only backup</td><td>up to a day of data lost; slow restore</td><td>base backup plus WAL archive; dump as a second copy</td></tr>
+<tr><td>Copying the data directory with <code>cp</code> or <code>rsync</code> while the server runs</td><td>an inconsistent, unrecoverable copy</td><td><code>pg_basebackup</code> or a backup tool, or a storage snapshot taken the supported way</td></tr>
+<tr><td>Backups on the same disk, host or account as the database</td><td>one failure takes both</td><td>another failure domain; write-only access</td></tr>
+<tr><td>Unmonitored <code>archive_command</code></td><td>WAL piles up and the disk fills, or the archive silently has gaps</td><td>alert on <code>pg_stat_archiver</code></td></tr>
+<tr><td>Forgetting roles</td><td>a restore with missing owners and grants</td><td><code>pg_dumpall --globals-only</code></td></tr>
+<tr><td>Never restoring</td><td>you learn the backup is bad during the outage</td><td>Chapter 14</td></tr>
+<tr><td>Trusting the provider's snapshot blindly</td><td>deleted with the instance; same region; untested</td><td>final snapshots, a second copy, a drill</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum13">
+  <h2 class="sec" id="sum13"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Start from targets: <strong>RPO</strong> (data you may lose) and <strong>RTO</strong> (time you may be down). They are business decisions, and they choose the tools.</li>
+    <li><strong>Logical</strong> backups (<code>pg_dump</code>) rebuild a database from SQL: portable, selective, small (789 MB to 76 MB in the lab), but only to the instant of the dump and slow to restore as indexes grow.</li>
+    <li>Restoring with <code>pg_restore -j 4</code> took about 5 seconds against 11 to 13 seconds with one job in the lab, because index builds run in parallel.</li>
+    <li><strong>Physical</strong> backups (<code>pg_basebackup</code>) copy the files and rely on WAL; with a continuous <strong>WAL archive</strong> they allow <strong>point-in-time recovery</strong> to any moment.</li>
+    <li>Archiving needs <code>archive_mode</code> (a restart) and a reliable <code>archive_command</code>; monitor <code>pg_stat_archiver</code>, or the disk fills.</li>
+    <li><code>pg_verifybackup</code> checks files against the manifest; it does not prove the backup restores.</li>
+    <li>Keep backups in another failure domain; include roles and configuration; use a tool such as pgBackRest, Barman or WAL-G for retention and remote storage; managed services do much of this, but check retention, region and ownership.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>RPO</dt><dd>Recovery point objective: the most data, measured in time, that you accept to lose.</dd>
+    <dt>RTO</dt><dd>Recovery time objective: the longest outage you accept.</dd>
+    <dt>Logical backup</dt><dd>A dump of a database as SQL or a restorable archive, made with <code>pg_dump</code>.</dd>
+    <dt>Physical backup</dt><dd>A copy of the cluster's files, consistent when combined with WAL.</dd>
+    <dt>pg_basebackup</dt><dd>The standard tool for taking a physical base backup of a running server.</dd>
+    <dt>WAL archive</dt><dd>A store of completed WAL segments, kept for recovery and replicas.</dd>
+    <dt>Point-in-time recovery</dt><dd>Restoring a base backup and replaying WAL up to a chosen moment.</dd>
+    <dt>Backup manifest</dt><dd>A file listing the files in a base backup with their checksums.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>It is 14:07 and the last backup is the 03:00 dump. What was Stagedoor's actual RPO, and what changes it? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Eleven hours: you can only restore to 03:00. A base backup plus a continuous WAL archive lets you restore to any moment, so the RPO becomes the time since the last archived segment.</p></details>
+    </li>
+    <li>
+      <p>Why did the 76 MB dump restore take longer than its size suggests? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The dump holds data and index <em>definitions</em>. On restore PostgreSQL loads the data and then rebuilds every index, which is CPU work, not copying. <code>-j</code> runs those builds in parallel.</p></details>
+    </li>
+    <li>
+      <p>Which backup do you use to restore a single dropped table from yesterday, and which for recovery to 14:06 today? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The logical dump (<code>pg_restore -t</code>) for one table from yesterday; the base backup plus WAL archive for PITR to 14:06 (then copy the table out of the restored copy if that is all you need).</p></details>
+    </li>
+    <li>
+      <p>The disk on the primary is filling with WAL. Which view do you check first and what is the likely cause? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>pg_stat_archiver</code>: a rising <code>failed_count</code> and old <code>last_failed_time</code> mean <code>archive_command</code> is failing, so WAL cannot be recycled. (A forgotten replication slot, <a href="#ch15">Chapter 15</a>, is the other usual cause.)</p></details>
+    </li>
+    <li>
+      <p>A colleague rsyncs the data directory every night while the server runs. Why is that not a backup? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>The files change during the copy, so the result is internally inconsistent, and without the WAL covering the copy period it cannot be made consistent. <code>pg_basebackup</code> brackets the copy with a backup start and stop and keeps the WAL.</p></details>
+    </li>
+    <li>
+      <p>Your provider takes daily snapshots. What three questions do you still ask? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Where do they live (same account and region as the database?), what happens to them when the instance is deleted, and have we restored one and timed it? Add: what is the point-in-time retention window?</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/backup.html">Backup and Restore</a>, <a href="https://www.postgresql.org/docs/16/app-pgbasebackup.html">pg_basebackup</a>, <a href="https://www.postgresql.org/docs/16/app-pgverifybackup.html">pg_verifybackup</a> and <a href="https://www.postgresql.org/docs/16/continuous-archiving.html">continuous archiving and PITR</a>.</li>
+    <li>The documentation of pgBackRest, Barman and WAL-G; pick one and read its restore section first.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch12">12 · Configuration that matters</a></div>
+  <div><span>Next</span><a href="#ch14">14 · Restores you have tested</a></div>
+</nav>

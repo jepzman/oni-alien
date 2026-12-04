@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Locks and lock queues · Running PostgreSQL in Production</title>
+<meta name="description" content="The migration that blocked checkout, and how to see and avoid it.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 7</a> · <a href="index.html">Running PostgreSQL in Production</a></span><span>Part III · Chapter 9</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · Concurrency and maintenance</p>
+  <p class="chno">9</p>
+  <h1>Locks and lock queues</h1>
+  <p class="promise">A migration that takes a millisecond can stop a whole application, because of what it waits for rather than what it does. This chapter explains PostgreSQL's table and row locks, the one fact about lock queues that surprises everyone (a waiting lock blocks everybody behind it), how to see who is waiting for whom, and the settings and habits that keep a schema change from becoming an outage.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Say which statements take which table locks, and which of them conflict.</li><li>Explain why a queued <code>ALTER TABLE</code> blocks queries that would not conflict with the lock holder.</li><li>Find the blocker with <code>pg_stat_activity</code> and <code>pg_blocking_pids</code>, and end a session safely.</li><li>Use <code>lock_timeout</code>, <code>statement_timeout</code> and <code>idle_in_transaction_session_timeout</code>.</li><li>Prevent deadlocks by ordering, and recognise one in the log.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="01-database-you-can-reason-about.html">Chapter 1</a> (MVCC), <a href="02-transactions-and-isolation.html">Chapter 2</a> (row locks, <code>FOR UPDATE</code>), and the Part II data.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, run for real; several sessions at once</dd>
+      <dt>Provider</dt><dd>none; locking is the same on every managed service</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Tuesday 29 June 2027, 14:10. Tiago ships a small migration: a nullable <code>note</code> column on <code>tickets</code>, so venues can write a message on a ticket. It is the kind of change every tutorial calls safe. Within a minute checkout stops. Every request that touches <code>tickets</code> hangs, the connection count climbs, and the alert channel fills. Sasha opens a psql session and sees one lonely <code>ALTER TABLE</code>, waiting. It is waiting for a transaction that has been open since 11:02: an analyst's notebook, which ran a <code>SELECT</code> against <code>tickets</code> and then sat there, <em>idle in transaction</em>, while its owner went to lunch. Nothing was wrong with the migration. Nothing was wrong with the analyst's query. Together, they were an outage.</p>
+</aside>
+
+<h2 class="sec" id="s9-1"><span class="n">9.1</span>What a lock is for</h2>
+<p class="lead">MVCC (<a href="01-database-you-can-reason-about.html">Chapter 1</a>) lets readers and writers pass each other, but some operations cannot share a table with anything: changing its structure, rewriting it, dropping an index. For those, and for two writers who want the same row, PostgreSQL uses <span class="term">locks</span>. A lock is a claim on an object that is held until the end of the transaction. Other transactions that want a <em>conflicting</em> claim wait.</p>
+<p>There are two layers to know: <strong>table locks</strong>, taken by almost every statement in a mild form and by schema changes in a severe form, and <strong>row locks</strong>, taken when a statement changes or locks specific rows.</p>
+
+<h2 class="sec" id="s9-2"><span class="n">9.2</span>Table locks: eight modes, three to remember</h2>
+<p>PostgreSQL has eight table-lock modes; their conflict rules are in the documentation. What you need is how common statements map onto them:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 9.1 · The table locks that matter</caption>
+<thead><tr><th>Mode</th><th>Taken by</th><th>Conflicts with</th></tr></thead>
+<tbody>
+<tr><td><code>ACCESS SHARE</code></td><td>every <code>SELECT</code></td><td>only <code>ACCESS EXCLUSIVE</code></td></tr>
+<tr><td><code>ROW EXCLUSIVE</code></td><td><code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code></td><td><code>SHARE</code> and stronger</td></tr>
+<tr><td><code>SHARE UPDATE EXCLUSIVE</code></td><td><code>VACUUM</code>, <code>CREATE INDEX CONCURRENTLY</code>, <code>ANALYZE</code></td><td>itself and stronger: one at a time per table</td></tr>
+<tr><td><code>SHARE</code></td><td>plain <code>CREATE INDEX</code></td><td>everything that writes</td></tr>
+<tr><td><code>ACCESS EXCLUSIVE</code></td><td>most <code>ALTER TABLE</code>, <code>DROP TABLE</code>, <code>TRUNCATE</code>, <code>VACUUM FULL</code>, <code>REINDEX</code> (not concurrent)</td><td><strong>everything, including plain <code>SELECT</code></strong></td></tr>
+</tbody>
+</table>
+</div>
+<p>Three consequences to remember:</p>
+<ol>
+<li><strong>Reads and writes get along.</strong> <code>SELECT</code> and <code>UPDATE</code> do not conflict with each other at table level.</li>
+<li><strong><code>ACCESS EXCLUSIVE</code> is the exception to everything.</strong> While it is held, or even <em>requested</em>, nothing else can touch the table.</li>
+<li><strong>A lock is held until the transaction ends</strong>, not until the statement ends. A transaction that read the table at 11:02 and has not finished still holds its <code>ACCESS SHARE</code> lock at 14:10. That is why an open transaction is dangerous even when it is doing nothing.</li>
+</ol>
+<p>Many <code>ALTER TABLE</code> forms hold <code>ACCESS EXCLUSIVE</code> only for a moment (adding a nullable column is a catalog change, not a rewrite), but others rewrite the table and hold it for the whole rewrite (<a href="17-migrations.html">Chapter 17</a> lists which). Either way, the statement must <em>first get</em> the lock, and getting it is where the trouble starts.</p>
+
+<h2 class="sec" id="s9-3"><span class="n">9.3</span>The lock queue: one waiter blocks everyone behind it</h2>
+<p>Lock requests are served in order. If the <code>ALTER TABLE</code> cannot be granted <code>ACCESS EXCLUSIVE</code> because an old transaction holds <code>ACCESS SHARE</code>, it waits. A new <code>SELECT</code> that arrives <em>afterwards</em> needs only <code>ACCESS SHARE</code>, which would be compatible with the old holder. But it is not granted: it queues <strong>behind the waiting <code>ALTER TABLE</code></strong>, because granting it would let new readers starve the migration forever. So one idle transaction plus one migration, and every later query on that table waits. Figure 9.1 shows the pile-up.</p>
+
+<figure class="wide" id="fig9-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 290" role="img" aria-labelledby="fig9-1-t fig9-1-d">
+      <title id="fig9-1-t">A lock queue forming behind a migration</title>
+      <desc id="fig9-1-d">Three rows over time. The report holds an access share lock for the whole period. The migration requests an access exclusive lock one second in and waits. The checkout query arrives two seconds in and waits behind the migration, although it would not conflict with the report.</desc>
+      <defs>
+        <marker id="c9ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker>
+      </defs>
+      <text class="t-title" x="10" y="24">Time →</text>
+      <text class="t-label" x="10" y="74">report</text>
+      <text class="t-label" x="10" y="144">migration</text>
+      <text class="t-label" x="10" y="214">checkout</text>
+      <rect class="pub" x="110" y="52" width="620" height="34" rx="6"/>
+      <text class="t-small" x="420" y="74" text-anchor="middle">holds ACCESS SHARE on tickets until it commits (here: 8 s)</text>
+      <rect class="priv" x="190" y="122" width="430" height="34" rx="6"/>
+      <text class="t-small t-warn" x="405" y="144" text-anchor="middle">asks for ACCESS EXCLUSIVE: waits for the report (7 s)</text>
+      <rect class="node-accent" x="620" y="122" width="60" height="34" rx="6"/>
+      <text class="t-small on-accent" x="650" y="144" text-anchor="middle">runs</text>
+      <rect class="priv" x="270" y="192" width="410" height="34" rx="6"/>
+      <text class="t-small t-warn" x="475" y="214" text-anchor="middle">asks for ACCESS SHARE: waits behind the migration (6 s)</text>
+      <rect class="node-accent" x="680" y="192" width="40" height="34" rx="6"/>
+      <text class="t-small on-accent" x="700" y="214" text-anchor="middle">runs</text>
+      <text class="t-small" x="190" y="112" text-anchor="middle">1 s</text>
+      <text class="t-small" x="270" y="182" text-anchor="middle">2 s</text>
+      <text class="t-label" x="380" y="266" text-anchor="middle">The checkout query never conflicted with the report. It waited for the migration, which waited for the report.</text>
+    </svg>
+  </div>
+  <figcaption>Figure 9.1 · A queued lock blocks everything behind it. The timings are from the lab in Section 9.5.</figcaption>
+</figure>
+
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>The danger of a schema change is rarely how long it runs. It is <strong>how long it waits for its lock</strong>, because everything that arrives behind it waits too. A statement that needs a strong lock should be willing to <em>give up</em> rather than wait, and try again later.</p>
+</div>
+
+<h2 class="sec" id="s9-4"><span class="n">9.4</span>Seeing who waits for whom</h2>
+<p>Three views answer almost every locking question:</p>
+<ul>
+<li><code>pg_stat_activity</code>: one row per session, with its state (<code>active</code>, <code>idle</code>, <code>idle in transaction</code>), what it is waiting for (<code>wait_event_type</code> = <code>Lock</code>), when its transaction and query started, and its query text.</li>
+<li><code>pg_blocking_pids(pid)</code>: the process ids of the sessions that block that one. Combined with the previous view, it gives you the whole chain in one query (the lab prints it).</li>
+<li><code>pg_locks</code>: every lock held or requested, with <code>granted = false</code> for the waiting ones. Useful for the details (which mode, on which table or row).</li>
+</ul>
+<p>The blocker is not always the one that is running. Look at the <strong>root of the chain</strong>, the session that is blocked by nobody. In Stagedoor's outage it was <code>idle in transaction</code> with a transaction start of 11:02: no query running at all.</p>
+<h3>Ending a session</h3>
+<ul>
+<li><code>SELECT pg_cancel_backend(pid)</code> cancels the current <em>query</em>; the session and its transaction stay. It does nothing to an idle-in-transaction session, which is not running a query.</li>
+<li><code>SELECT pg_terminate_backend(pid)</code> ends the whole connection and rolls back its transaction. It is what you need for the idle blocker, and you should know what you are cutting: an analyst's notebook, or a payment in progress.</li>
+</ul>
+
+<h2 class="sec" id="s9-5"><span class="n">9.5</span>Timeouts: the three that prevent outages</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 9.2 · Timeouts and what each prevents</caption>
+<thead><tr><th>Setting</th><th>What it does</th><th>Typical use</th></tr></thead>
+<tbody>
+<tr><td><code>lock_timeout</code></td><td>cancels a statement that waits longer than the limit for a lock</td><td><strong>every migration</strong>: 2 to 5 seconds, then retry</td></tr>
+<tr><td><code>statement_timeout</code></td><td>cancels a statement that runs longer than the limit</td><td>the app role (30 s) and report roles (minutes); not for migrations that must finish</td></tr>
+<tr><td><code>idle_in_transaction_session_timeout</code></td><td>terminates a session that sits in an open transaction without doing anything</td><td>app roles (a minute); ad-hoc roles (minutes)</td></tr>
+<tr><td><code>deadlock_timeout</code> (default 1 s)</td><td>how long a waiter waits before checking for a deadlock</td><td>rarely changed</td></tr>
+</tbody>
+</table>
+</div>
+<p>A safe pattern for any migration that needs a strong lock is to <strong>set <code>lock_timeout</code> low, and retry in a loop</strong>:</p>
+<pre><code>SET lock_timeout = '2s';
+ALTER TABLE tickets ADD COLUMN note text;   -- if it can't get the lock in 2 s, it errors out
+
+-- the migration tool (or a small shell loop) retries a few times, with a pause between attempts</code></pre>
+<p>The cost of a failed attempt is two seconds in which queries queue behind it, then nothing. The cost of an unprotected wait is, as Stagedoor found, as long as the blocker lives.</p>
+
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 9 · The queue, the timeout and a deadlock</p>
+<p><strong>You'll</strong> build the Stagedoor outage with three sessions, watch the queue with one query, then rerun it with <code>lock_timeout</code>, and finish with a deadlock. <strong>You need</strong> the Part II data. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the script drops the demo column at the start of each run.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. Times come from a 4-core container; the pattern is what matters. The "analyst" is a transaction that reads and then sleeps eight seconds, standing in for an idle notebook. The sessions are given names with <code>PGAPPNAME</code> so the observer can tell them apart.</p>
+</div>
+<ol class="steps">
+  <li><strong>The three actors.</strong> The report: a transaction that reads <code>tickets</code> and stays open (<code>lab/ch09_report.sql</code>):
+<pre><code>-- the analyst's report: a transaction that reads tickets and then stays open
+BEGIN;
+SELECT count(*) FROM tickets;
+SELECT pg_sleep(8);     -- the analyst reads the numbers
+COMMIT;</code></pre>
+  The migration (<code>lab/ch09_migration.sql</code>) and a checkout-style query (<code>lab/ch09_checkout.sql</code>):
+<pre><code>\timing on
+ALTER TABLE tickets ADD COLUMN note text;</code></pre>
+<pre><code>\timing on
+SELECT id, status FROM tickets WHERE id = 42;</code></pre></li>
+  <li><strong>The observer</strong> (<code>lab/ch09_observe.sql</code>): one row per session, who is waiting, and which session is blocking it:
+<pre><code>SELECT a.application_name AS session, a.state, a.wait_event_type AS waiting,
+       (SELECT string_agg(b.application_name, ',') FROM pg_stat_activity b
+         WHERE b.pid = ANY (pg_blocking_pids(a.pid))) AS blocked_by,
+       left(a.query, 34) AS query
+FROM pg_stat_activity a
+WHERE a.datname = 'stagedoor' AND a.pid &lt;&gt; pg_backend_pid()
+ORDER BY a.backend_start;</code></pre></li>
+  <li><strong>The runner</strong> (<code>lab/ch09_run.sh</code>) starts them one second apart and takes a look at the third second. Run <code>bash lab/ch09_run.sh</code>:
+<pre><code>#!/bin/bash
+# usage: ch09_run.sh [lock_timeout]   report (8 s), then a migration, then a checkout query
+psql -qc "ALTER TABLE tickets DROP COLUMN IF EXISTS note" 
+PGAPPNAME=report    psql -q -f lab/ch09_report.sql &gt; /dev/null &amp;
+sleep 1
+PGAPPNAME=migration PGOPTIONS="-c lock_timeout=${1:-0}" psql -q -f lab/ch09_migration.sql 2&gt;&amp;1 | sed 's/^/[migration] /' &amp;
+sleep 1
+PGAPPNAME=checkout  psql -q -f lab/ch09_checkout.sql 2&gt;&amp;1 | grep -E "Time|ERROR" | sed 's/^/[checkout]  /' &amp;
+sleep 1
+echo "--- three seconds in: who is waiting for whom"
+psql -q -f lab/ch09_observe.sql
+wait</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>--- three seconds in: who is waiting for whom
+  session  | state  | waiting | blocked_by |               query                
+-----------+--------+---------+------------+------------------------------------
+ report    | active | Timeout |            | SELECT pg_sleep(8);
+ migration | active | Lock    | report     | ALTER TABLE tickets ADD COLUMN not
+ checkout  | active | Lock    | migration  | SELECT id, status FROM tickets WHE
+(3 rows)
+
+[migration] Time: 7026.245 ms (00:07.026)
+[checkout]  Time: 6022.896 ms (00:06.023)</code></pre></li>
+  <li><strong>Read it.</strong> The chain is plain: <code>report</code> is blocked by nobody (it is simply running <code>pg_sleep</code>, with its transaction open), <code>migration</code> waits on <code>Lock</code> blocked by <code>report</code>, and <code>checkout</code> waits on <code>Lock</code> blocked by <code>migration</code>. The migration, which itself needs only a moment, took <strong>7.0 seconds</strong> and the innocent checkout query <strong>6.0 seconds</strong>, for a query that normally takes a fraction of a millisecond. That is Figure 9.1. (In the real incident the report was an idle notebook, so there was no end in sight.)</li>
+  <li><strong>Now with a lock timeout.</strong> Run <code>bash lab/ch09_run.sh 2000</code>; the argument becomes <code>lock_timeout</code> in milliseconds for the migration only:
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>--- three seconds in: who is waiting for whom
+[migration] psql:lab/ch09_migration.sql:2: ERROR:  canceling statement due to lock timeout
+[migration] Time: 2004.654 ms (00:02.005)
+ session  | state  | waiting | blocked_by |               query                
+----------+--------+---------+------------+------------------------------------
+ report   | active | Timeout |            | SELECT pg_sleep(8);
+ checkout | idle   | Client  |            | SELECT id, status FROM tickets WHE
+(2 rows)
+
+[checkout]  Time: 1003.070 ms (00:01.003)</code></pre>
+  <p>The migration gave up after 2.0 seconds with <code>canceling statement due to lock timeout</code>, and the pile-up ended with it: the checkout query waited <strong>1.0 second</strong> instead of 6, because the thing it was waiting for went away. (The observer ran at the instant the migration cancelled, so it no longer shows it.) The migration failed, and the right response is to try again when the blocker is gone, not to wait with the whole application behind it.</p></li>
+  <li><strong>A deadlock.</strong> Two sessions each need two seats, in opposite orders (<code>lab/ch09_deadlock_setup.sql</code>, <code>_ab.sql</code>, <code>_ba.sql</code>, and the runner <code>lab/ch09_deadlock.sh</code>):
+<pre><code>DROP TABLE IF EXISTS holds_demo;
+CREATE TABLE holds_demo (seat text PRIMARY KEY, held_by text);
+INSERT INTO holds_demo VALUES ('D1', NULL), ('D2', NULL);</code></pre>
+<pre><code>-- Ana wants D1 then D2
+BEGIN;
+UPDATE holds_demo SET held_by = 'Ana' WHERE seat = 'D1';
+SELECT pg_sleep(1);
+UPDATE holds_demo SET held_by = 'Ana' WHERE seat = 'D2';
+COMMIT;</code></pre>
+<pre><code>-- Bruno wants D2 then D1
+BEGIN;
+UPDATE holds_demo SET held_by = 'Bruno' WHERE seat = 'D2';
+SELECT pg_sleep(1);
+UPDATE holds_demo SET held_by = 'Bruno' WHERE seat = 'D1';
+COMMIT;</code></pre>
+<pre><code>#!/bin/bash
+psql -q -f lab/ch09_deadlock_setup.sql 2&gt;&amp;1 | grep -v NOTICE
+psql -q -f lab/ch09_deadlock_ab.sql 2&gt;&amp;1 | sed 's/^/[Ana]   /' &amp;
+psql -q -f lab/ch09_deadlock_ba.sql 2&gt;&amp;1 | sed 's/^/[Bruno] /' &amp;
+wait
+psql -c "SELECT * FROM holds_demo ORDER BY seat"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>[Ana]    pg_sleep 
+[Ana]   ----------
+[Ana]    
+[Ana]   (1 row)
+[Ana]   
+[Ana]   ERROR:  deadlock detected
+[Ana]   DETAIL:  Process 585 waits for ShareLock on transaction 1118; blocked by process 586.
+[Ana]   Process 586 waits for ShareLock on transaction 1117; blocked by process 585.
+[Ana]   HINT:  See server log for query details.
+[Ana]   CONTEXT:  while updating tuple (0,2) in relation "holds_demo"
+[Bruno]  pg_sleep 
+[Bruno] ----------
+[Bruno]  
+[Bruno] (1 row)
+[Bruno] 
+ seat | held_by 
+------+---------
+ D1   | Bruno
+ D2   | Bruno
+(2 rows)</code></pre></li>
+  <li><strong>Read it.</strong> Ana locked D1 and Bruno locked D2. Each then wanted the other's row, so each waited for the other, forever. After <code>deadlock_timeout</code> (1 second) PostgreSQL noticed the cycle and cancelled one transaction (here Ana's) with <code>deadlock detected</code>; the other, Bruno's, completed, so both seats ended up his. The error text names the two processes and the row. The loser must retry (<a href="02-transactions-and-isolation.html">Chapter 2</a>'s rules). The fix is to <strong>always lock in the same order</strong>: if both had taken D1 first, one would simply have waited for the other.</li>
+  <li><strong>Break it on purpose.</strong> Run the first scenario again, but in a second terminal use <code>pg_blocking_pids</code> yourself, then end the <code>report</code> session with <code>pg_terminate_backend</code> and watch the queue clear at once.</li>
+</ol>
+
+<h2 class="sec" id="s9-6"><span class="n">9.6</span>Row locks and deadlocks</h2>
+<p>Row locks are taken by <code>UPDATE</code>, <code>DELETE</code> and <code>SELECT … FOR UPDATE</code> (and weaker forms: <code>FOR SHARE</code>, <code>FOR NO KEY UPDATE</code>, <code>FOR KEY SHARE</code>). They are stored in the row itself, not in a table in memory, so locking a million rows costs no memory. Two transactions that want the same row queue. Row locks never block plain reads, which is MVCC at work.</p>
+<p>A <span class="term">deadlock</span> is a cycle of waits that cannot resolve. PostgreSQL checks for one only after a transaction has waited <code>deadlock_timeout</code>, and cancels one of the participants. The remedies, in order of value:</p>
+<ol class="steps">
+<li><strong>Lock in a consistent order</strong>: sort the rows you will touch by key before updating (the seats to hold, the orders to refund).</li>
+<li><strong>Keep transactions short</strong>, so the window is small.</li>
+<li><strong>Retry</strong> the cancelled transaction, which (<a href="02-transactions-and-isolation.html">Chapter 2</a>) the app should do anyway.</li>
+<li>Look at the server log for the full statements of both sides when it keeps happening (<code>log_lock_waits = on</code> logs any wait longer than <code>deadlock_timeout</code>).</li>
+</ol>
+<p>Foreign keys add hidden row locks: inserting a ticket takes a <code>FOR KEY SHARE</code> lock on the referenced order and event rows, so that they cannot be deleted under you. It rarely matters, until one parent row is hot and many children are inserted at once.</p>
+
+<h2 class="sec" id="s9-7"><span class="n">9.7</span>Advisory locks, in one paragraph</h2>
+<p><span class="term">Advisory locks</span> are locks on a number you choose, such as the id of a venue: <code>pg_advisory_xact_lock(42)</code>. The database does not tie them to any table or row; they exist so applications can serialise things the schema does not describe, for example "only one job at a time may rebuild venue 42's seat map". Use them sparingly, prefer the transaction-scoped form (<code>_xact_</code>, released at commit), and know that session-scoped ones can be lost or leaked behind a pooler (<a href="11-connections-and-pooling.html">Chapter 11</a>).</p>
+
+<div class="box box-provider">
+<p class="label">On managed PostgreSQL</p>
+<p>Locking behaves identically on RDS, Aurora, Azure and Cloud SQL, and the three views work as usual. Two practical points: you set <code>lock_timeout</code> and <code>idle_in_transaction_session_timeout</code> per role or in the parameter group (<a href="12-configuration.html">Chapter 12</a>), and on most providers you cannot be a superuser, so to end another user's session you need the provider's equivalent privilege (membership in the standard <code>pg_signal_backend</code> role is what allows it, and each provider has its own way to grant it). Check the role you will use in an emergency before the emergency.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: four minutes, and four rules</p>
+<p>Sasha finds the root of the chain, the notebook session idle in transaction since 11:02, and terminates it at 14:14, four minutes after the migration began. The queue clears in one second and the migration completes. Her follow-ups are four lines in the migration guide: <strong>one</strong>, every migration sets <code>lock_timeout = '3s'</code> and the tool retries up to five times with a pause; <strong>two</strong>, the analysts' role gets <code>idle_in_transaction_session_timeout = '5min'</code> and <code>statement_timeout = '10min'</code>; <strong>three</strong>, the application roles get <code>idle_in_transaction_session_timeout = '30s'</code>; <strong>four</strong>, an alert fires on any session that has been waiting for a lock for more than ten seconds, naming its blocker. Tiago asks why the analyst should not simply be told to close their notebook. "Because it will happen again," says Sasha, "and the database can enforce what a reminder cannot."</p>
+</aside>
+
+<h2 class="sec" id="s9-8"><span class="n">9.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 9.3 · Locking mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Running a migration with no <code>lock_timeout</code></td><td>it queues behind any open transaction and blocks everything behind itself</td><td><code>SET lock_timeout = '3s'</code> and retry</td></tr>
+<tr><td>Calling an <code>ALTER TABLE</code> "safe" without checking its lock and rewrite</td><td>a table rewrite under <code>ACCESS EXCLUSIVE</code></td><td>read the rules in <a href="17-migrations.html">Chapter 17</a>; test on a copy</td></tr>
+<tr><td>Leaving transactions open (notebooks, debug sessions, an ORM that begins early)</td><td>locks and old snapshots held for hours</td><td><code>idle_in_transaction_session_timeout</code></td></tr>
+<tr><td>Cancelling the migration but not the blocker</td><td>the next migration waits the same way</td><td>find the root of the chain, not the first visible waiter</td></tr>
+<tr><td>Taking row locks in different orders in different code paths</td><td>deadlocks under load</td><td>sort by key before locking</td></tr>
+<tr><td>Not retrying a deadlock or lock-timeout error</td><td>spurious failures for users</td><td>retry the whole transaction, a few times</td></tr>
+<tr><td>Terminating a backend without knowing what it is doing</td><td>a half-finished business operation is rolled back</td><td>read its query and <code>xact_start</code> first</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum9">
+  <h2 class="sec" id="sum9"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Readers and writers do not conflict at table level, but <strong><code>ACCESS EXCLUSIVE</code></strong> (most <code>ALTER TABLE</code>, <code>DROP</code>, <code>TRUNCATE</code>, <code>VACUUM FULL</code>) conflicts with everything, including <code>SELECT</code>.</li>
+    <li>Locks are held until the <strong>end of the transaction</strong>, so an idle open transaction still holds its locks.</li>
+    <li>Lock requests are queued: a <strong>waiting <code>ALTER TABLE</code> blocks every later query</strong> on the table, even ones that would not conflict with the holder. In the lab a 7-second wait for the migration meant a 6-second wait for checkout.</li>
+    <li>Find the blocker with <code>pg_stat_activity</code> and <code>pg_blocking_pids</code>; look for the <strong>root of the chain</strong>. <code>pg_cancel_backend</code> stops a query; <code>pg_terminate_backend</code> ends the session.</li>
+    <li>Use <strong><code>lock_timeout</code></strong> on every migration, with retries, plus <code>idle_in_transaction_session_timeout</code> and <code>statement_timeout</code> on application and analyst roles.</li>
+    <li>A <strong>deadlock</strong> is a cycle of waits; PostgreSQL breaks it after <code>deadlock_timeout</code> by cancelling one transaction. Prevent it by locking in a consistent order and retry when it happens.</li>
+    <li>Advisory locks let the application serialise things the schema does not describe.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Lock</dt><dd>A claim on an object held until the end of the transaction; conflicting requests wait.</dd>
+    <dt>ACCESS EXCLUSIVE</dt><dd>The strongest table lock, taken by most <code>ALTER TABLE</code>, <code>DROP</code> and <code>TRUNCATE</code>; it conflicts with every other lock.</dd>
+    <dt>Lock queue</dt><dd>The ordered line of lock requests on an object; a waiting request blocks those behind it.</dd>
+    <dt>Row lock</dt><dd>A lock on individual rows taken by updates, deletes and <code>SELECT … FOR UPDATE</code>.</dd>
+    <dt>Idle in transaction</dt><dd>The state of a session that has begun a transaction and is not running a query.</dd>
+    <dt>lock_timeout</dt><dd>A setting that cancels a statement that waits too long for a lock.</dd>
+    <dt>Deadlock</dt><dd>A cycle of transactions each waiting for another's lock, resolved by cancelling one.</dd>
+    <dt>pg_blocking_pids</dt><dd>A function returning the process ids that block a given session.</dd>
+    <dt>Advisory lock</dt><dd>An application-defined lock on a number, not tied to any table or row.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>A <code>SELECT</code> arrives while an <code>ALTER TABLE</code> is waiting for <code>ACCESS EXCLUSIVE</code> behind an old transaction. Does the <code>SELECT</code> run? Why? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>No. It would be compatible with the old holder, but lock requests queue in order, so it waits behind the <code>ALTER TABLE</code>. Letting new readers jump the queue would starve the migration.</p></details>
+    </li>
+    <li>
+      <p>Checkout hangs and you see one <code>ALTER TABLE</code> waiting. Where do you look for the real culprit, and what are you looking for? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Use <code>pg_blocking_pids</code> with <code>pg_stat_activity</code> to find what blocks the <code>ALTER TABLE</code>: the root of the chain. It is often a session idle in transaction with an old <code>xact_start</code>.</p></details>
+    </li>
+    <li>
+      <p>What do <code>pg_cancel_backend</code> and <code>pg_terminate_backend</code> each do, and which works on an idle-in-transaction blocker? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Cancel stops the current query only; terminate ends the connection and rolls back its transaction. An idle-in-transaction session has no query to cancel, so you need terminate.</p></details>
+    </li>
+    <li>
+      <p>Why does <code>lock_timeout</code> reduce the harm of a migration even though the migration still fails? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The pile-up behind the waiting migration lasts only as long as the wait. With a 2 s timeout it ends after 2 s, the migration retries later, and the queries that queued are released.</p></details>
+    </li>
+    <li>
+      <p>Two code paths update the same two seats in opposite orders and sometimes fail with "deadlock detected". What is the fix? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Make both lock in a consistent order (sort the seats by key before updating), keep transactions short, and retry the transaction that is cancelled.</p></details>
+    </li>
+    <li>
+      <p>Which timeout would have prevented the original outage's root cause, and where would you set it? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p><code>idle_in_transaction_session_timeout</code>, set on the analysts' role (and on application roles), so a forgotten notebook transaction is ended automatically instead of holding a lock for hours.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/explicit-locking.html">explicit locking</a>, <a href="https://www.postgresql.org/docs/16/runtime-config-client.html#GUC-LOCK-TIMEOUT">lock_timeout and related settings</a> and <a href="https://www.postgresql.org/docs/16/view-pg-locks.html">pg_locks</a>.</li>
+    <li><a href="17-migrations.html">Chapter 17</a> lists which <code>ALTER TABLE</code> forms rewrite the table and how to do each online.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="08-pagination-counting-reporting.html">8 · Pagination, counting and reporting queries</a></div>
+  <div><span>Next</span><a href="10-vacuum-and-bloat.html">10 · Vacuum, autovacuum and bloat</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 7 · Running PostgreSQL in Production</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

@@ -1,0 +1,270 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 15. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Survival</p>
+  <p class="chno">15</p>
+  <h1>Replication and failover</h1>
+  <p class="promise">Backups bring data back after a disaster. A replica keeps a second, nearly current copy running, so that losing a server costs seconds and not an hour. It is also the cheapest way to take read load off the primary. This chapter builds a streaming replica, watches it fall behind and catch up, promotes it, and then shows the part that hurts: the old primary does not know it was replaced.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Build a streaming replica with <code>pg_basebackup -R</code> and read <code>pg_stat_replication</code>.</li><li>Explain asynchronous and synchronous replication, and what each costs.</li><li>Measure replication lag and say what causes it.</li><li>Promote a replica, and explain timelines and why a failed primary must not come back as a primary.</li><li>Use replication slots without letting them fill the disk.</li><li>Choose between physical and logical replication, and between self-managed and managed failover.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch1">Chapter 1</a> (WAL), <a href="#ch13">Chapter 13</a> (backups) and <a href="#ch14">Chapter 14</a> (recovery).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>Multi-AZ, read replicas and failover in Section 15.7</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Saturday 28 August 2027, 21:40. The hypervisor under <code>door-4</code> fails during a sold-out concert's scan-in, and the database is unreachable. The restore drill from last week works, and Rafaela starts it, but the runbook's honest estimate is 41 minutes, with a gate full of people holding tickets they cannot show. "We have a plan for losing the data," says Sasha. "We do not have a plan for losing the <em>server</em>." Replication is the second line of defence: a second server that already has the data.</p>
+</aside>
+
+<h2 class="sec" id="s15-1"><span class="n">15.1</span>How streaming replication works</h2>
+<p class="lead">In Chapter 1 every change reached the disk twice, once in the table files and once, first, in the write-ahead log. A <strong>streaming replica</strong> is a second server that connects to the primary, receives that WAL as it is written, and <em>replays</em> it, applying the same changes to its own copy of the files. Because it replays the physical changes, the replica is a byte-for-byte copy: same major version, same architecture, the whole cluster.</p>
+<ul>
+<li>The replica starts from a base backup (Chapter 13) and then follows the WAL. The file <code>standby.signal</code> tells it to stay in recovery mode.</li>
+<li>With <code>hot_standby</code> on (the default) it accepts <strong>read-only queries</strong> while it replays.</li>
+<li>It is <strong>asynchronous</strong> by default: the primary commits without waiting for the replica. A crash of the primary can lose the last few transactions that had not reached it. That is the price of not slowing every commit down by a network round trip.</li>
+</ul>
+
+<h2 class="sec" id="s15-2"><span class="n">15.2</span>Build one</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 15 · A replica, its lag, and a promotion</p>
+<p><strong>You'll</strong> create a replication slot, build a replica from the primary, check it is read-only, push 2 million rows through the primary and watch the lag, then promote the replica and compare the two servers' WAL files. <strong>Cost:</strong> about 830 MB. <strong>Clean-up:</strong> the script stops the replica, drops the slot and the load table.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15: primary on port 5433, replica on 5435, both on one machine. Local replication has almost no network delay, so the lag figures here are lower than you would see across data centres.</p>
+</div>
+<pre><code># Streaming replication, lag, and a promotion. Run as the postgres user.
+P=/var/tmp/pglab/replica; TIMEFORMAT="%R s"
+pg_ctl -D $P stop -m fast &gt;/dev/null 2&gt;&amp;1; rm -rf $P
+psql -qc "select pg_drop_replication_slot('replica1')" &gt;/dev/null 2&gt;&amp;1
+psql -qc "select pg_create_physical_replication_slot('replica1')"
+echo "--- 1. build the replica from the primary"
+time pg_basebackup -D $P -Fp -X stream -R -S replica1 -c fast
+echo "written by -R into postgresql.auto.conf:"; grep -oE "^primary_slot_name = .*|primary_conninfo = 'user=[a-z]*|host=''/tmp'' port=[0-9]*" $P/postgresql.auto.conf; ls $P/standby.signal
+pg_ctl -D $P -o "-p 5435 -k /tmp" -l /var/tmp/pglab/replica.log start -w | tail -1
+echo "--- 2. primary's view"
+psql -Atc "select state||', '||sync_state from pg_stat_replication"
+echo "--- 3. the replica is read-only"
+psql -p 5435 -Atc "select 'in recovery: '||pg_is_in_recovery()"
+psql -p 5435 -c "create table nope(x int)" 2&gt;&amp;1
+echo "--- 4. lag under write load"
+psql -qc "create table if not exists repl_load(id bigserial, pad text)"
+psql -qc "truncate repl_load"
+psql -qc "insert into repl_load(pad) select repeat('x',200) from generate_series(1,2000000)" &amp;
+sleep 1.5
+psql -Atc "select 'primary sent '||pg_size_pretty(pg_wal_lsn_diff(sent_lsn,replay_lsn))||' ahead of the replica replay, replay_lag '||coalesce(replay_lag::text,'null') from pg_stat_replication"
+wait
+sleep 2
+psql -Atc "select 'after catch-up: '||pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn)||' bytes behind' from pg_stat_replication"
+psql -p 5435 -Atc "select 'rows visible on replica: '||count(*) from repl_load"
+echo "--- 5. a long query on the replica versus replay"
+psql -p 5435 -Atc "show max_standby_streaming_delay; show hot_standby_feedback"
+echo "--- 6. failover: promote the replica"
+time psql -p 5435 -Atc "select pg_promote(wait =&gt; true)"
+psql -p 5435 -Atc "select 'in recovery: '||pg_is_in_recovery()"
+psql -p 5435 -c "create table now_writable(x int)" 
+echo "--- 7. the old primary does not know it was replaced"
+psql -Atc "select 'old primary in recovery: '||pg_is_in_recovery()"
+psql -p 5435 -Atc "select 'promoted server writes WAL file '||pg_walfile_name(pg_current_wal_lsn())"
+psql -Atc "select 'old primary writes WAL file     '||pg_walfile_name(pg_current_wal_lsn())"
+pg_ctl -D $P stop -m fast | tail -1
+psql -qc "select pg_drop_replication_slot('replica1')" &gt;/dev/null
+psql -qc "drop table repl_load"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code> pg_create_physical_replication_slot 
+-------------------------------------
+ (replica1,)
+(1 row)
+
+--- 1. build the replica from the primary
+1.495 s
+written by -R into postgresql.auto.conf:
+primary_conninfo = 'user=postgres
+host=''/tmp'' port=5433
+primary_slot_name = 'replica1'
+/var/tmp/pglab/replica/standby.signal
+server started
+--- 2. primary's view
+streaming, async
+--- 3. the replica is read-only
+in recovery: true
+ERROR:  cannot execute CREATE TABLE in a read-only transaction
+--- 4. lag under write load
+primary sent 7210 kB ahead of the replica replay, replay_lag 00:00:00.149494
+after catch-up: 0 bytes behind
+rows visible on replica: 2000000
+--- 5. a long query on the replica versus replay
+30s
+off
+--- 6. failover: promote the replica
+t
+0.107 s
+in recovery: false
+CREATE TABLE
+--- 7. the old primary does not know it was replaced
+old primary in recovery: false
+promoted server writes WAL file 000000020000000200000007
+old primary writes WAL file     000000010000000200000007
+server stopped</code></pre>
+<ol class="steps">
+<li><strong>Building it is one command.</strong> <code>pg_basebackup -R -S replica1</code> copied the roughly 0.8 GB cluster in about 1.5 seconds (warm cache, same machine) and, because of <code>-R</code>, wrote <code>standby.signal</code> and the connection settings (<code>primary_conninfo</code>, <code>primary_slot_name</code>) into <code>postgresql.auto.conf</code>.</li>
+<li><strong>The primary sees it.</strong> <code>pg_stat_replication</code> reports <code>streaming, async</code>.</li>
+<li><strong>It is read-only.</strong> <code>pg_is_in_recovery()</code> is true, and a <code>CREATE TABLE</code> fails with <code>cannot execute CREATE TABLE in a read-only transaction</code>.</li>
+<li><strong>Lag under load.</strong> While 2 million rows (each with 200 bytes of padding) were being inserted on the primary, the replica was, a second and a half into the load, about <strong>7 MB of WAL behind</strong> in replay, with a <code>replay_lag</code> of about <strong>0.15 seconds</strong>. A moment after the load finished it was <strong>0 bytes behind</strong>, and all 2,000,000 rows were visible on the replica.</li>
+<li><strong>Promotion is fast.</strong> <code>pg_promote()</code> returned in about 0.1 seconds, and the former replica accepted a <code>CREATE TABLE</code>. The server went from copy to primary without a restart.</li>
+<li><strong>The old primary did not notice.</strong> It is still running, still not in recovery, still accepting writes. The promoted server writes WAL on <strong>timeline 2</strong> (file name starting <code>00000002…</code>) and the old primary on timeline 1 (<code>00000001…</code>). Two servers now think they are the primary, and their histories have <strong>diverged</strong>. This is the next section.</li>
+</ol>
+
+<h2 class="sec" id="s15-3"><span class="n">15.3</span>Failover and the split brain</h2>
+<p>Promotion is the easy part of failover. The hard part is making sure that <strong>only one server accepts writes</strong>. The lab step 7 is the failure in miniature: if the old primary was only <em>unreachable</em> (a network partition, a stalled VM) and not dead, and applications still reach it, they write to the old timeline while others write to the new one. Tickets sold on one server do not exist on the other, and there is no automatic merge.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 15.1 · What a safe failover must do</caption>
+<thead><tr><th>Step</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Decide the primary is really gone (consensus, not one failed ping)</td><td>a false alarm promotes a second primary</td></tr>
+<tr><td><strong>Fence</strong> the old primary: power it off, remove its network or storage, or revoke its address</td><td>so it can never take writes again</td></tr>
+<tr><td>Promote the most up-to-date replica</td><td>least data lost</td></tr>
+<tr><td>Redirect clients (a virtual IP, DNS, or the pooler configuration, <a href="#ch11">Chapter 11</a>)</td><td>applications must find the new primary</td></tr>
+<tr><td>Rebuild the old primary as a <em>replica</em> of the new one, with <code>pg_rewind</code> or a fresh base backup</td><td>it has diverged and must be rewound, never simply restarted</td></tr>
+</tbody>
+</table>
+</div>
+<p>Doing this by hand at 21:40 is how mistakes happen, which is why failover is usually automated by a tool. <strong>Patroni</strong> (with a consensus store such as etcd), <strong>repmgr</strong> and <strong>pg_auto_failover</strong> are the common open-source choices, and managed services do it for you. I did not run any of them for this chapter, so the table above is what any of them has to accomplish, not a review of one. Two cautions from the lab itself: <strong>automatic failover trades a small chance of outage for a small chance of split brain</strong>, so tune its timeouts to ignore short blips, and <strong>test it</strong> the same way as restores (Chapter 14).</p>
+<p><code>pg_rewind</code> brings a diverged old primary back in line with the new one by copying only the blocks that changed since the point where the histories split. It needs <code>wal_log_hints</code> or data checksums enabled <em>before</em> the failure. I did not run it in this lab.</p>
+
+<h2 class="sec" id="s15-4"><span class="n">15.4</span>Asynchronous or synchronous</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 15.2 · Replication modes</caption>
+<thead><tr><th>Mode</th><th>Commit returns when</th><th>Data lost if the primary dies</th><th>Cost</th></tr></thead>
+<tbody>
+<tr><td>Asynchronous (the default)</td><td>the WAL is on the primary's disk</td><td>the last few transactions not yet shipped (the lag)</td><td>none on the primary</td></tr>
+<tr><td><code>synchronous_commit = remote_write</code> or <code>on</code> with <code>synchronous_standby_names</code></td><td>the replica has the WAL (written or flushed)</td><td>none, as long as the replica survives</td><td>every commit waits for a network round trip; <strong>if the only synchronous replica is down, commits stop</strong></td></tr>
+<tr><td><code>remote_apply</code></td><td>the replica has <em>replayed</em> it</td><td>none; reads on that replica see the commit</td><td>the highest latency</td></tr>
+</tbody>
+</table>
+</div>
+<p>I did not run synchronous replication in this lab, so the table is from the documentation. The practical rules: use at least <strong>two</strong> synchronous candidates (<code>ANY 1 (a, b)</code>) so that one replica failing does not freeze the primary; keep replicas close in latency; and remember that <code>synchronous_commit</code> can be set <em>per transaction</em>. Payments might wait for the replica while a view counter does not. Most systems run asynchronously and accept a few seconds of data at risk; Stagedoor's tickets table is exactly where its RPO conversation (Chapter 13) matters.</p>
+
+<h2 class="sec" id="s15-5"><span class="n">15.5</span>Reading from replicas: lag and conflicts</h2>
+<p>A replica is a way to <em>scale reads</em>: reports, search pages and exports can run there, away from the primary. Two things surprise people.</p>
+<ul>
+<li><strong>Lag.</strong> A read after a write may not see the write. Lab 15 measured about 0.15 seconds under heavy load on one machine, but a slow query on the replica, a network issue or a burst of writes can make it seconds or minutes. The page that says "your order is confirmed" must read from the primary, or wait for the replica to catch up (compare LSNs), or the customer sees an empty "My tickets". Measure lag in <em>bytes</em> (<code>pg_wal_lsn_diff</code>) and <em>time</em> (<code>replay_lag</code>, or <code>now() - pg_last_xact_replay_timestamp()</code> on the replica), and alert on it.</li>
+<li><strong>Query conflicts.</strong> The replica must replay what the primary did, including <code>VACUUM</code> removing old row versions. If a long query on the replica still needs those versions, replay must either wait or cancel the query. The lab replica shows the defaults: <code>max_standby_streaming_delay = 30s</code> (replay waits up to 30 seconds, then <strong>cancels the query</strong> with <code>canceling statement due to conflict with recovery</code>) and <code>hot_standby_feedback = off</code>. Turning feedback on tells the primary which rows the replica still needs, so queries are cancelled less, but the primary's vacuum is held back, with the bloat consequences of Chapter 10. I did not trigger a conflict in this lab.</li>
+</ul>
+
+<h2 class="sec" id="s15-6"><span class="n">15.6</span>Replication slots</h2>
+<p>If a replica goes offline for an hour, the primary may recycle the WAL it needed, and the replica can never catch up. A <strong>replication slot</strong> (Lab 15 created <code>replica1</code>) makes the primary <strong>keep every WAL segment the replica has not yet received</strong>. That solves the catch-up problem and creates a new one: <em>a slot whose replica is gone retains WAL forever, until the primary's disk fills and the primary stops.</em></p>
+<ul>
+<li><strong>Monitor it.</strong> <code>pg_replication_slots</code>: look at <code>active</code> and at <code>pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)</code>, the WAL being held.</li>
+<li><strong>Cap it.</strong> <code>max_slot_wal_keep_size</code> (PostgreSQL 13 and later) limits how much WAL a slot may hold; past it the slot is invalidated and the replica must be rebuilt, which is a better failure than a full disk.</li>
+<li><strong>Drop what is unused.</strong> The lab script ends with <code>pg_drop_replication_slot('replica1')</code>. I did not fill a disk with an abandoned slot for this chapter; the behaviour is documented.</li>
+</ul>
+
+<h2 class="sec" id="s15-7"><span class="n">15.7</span>Logical replication and the providers</h2>
+<p><strong>Logical replication</strong> (<code>wal_level = logical</code>, a restart) decodes WAL into row changes and sends them to a subscriber as a <strong>publication</strong> of chosen tables. The subscriber can be a different major version, can have extra tables and indexes, and can be written to. It is the tool for zero-downtime major upgrades (<a href="#ch18">Chapter 18</a>), for copying a few tables to another system, and for merging data between databases. It does not replicate schema changes (DDL) or sequences automatically, and every table needs a replica identity (usually its primary key). I did not run logical replication in this lab; Chapter 18 returns to it with a real migration.</p>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>Managed services package the same two ideas. <strong>Standby for high availability</strong> (RDS Multi-AZ, Cloud SQL's high-availability option, and similar on Azure and AlloyDB) keeps a synchronous or near-synchronous copy in another zone that takes over automatically on failure, and you cannot read from it in the simplest configurations. <strong>Read replicas</strong> are asynchronous copies for scaling reads, with a lag you must monitor, and they can be promoted manually. <strong>Aurora</strong> is built differently: its replicas share the same storage volume as the writer instead of replaying WAL into separate files, so replica lag is normally small and failover promotes a reader; it also offers cross-region options. The details (failover time, whether the standby is readable, cross-region support, cost, and how DNS endpoints move on failover) differ and change, so read the current documentation and, as always, <strong>test a failover in a drill</strong> and note how long your clients take to reconnect. Applications that hold connections or cache DNS for a long time are the usual reason a "30-second failover" takes five minutes. The translation table is in <a href="#appB">Appendix B</a>.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: the second server</p>
+<p>The gate that night is handled with the offline scan list, and the database is back after the 41-minute restore. In September Sasha adds a streaming replica in the second data centre, with a slot capped by <code>max_slot_wal_keep_size</code> and an alarm on lag above 30 seconds. Reports and the venue partner pages move to the replica; the checkout flow and "My tickets" stay on the primary. Failover is automated by a tool, with fencing, and it is tested every month, along with the old primary's rebuild. In the first test, the application takes four minutes to stop talking to the old address: the pooler's DNS cache, not PostgreSQL, was the delay. They fix that, and the next test takes 52 seconds.</p>
+</aside>
+
+<h2 class="sec" id="s15-8"><span class="n">15.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 15.3 · Replication mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Treating a replica as a backup</td><td>a <code>DELETE</code> or <code>DROP</code> replicates in milliseconds</td><td>backups and PITR (Chapters 13, 14) as well</td></tr>
+<tr><td>Promoting without fencing the old primary</td><td>split brain: two primaries, diverged data</td><td>power it off or cut it off first; rebuild with <code>pg_rewind</code></td></tr>
+<tr><td>An abandoned replication slot</td><td>WAL fills the primary's disk</td><td>monitor; <code>max_slot_wal_keep_size</code>; drop unused slots</td></tr>
+<tr><td>Reading your own writes from a replica</td><td>"order not found" right after paying</td><td>read from the primary, or wait for the LSN</td></tr>
+<tr><td>One synchronous replica and no fallback</td><td>the replica fails, all commits freeze</td><td><code>ANY 1</code> of two or more</td></tr>
+<tr><td>Long queries on a replica with no plan</td><td>cancelled queries, or bloat on the primary</td><td>know your <code>max_standby_streaming_delay</code> and feedback settings; use a separate reporting replica</td></tr>
+<tr><td>Automatic failover that has never been tested</td><td>the first real failure is the first test</td><td>scheduled failover drills, with the client reconnect time measured</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum15">
+  <h2 class="sec" id="sum15"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A <strong>streaming replica</strong> replays the primary's WAL to keep a byte-for-byte copy, readable while it runs. <code>pg_basebackup -R</code> builds one in a single command.</li>
+    <li>It is <strong>asynchronous</strong> by default: fast commits, with the lag as the data at risk. In the lab, about 7 MB and 0.15 s behind under heavy write load, 0 bytes after it.</li>
+    <li><strong>Synchronous</strong> replication removes that risk at the price of commit latency, and a single synchronous replica that fails stops all commits.</li>
+    <li>Promotion takes a moment (0.1 s in the lab), but <strong>the old primary does not know it was replaced</strong>: it stayed writable on timeline 1 while the new one wrote timeline 2. Fence it, then rebuild it as a replica.</li>
+    <li>A replica is <strong>not a backup</strong>: it copies mistakes too.</li>
+    <li>Reads from replicas see lag and can be cancelled by recovery conflicts (<code>max_standby_streaming_delay</code>, <code>hot_standby_feedback</code>).</li>
+    <li><strong>Replication slots</strong> keep WAL for a replica; an abandoned slot fills the disk, so monitor and cap it. <strong>Logical replication</strong> copies chosen tables across versions and is the basis of low-downtime upgrades.</li>
+    <li>Managed failover and read replicas follow the same ideas; test them and measure how long clients take to reconnect.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Streaming replication</dt><dd>A replica receiving and replaying the primary's WAL continuously.</dd>
+    <dt>Hot standby</dt><dd>A replica that accepts read-only queries while it replays WAL.</dd>
+    <dt>Replication lag</dt><dd>How far behind the primary a replica is, in bytes or time.</dd>
+    <dt>Promotion</dt><dd>Turning a replica into a primary that accepts writes.</dd>
+    <dt>Timeline</dt><dd>A numbered branch of WAL history, increased at every promotion.</dd>
+    <dt>Split brain</dt><dd>Two servers both accepting writes as the primary, with diverging data.</dd>
+    <dt>Fencing</dt><dd>Making sure a failed primary can no longer receive writes.</dd>
+    <dt>Replication slot</dt><dd>A primary-side marker that retains WAL until a consumer has received it.</dd>
+    <dt>Logical replication</dt><dd>Publishing row changes of selected tables to subscribers, including other versions.</dd>
+    <dt>pg_rewind</dt><dd>A tool that resynchronises a diverged old primary with the new one.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>An engineer says "we have a replica, so we don't need backups". Give the one-line counter-example. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A <code>DELETE</code> or <code>DROP TABLE</code> on the primary is replayed on the replica within milliseconds, so the replica holds the mistake too; only a backup with PITR can go back before it.</p></details>
+    </li>
+    <li>
+      <p>After a promotion, the old primary comes back and applications still reach it. What happened and what should have been done? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Split brain: two servers on different timelines are both taking writes. The old primary should have been fenced (shut down or cut off) before promotion and later rebuilt as a replica with <code>pg_rewind</code> or a fresh base backup.</p></details>
+    </li>
+    <li>
+      <p>Your payment confirmation page reads from a replica and sometimes shows "no such order". Give two fixes. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Read that page from the primary, or record the LSN after the commit and wait until the replica has replayed it before reading there. (Or route reads for a short time after a write to the primary.)</p></details>
+    </li>
+    <li>
+      <p>The primary's disk is filling and <code>pg_wal</code> is huge, while archiving is healthy. Which view do you check and what do you do? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>pg_replication_slots</code>: an inactive slot with a far-behind <code>restart_lsn</code> is holding WAL. Drop the slot if its consumer is gone, and set <code>max_slot_wal_keep_size</code> to cap it in future.</p></details>
+    </li>
+    <li>
+      <p>You configure <code>synchronous_standby_names = 'replica1'</code> and the replica's host dies. What happens to the application, and how would you design it better? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Commits wait for an acknowledgement that never comes, so writes stall. Use two or more candidates with <code>ANY 1 (replica1, replica2)</code>, or keep a plan to change the setting quickly.</p></details>
+    </li>
+    <li>
+      <p>The report team's 10-minute query on the replica keeps being cancelled. Name two settings and the trade-off of each. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Raise <code>max_standby_streaming_delay</code>: replay (and so the replica) lags while the query runs. Turn on <code>hot_standby_feedback</code>: fewer cancellations, but the primary's vacuum is held back and tables can bloat. A dedicated reporting replica with the delay raised avoids affecting the failover replica.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/high-availability.html">High Availability, Load Balancing and Replication</a>, <a href="https://www.postgresql.org/docs/16/warm-standby.html">log shipping and streaming replication</a>, <a href="https://www.postgresql.org/docs/16/app-pgrewind.html">pg_rewind</a>, and <a href="https://www.postgresql.org/docs/16/logical-replication.html">logical replication</a>.</li>
+    <li>The documentation of Patroni, repmgr or pg_auto_failover, and your provider's page on failover behaviour.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch14">14 · Restores you have tested</a></div>
+  <div><span>Next</span><a href="#ch16">16 · Security</a></div>
+</nav>

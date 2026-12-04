@@ -1,0 +1,386 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 6. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part II · Queries and indexes</p>
+  <p class="chno">6</p>
+  <h1>Indexes</h1>
+  <p class="promise">An index is a second, sorted copy of some of your data, kept up to date on every write, that lets the database find rows without reading the table. Used well it turns a 160 ms query into a 0.08 ms one. Used carelessly it slows every write and fills the disk. This chapter covers the B-tree and its relatives, a rule for deciding which index to build, and how to find the ones you should not have.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Say how a B-tree index finds rows and which operators it serves.</li><li>Choose the column order of a multicolumn index.</li><li>Use partial, expression and covering indexes, and know what each is for.</li><li>Pick GIN or BRIN when a B-tree is the wrong shape.</li><li>Find unused and duplicate indexes, and explain what an index costs.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch5">Chapter 5</a> (reading a plan), and the data from Lab 5.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, run for real</dd>
+      <dt>Provider</dt><dd>none; indexes are the same on every managed service</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Thursday 6 May 2027. Tiago's fix for "My tickets" is two lines, and Sasha does not approve it yet. "An index is a promise to keep a copy sorted," she says. "Before you make it, tell me what it costs." He doesn't know. By the end of the afternoon he has measured it, and has found two indexes on the staging database that should not be there: one that nothing ever reads and one that duplicates another.</p>
+</aside>
+
+<h2 class="sec" id="s6-1"><span class="n">6.1</span>What an index is</h2>
+<p class="lead">The index in a book lists terms in alphabetical order with the page numbers where they occur, so you can find "seat holds" without reading the whole book. A database index is the same idea: a separate structure, sorted by the indexed column, whose entries point to the <code>ctid</code> (page and position, <a href="#ch1">Chapter 1</a>) of each row.</p>
+<p>The default and most common kind is the <span class="term">B-tree</span>. It is a balanced tree of pages: a root page points to a few dozen children, which point to a few dozen more, down to <em>leaf</em> pages that hold the sorted entries. Because each page holds hundreds of entries, even a table of a billion rows needs a tree only four or five levels deep: finding any value touches four or five pages. That is why an index lookup takes the same few microseconds on a thousand rows or a billion.</p>
+<p>A B-tree serves <strong>equality and range comparisons on a sorted column</strong>: <code>=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>BETWEEN</code>, <code>IN</code>, <code>ORDER BY</code> on the same column, and <code>LIKE 'abc%'</code> in the right collation. It also guarantees uniqueness: every <code>UNIQUE</code> and <code>PRIMARY KEY</code> constraint is a B-tree.</p>
+
+<h2 class="sec" id="s6-2"><span class="n">6.2</span>The first index, and what it costs</h2>
+<p>For the "My tickets" query the plan was two sequential scans. The access paths it needs are "find a fan's orders" and "find the tickets for an order". Both are lookups on a column, so both are B-trees:</p>
+<pre><code>CREATE INDEX orders_fan_id_idx   ON orders  (fan_id);
+CREATE INDEX tickets_order_id_idx ON tickets (order_id);</code></pre>
+<p>Run in the lab below, the query goes from about 160 ms and 19,050 pages to <strong>0.08 ms and 26</strong>. A fan's four orders are found by walking the <code>fan_id</code> index, and each order's ticket by walking the <code>order_id</code> index. Thousands of times less work.</p>
+<p>The price is in three places:</p>
+<ul>
+<li><strong>Space.</strong> The two indexes are 11 MB and 22 MB, on tables of about 74 MB each. An index typically costs 10% to 40% of its table, more for wide columns.</li>
+<li><strong>Write time.</strong> Every <code>INSERT</code> and <code>DELETE</code> must update every index on the table, and an <code>UPDATE</code> must update an index if it changes an indexed column or if the new row version cannot stay on the same page (<a href="#ch1">Chapter 1</a>'s heap-only tuples). A table with eight indexes does nine writes for one insert.</li>
+<li><strong>Maintenance.</strong> Indexes bloat like tables, need vacuuming, and must be rebuilt and replicated.</li>
+</ul>
+
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>An index is a trade: <strong>faster reads for a specific kind of query, in exchange for slower writes and more space for all of them.</strong> Build the indexes your real queries need. Do not build one "just in case".</p>
+</div>
+
+<h2 class="sec" id="s6-3"><span class="n">6.3</span>A rule for choosing indexes</h2>
+<ol class="steps">
+<li><strong>Start from a query you actually run</strong>, with a plan that shows a sequential scan removing most rows (<a href="#ch5">Chapter 5</a>), or an expensive sort.</li>
+<li><strong>Index the columns in the <code>WHERE</code> clause and join conditions</strong>: equality columns first.</li>
+<li><strong>If there is an <code>ORDER BY … LIMIT</code></strong>, put the sort column after the equality columns, so the index can return rows already in order and stop early.</li>
+<li><strong>Index foreign keys</strong> that you join or delete through. PostgreSQL does not do it for you (<a href="#ch3">Chapter 3</a>).</li>
+<li><strong>Check the result</strong> with <code>EXPLAIN (ANALYZE, BUFFERS)</code>: did the plan change, and did buffers fall?</li>
+<li><strong>Keep the index only if it is used</strong> (Section 6.7).</li>
+</ol>
+
+<h2 class="sec" id="s6-4"><span class="n">6.4</span>Shapes of B-tree index</h2>
+<h3>Multicolumn: the order matters</h3>
+<p>A multicolumn index is sorted by its first column, then by the second within equal first values, and so on, like a phone book sorted by surname and then first name. It serves a query that gives a <strong>leading prefix</strong> of its columns: <code>(event_id, created_at)</code> serves <code>event_id = 500</code>, and <code>event_id = 500 AND created_at &gt;= …</code>, and that with <code>ORDER BY created_at</code>. It does <strong>not</strong> serve <code>created_at</code> alone, just as a phone book sorted by surname cannot find everyone called Ana. The rule of thumb: <strong>equality columns first, the range or sort column last.</strong></p>
+<h3>Partial: index only the rows you ask for</h3>
+<p>A <span class="term">partial index</span> has a <code>WHERE</code> clause and indexes only the rows that match it. Stagedoor's cancelled tickets are 3% of the table, and the only queries about them are for support. An index on them alone is tiny; the lab shows it at 248 kB against 7,256 kB for the full one. Partial indexes also give you "unique among live rows" (Chapter 4).</p>
+<h3>Expression: the index must match the query</h3>
+<p>An index on <code>email</code> does not help <code>WHERE lower(email) = …</code>, because the query asks about a value the index never stored. An <span class="term">expression index</span> on <code>lower(email)</code> does, and the planner collects statistics on the expression too. The query must use the <em>same</em> expression.</p>
+<h3>Covering: answer from the index alone</h3>
+<p>If an index contains every column a query needs, PostgreSQL can answer it with an <span class="term">index-only scan</span>, never touching the table. <code>INCLUDE</code> adds extra payload columns to the index without making them part of the sort order. The catch is that PostgreSQL must still know that each row is visible to your snapshot, which it learns from the table's <em>visibility map</em>; on a table that is not vacuumed the scan has to visit the table anyway (<code>Heap Fetches</code> in the plan). It is another reason autovacuum matters (<a href="#ch10">Chapter 10</a>).</p>
+
+<h2 class="sec" id="s6-5"><span class="n">6.5</span>When a B-tree is the wrong shape</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 6.1 · Index types</caption>
+<thead><tr><th>Type</th><th>Good for</th><th>Not for</th><th>Size and cost</th></tr></thead>
+<tbody>
+<tr><td><strong>B-tree</strong></td><td>equality, ranges, sorting, uniqueness: nearly everything</td><td>"contains" searches, arrays, full text</td><td>moderate</td></tr>
+<tr><td><strong>GIN</strong></td><td>things with many keys per row: <code>jsonb</code> containment (<code>@&gt;</code>), array membership, full-text search, trigram matching for <code>ILIKE '%ana%'</code> (with <code>pg_trgm</code>)</td><td>simple equality and ranges</td><td>large and slow to update; benefits from batching</td></tr>
+<tr><td><strong>GiST</strong></td><td>geometric data, ranges and overlaps, exclusion constraints (Chapter 3), nearest-neighbour</td><td>—</td><td>moderate</td></tr>
+<tr><td><strong>BRIN</strong></td><td>huge tables whose column follows the physical order of the rows: timestamps in an append-only log</td><td>columns where the values are scattered</td><td>tiny: it stores a min and max per block range</td></tr>
+<tr><td><strong>Hash</strong></td><td>pure equality on large values</td><td>anything else</td><td>rarely worth it over a B-tree</td></tr>
+</tbody>
+</table>
+</div>
+<p>The BRIN idea is worth seeing in numbers (lab, step 5): on a three-million-row log of scan times that only ever grows, a B-tree on the timestamp takes 64 MB and a BRIN takes 24 kB. It works because rows were inserted in time order, so each block range holds a narrow slice of time. On a table where the timestamp is scattered, a BRIN index is useless.</p>
+
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 6 · Index it, and measure what it costs</p>
+<p><strong>You'll</strong> add the indexes for "My tickets", compare the plan and the buffers, build a multicolumn, a partial, an expression, a covering and a BRIN index, and list which indexes are used. <strong>You need</strong> the Lab 5 data. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> none; the indexes stay.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. Sizes and plans are from that run. Note: the last listing was captured after the Part II labs were all run, so its scan counts are higher than yours will be at this point.</p>
+</div>
+<ol class="steps">
+  <li><strong>The fix for "My tickets"</strong> (<code>lab/ch06.sql</code>):
+<pre><code>SET max_parallel_workers_per_gather = 0;
+CREATE INDEX orders_fan_id_idx ON orders (fan_id);
+CREATE INDEX tickets_order_id_idx ON tickets (order_id);
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) AS size FROM pg_class WHERE relname IN ('orders_fan_id_idx','tickets_order_id_idx','orders','tickets') ORDER BY relname;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT t.id, t.seat_id
+FROM orders o JOIN tickets t ON t.order_id = o.id
+WHERE o.fan_id = 4242;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>SET
+CREATE INDEX
+CREATE INDEX
+       relname        | size  
+----------------------+-------
+ orders               | 74 MB
+ orders_fan_id_idx    | 11 MB
+ tickets              | 74 MB
+ tickets_order_id_idx | 22 MB
+(4 rows)
+
+                                                              QUERY PLAN                                                               
+---------------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop  (cost=4.90..78.81 rows=6 width=12) (actual time=0.031..0.062 rows=4 loops=1)
+   Buffers: shared hit=13 read=13
+   -&gt;  Bitmap Heap Scan on orders o  (cost=4.47..28.09 rows=6 width=8) (actual time=0.020..0.024 rows=4 loops=1)
+         Recheck Cond: (fan_id = 4242)
+         Heap Blocks: exact=4
+         Buffers: shared hit=7 read=3
+         -&gt;  Bitmap Index Scan on orders_fan_id_idx  (cost=0.00..4.47 rows=6 width=0) (actual time=0.016..0.016 rows=4 loops=1)
+               Index Cond: (fan_id = 4242)
+               Buffers: shared hit=3 read=3
+   -&gt;  Index Scan using tickets_order_id_idx on tickets t  (cost=0.42..8.44 rows=1 width=20) (actual time=0.009..0.009 rows=1 loops=4)
+         Index Cond: (order_id = o.id)
+         Buffers: shared hit=6 read=10
+ Planning:
+   Buffers: shared hit=160 read=9
+ Planning Time: 0.315 ms
+ Execution Time: 0.082 ms
+(16 rows)</code></pre>
+  <p>Compare with Chapter 5. The sequential scans became <code>Bitmap Index Scan on orders_fan_id_idx</code> and <code>Index Scan using tickets_order_id_idx</code>. The join became a <code>Nested Loop</code>: for each of the four orders it makes one lookup, so the tickets scan shows <code>loops=4</code>. The buffers went from 19,050 to 26, and the execution time from 160 ms to 0.082 ms. The two indexes are 11 MB and 22 MB.</p></li>
+  <li><strong>The other shapes</strong> (<code>lab/ch06b.sql</code>):
+<pre><code>SET max_parallel_workers_per_gather = 0;
+
+\echo === 1. multicolumn: the equality column first, then the range or sort column
+CREATE INDEX orders_event_created_idx ON orders (event_id, created_at);
+
+\echo === 2. partial: index only the rows you ask for
+CREATE INDEX tickets_event_all_idx ON tickets (event_id);
+CREATE INDEX tickets_event_cancelled_idx ON tickets (event_id) WHERE status = 'cancelled';
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) AS size FROM pg_class WHERE relname LIKE 'tickets_event_%' ORDER BY relname;
+
+\echo === 3. expression: the index must match the expression
+EXPLAIN (COSTS OFF) SELECT id FROM fans WHERE lower(email) = 'fan777@example.org';
+EXPLAIN (COSTS OFF) SELECT id FROM fans WHERE email = 'fan777@example.org';
+
+\echo === 4. covering: an index-only scan needs a vacuumed table
+CREATE INDEX tickets_event_cover_idx ON tickets (event_id) INCLUDE (seat_id);
+VACUUM tickets;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT seat_id FROM tickets WHERE event_id = 500;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>SET
+=== 1. multicolumn: the equality column first, then the range or sort column
+CREATE INDEX
+=== 2. partial: index only the rows you ask for
+CREATE INDEX
+CREATE INDEX
+           relname           |  size   
+-----------------------------+---------
+ tickets_event_all_idx       | 7256 kB
+ tickets_event_cancelled_idx | 248 kB
+(2 rows)
+
+=== 3. expression: the index must match the expression
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Index Scan using fans_email_unique on fans
+   Index Cond: (lower(email) = 'fan777@example.org'::text)
+(2 rows)
+
+                   QUERY PLAN                   
+------------------------------------------------
+ Seq Scan on fans
+   Filter: (email = 'fan777@example.org'::text)
+(2 rows)
+
+=== 4. covering: an index-only scan needs a vacuumed table
+CREATE INDEX
+VACUUM
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ Index Only Scan using tickets_event_cover_idx on tickets (actual rows=849 loops=1)
+   Index Cond: (event_id = 500)
+   Heap Fetches: 0
+(3 rows)</code></pre></li>
+  <li><strong>Read it.</strong> (2) The partial index on cancelled tickets is 248 kB; the full index on the same column is 7,256 kB. (3) The lower-case query uses <code>fans_email_unique</code>, the expression index Chapter 4 created; the plain-email query falls back to a sequential scan, because no index stores raw emails. (4) After <code>VACUUM</code>, the covering index gives an <code>Index Only Scan</code> with <code>Heap Fetches: 0</code>: the 849 rows came straight from the index.</li>
+  <li><strong>The multicolumn index and BRIN</strong> (<code>lab/ch06c.sql</code>):
+<pre><code>SET max_parallel_workers_per_gather = 0;
+\echo === 1 (continued). the index in use
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT id FROM orders WHERE event_id = 500 AND created_at &gt;= '2025-04-01' ORDER BY created_at LIMIT 10;
+\echo ...and the same index cannot help a query that skips its first column
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT id FROM orders WHERE created_at &gt;= '2025-04-01' AND created_at &lt; '2025-04-02';
+
+\echo === 5. BRIN: tiny, for a column that follows the physical order
+DROP TABLE IF EXISTS scan_log;
+CREATE TABLE scan_log AS
+  SELECT g AS id, timestamptz '2027-01-01' + g * interval '1 second' AS scanned_at
+  FROM generate_series(1, 3000000) AS g;
+CREATE INDEX scan_log_btree ON scan_log (scanned_at);
+CREATE INDEX scan_log_brin  ON scan_log USING brin (scanned_at);
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) AS size FROM pg_class WHERE relname LIKE 'scan_log%' ORDER BY relname;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>SET
+=== 1 (continued). the index in use
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   -&gt;  Index Scan using orders_event_created_idx on orders (actual rows=10 loops=1)
+         Index Cond: ((event_id = 500) AND (created_at &gt;= '2025-04-01 00:00:00+00'::timestamp with time zone))
+(3 rows)
+
+...and the same index cannot help a query that skips its first column
+                                                                      QUERY PLAN                                                                      
+------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on orders (actual rows=3559 loops=1)
+   Filter: ((created_at &gt;= '2025-04-01 00:00:00+00'::timestamp with time zone) AND (created_at &lt; '2025-04-02 00:00:00+00'::timestamp with time zone))
+   Rows Removed by Filter: 1015598
+(3 rows)
+
+=== 5. BRIN: tiny, for a column that follows the physical order
+DROP TABLE
+SELECT 3000000
+CREATE INDEX
+CREATE INDEX
+    relname     |  size  
+----------------+--------
+ scan_log       | 127 MB
+ scan_log_brin  | 24 kB
+ scan_log_btree | 64 MB
+(3 rows)</code></pre></li>
+  <li><strong>Read it.</strong> (1) The first query gives the leading column <code>event_id</code> and a range on <code>created_at</code>, so it uses <code>orders_event_created_idx</code>, and because of <code>ORDER BY created_at LIMIT 10</code> it stops after ten rows. The second skips <code>event_id</code>, so the same index cannot help and the plan is a sequential scan that removes more than a million rows. (5) The BRIN index on the append-only log is 24 kB; the B-tree is 64 MB.</li>
+  <li><strong>Which indexes are used?</strong> (<code>lab/ch06d.sql</code>)
+<pre><code>SELECT relname AS "table", indexrelname AS index, idx_scan AS scans, pg_size_pretty(pg_relation_size(indexrelid)) AS size
+FROM pg_stat_user_indexes
+WHERE relname IN ('orders', 'tickets')
+ORDER BY pg_relation_size(indexrelid) DESC;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>  table  |            index            |  scans  |  size   
+---------+-----------------------------+---------+---------
+ orders  | orders_event_created_idx    |       2 | 31 MB
+ orders  | orders_created_id_idx       |       4 | 31 MB
+ tickets | one_live_ticket_per_seat    |      48 | 28 MB
+ tickets | tickets_event_cover_idx     |    4283 | 22 MB
+ tickets | tickets_pkey                |       0 | 22 MB
+ orders  | orders_pkey                 | 1019163 | 22 MB
+ tickets | tickets_order_id_idx        |       6 | 22 MB
+ orders  | orders_fan_id_idx           |       1 | 11 MB
+ tickets | tickets_event_all_idx       |  100564 | 7256 kB
+ tickets | tickets_event_cancelled_idx |       0 | 248 kB
+(10 rows)</code></pre></li>
+  <li><strong>Read it.</strong> Two findings. <code>tickets_event_cover_idx</code> (22 MB) and <code>tickets_event_all_idx</code> (7 MB) both start with <code>event_id</code>, so for most queries they serve the same purpose: one is redundant, and the covering one, being three times bigger, is the one to drop unless a query truly needs the index-only scan. And <code>tickets_event_cancelled_idx</code> has <strong>zero scans</strong>: nothing queries cancelled tickets by event, so we built an index for a query that does not exist. (The primary key shows zero scans on <code>tickets</code> too; that one is kept because it enforces uniqueness and may serve joins. An index with zero scans is a candidate for removal, not an automatic one: check how long the statistics have been collecting, and whether it enforces a constraint.)</li>
+  <li><strong>Measure the write cost.</strong> Run <code>lab/ch06e.sql</code> on the <code>tickets_copy</code> table from Chapter 5. It inserts 100,000 rows with no indexes, builds five, and inserts 100,000 more:
+<pre><code>\timing on
+-- 100,000 more rows into the copy, first with no indexes...
+INSERT INTO tickets_copy SELECT * FROM tickets LIMIT 100000;
+CREATE INDEX tc1 ON tickets_copy (order_id);
+CREATE INDEX tc2 ON tickets_copy (event_id);
+CREATE INDEX tc3 ON tickets_copy (seat_id);
+CREATE INDEX tc4 ON tickets_copy (created_at);
+CREATE INDEX tc5 ON tickets_copy (status, event_id);
+-- ...and again with five
+INSERT INTO tickets_copy SELECT * FROM tickets LIMIT 100000;</code></pre>
+  <p>Measured on three runs: the first insert took 50, 51 and 52 ms; the second, with five indexes, took 811, 877 and 905 ms. <strong>The same insert was about seventeen times slower with five indexes.</strong> (The five index builds took between 0.23 and 0.6 seconds each.) That is the price of the indexes in write time, for a table where every one of them is plausible. It is an extreme case, since an insert into an unindexed heap is the fastest write there is, but it shows that the cost is not a rounding error.</p></li>
+  <li><strong>Break it on purpose.</strong> Add a sixth index and a seventh on columns you never filter on, repeat the insert, and see how it keeps growing. Then drop them with <code>DROP INDEX</code> and confirm the time falls.</li>
+</ol>
+
+<h2 class="sec" id="s6-6"><span class="n">6.6</span>Building indexes on a live database</h2>
+<p><code>CREATE INDEX</code> locks the table against writes while it builds, which on a large table can mean minutes of failed checkouts. On a production database, always use <code>CREATE INDEX CONCURRENTLY</code>. It builds without blocking writes, in two passes, and takes longer. Three rules go with it:</p>
+<ul>
+<li>It cannot run inside a transaction block, so some migration tools need a flag to run it.</li>
+<li>If it fails (a deadlock, a unique violation) it leaves an <strong>invalid index</strong> behind that still costs writes. Find it with <code>SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid</code>, drop it and try again.</li>
+<li>Dropping with <code>DROP INDEX CONCURRENTLY</code> avoids a lock too.</li>
+</ul>
+<p><a href="#ch17">Chapter 17</a> puts this inside the full zero-downtime migration process.</p>
+
+<h2 class="sec" id="s6-7"><span class="n">6.7</span>Finding the indexes you should not have</h2>
+<p>Three queries in your toolbox, all run against the statistics views (Appendix A has them):</p>
+<ul>
+<li><strong>Unused:</strong> <code>pg_stat_user_indexes</code> with <code>idx_scan = 0</code>, as in the lab. Look after the server has been up for a typical cycle, including month-end jobs; counts reset when statistics are reset, and a replica keeps its own.</li>
+<li><strong>Duplicate or overlapping:</strong> indexes whose columns are a prefix of another's, such as <code>(event_id)</code> and <code>(event_id, seat_id)</code>. The longer one usually serves the shorter one's queries.</li>
+<li><strong>Foreign keys without an index:</strong> a catalog query that lists constraints whose referencing columns are not the leading columns of any index.</li>
+</ul>
+
+<div class="box box-provider">
+<p class="label">On managed PostgreSQL</p>
+<p>Index types and syntax are identical. Most providers let you install <code>pg_trgm</code>, <code>btree_gist</code> and similar extensions from a supported list (check it before designing around one). AlloyDB adds an "index advisor" that suggests indexes from observed queries, and Aurora and RDS Performance Insights show which queries wait on I/O. Treat any suggestion as a hypothesis, and test it with a plan.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: the cost measured</p>
+<p>Tiago runs the lab's listing on staging and shows Sasha: one index with no scans and one duplicate. He also runs the measurement from step 8. Inserting 100,000 tickets into a copy takes about seventeen times as long with five indexes as with none: 50 ms against 850. "Now you know the price," she says, and approves the two-line fix, adding the instruction to the team's page: <em>every new index goes in with the plan that needs it, and every quarter someone reads <code>pg_stat_user_indexes</code>.</em> The "My tickets" page drops from forty-eight cores' worth of work to a fraction of one, and the next on-sale passes without Diogo's graph moving.</p>
+</aside>
+
+<h2 class="sec" id="s6-8"><span class="n">6.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 6.2 · Index mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Indexing every column "just in case"</td><td>slower writes, wasted disk, more bloat</td><td>index for queries you run and measure</td></tr>
+<tr><td>Wrong column order in a multicolumn index</td><td>the index cannot serve the query</td><td>equality columns first, then range or sort</td></tr>
+<tr><td>Indexing <code>email</code> and querying <code>lower(email)</code></td><td>sequential scan despite the index</td><td>an expression index on the same expression</td></tr>
+<tr><td>A function around an indexed column in <code>WHERE</code>, such as <code>date(created_at) = …</code></td><td>the plain index is not used</td><td>rewrite as a range, or index the expression</td></tr>
+<tr><td>Foreign key with no index on the child column</td><td>slow joins and parent deletes</td><td>index it</td></tr>
+<tr><td><code>CREATE INDEX</code> without <code>CONCURRENTLY</code> on a busy table</td><td>writes blocked for the build</td><td><code>CREATE INDEX CONCURRENTLY</code></td></tr>
+<tr><td>Leaving an invalid index behind</td><td>it is maintained on every write but never used</td><td>check <code>indisvalid</code>, drop and rebuild</td></tr>
+<tr><td>Expecting an index to help when most rows match</td><td>the planner correctly ignores it</td><td>check selectivity first</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum6">
+  <h2 class="sec" id="sum6"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>An index is a sorted, separately stored copy of some columns that points to rows. A <strong>B-tree</strong> finds any value in a few page reads and serves equality, ranges, sorting and uniqueness.</li>
+    <li>Indexes cost <strong>space, write time and maintenance</strong>: every insert and delete updates every index.</li>
+    <li>Build indexes from a real slow query; <strong>equality columns first, then range or sort</strong>; index foreign keys; confirm with <code>EXPLAIN (ANALYZE, BUFFERS)</code>.</li>
+    <li>A multicolumn index serves a <strong>leading prefix</strong> of its columns. <strong>Partial</strong> indexes cover only some rows, <strong>expression</strong> indexes must match the query's expression, and <strong>covering</strong> indexes (<code>INCLUDE</code>) allow index-only scans on a vacuumed table.</li>
+    <li>Use <strong>GIN</strong> for jsonb, arrays and text search, <strong>GiST</strong> for ranges and geometry, <strong>BRIN</strong> for huge append-only tables whose values follow physical order.</li>
+    <li>On a live system, use <code>CREATE INDEX CONCURRENTLY</code>, and clean up invalid indexes.</li>
+    <li>Review <code>pg_stat_user_indexes</code> regularly for unused and duplicate indexes.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Index</dt><dd>A separate sorted structure that lets the database find rows without scanning the table.</dd>
+    <dt>B-tree</dt><dd>The default index type: a balanced tree serving equality, ranges, sorting and uniqueness.</dd>
+    <dt>Multicolumn index</dt><dd>An index on several columns, sorted by the first, then the second, and so on.</dd>
+    <dt>Partial index</dt><dd>An index that covers only the rows matching a condition.</dd>
+    <dt>Expression index</dt><dd>An index on the result of an expression, such as <code>lower(email)</code>.</dd>
+    <dt>Covering index</dt><dd>An index that includes every column a query needs, allowing an index-only scan.</dd>
+    <dt>Index-only scan</dt><dd>A scan answered entirely from an index, subject to the visibility map.</dd>
+    <dt>GIN</dt><dd>An index type for values that contain many keys, such as jsonb, arrays and full-text documents.</dd>
+    <dt>BRIN</dt><dd>A tiny index that stores summaries per block range, suited to columns that follow physical order.</dd>
+    <dt>Visibility map</dt><dd>A per-table record of pages whose rows are all visible, which lets index-only scans skip the table.</dd>
+    <dt>Invalid index</dt><dd>An index left by a failed concurrent build, which costs writes and is never used.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>You have an index on <code>(event_id, created_at)</code>. Which of these can it serve well: <code>WHERE event_id = 5</code>; <code>WHERE created_at &gt; '2026-01-01'</code>; <code>WHERE event_id = 5 ORDER BY created_at LIMIT 10</code>? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The first and the third. The second skips the leading column, so the index cannot narrow it down.</p></details>
+    </li>
+    <li>
+      <p>Why does a table with six indexes insert more slowly than one with none? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Each insert must add an entry to every index, and each index is a separate structure with its own pages and WAL records, so one insert becomes seven writes.</p></details>
+    </li>
+    <li>
+      <p>There is an index on <code>email</code>, yet <code>WHERE lower(email) = 'ana@example.org'</code> scans the whole table. Why, and what fixes it? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The index stores raw emails, not lower-cased ones, so it cannot answer a question about <code>lower(email)</code>. Create an expression index on <code>lower(email)</code> and keep the query's expression identical.</p></details>
+    </li>
+    <li>
+      <p>When is a BRIN index a good choice, and when is it useless? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Good for very large, append-only tables where the indexed value follows the physical order of the rows (a timestamp in a log): it is tiny. Useless when the values are scattered across the table, because every block range then spans the whole value range.</p></details>
+    </li>
+    <li>
+      <p>An index shows <code>idx_scan = 0</code> after a month. Name two checks before dropping it. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Whether it enforces a unique or primary key constraint (never drop those just for being unread), and whether the statistics cover a full business cycle, including rare jobs like month-end reports, and whether replicas use it. Also check it is not the only index serving a foreign key.</p></details>
+    </li>
+    <li>
+      <p>Why should <code>CREATE INDEX CONCURRENTLY</code> be your default on a production table, and what must you check if it fails? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A plain <code>CREATE INDEX</code> blocks writes to the table for the whole build. The concurrent form does not. If it fails it leaves an invalid index that still slows writes, so look for <code>indisvalid = false</code>, drop it and retry.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/indexes.html">indexes</a>, <a href="https://www.postgresql.org/docs/16/indexes-multicolumn.html">multicolumn indexes</a>, <a href="https://www.postgresql.org/docs/16/indexes-index-only-scans.html">index-only scans and covering indexes</a> and <a href="https://www.postgresql.org/docs/16/brin.html">BRIN</a>.</li>
+    <li>The Data patterns notebook's note on indexing, and the deep dive on indexes and query plans.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch5">5 · Reading a query plan</a></div>
+  <div><span>Next</span><a href="#ch7">7 · Fixing slow queries</a></div>
+</nav>
