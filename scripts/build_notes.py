@@ -168,6 +168,17 @@ CODE_ATTRS = [
     ("Low ceremony", "little boilerplate?", "Few extra classes, layers and mappings to write. High = light."),
     ("Team scalability", "many teams at once?", "Several teams can work on the system without stepping on each other."),
 ]
+AI_ATTRS = [
+    ("Simplicity", "easy to follow?", "A new teammate can say what happens between the user's question and the answer."),
+    ("Answer quality", "good answers?", "Answers are correct, complete and on-topic for the real questions people ask."),
+    ("Consistency", "same every time?", "Similar questions get similar answers; output has the shape your code expects."),
+    ("Safety", "can it do harm?", "Hard to trick, leak data or take an action nobody approved."),
+    ("Speed", "fast enough?", "How long the user waits for the first word and for the whole answer. High = quick."),
+    ("Low cost", "cheap per answer?", "Tokens, searches and tool calls per useful answer. High = cheap."),
+    ("Testability", "can you measure it?", "You can score a change on real examples before users see it."),
+    ("Observability", "see what happened?", "Every prompt, tool call, cost and delay can be replayed after a bad answer."),
+    ("Evolvability", "easy to change?", "A new model, document source or tool means a small change, not a rewrite."),
+]
 PIPELINE_ATTRS = [
     ("Simplicity", "easy to follow?", "A new teammate can trace a number from the report back to the source."),
     ("Freshness", "how recent?", "How old the data in the report is when someone reads it."),
@@ -531,6 +542,43 @@ JOURNALS = [
             (16, "aggregates-rollups", "Aggregates & Rollups", "serve", "Pre-compute summaries at coarser grain so dashboards stay fast on billions of rows."),
             (17, "lambda-vs-kappa", "Lambda vs Kappa", "serve", "Fresh numbers from a batch plus a speed layer, or from one stream you can replay."),
             (18, "embedded-reporting", "Multi-tenant & Embedded Reporting", "serve", "Show each customer or shop only their own numbers, without slowing the app down."),
+        ],
+    ),
+    # Vol. 10 · AI App Patterns. Plan: docs/PLAN-ai-patterns.md. One homeware shop's support assistant throughout.
+    dict(
+        key="ai", vol=10, title="AI App Patterns", short="AI app patterns",
+        theme="theme-ai", fonts="Space+Mono", subject="AI apps", term="Autumn term · 2027", weekdays=(1, 4), start=date(2027, 9, 7),
+        kicker="a prompt notebook, one request at a time",
+        lead="My notes on <span class=\"hl\">building apps around a language model that people can trust</span>: how to give it the right facts, how to make it do work in steps and with tools, how to check what it says, and how to run it without a surprise bill. {n} patterns in {c} collections, with the same eight sections as the other volumes, rated on nine <b>AI app</b> qualities like answer quality, safety and cost. Every note follows the same homeware shop and its customer support assistant. Code is short Python with a generic client; model and tool names are examples.",
+        blurb="Retrieval-augmented generation, chunking and reranking, prompt chains, routing, tool use and agents, evals, guardrails, prompt injection, caching and tracing.",
+        attrs=AI_ATTRS, attrs_title="The nine AI app ratings", attrs_side="what the product owner would ask, and the person on call", ratings_h2="AI app ratings",
+        first_law="A model answers from what is in front of it. Put the right facts in front of it, check what comes out, and never let it do more than you would let a new hire do unsupervised.",
+        handmade=set(),
+        collections=[
+            ("facts", "Giving the model facts", "the right text in front of it, and no more"),
+            ("build", "Making it do work", "steps, tools and loops, and who decides what comes next"),
+            ("trust", "Trusting the output", "shape it, score it, fence it, and don't believe injected text"),
+            ("run", "Running it", "cost, delay and seeing what happened"),
+        ],
+        catalogue=[
+            (1, "rag", "Retrieval-Augmented Generation", "facts", "Look up the relevant passages first and put them in the prompt, so the model answers from your documents."),
+            (2, "chunking-embeddings", "Chunking & Embeddings", "facts", "Cut documents into pieces that make sense alone, and turn each into a vector you can search by meaning."),
+            (3, "hybrid-search-reranking", "Hybrid Search & Reranking", "facts", "Combine keyword and meaning search, then let a second model put the best few on top."),
+            (4, "context-management", "Context Management", "facts", "Decide what goes into a limited window each turn: summarise, trim, pin and drop."),
+            (5, "prompt-chaining", "Prompt Chaining", "build", "Split one big prompt into fixed steps, each with a small job and a check between them."),
+            (6, "routing", "Routing", "build", "Classify the request first and send it to the prompt, model or tool that handles that kind best."),
+            (7, "tool-use", "Tool Use (Function Calling)", "build", "Let the model ask your code to run a function, and feed the result back."),
+            (8, "agent-loop", "The Agent Loop", "build", "Let the model choose the next step in a loop until the job is done, within hard limits."),
+            (9, "orchestrator-workers", "Orchestrator and Workers", "build", "One model splits a job at run time and hands the pieces to workers with clean contexts."),
+            (10, "human-in-the-loop", "Human in the Loop", "build", "Pause before risky actions and let a person approve, edit or reject."),
+            (11, "structured-output", "Structured Output", "trust", "Make the model return data that matches a schema, and validate it before anything uses it."),
+            (12, "eval-sets", "Eval Sets", "trust", "A fixed set of real examples with expected results, run on every change to prompt, model or retrieval."),
+            (13, "llm-as-judge", "LLM-as-Judge", "trust", "Use a model with a written rubric to grade answers at a scale people can't read."),
+            (14, "guardrails", "Guardrails", "trust", "Check what goes in and what comes out with rules and small classifiers, outside the main prompt."),
+            (15, "prompt-injection-defence", "Prompt Injection Defence", "trust", "Treat text from documents and tools as data, never instructions, and limit what a tricked model can do."),
+            (16, "prompt-caching", "Prompt Caching", "run", "Put the stable part of the prompt first so repeat calls reuse it at a fraction of the cost and delay."),
+            (17, "model-cascade", "Model Cascade & Fallback", "run", "Try a small model first, escalate when it is unsure, and fall back when a provider fails."),
+            (18, "llm-tracing", "Tracing & Observability", "run", "Record every step of every request, so a bad answer can be replayed, scored and fixed."),
         ],
     ),
     # ---- Series 2 · The Solution Architect's Notebook ----
@@ -1679,7 +1727,6 @@ PLANNED_VENDOR = [
 
 # Planned journals and other work, shown on the landing page.
 PLANNED = [
-    (10, "AI App Patterns", "Retrieval-augmented generation, agents and tools, evaluation, guardrails and cost-aware LLM apps."),
 ]
 # Planned volumes of Series 2, book 1 (see docs/HANDOFF-solution-architect.md).
 PLANNED_2 = [
@@ -1695,7 +1742,7 @@ PLANNED_OPS = [
 FUTURE_LOG = [
     ("Dec 2026", [("❡", "Handbook 4 · Kubernetes in Practice, then Terraform, PostgreSQL, Observability and CI/CD, with the Stagedoor story"), ("•", "Going-deeper chapters for Vols. 7 and 8: aggregates, bounded contexts, ports &amp; adapters"), ("•", "Search across every journal")]),
     ("Jan 2027", [("•", "One-page printable cheat sheet per collection")]),
-    ("Mar 2027", [("•", "Cheat sheets for Book 3: PMBOK 8 on one page, earned value, critical path"), ("•", "Vol. 10 · AI App Patterns"), ("•", "A dimensional modelling cheat sheet for Vol. 9")]),
+    ("Mar 2027", [("•", "Cheat sheets for Book 3: PMBOK 8 on one page, earned value, critical path"), ("•", "A dimensional modelling cheat sheet for Vol. 9")]),
     ("Apr 2027", [("★", "Book 4 · <b>The Client Manager's Notebook</b> (Mo and Korenwolf): expectations, scope change, reporting, workshops, difficult conversations")]),
     ("Mid 2027", [("↓", "More deep dives: Observability &amp; SLOs, Multitenancy"), ("•", "A Series 2 index: every Larder note from both books in one timeline")]),
     ("Someday", [("•", "Quiz mode that remembers your score"), ("•", "A “compare two patterns” page")]),
@@ -2567,6 +2614,7 @@ COVER_ART = {
     "ddd": ("map", "contour"),
     "inside-app": ("hexagon", "grid"),
     "pipelines": ("copier", "greenbar"),
+    "ai": ("dice", "tokens"),
 }
 COVER_PATTERNS = {
     "grid": '<pattern id="{id}" width="14" height="14" patternUnits="userSpaceOnUse"><path d="M14 0H0V14" fill="none" stroke-width="1"/></pattern>',
@@ -2575,6 +2623,7 @@ COVER_PATTERNS = {
     "hatch": '<pattern id="{id}" width="10" height="10" patternUnits="userSpaceOnUse"><path d="M0 10L10 0M-2 2L2 -2M8 12L12 8" stroke-width="1.2"/></pattern>',
     "iso": '<pattern id="{id}" width="24" height="14" patternUnits="userSpaceOnUse"><path d="M0 7L12 0L24 7L12 14Z" fill="none" stroke-width="1"/></pattern>',
     "greenbar": '<pattern id="{id}" width="24" height="36" patternUnits="userSpaceOnUse"><path d="M0 0H24V18H0Z" stroke="none" fill="#B7E4C0" fill-opacity=".5"/><path d="M0 18H24" stroke-width="1"/></pattern>',
+    "tokens": '<pattern id="{id}" width="30" height="22" patternUnits="userSpaceOnUse"><rect x="3" y="4" width="12" height="13" rx="3" fill="none" stroke-width="1"/><rect x="18" y="4" width="8" height="13" rx="3" fill="none" stroke-width="1"/></pattern>',
     "contour": '<pattern id="{id}" width="60" height="40" patternUnits="userSpaceOnUse"><path d="M0 20 q15 -12 30 0 t30 0 M0 32 q15 -10 30 0 t30 0 M0 8 q15 -10 30 0 t30 0" fill="none" stroke-width="1"/></pattern>',
 }
 
