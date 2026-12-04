@@ -1,0 +1,1058 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Dashboards that answer a question · Observability from Scratch</title>
+<meta name="description" content="One question per dashboard, built from the signals, with links down into traces and logs.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=501e98d952">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook">
+<header class="runhead"><span><a href="../../index.html">Jef’s Handbooks · 8</a> · <a href="index.html">Observability from Scratch</a></span><span>Part III · Chapter 11</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · Storing and viewing telemetry</p>
+  <p class="chno">11</p>
+  <h1>Dashboards that answer a question</h1>
+  <p class="promise">Most dashboards are a pile of graphs that someone thought might be useful. A good one answers a single question for a single audience, and shows, at a glance, whether the answer is yes. This chapter is about building those in Grafana: one question per dashboard, the standard rows of a service dashboard, panels that find a bad group, links down into traces and logs, and dashboards kept as code so they stay trustworthy. The lab writes the Checkout dashboard as code, runs every panel's query against Friday's data, and draws the two panels that would have found the problem.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>State the question a dashboard answers, and who asks it.</li><li>Lay out a request-oriented service dashboard: stat row, percentiles, a breakdown panel and a heatmap.</li><li>Use variables so one dashboard serves any slice, and link panels to traces and logs.</li><li>Explain what a heatmap and an exemplar show that a line cannot.</li><li>Keep dashboards as code, and retire the ones nobody opens.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="10-prometheus-and-promql.html">Chapter 10</a> (PromQL) and the Friday data.</li><li>For the lab: Prometheus instance A from Lab 10, and Python 3.9 or newer. Grafana itself is not needed (see the lab note).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes: dashboard JSON generated and every panel's query run against a real Prometheus; <strong>Grafana not run</strong></dd>
+      <dt>Provider</dt><dd>managed Grafana and the clouds' own dashboards</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 15 January 2029. Tiago has a Prometheus that can answer anything. He is asked to give Checkout a dashboard they will actually open. Rafaela's first instruction is to count: there are five Grafana dashboards, built over three years; she asks him to find out when each was last opened. Two of them have not been viewed since last June. A third, called "Checkout (new) (2)", is a copy of one of the others with a different time range. "Nobody lies about a dashboard," she says. "They just stop opening it, and then it is wrong and nobody notices."</p>
+<p>The new dashboard has a title that is a question, <em>"Checkout: how fans experience it"</em>, and an owner in the description: the Checkout team, Sasha Petrova's. It has seven panels. The fifth is the one Tiago insists on: p99 latency by app version. It draws four lines, and in the Friday data one of them is nowhere near the others. The dashboard goes into the repository as JSON, and the two stale ones are archived the same afternoon, with a note on each saying where to go instead.</p>
+</aside>
+
+<h2 class="sec" id="s11-1"><span class="n">11.1</span>One question, one audience</h2>
+<p class="lead">The test of a dashboard is whether someone who opens it at 3 a.m., half asleep, knows within ten seconds whether the thing is fine and, if not, where to look next.</p>
+<p>That is only possible if the dashboard has <strong>one question</strong> and <strong>one audience</strong>. "Is checkout working for fans?" is a question for the on-call engineer and the Checkout team. "How much does telemetry cost?" is a question for the platform group and finance. Putting both on one screen serves neither. A short checklist, which Stagedoor now keeps at the top of the dashboards folder:</p>
+<ul>
+<li><strong>The title is the question</strong>, or close to it: <em>Checkout: how fans experience it</em>, not <em>Checkout dashboard v2</em>.</li>
+<li><strong>The description names the owner</strong> (a team, not a person) and links to the runbook: what to do when a panel is red.</li>
+<li><strong>The first row answers yes or no</strong>: a few large numbers, coloured by thresholds that mean something (they are the objectives of <a href="index.html#ch15">Chapter 15</a>).</li>
+<li><strong>Every other panel helps the next question</strong>: if the first row is red, which group, which release, which dependency?</li>
+<li><strong>Nothing decorative.</strong> A panel nobody has acted on in a year can go.</li>
+</ul>
+
+<h2 class="sec" id="s11-2"><span class="n">11.2</span>The standard layout for a service</h2>
+<p>For anything that serves requests, the RED metrics of <a href="04-metrics-and-histograms.html">Chapter 4</a> give a layout that works almost everywhere. Stagedoor's checkout dashboard (the lab builds it) has this structure:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 11.1 · The Checkout dashboard, panel by panel</caption>
+<thead><tr><th>Row</th><th>Panel</th><th>Type</th><th>Why it is there</th></tr></thead>
+<tbody>
+<tr><td rowspan="3">Top: yes or no</td><td>Requests per second</td><td>stat</td><td>is traffic normal, or has it dropped?</td></tr>
+<tr><td>Share of requests over 3 s</td><td>stat</td><td>the fraction of fans with a slow experience (exact, because 3 s is a bucket boundary)</td></tr>
+<tr><td>Error ratio (5xx)</td><td>stat</td><td>outright failures</td></tr>
+<tr><td rowspan="2">Middle: shape</td><td>Latency percentiles</td><td>time series</td><td>p50, p95, p99 for the selected fans</td></tr>
+<tr><td><strong>p99 by app version</strong></td><td>time series</td><td>finds a bad release: one line away from the others</td></tr>
+<tr><td rowspan="2">Bottom: distribution and slice</td><td>Latency distribution over time</td><td>heatmap</td><td>shows a second population that percentiles hide</td></tr>
+<tr><td>p99 by region</td><td>time series</td><td>finds a bad place</td></tr>
+</tbody>
+</table>
+</div>
+<p>Notice what is <em>not</em> there: no averages, no CPU graph, no list of pods. Those answer different questions, for a different dashboard (<a href="14-infrastructure-and-kubernetes-telemetry.html">Chapter 14</a>). A request dashboard tells you whether fans are well; an infrastructure dashboard tells you why a host is not. Link from one to the other.</p>
+<h3>Choosing the panel type</h3>
+<ul>
+<li><strong>Stat</strong> for a number that should be glanceable, with colour thresholds. Use it for the top row only.</li>
+<li><strong>Time series</strong> for anything that changes: always with a unit (<code>s</code>, <code>reqps</code>, <code>percentunit</code>) and a sensible axis. Percentiles of latency often want a <strong>logarithmic</strong> axis, because a normal 0.3 s and a bad 12 s will not both be readable on a linear one.</li>
+<li><strong>Heatmap</strong> for distributions over time (Section 11.4).</li>
+<li><strong>Table</strong> sparingly, for "top 10" lists. Tables are good for sorting and bad for noticing.</li>
+</ul>
+
+<h2 class="sec" id="s11-3"><span class="n">11.3</span>Variables: one dashboard, any slice</h2>
+<p>A <span class="term">variable</span> turns a fixed query into a template. The lab's dashboard has two, both populated from the data itself:</p>
+<pre><code>region       = label_values(http_server_request_duration_seconds_count, region)
+app_version  = label_values(http_server_request_duration_seconds_count, app_version)</code></pre>
+<p>and every panel's query filters with <code>{region=~"$region", app_version=~"$app_version"}</code>. Pick "Madrid" and "android-5.3.0" at the top and the whole dashboard becomes the slice. The setting <strong>include all, with <code>allValue</code> set to <code>.*</code></strong> keeps the default meaning "everyone" and avoids a very long regular expression of every value. This is the <em>slice picker</em> that Chapter 1's investigation lacked.</p>
+<p>Variables also make <strong>links</strong> possible. A good dashboard lets you click from a graph into the other signals with the filters carried along: from the slow region on the p99 panel to a trace search for <code>stagedoor.region = ES-Madrid</code> and duration over three seconds (<a href="12-logs-and-traces-backends.html">Chapter 12</a>), and from there to the logs of that trace. Without those links, a dashboard is a place you look and then go elsewhere to start over.</p>
+
+<h2 class="sec" id="s11-4"><span class="n">11.4</span>Heatmaps and exemplars: what a line cannot show</h2>
+<p>A line chart of the 99th percentile shows one number per moment. A <span class="term">heatmap</span> shows the <em>whole distribution</em> per moment: time across, latency up (in the histogram's buckets), shade for how many requests fall in each cell. It is the best picture of a histogram there is, and it shows what a percentile cannot: a <strong>second population</strong>. In Figure 11.1, built from Friday's real data, the dark band at 0.2 to 0.75 seconds is everybody; the fainter band between 3 and 12 seconds, present the whole half hour, is the Madrid group. A percentile would show it only if the group were big enough to move it.</p>
+<figure class="wide" id="fig11-2">
+  <div class="fig-frame">
+<svg class="dg" viewBox="0 0 760 300" role="img" aria-labelledby="fig11-2-t fig11-2-d"><title id="fig11-2-t">Latency distribution over time, Friday 10:02 to 10:30</title>
+<desc id="fig11-2-d">A heatmap with time across and latency bucket up. Most requests sit in the 0.2 to 0.75 second rows. A fainter second band is visible in the 3 to 12 second rows for the whole half hour.</desc>
+<text class="t-small" x="46" y="255.6" text-anchor="end">≤0.1</text>
+<rect x="52.0" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="62.1" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.46"/>
+<rect x="72.3" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="82.4" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="92.6" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="102.7" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.53"/>
+<rect x="112.8" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="123.0" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="133.1" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="143.3" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.51"/>
+<rect x="153.4" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="163.5" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="173.7" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.53"/>
+<rect x="183.8" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="194.0" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="204.1" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="214.2" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="224.4" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.51"/>
+<rect x="234.5" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.54"/>
+<rect x="244.7" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.53"/>
+<rect x="254.8" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.51"/>
+<rect x="264.9" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="275.1" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.52"/>
+<rect x="285.2" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="295.4" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.51"/>
+<rect x="305.5" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="315.6" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="325.8" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="335.9" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.52"/>
+<rect x="346.1" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.51"/>
+<rect x="356.2" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.46"/>
+<rect x="366.4" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.52"/>
+<rect x="376.5" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.52"/>
+<rect x="386.6" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.52"/>
+<rect x="396.8" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.52"/>
+<rect x="406.9" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="417.1" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.44"/>
+<rect x="427.2" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.51"/>
+<rect x="437.3" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.48"/>
+<rect x="447.5" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.48"/>
+<rect x="457.6" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="467.8" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.52"/>
+<rect x="477.9" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.48"/>
+<rect x="488.0" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="498.2" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="508.3" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="518.5" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.51"/>
+<rect x="528.6" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.54"/>
+<rect x="538.7" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="548.9" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.52"/>
+<rect x="559.0" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.53"/>
+<rect x="569.2" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.51"/>
+<rect x="579.3" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="589.4" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="599.6" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="609.7" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.44"/>
+<rect x="619.9" y="243.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.40"/>
+<text class="t-small" x="46" y="238.7" text-anchor="end">0.1–0.2</text>
+<rect x="52.0" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="62.1" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="72.3" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="82.4" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="92.6" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="102.7" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="112.8" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="123.0" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="133.1" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="143.3" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="153.4" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="163.5" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="173.7" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="183.8" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="194.0" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="204.1" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="214.2" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="224.4" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="234.5" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="244.7" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="254.8" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="264.9" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="275.1" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="285.2" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.77"/>
+<rect x="295.4" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="305.5" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="315.6" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="325.8" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="335.9" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="346.1" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="356.2" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="366.4" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="376.5" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="386.6" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="396.8" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="406.9" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="417.1" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="427.2" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="437.3" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="447.5" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="457.6" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="467.8" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="477.9" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="488.0" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="498.2" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="508.3" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="518.5" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.78"/>
+<rect x="528.6" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="538.7" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="548.9" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="559.0" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="569.2" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="579.3" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="589.4" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="599.6" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.80"/>
+<rect x="609.7" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<rect x="619.9" y="226.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.79"/>
+<text class="t-small" x="46" y="221.9" text-anchor="end">0.2–0.3</text>
+<rect x="52.0" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="62.1" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="72.3" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="82.4" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.84"/>
+<rect x="92.6" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="102.7" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="112.8" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="123.0" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="133.1" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="143.3" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="153.4" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="163.5" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="173.7" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="183.8" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="194.0" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="204.1" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="214.2" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="224.4" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="234.5" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="244.7" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="254.8" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="264.9" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="275.1" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="285.2" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="295.4" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="305.5" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="315.6" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="325.8" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.81"/>
+<rect x="335.9" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="346.1" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="356.2" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="366.4" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="376.5" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="386.6" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="396.8" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="406.9" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="417.1" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="427.2" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="437.3" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="447.5" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="457.6" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="467.8" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="477.9" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="488.0" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="498.2" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="508.3" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="518.5" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.84"/>
+<rect x="528.6" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="538.7" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="548.9" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.84"/>
+<rect x="559.0" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="569.2" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="579.3" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.83"/>
+<rect x="589.4" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="599.6" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="609.7" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.82"/>
+<rect x="619.9" y="209.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.84"/>
+<text class="t-small" x="46" y="205.0" text-anchor="end">0.3–0.5</text>
+<rect x="52.0" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="62.1" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="72.3" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="82.4" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="92.6" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="102.7" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="112.8" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="123.0" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="133.1" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="143.3" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="153.4" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="163.5" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="173.7" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="183.8" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="194.0" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="204.1" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="214.2" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="224.4" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="234.5" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="244.7" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="254.8" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="264.9" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="275.1" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="285.2" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.87"/>
+<rect x="295.4" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="305.5" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="315.6" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="325.8" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="335.9" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="346.1" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="356.2" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="366.4" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="376.5" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.87"/>
+<rect x="386.6" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="396.8" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="406.9" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="417.1" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="427.2" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="437.3" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="447.5" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="457.6" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="467.8" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="477.9" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="488.0" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="498.2" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="508.3" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="518.5" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="528.6" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="538.7" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="548.9" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="559.0" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="569.2" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="579.3" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="589.4" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="599.6" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.85"/>
+<rect x="609.7" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<rect x="619.9" y="192.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.86"/>
+<text class="t-small" x="46" y="188.1" text-anchor="end">0.5–0.75</text>
+<rect x="52.0" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="62.1" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="72.3" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="82.4" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="92.6" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.73"/>
+<rect x="102.7" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="112.8" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="123.0" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="133.1" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="143.3" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="153.4" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="163.5" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="173.7" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="183.8" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="194.0" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.76"/>
+<rect x="204.1" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="214.2" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="224.4" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.76"/>
+<rect x="234.5" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="244.7" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="254.8" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="264.9" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="275.1" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.76"/>
+<rect x="285.2" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="295.4" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="305.5" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="315.6" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="325.8" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="335.9" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="346.1" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="356.2" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="366.4" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.73"/>
+<rect x="376.5" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.72"/>
+<rect x="386.6" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.73"/>
+<rect x="396.8" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="406.9" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="417.1" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="427.2" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="437.3" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.76"/>
+<rect x="447.5" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.76"/>
+<rect x="457.6" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="467.8" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="477.9" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.72"/>
+<rect x="488.0" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.73"/>
+<rect x="498.2" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.73"/>
+<rect x="508.3" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.73"/>
+<rect x="518.5" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.72"/>
+<rect x="528.6" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.72"/>
+<rect x="538.7" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="548.9" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="559.0" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.76"/>
+<rect x="569.2" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="579.3" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<rect x="589.4" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.76"/>
+<rect x="599.6" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.77"/>
+<rect x="609.7" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.75"/>
+<rect x="619.9" y="175.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.74"/>
+<text class="t-small" x="46" y="171.3" text-anchor="end">0.75–1</text>
+<rect x="52.0" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.59"/>
+<rect x="62.1" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.60"/>
+<rect x="72.3" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.59"/>
+<rect x="82.4" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="92.6" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.60"/>
+<rect x="102.7" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.59"/>
+<rect x="112.8" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.60"/>
+<rect x="123.0" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.56"/>
+<rect x="133.1" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.57"/>
+<rect x="143.3" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.57"/>
+<rect x="153.4" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="163.5" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.56"/>
+<rect x="173.7" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.57"/>
+<rect x="183.8" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="194.0" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.60"/>
+<rect x="204.1" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.57"/>
+<rect x="214.2" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.59"/>
+<rect x="224.4" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="234.5" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.55"/>
+<rect x="244.7" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.60"/>
+<rect x="254.8" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="264.9" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.55"/>
+<rect x="275.1" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.59"/>
+<rect x="285.2" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.61"/>
+<rect x="295.4" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.59"/>
+<rect x="305.5" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.57"/>
+<rect x="315.6" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.56"/>
+<rect x="325.8" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.56"/>
+<rect x="335.9" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.56"/>
+<rect x="346.1" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.60"/>
+<rect x="356.2" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.57"/>
+<rect x="366.4" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.57"/>
+<rect x="376.5" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="386.6" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="396.8" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.57"/>
+<rect x="406.9" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.60"/>
+<rect x="417.1" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.60"/>
+<rect x="427.2" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.60"/>
+<rect x="437.3" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.63"/>
+<rect x="447.5" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.60"/>
+<rect x="457.6" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="467.8" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.56"/>
+<rect x="477.9" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.59"/>
+<rect x="488.0" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="498.2" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.59"/>
+<rect x="508.3" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.56"/>
+<rect x="518.5" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="528.6" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.57"/>
+<rect x="538.7" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="548.9" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.56"/>
+<rect x="559.0" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.55"/>
+<rect x="569.2" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="579.3" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.61"/>
+<rect x="589.4" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.59"/>
+<rect x="599.6" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.58"/>
+<rect x="609.7" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.57"/>
+<rect x="619.9" y="158.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.54"/>
+<text class="t-small" x="46" y="154.4" text-anchor="end">1–1.5</text>
+<rect x="52.0" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="62.1" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="72.3" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.46"/>
+<rect x="82.4" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="92.6" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="102.7" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="112.8" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="123.0" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="133.1" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="143.3" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="153.4" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="163.5" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="173.7" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.50"/>
+<rect x="183.8" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="194.0" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="204.1" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="214.2" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="224.4" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.44"/>
+<rect x="234.5" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="244.7" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="254.8" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.44"/>
+<rect x="264.9" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.49"/>
+<rect x="275.1" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="285.2" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="295.4" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="305.5" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="315.6" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="325.8" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="335.9" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="346.1" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="356.2" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="366.4" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="376.5" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="386.6" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="396.8" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="406.9" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.46"/>
+<rect x="417.1" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="427.2" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.42"/>
+<rect x="437.3" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="447.5" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="457.6" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="467.8" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.44"/>
+<rect x="477.9" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.40"/>
+<rect x="488.0" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="498.2" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.48"/>
+<rect x="508.3" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="518.5" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.44"/>
+<rect x="528.6" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.48"/>
+<rect x="538.7" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.44"/>
+<rect x="548.9" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.30"/>
+<rect x="559.0" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.45"/>
+<rect x="569.2" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.48"/>
+<rect x="579.3" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.46"/>
+<rect x="589.4" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.47"/>
+<rect x="599.6" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="609.7" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="619.9" y="142.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<text class="t-small" x="46" y="137.6" text-anchor="end">1.5–2</text>
+<rect x="52.0" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="62.1" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="102.7" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.24"/>
+<rect x="112.8" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.12"/>
+<rect x="123.0" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.25"/>
+<rect x="133.1" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.14"/>
+<rect x="153.4" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.15"/>
+<rect x="163.5" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.23"/>
+<rect x="173.7" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.26"/>
+<rect x="183.8" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="194.0" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.21"/>
+<rect x="204.1" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.16"/>
+<rect x="254.8" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.17"/>
+<rect x="285.2" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.18"/>
+<rect x="295.4" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="305.5" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.30"/>
+<rect x="315.6" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.31"/>
+<rect x="325.8" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.18"/>
+<rect x="335.9" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.30"/>
+<rect x="346.1" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="356.2" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.24"/>
+<rect x="366.4" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.28"/>
+<rect x="376.5" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.29"/>
+<rect x="386.6" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.19"/>
+<rect x="396.8" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.24"/>
+<rect x="406.9" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.28"/>
+<rect x="417.1" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.31"/>
+<rect x="427.2" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.25"/>
+<rect x="437.3" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.19"/>
+<rect x="467.8" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.26"/>
+<rect x="477.9" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.20"/>
+<rect x="488.0" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="498.2" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.20"/>
+<rect x="528.6" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="538.7" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.39"/>
+<rect x="548.9" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="559.0" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.22"/>
+<rect x="569.2" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.22"/>
+<rect x="579.3" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.26"/>
+<rect x="589.4" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.26"/>
+<rect x="599.6" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.30"/>
+<rect x="609.7" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.13"/>
+<rect x="619.9" y="125.1" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.22"/>
+<text class="t-small" x="46" y="120.7" text-anchor="end">2–3</text>
+<rect x="52.0" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.31"/>
+<rect x="62.1" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.28"/>
+<rect x="72.3" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="82.4" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="92.6" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.24"/>
+<rect x="102.7" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.17"/>
+<rect x="112.8" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.12"/>
+<rect x="123.0" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.18"/>
+<rect x="133.1" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.14"/>
+<rect x="143.3" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.30"/>
+<rect x="153.4" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="163.5" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.29"/>
+<rect x="173.7" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.19"/>
+<rect x="183.8" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.24"/>
+<rect x="194.0" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="204.1" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.30"/>
+<rect x="214.2" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.26"/>
+<rect x="224.4" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.16"/>
+<rect x="234.5" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.17"/>
+<rect x="244.7" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.16"/>
+<rect x="254.8" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.28"/>
+<rect x="264.9" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.22"/>
+<rect x="275.1" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="285.2" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="295.4" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="305.5" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="315.6" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.31"/>
+<rect x="325.8" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="335.9" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.30"/>
+<rect x="346.1" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="366.4" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.25"/>
+<rect x="376.5" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="386.6" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.19"/>
+<rect x="396.8" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="417.1" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.19"/>
+<rect x="427.2" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.25"/>
+<rect x="447.5" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.20"/>
+<rect x="457.6" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.25"/>
+<rect x="467.8" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.21"/>
+<rect x="477.9" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.26"/>
+<rect x="488.0" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="498.2" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.29"/>
+<rect x="508.3" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.26"/>
+<rect x="518.5" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.30"/>
+<rect x="528.6" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.21"/>
+<rect x="538.7" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.12"/>
+<rect x="548.9" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.21"/>
+<rect x="559.0" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.22"/>
+<rect x="569.2" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.13"/>
+<rect x="589.4" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.12"/>
+<rect x="599.6" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.13"/>
+<rect x="609.7" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="619.9" y="108.3" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.22"/>
+<text class="t-small" x="46" y="103.9" text-anchor="end">3–5</text>
+<rect x="52.0" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="62.1" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.39"/>
+<rect x="72.3" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="82.4" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="92.6" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="102.7" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="112.8" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.35"/>
+<rect x="123.0" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.39"/>
+<rect x="133.1" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.39"/>
+<rect x="143.3" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.42"/>
+<rect x="153.4" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.40"/>
+<rect x="163.5" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.39"/>
+<rect x="173.7" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="183.8" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="194.0" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="204.1" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="214.2" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="224.4" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="234.5" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.36"/>
+<rect x="244.7" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="254.8" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="264.9" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="275.1" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="285.2" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="295.4" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.42"/>
+<rect x="305.5" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.39"/>
+<rect x="315.6" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.29"/>
+<rect x="325.8" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="335.9" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="346.1" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.39"/>
+<rect x="356.2" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="366.4" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.44"/>
+<rect x="376.5" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="386.6" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="396.8" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.42"/>
+<rect x="406.9" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.39"/>
+<rect x="417.1" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="427.2" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.39"/>
+<rect x="437.3" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.24"/>
+<rect x="447.5" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="457.6" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="467.8" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.40"/>
+<rect x="477.9" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="488.0" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="498.2" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.40"/>
+<rect x="508.3" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="518.5" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="528.6" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="538.7" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="548.9" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="559.0" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="569.2" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.36"/>
+<rect x="579.3" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="589.4" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.35"/>
+<rect x="599.6" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.43"/>
+<rect x="609.7" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.42"/>
+<rect x="619.9" y="91.4" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<text class="t-small" x="46" y="87.0" text-anchor="end">5–8</text>
+<rect x="52.0" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="62.1" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.39"/>
+<rect x="72.3" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.35"/>
+<rect x="82.4" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="92.6" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.36"/>
+<rect x="102.7" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="112.8" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.36"/>
+<rect x="123.0" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="133.1" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="143.3" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="153.4" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="163.5" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="173.7" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="183.8" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="194.0" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="204.1" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="214.2" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="224.4" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="234.5" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="244.7" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="254.8" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.35"/>
+<rect x="264.9" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.36"/>
+<rect x="275.1" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.41"/>
+<rect x="285.2" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="295.4" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="305.5" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="315.6" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.31"/>
+<rect x="325.8" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.30"/>
+<rect x="335.9" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.36"/>
+<rect x="346.1" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.42"/>
+<rect x="356.2" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="366.4" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.31"/>
+<rect x="376.5" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.25"/>
+<rect x="386.6" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.28"/>
+<rect x="396.8" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="406.9" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.28"/>
+<rect x="417.1" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.24"/>
+<rect x="427.2" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="437.3" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.40"/>
+<rect x="447.5" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="457.6" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="467.8" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="477.9" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="488.0" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="498.2" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="508.3" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="518.5" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.37"/>
+<rect x="528.6" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.40"/>
+<rect x="538.7" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="548.9" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="559.0" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.36"/>
+<rect x="569.2" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="579.3" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="589.4" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.21"/>
+<rect x="599.6" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="609.7" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.38"/>
+<rect x="619.9" y="74.6" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.40"/>
+<text class="t-small" x="46" y="70.1" text-anchor="end">8–12</text>
+<rect x="52.0" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.17"/>
+<rect x="62.1" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.25"/>
+<rect x="72.3" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.26"/>
+<rect x="82.4" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.23"/>
+<rect x="92.6" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.24"/>
+<rect x="102.7" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.17"/>
+<rect x="112.8" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.21"/>
+<rect x="123.0" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.31"/>
+<rect x="133.1" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.14"/>
+<rect x="153.4" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.24"/>
+<rect x="173.7" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.19"/>
+<rect x="183.8" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="204.1" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.25"/>
+<rect x="214.2" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.17"/>
+<rect x="224.4" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.22"/>
+<rect x="234.5" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.22"/>
+<rect x="244.7" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.17"/>
+<rect x="254.8" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.23"/>
+<rect x="264.9" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.22"/>
+<rect x="275.1" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.23"/>
+<rect x="285.2" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="295.4" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="305.5" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.32"/>
+<rect x="315.6" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.26"/>
+<rect x="335.9" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="356.2" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.19"/>
+<rect x="366.4" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.25"/>
+<rect x="376.5" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.20"/>
+<rect x="386.6" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.28"/>
+<rect x="396.8" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="406.9" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.35"/>
+<rect x="417.1" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.31"/>
+<rect x="457.6" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.20"/>
+<rect x="467.8" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.21"/>
+<rect x="477.9" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.20"/>
+<rect x="488.0" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.25"/>
+<rect x="498.2" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.34"/>
+<rect x="508.3" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.21"/>
+<rect x="518.5" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.26"/>
+<rect x="528.6" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.30"/>
+<rect x="538.7" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.12"/>
+<rect x="548.9" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.33"/>
+<rect x="559.0" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="589.4" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.12"/>
+<rect x="599.6" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.30"/>
+<rect x="609.7" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.27"/>
+<rect x="619.9" y="57.7" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.31"/>
+<text class="t-small" x="46" y="53.3" text-anchor="end">12–20</text>
+<rect x="52.0" y="40.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.17"/>
+<rect x="62.1" y="40.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.14"/>
+<rect x="204.1" y="40.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.16"/>
+<rect x="305.5" y="40.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.18"/>
+<rect x="396.8" y="40.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.19"/>
+<rect x="518.5" y="40.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.21"/>
+<rect x="528.6" y="40.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.12"/>
+<rect x="538.7" y="40.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.21"/>
+<rect x="548.9" y="40.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.13"/>
+<rect x="609.7" y="40.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.13"/>
+<rect x="619.9" y="40.9" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.13"/>
+<text class="t-small" x="46" y="36.4" text-anchor="end">>20</text>
+<rect x="518.5" y="24.0" width="10.6" height="16.9" fill="var(--accent)" fill-opacity="0.12"/>
+<text class="t-small" x="52.0" y="278" text-anchor="middle">10:02</text>
+<text class="t-small" x="155.2" y="278" text-anchor="middle">10:07</text>
+<text class="t-small" x="258.4" y="278" text-anchor="middle">10:12</text>
+<text class="t-small" x="361.6" y="278" text-anchor="middle">10:17</text>
+<text class="t-small" x="464.9" y="278" text-anchor="middle">10:22</text>
+<text class="t-small" x="568.1" y="278" text-anchor="middle">10:27</text>
+<text class="t-small" x="638" y="34">darker = more of</text>
+<text class="t-small" x="638" y="50">that moment's requests</text></svg>
+  </div>
+  <figcaption>Figure 11.1 · The heatmap panel, drawn from Prometheus's answer to the dashboard's query over Friday's half hour. Shade is on a logarithmic scale of the share of requests. The second, fainter band is the slow group.</figcaption>
+</figure>
+<p>An <span class="term">exemplar</span> goes one step further. It is a sample trace ID attached to a histogram bucket by the application, which Grafana draws as a dot on the graph; clicking it opens the actual trace of a request that fell in that bucket. It is the join between a metric and a trace that <a href="02-the-three-signals.html">Chapter 2</a> promised. It needs three things to be turned on: the SDK or client library recording exemplars, Prometheus storing them (a feature flag), and the Grafana data source configured to link them to the trace backend. This book's lab does not run them; the configuration is in <a href="index.html#appA">Appendix A</a>.</p>
+
+<h2 class="sec" id="s11-5"><span class="n">11.5</span>Dashboards as code</h2>
+<p>A dashboard edited in a browser is a dashboard nobody can review. Someone changes a threshold, a panel disappears, and the next person who opens it cannot tell if it was meant. The alternative is to keep the dashboards that matter as <strong>JSON in the repository</strong>, loaded by Grafana's <em>provisioning</em> from a folder (or applied with Terraform, <a href="index.html#ch23">Chapter 23</a>), marked read-only in the UI, and changed by pull request.</p>
+<p>Dashboard JSON is long and not pleasant to write by hand. The lab generates it from a short Python script, which makes three things easy: the common pieces (the <code>$region</code> filter, the histogram query) are written once; a new service gets the same dashboard from a one-line change; and the script can <strong>check</strong> the dashboard before anyone loads it. Other teams use Jsonnet with the Grafonnet library, or the Terraform provider; the idea is the same.</p>
+<p>Keep a place for exploration. Anyone should be able to build a throw-away dashboard in the UI to follow a hunch. The rule is that the dashboards linked from runbooks and alerts are the ones in Git.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: a dashboard can be wrong and look fine</p>
+<p>The classic failure is a panel whose query matches nothing after a label or metric was renamed: it draws an empty graph, and an empty graph looks like "no problem". Part of the lab is a check that every panel's query returns at least one series against known data. Run that check in CI, and use "no data" states in alerting deliberately (<a href="index.html#ch17">Chapter 17</a>).</p>
+</div>
+
+<h2 class="sec" id="s11-6"><span class="n">11.6</span>Annotations and "what changed"</h2>
+<p>One of the five questions of <a href="01-green-dashboards-unhappy-fans.html">Chapter 1</a> was "what changed?". A dashboard answers it cheaply with <span class="term">annotations</span>: vertical marks on every time-series panel at the moment of a deploy, a feature-flag change or a configuration push. The lab's dashboard defines one from a metric that the deploy pipeline updates, <code>stagedoor_deploy_timestamp</code>. A p99 line that bends at a blue mark is, nine times in ten, the answer to "what changed?". The same idea works for scaling events and for the start of a sale.</p>
+
+<h2 class="sec" id="s11-7"><span class="n">11.7</span>Retiring dashboards</h2>
+<p>Dashboards accumulate. Rafaela's audit found a pattern that is common enough to be a rule: <strong>a dashboard that nobody has opened for a quarter is a liability</strong>, because its queries may be wrong and its authority is higher than its accuracy. A simple process works: every dashboard has an owner tag; once a quarter the platform group lists those not viewed recently and emails the owners; unclaimed ones are archived (hidden, not deleted) with a banner saying where to look instead, and deleted after another quarter. Grafana's usage statistics, or your hosting provider's, supply the "last viewed" data.</p>
+
+<h2 class="sec" id="s11-8"><span class="n">11.8</span>Lab: the Checkout dashboard as code</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 11 · Generate a dashboard, test its queries against Friday, and draw two panels</p>
+<p><strong>You'll</strong> generate the Checkout dashboard as Grafana JSON, run each panel's query against the Friday data in Prometheus instance A, and draw the two panels of Section 11.4 and Figure 11.2 from real query results. <strong>You need</strong> Python 3.9 or newer (no packages) and Prometheus instance A from <a href="10-prometheus-and-promql.html">Lab 10</a> on 127.0.0.1:9090. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> stop instance A.</p>
+<p><strong>What was and was not run.</strong> The JSON is written to Grafana's dashboard model as the author understood it (schema version 39); it was <strong>not imported into Grafana</strong>, which is not available in this environment, so field names may need small adjustments for your Grafana version. What <em>was</em> run for real: every panel's PromQL against Prometheus, with the variables replaced by "all" and <code>$__rate_interval</code> by one minute. The two figures are drawn by a script from real query results; they are not screenshots of Grafana and will look different there. The slow group in the data is from Lab 1.</p>
+</div>
+<ol class="steps">
+  <li><strong>Generate and check the dashboard.</strong> Save as <code>ch11_dashboard.py</code> and run <code>python3 ch11_dashboard.py</code>:
+<pre><code>"""Chapter 11 lab, part 1: a Grafana dashboard written as code. Builds checkout-fan-experience.json, then runs every panel's query
+against a real Prometheus holding Friday's data (instance A, :9090), substituting the dashboard variables with 'all', to prove
+each panel returns series. The JSON is NOT loaded into Grafana here (Grafana is not available in this environment)."""
+import json, sys, urllib.parse, urllib.request
+BUCKET, COUNT = "http_server_request_duration_seconds_bucket", "http_server_request_duration_seconds_count"
+SEL = '{region=~"$region", app_version=~"$app_version"}'
+def panel(i, kind, title, x, y, w, h, targets, unit=None, desc=""):
+    p = dict(id=i, type=kind, title=title, description=desc, gridPos=dict(x=x, y=y, w=w, h=h),
+             datasource=dict(type="prometheus", uid="${DS_PROM}"), targets=targets)
+    if unit: p["fieldConfig"] = dict(defaults=dict(unit=unit), overrides=[])
+    return p
+def t(expr, legend="", ref="A", **kw): return dict(refId=ref, expr=expr, legendFormat=legend, **kw)
+q = lambda x: f"histogram_quantile({x}, sum by (le) (rate({BUCKET}{SEL}[$__rate_interval])))"
+dash = dict(
+    title="Checkout: how fans experience it", uid="checkout-fan-experience", schemaVersion=39, version=1, editable=False,
+    tags=["checkout", "red", "owner:checkout"], time={"from": "now-6h", "to": "now"}, refresh="30s",
+    description="One question: are fans completing checkout quickly, and if not, which group is slow? Owner: Checkout team. Runbook: wiki/runbooks/checkout-slow.",
+    templating=dict(list=[
+        dict(name="DS_PROM", type="datasource", query="prometheus", label="Data source"),
+        dict(name="region", type="query", label="Region", datasource=dict(type="prometheus", uid="${DS_PROM}"),
+             query=f"label_values({COUNT}, region)", includeAll=True, allValue=".*", multi=True, current=dict(text="All", value="$__all")),
+        dict(name="app_version", type="query", label="App version", datasource=dict(type="prometheus", uid="${DS_PROM}"),
+             query=f"label_values({COUNT}, app_version)", includeAll=True, allValue=".*", multi=True, current=dict(text="All", value="$__all"))]),
+    annotations=dict(list=[dict(name="Deploys", datasource=dict(type="prometheus", uid="${DS_PROM}"), enable=True,
+             expr='changes(stagedoor_deploy_timestamp{service="checkout"}[1m]) &gt; 0', titleFormat="deploy", iconColor="blue")]),
+    panels=[
+        panel(1, "stat", "Requests per second", 0, 0, 6, 4, [t(f"sum(rate({COUNT}{SEL}[$__rate_interval]))")], "reqps"),
+        panel(2, "stat", "Share of requests over 3 s", 6, 0, 6, 4, [t(f'1 - sum(rate({BUCKET}{{le="3.0",region=~"$region",app_version=~"$app_version"}}[$__rate_interval])) / sum(rate({BUCKET}{{le="+Inf",region=~"$region",app_version=~"$app_version"}}[$__rate_interval]))')], "percentunit",
+              desc="Exact because 3 s is a bucket boundary."),
+        panel(3, "stat", "Error ratio (5xx)", 12, 0, 6, 4, [t(f'sum(rate({COUNT}{{status_class="5xx",region=~"$region",app_version=~"$app_version"}}[$__rate_interval])) / sum(rate({COUNT}{SEL}[$__rate_interval]))')], "percentunit"),
+        panel(4, "timeseries", "Latency percentiles (all selected fans)", 0, 4, 12, 8,
+              [t(q(0.5), "p50", "A"), t(q(0.95), "p95", "B"), t(q(0.99), "p99", "C")], "s"),
+        panel(5, "timeseries", "p99 by app version: the panel that finds a bad release", 12, 4, 12, 8,
+              [t(f"histogram_quantile(0.99, sum by (app_version, le) (rate({BUCKET}{SEL}[$__rate_interval])))", "{{app_version}}")], "s"),
+        panel(6, "heatmap", "Latency distribution over time", 0, 12, 12, 8,
+              [t(f"sum by (le) (rate({BUCKET}{SEL}[$__rate_interval]))", "{{le}}", format="heatmap")], "s",
+              desc="Each column is a moment; a second band above the main one is a slow group."),
+        panel(7, "timeseries", "p99 by region", 12, 12, 12, 8,
+              [t(f"histogram_quantile(0.99, sum by (region, le) (rate({BUCKET}{SEL}[$__rate_interval])))", "{{region}}")], "s"),
+    ])
+json.dump(dash, open("checkout-fan-experience.json", "w"), indent=1)
+
+def run(expr):
+    expr = expr.replace("$__rate_interval", "1m").replace("$region", ".*").replace("$app_version", ".*")
+    url = "http://127.0.0.1:9090/api/v1/query?" + urllib.parse.urlencode(dict(query=expr, time="2028-11-17T10:20:00Z"))
+    return json.load(urllib.request.urlopen(url))["data"]["result"]
+print(f"wrote checkout-fan-experience.json: {len(dash['panels'])} panels, {len(dash['templating']['list'])} variables")
+print(f"{'panel':&lt;62}{'type':&lt;11}{'series':&gt;7}")
+for p in dash["panels"]:
+    n = sum(len(run(tg["expr"])) for tg in p["targets"])
+    print(f"{p['title'][:60]:&lt;62}{p['type']:&lt;11}{n:&gt;7}")</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>wrote checkout-fan-experience.json: 7 panels, 3 variables
+panel                                                         type        series
+Requests per second                                           stat             1
+Share of requests over 3 s                                    stat             1
+Error ratio (5xx)                                             stat             1
+Latency percentiles (all selected fans)                       timeseries       3
+p99 by app version: the panel that finds a bad release        timeseries       4
+Latency distribution over time                                heatmap         14
+p99 by region                                                 timeseries       5</code></pre>
+  Seven panels and three variables. Every panel returns data: one series for each stat; three percentile lines; four app versions; fourteen bucket series for the heatmap; and five regions.</li>
+  <li><strong>Draw two panels from real data.</strong> Save as <code>ch11_render.py</code> and run <code>python3 ch11_render.py fig11_2.svg &gt; fig11_1.svg</code>. The script asks Prometheus for one-minute p99 by app version and for the per-bucket rates, and writes the line chart (to standard output) and the heatmap (to the file):
+<pre><code>"""Chapter 11 lab, part 2: draw two panels of the dashboard from real query results (Prometheus instance A holds Friday's data).
+This is NOT Grafana's rendering: it is a small script that runs the same queries and draws SVG, so the figures show the real data."""
+import json, math, sys, urllib.parse, urllib.request
+P = "http://127.0.0.1:9090/api/v1/query_range"
+def rng(expr, step=30):
+    url = P + "?" + urllib.parse.urlencode(dict(query=expr, start="2028-11-17T10:02:00Z", end="2028-11-17T10:30:00Z", step=step))
+    return json.load(urllib.request.urlopen(url))["data"]["result"]
+B = "http_server_request_duration_seconds_bucket"
+W, H, L, R, T, Bm = 760, 300, 52, 130, 24, 40
+def axes(o, ymax, ylabels, unit):
+    for v in ylabels:
+        y = T + (H - T - Bm) * (1 - v / ymax)
+        o.append(f'&lt;line x1="{L}" x2="{W-R}" y1="{y:.1f}" y2="{y:.1f}" stroke="currentColor" stroke-opacity=".15"/&gt;&lt;text class="t-small" x="{L-6}" y="{y+4:.1f}" text-anchor="end"&gt;{v:g}{unit}&lt;/text&gt;')
+    for m in range(0, 29, 5):
+        x = L + (W - L - R) * m / 28
+        o.append(f'&lt;text class="t-small" x="{x:.1f}" y="{H-Bm+18}" text-anchor="middle"&gt;10:{2+m:02d}&lt;/text&gt;')
+def line_chart(title_id, title, desc, expr, label_key, colors, ymax, ylabels):
+    o = [f'&lt;svg class="dg" viewBox="0 0 {W} {H}" role="img" aria-labelledby="{title_id}-t {title_id}-d"&gt;&lt;title id="{title_id}-t"&gt;{title}&lt;/title&gt;&lt;desc id="{title_id}-d"&gt;{desc}&lt;/desc&gt;']
+    axes(o, ymax, ylabels, " s")
+    for i, s in enumerate(sorted(rng(expr), key=lambda s: s["metric"][label_key])):
+        pts = [(float(t) - 1858068120, float(v)) for t, v in s["values"] if v != "NaN"]
+        d = " ".join(f"{'M' if j == 0 else 'L'}{L + (W-L-R) * t / 1680:.1f} {T + (H-T-Bm) * (1 - min(v, ymax) / ymax):.1f}" for j, (t, v) in enumerate(pts))
+        c = colors.get(s["metric"][label_key], "var(--ink-soft)")
+        o.append(f'&lt;path d="{d}" fill="none" stroke="{c}" stroke-width="{2.6 if c == colors.get("hot") else 1.6}"/&gt;')
+        o.append(f'&lt;text class="t-small" x="{W-R+8}" y="{T + 14 + i * 18}" style="fill:{c}"&gt;{s["metric"][label_key]}&lt;/text&gt;')
+    o.append("&lt;/svg&gt;"); return "\n".join(o)
+colors = {"android-5.3.0": "var(--accent)", "hot": "var(--accent)", "android-5.2.4": "var(--ink-soft)", "ios-5.3.0": "#8a8f98", "web": "#b4b8bf"}
+print(line_chart("fig11-1", "p99 latency by app version during Friday's half hour",
+    "Four lines of one-minute p99 latency from 10:02 to 10:30. Three lines, for web, iOS and Android 5.2.4, stay near one second. The line for Android 5.3.0 sits between 10 and 20 seconds the whole time.",
+    f"histogram_quantile(0.99, sum by (app_version, le) (rate({B}[1m])))", "app_version", colors, 20, [0, 5, 10, 15, 20]))
+
+# Second panel: a heatmap. Each column is 30 s; each row is a latency bucket; the shade is the share of that moment's requests.
+def heatmap():
+    res = rng(f"sum by (le) (rate({B}[1m]))")
+    series = {s["metric"]["le"]: {float(t): float(v) for t, v in s["values"]} for s in res}
+    order = sorted(series, key=lambda x: float("inf") if x == "+Inf" else float(x))
+    times = sorted(next(iter(series.values())))
+    rows = len(order); cw = (W - L - R) / len(times); rh = (H - T - Bm) / rows
+    o = [f'&lt;svg class="dg" viewBox="0 0 {W} {H}" role="img" aria-labelledby="fig11-2-t fig11-2-d"&gt;&lt;title id="fig11-2-t"&gt;Latency distribution over time, Friday 10:02 to 10:30&lt;/title&gt;',
+         '&lt;desc id="fig11-2-d"&gt;A heatmap with time across and latency bucket up. Most requests sit in the 0.2 to 0.75 second rows. A fainter second band is visible in the 3 to 12 second rows for the whole half hour.&lt;/desc&gt;']
+    labels = ["≤0.1", "0.1–0.2", "0.2–0.3", "0.3–0.5", "0.5–0.75", "0.75–1", "1–1.5", "1.5–2", "2–3", "3–5", "5–8", "8–12", "12–20", "&gt;20"]
+    for r, le in enumerate(order):
+        y = T + (rows - 1 - r) * rh
+        o.append(f'&lt;text class="t-small" x="{L-6}" y="{y + rh/2 + 4:.1f}" text-anchor="end"&gt;{labels[r]}&lt;/text&gt;')
+        for c, t in enumerate(times):
+            tot = series["+Inf"][t]
+            cnt = series[le][t] - (series[order[r-1]][t] if r else 0)
+            share = max(cnt, 0) / tot if tot else 0
+            if share &gt; 0.001:
+                o.append(f'&lt;rect x="{L + c*cw:.1f}" y="{y:.1f}" width="{cw+.5:.1f}" height="{rh:.1f}" fill="var(--accent)" fill-opacity="{0.12 + 0.88 * (math.log10(share) + 3) / 3:.2f}"/&gt;')
+    for m in range(0, 29, 5):
+        o.append(f'&lt;text class="t-small" x="{L + (W-L-R) * m / 28:.1f}" y="{H-Bm+18}" text-anchor="middle"&gt;10:{2+m:02d}&lt;/text&gt;')
+    o.append(f'&lt;text class="t-small" x="{W-R+8}" y="{T+10}"&gt;darker = more of&lt;/text&gt;')
+    o.append(f'&lt;text class="t-small" x="{W-R+8}" y="{T+26}"&gt;that moment\'s requests&lt;/text&gt;&lt;/svg&gt;')
+    return "\n".join(o)
+open(sys.argv[1] if len(sys.argv) &gt; 1 else "fig11_2.svg", "w").write(heatmap())</code></pre></li>
+  <li><strong>Read Figure 11.2.</strong> Three lines sit near one second all half hour: web, iOS 5.3.0 and Android 5.2.4. The fourth, Android 5.3.0, sits between about 7 and 17 seconds for the whole half hour, never recovering. (Values above 20 seconds would be drawn at the top edge.) This is the panel that would have turned a 21 November investigation into a glance on the 17th.</li>
+  <li><strong>Break the dashboard.</strong> Change <code>app_version</code> to <code>appVersion</code> in the <code>SEL</code> string and run step 1 again: every panel that uses the selector returns zero series. That is the failure the check exists to catch.</li>
+  <li><strong>Add a panel.</strong> Add a stat for the fraction of requests over 1 second (the boundary exists), run the script, and confirm it returns a series. Then try 0.9 seconds and see it fail.</li>
+</ol>
+<figure class="wide" id="fig11-1">
+  <div class="fig-frame">
+<svg class="dg" viewBox="0 0 760 300" role="img" aria-labelledby="fig11-1-t fig11-1-d"><title id="fig11-1-t">p99 latency by app version during Friday's half hour</title><desc id="fig11-1-d">Four lines of one-minute p99 latency from 10:02 to 10:30. Three lines, for web, iOS and Android 5.2.4, stay near one second. The line for Android 5.3.0 sits between 10 and 20 seconds the whole time.</desc>
+<line x1="52" x2="630" y1="260.0" y2="260.0" stroke="currentColor" stroke-opacity=".15"/><text class="t-small" x="46" y="264.0" text-anchor="end">0 s</text>
+<line x1="52" x2="630" y1="201.0" y2="201.0" stroke="currentColor" stroke-opacity=".15"/><text class="t-small" x="46" y="205.0" text-anchor="end">5 s</text>
+<line x1="52" x2="630" y1="142.0" y2="142.0" stroke="currentColor" stroke-opacity=".15"/><text class="t-small" x="46" y="146.0" text-anchor="end">10 s</text>
+<line x1="52" x2="630" y1="83.0" y2="83.0" stroke="currentColor" stroke-opacity=".15"/><text class="t-small" x="46" y="87.0" text-anchor="end">15 s</text>
+<line x1="52" x2="630" y1="24.0" y2="24.0" stroke="currentColor" stroke-opacity=".15"/><text class="t-small" x="46" y="28.0" text-anchor="end">20 s</text>
+<text class="t-small" x="52.0" y="278" text-anchor="middle">10:02</text>
+<text class="t-small" x="155.2" y="278" text-anchor="middle">10:07</text>
+<text class="t-small" x="258.4" y="278" text-anchor="middle">10:12</text>
+<text class="t-small" x="361.6" y="278" text-anchor="middle">10:17</text>
+<text class="t-small" x="464.9" y="278" text-anchor="middle">10:22</text>
+<text class="t-small" x="568.1" y="278" text-anchor="middle">10:27</text>
+<path d="M52.0 247.6 L62.3 246.4 L72.6 245.5 L83.0 248.3 L93.3 247.3 L103.6 243.9 L113.9 246.5 L124.2 245.0 L134.6 245.1 L144.9 242.8 L155.2 243.9 L165.5 244.5 L175.9 244.7 L186.2 244.6 L196.5 248.6 L206.8 246.1 L217.1 246.9 L227.5 245.6 L237.8 248.2 L248.1 248.6 L258.4 244.7 L268.8 244.5 L279.1 244.8 L289.4 245.5 L299.7 246.2 L310.0 246.6 L320.4 243.6 L330.7 246.1 L341.0 249.5 L351.3 241.8 L361.6 244.7 L372.0 248.5 L382.3 248.4 L392.6 248.5 L402.9 246.0 L413.2 248.2 L423.6 245.7 L433.9 243.4 L444.2 247.7 L454.5 245.9 L464.9 244.8 L475.2 246.0 L485.5 248.8 L495.8 247.1 L506.1 245.2 L516.5 248.8 L526.8 247.2 L537.1 243.5 L547.4 239.6 L557.8 241.3 L568.1 246.5 L578.4 246.8 L588.7 247.0 L599.0 244.4 L609.4 244.3 L619.7 246.6 L630.0 245.2" fill="none" stroke="var(--ink-soft)" stroke-width="1.6"/>
+<text class="t-small" x="638" y="38" style="fill:var(--ink-soft)">android-5.2.4</text>
+<path d="M52.0 131.6 L62.3 130.1 L72.6 140.2 L83.0 143.1 L93.3 131.4 L103.6 154.3 L113.9 156.7 L124.2 139.1 L134.6 166.1 L144.9 168.2 L155.2 144.9 L165.5 168.9 L175.9 152.9 L186.2 145.9 L196.5 168.1 L206.8 125.6 L217.1 167.6 L227.5 159.0 L237.8 157.9 L248.1 166.9 L258.4 157.4 L268.8 141.7 L279.1 155.1 L289.4 138.4 L299.7 133.5 L310.0 119.8 L320.4 147.3 L330.7 181.3 L341.0 145.3 L351.3 171.6 L361.6 166.3 L372.0 150.7 L382.3 140.8 L392.6 128.9 L402.9 120.2 L413.2 127.3 L423.6 129.9 L433.9 166.5 L444.2 173.4 L454.5 154.3 L464.9 159.0 L475.2 156.4 L485.5 135.6 L495.8 133.3 L506.1 134.3 L516.5 158.3 L526.8 56.6 L537.1 125.6 L547.4 96.7 L557.8 124.3 L568.1 145.0 L578.4 174.0 L588.7 177.9 L599.0 177.1 L609.4 136.9 L619.7 130.5 L630.0 128.0" fill="none" stroke="var(--accent)" stroke-width="2.6"/>
+<text class="t-small" x="638" y="56" style="fill:var(--accent)">android-5.3.0</text>
+<path d="M52.0 247.5 L62.3 246.6 L72.6 245.1 L83.0 244.3 L93.3 244.3 L103.6 244.7 L113.9 244.6 L124.2 242.7 L134.6 245.8 L144.9 245.2 L155.2 244.0 L165.5 243.3 L175.9 243.7 L186.2 245.2 L196.5 247.9 L206.8 244.7 L217.1 246.3 L227.5 246.5 L237.8 245.0 L248.1 245.7 L258.4 245.6 L268.8 247.5 L279.1 248.7 L289.4 245.1 L299.7 243.3 L310.0 245.1 L320.4 248.8 L330.7 244.6 L341.0 240.4 L351.3 241.5 L361.6 246.0 L372.0 247.0 L382.3 243.6 L392.6 245.7 L402.9 244.8 L413.2 248.3 L423.6 246.7 L433.9 248.5 L444.2 248.5 L454.5 248.5 L464.9 248.5 L475.2 247.9 L485.5 246.7 L495.8 246.9 L506.1 246.3 L516.5 247.9 L526.8 248.5 L537.1 245.5 L547.4 248.3 L557.8 248.5 L568.1 248.0 L578.4 243.2 L588.7 245.2 L599.0 248.5 L609.4 248.5 L619.7 244.9 L630.0 245.5" fill="none" stroke="#8a8f98" stroke-width="1.6"/>
+<text class="t-small" x="638" y="74" style="fill:#8a8f98">ios-5.3.0</text>
+<path d="M52.0 245.2 L62.3 246.9 L72.6 246.6 L83.0 247.0 L93.3 245.0 L103.6 244.7 L113.9 246.6 L124.2 245.0 L134.6 244.8 L144.9 247.8 L155.2 246.7 L165.5 245.9 L175.9 244.5 L186.2 244.2 L196.5 244.5 L206.8 245.5 L217.1 245.9 L227.5 247.8 L237.8 248.3 L248.1 247.5 L258.4 247.3 L268.8 245.2 L279.1 245.5 L289.4 246.3 L299.7 247.5 L310.0 244.0 L320.4 244.8 L330.7 248.3 L341.0 247.4 L351.3 246.6 L361.6 245.8 L372.0 244.8 L382.3 244.8 L392.6 246.7 L402.9 245.6 L413.2 244.2 L423.6 243.8 L433.9 247.0 L444.2 246.9 L454.5 246.6 L464.9 244.9 L475.2 244.3 L485.5 247.3 L495.8 242.8 L506.1 244.8 L516.5 247.1 L526.8 245.3 L537.1 243.9 L547.4 246.5 L557.8 248.5 L568.1 245.4 L578.4 246.4 L588.7 245.9 L599.0 246.0 L609.4 244.7 L619.7 245.7 L630.0 248.2" fill="none" stroke="#b4b8bf" stroke-width="1.6"/>
+<text class="t-small" x="638" y="92" style="fill:#b4b8bf">web</text>
+</svg>
+  </div>
+  <figcaption>Figure 11.2 · The panel that finds a bad release: one-minute p99 by app version, drawn from Prometheus's answer over Friday's half hour. Three lines run near one second; Android 5.3.0 runs near ten.</figcaption>
+</figure>
+
+<h2 class="sec" id="s11-9"><span class="n">11.9</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">Managed Grafana, and the clouds' own dashboards</p>
+<p>You do not have to run Grafana yourself. <strong>Amazon Managed Grafana</strong>, <strong>Azure Managed Grafana</strong> and <strong>Grafana Cloud</strong> host it, with the single sign-on and data-source plumbing for their clouds; Google Cloud Monitoring and CloudWatch have their own built-in dashboards that cover that provider's metrics well and are weaker for mixing sources. The deciding questions are the ones that matter for any dashboard tool: can you keep dashboards as code, can one dashboard mix metrics, logs and traces with links between them, and what does an extra user cost? Check current pricing and feature lists in <a href="13-cloudwatch-and-managed-options.html">Chapter 13</a> and <a href="index.html#appB">Appendix B</a>; none of these services was used in the lab.</p>
+</div>
+
+<h2 class="sec" id="s11-10"><span class="n">11.10</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 11.2 · Dashboard mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>A dashboard for "everything about checkout"</td><td>forty panels, no answer in ten seconds</td><td>one question; link to deeper dashboards</td></tr>
+<tr><td>Averages and a single p95 as the headline</td><td>the Friday problem</td><td>tail percentiles, a by-version panel and a heatmap</td></tr>
+<tr><td>No units, no thresholds</td><td>a number nobody can judge</td><td>units on every panel; colours from the objectives</td></tr>
+<tr><td>Linear axis for latency</td><td>one bad bucket flattens the rest</td><td>log scale, or a heatmap</td></tr>
+<tr><td>Browser-edited production dashboards</td><td>silent changes; no review; no history</td><td>JSON in Git, provisioned, read-only</td></tr>
+<tr><td>Empty panels read as "all clear"</td><td>a renamed label hides a problem</td><td>a CI check that each query returns data</td></tr>
+<tr><td>No owner, no runbook link</td><td>nobody knows what red means or whom to ask</td><td>owner tag and runbook link in the description</td></tr>
+<tr><td>Never deleting dashboards</td><td>sprawl; stale, authoritative-looking wrong answers</td><td>quarterly review of unused dashboards</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum11">
+  <h2 class="sec" id="sum11"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A good dashboard answers <strong>one question for one audience</strong>; its title is the question, its description names the owner and links the runbook, and its first row answers yes or no.</li>
+    <li>A request dashboard has a stat row (rate, slow share, errors), percentiles, a <strong>by app version</strong> panel, a <strong>heatmap</strong> and a by-region panel. Infrastructure belongs on a different dashboard, linked.</li>
+    <li><strong>Variables</strong> make one dashboard serve any slice (with <code>allValue</code> <code>.*</code>) and allow links into traces and logs with the filters carried along.</li>
+    <li>A <strong>heatmap</strong> shows the whole distribution and reveals a second population; an <strong>exemplar</strong> links a bucket to a real trace.</li>
+    <li>Keep important dashboards <strong>as code</strong>: generated, reviewed, provisioned and read-only; test in CI that every query returns data. Mark deploys with <strong>annotations</strong>.</li>
+    <li>Retire unused dashboards on a schedule. In the lab, the by-version panel showed Android 5.3.0 at roughly 7 to 17 seconds against about 1 second for the rest, for the whole half hour.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Dashboard</dt><dd>A page of panels that together answer a question about a system.</dd>
+    <dt>Panel</dt><dd>One visualisation on a dashboard, driven by one or more queries.</dd>
+    <dt>Variable</dt><dd>A template value, chosen at the top of a dashboard, that is substituted into every query.</dd>
+    <dt>Heatmap</dt><dd>A panel showing a distribution over time, with shade for how many observations fall in each cell.</dd>
+    <dt>Exemplar</dt><dd>A sample trace ID attached to a metric bucket so a data point links to a real request.</dd>
+    <dt>Annotation</dt><dd>A mark on graphs for an event such as a deploy.</dd>
+    <dt>Provisioning</dt><dd>Loading dashboards and data sources into Grafana from files rather than the UI.</dd>
+    <dt>Runbook</dt><dd>A short document that says what a red signal means and what to do.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does a dashboard need a single question and audience? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>So that someone opening it under pressure can tell within seconds whether the answer is fine or not and where to look next. A dashboard that serves several questions or audiences needs the reader to know what to ignore.</p></details>
+    </li>
+    <li>
+      <p>Which panel would have exposed Friday's problem, and why would a p95 line not have? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>p99 by app version (and the heatmap). The slow group was 2% of requests, inside the 5% a p95 ignores; split by app version, one line stands apart from the others.</p></details>
+    </li>
+    <li>
+      <p>What does a heatmap show that a percentile line does not? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The whole distribution at each moment, including a second population of slow requests, even when that group is too small to move any single percentile.</p></details>
+    </li>
+    <li>
+      <p>A dashboard panel shows an empty graph after a label rename. How do you stop that happening unnoticed? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Keep dashboards as code and run a CI check that each panel's query returns data against known data, as in the lab; and design alerts to treat missing data as a condition, not as health.</p></details>
+    </li>
+    <li>
+      <p>Why use <code>allValue: ".*"</code> for a variable with "All" selected? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Because it substitutes a single match-anything pattern instead of a long regular expression listing every value, which is shorter, faster and still matches series added later.</p></details>
+    </li>
+    <li>
+      <p>Give three rules for retiring dashboards. <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>Every dashboard has an owner; review unused ones regularly using last-viewed data; archive unclaimed ones with a pointer to the replacement, and delete them after a further period. Also: do not keep a dashboard whose queries nobody can vouch for.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Grafana documentation: <a href="https://grafana.com/docs/grafana/latest/dashboards/">dashboards</a>, <a href="https://grafana.com/docs/grafana/latest/dashboards/variables/">variables</a>, <a href="https://grafana.com/docs/grafana/latest/visualizations/panels-visualizations/visualizations/heatmap/">heatmaps</a>, <a href="https://grafana.com/docs/grafana/latest/administration/provisioning/">provisioning</a>.</li>
+    <li>Chapter 12 adds logs and traces behind the links.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="10-prometheus-and-promql.html">10 · Prometheus and PromQL</a></div>
+  <div><span>Next</span><a href="12-logs-and-traces-backends.html">12 · Backends for logs and traces</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>Jef’s Handbooks · Handbook 8 · Observability from Scratch</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
