@@ -41,6 +41,14 @@ Edit the content files in `content/aws/<key>/` (long HTML; `sections.html` is th
 `python3 scripts/build_aws.py`. `pool.js` is the question bank: append `POOL.push({id:..., d:<domain>, c:<card id>, v:[...], o:[...]})`
 entries (see the head of the file for the format). Question counts on the hub and tile are counted from `{id:"` in `pool.js`.
 
+## Remember it blocks (added 2026-12-04, SAA only so far)
+
+`content/aws/<key>/extras.py` holds `EXTRAS = {card id: dict(rule, picture, nums, scen)}`. `add_recall()` in `build_aws.py`
+inserts a **Remember it** block before each card's "Check yourself": a one-line rule, a plain-words picture, numbers to know
+(defaults and limits the exam asks about) and a worked scenario with why the other options fail. Styles: `.recall` in `aws.css`.
+Done: SAA (43 topic cards). Not done: DVA, SCS, DOP. The numbers are quotas and defaults from memory of the AWS docs, so
+re-check them against the current docs before an exam.
+
 ## Not done / open
 
 - No PDFs (the artifacts printed from the browser; the print CSS still opens every card). Add to `journals.json` if wanted.

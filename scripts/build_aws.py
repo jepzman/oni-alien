@@ -116,12 +116,45 @@ DASH = """<section class="dash" id="dash" aria-label="Your progress">
 </section>"""
 
 
+def recall_html(x):
+    """The “Remember it” block for one topic card, from content/aws/<key>/extras.py (rule, picture, nums, scen)."""
+    nums = "".join(f"<li><b>{label}</b><span>{val}</span></li>" for label, val in x["nums"])
+    sc = x["scen"]
+    return (f'<div class="recall"><h4>Remember it</h4>'
+            f'<p class="rule"><b>Rule</b> {x["rule"]}</p>'
+            f'<p class="pic"><b>Picture</b> {x["picture"]}</p>'
+            f'<h4>Numbers to know</h4><ul class="nums">{nums}</ul>'
+            f'<h4>Worked scenario</h4>'
+            f'<details class="scen"><summary>{sc["q"]}</summary>'
+            f'<p><b>Answer</b> {sc["a"]}</p><p><b>Why not the others</b> {sc["why"]}</p></details></div>\n    ')
+
+
+def add_recall(d, secs):
+    """Insert each card's Remember-it block before its “Check yourself” quizzes (cards without extras are left alone)."""
+    f = d / "extras.py"
+    if not f.exists():
+        return secs
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(f"aws_extras_{d.name}", f)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    parts = re.split(r'(?=<article class="topic)', secs)
+    out = [parts[0]]
+    for part in parts[1:]:
+        m = re.match(r'<article class="topic"\s+id="([^"]+)"', part)
+        x = mod.EXTRAS.get(m.group(1)) if m else None
+        if x and "<h4>Check yourself</h4>" in part:
+            part = part.replace("<h4>Check yourself</h4>", recall_html(x) + "<h4>Check yourself</h4>", 1)
+        out.append(part)
+    return "".join(out)
+
+
 def page(m):
     k = m["key"]
     d = m["dir"]
     fams = "&".join(f"family={f}" for f in m["fonts"])
     hero = (d / "hero.html").read_text(encoding="utf-8")
-    secs = (d / "sections.html").read_text(encoding="utf-8")
+    secs = add_recall(d, (d / "sections.html").read_text(encoding="utf-8"))
     practice = (d / "practice.html").read_text(encoding="utf-8")
     kind = {"saa": "Associate", "dva": "Associate", "scs": "Specialty", "dop": "Professional"}[k]
     return f"""<!DOCTYPE html>
