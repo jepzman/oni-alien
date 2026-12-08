@@ -136,10 +136,11 @@ export function chrome(svg, { vol, title, beat, beatNo, beats }) {
 }
 
 // caption: words appear in a paper card; `hi` is the index of the word being spoken
-export function caption(svg, words, hi = -1, { y = 1430 } = {}) {
+export function caption(svg, words, hi = -1, { y = 1430, pop = 1 } = {}) {
   if (!words || !words.length) return;
-  const g = el("g", {}, svg);
-  const size = 62, gap = 18;
+  const sc = 0.88 + 0.12 * back(pop);
+  const g = el("g", { transform: `translate(${W / 2} ${y}) scale(${sc}) translate(${-W / 2} ${-y})`, opacity: Math.min(1, pop * 2) }, svg);
+  const size = 70, gap = 20;
   const probe = text(g, 0, -100, "x", { size, font: F.body, weight: 700, anchor: "start" });
   const widths = words.map((w) => { probe.firstChild.textContent = w; return probe.getComputedTextLength(); });
   probe.remove();

@@ -70,63 +70,129 @@ function problem(g, p, c) {
 }
 
 // ---------------------------------------------------------------- 3 · analogy
+const BARK = "#8A7158", BARK_FILL = "rgba(138,113,88,.30)", OLD_LEAF = "#B9B49F", FIG_DARK = "#3E5B46", FIG = "#6F9877", FIG_LEAF = "#9CBF9F";
+const TOP = 660, GROUND = 1210, CX = 540;
+// half-width of the old trunk at height y (flares at the base)
+const trunkHW = (y) => 84 + (y - 780) * 0.012 + Math.pow(seg(y, 1120, GROUND), 2) * 70;
+const OLD_CROWN = [[400, 545, 92], [505, 480, 104], [625, 492, 98], [712, 566, 82], [560, 588, 92], [438, 606, 76], [326, 606, 62], [780, 620, 56]];
+const FIG_CROWN = [[380, 520, 100], [500, 440, 118], [640, 455, 110], [745, 545, 92], [575, 560, 104], [430, 600, 86], [300, 590, 70], [810, 610, 66], [545, 640, 70]];
+
+// a cloud-like crown: stroked circles, then the same circles filled again to hide inner strokes
+function crown(g, clumps, { fill, stroke, s = 1, o = 1, ox = CX, oy = 560 }) {
+  const cg = el("g", { opacity: o, transform: `translate(${ox} ${oy}) scale(${s}) translate(${-ox} ${-oy})` }, g);
+  clumps.forEach(([x, y, r]) => el("circle", { cx: x, cy: y, r, fill, stroke, "stroke-width": 5, filter: "url(#wobble)" }, cg));
+  clumps.forEach(([x, y, r]) => el("circle", { cx: x, cy: y, r: r - 4, fill }, cg));
+  return cg;
+}
+
+// points of one fig root: it spirals down around the trunk; z > 0 means in front of the trunk
+function rootPoints(i, n, upto) {
+  const pts = [], dir = i % 2 ? 1 : -1, turns = 0.9 + (i % 3) * 0.22, th0 = (i / n) * Math.PI * 2;
+  const steps = 90;
+  for (let k = 0; k <= steps; k++) {
+    const f = k / steps; if (f > upto) break;
+    const y = lerp(TOP, GROUND + 10, f);
+    const r = trunkHW(Math.max(y, 780)) + 8, spread = seg(y, TOP, 790);
+    const th = th0 + dir * turns * Math.PI * 2 * f;
+    // near the ground the roots splay out into the soil
+    const splay = seg(y, 1150, GROUND + 10) * (60 + (i % 3) * 25) * Math.sign(Math.sin(th) || 1);
+    pts.push({ x: CX + Math.sin(th) * r * lerp(0.15, 1, spread) + splay, y, z: Math.cos(th) });
+  }
+  return pts;
+}
+// split a root into runs in front of / behind the trunk
+function runs(pts, front) {
+  const out = []; let cur = [];
+  pts.forEach((p, k) => {
+    const vis = front ? p.z >= -0.05 : p.z < 0.05;
+    if (vis) cur.push(p); else if (cur.length) { out.push(cur); cur = []; }
+  });
+  if (cur.length) out.push(cur);
+  return out.filter((r) => r.length > 1).map((r) => "M" + r.map((p) => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" L"));
+}
+
 function analogy(g, p, c) {
   const grow = seg(p, c.roots, c.own);
   const year = Math.max(1, Math.round(lerp(1, 8, grow)));
-  const tx = 400, tw = 280, top = 640, ground = 1210;
-  const trunkO = lerp(1, 0.28, seg(p, c.own, 1));
+  const hollow = seg(p, c.own - 0.02, c.own + 0.1);
+  const N = 7;
+  const reach = (i) => clamp((grow - (i / N) * 0.45) / 0.55);
+  const L = g; // labels stay full size
+  g = group(L, { s: 0.85, ox: CX, oy: GROUND }); // the tree, scaled to keep the crown below the title
 
-  // canopy + old trunk
-  const crown = el("g", { opacity: trunkO }, g);
-  el("ellipse", { cx: 540, cy: 560, rx: 300, ry: 130, fill: "rgba(102,98,90,.12)", stroke: C.soft, "stroke-width": 4, filter: "url(#wobble)" }, crown);
-  el("rect", { x: tx, y: top, width: tw, height: ground - top, rx: 20, fill: "rgba(102,98,90,.16)", stroke: C.soft, "stroke-width": 4, filter: "url(#wobble)" }, crown);
-  [0.25, 0.55, 0.8].forEach((f, i) => el("path", { d: `M${tx + 40 + i * 80} ${top + 60 + i * 40} q 10 ${120 * f} -6 ${220 * f}`, stroke: C.soft, "stroke-width": 3, fill: "none" }, crown));
+  // ground with grass
+  el("path", { d: `M70 ${GROUND} C 300 ${GROUND - 8}, 760 ${GROUND + 8}, 1010 ${GROUND}`, stroke: C.ink, "stroke-width": 5, fill: "none", "stroke-linecap": "round" }, g);
+  [130, 175, 250, 820, 880, 950].forEach((x, i) => el("path", { d: `M${x} ${GROUND} l ${-8 + i % 2 * 4} -26 M${x + 10} ${GROUND} l 4 -34 M${x + 20} ${GROUND} l 10 -22`, stroke: C.green, "stroke-width": 4, fill: "none", "stroke-linecap": "round" }, g));
 
-  // fig roots grow down and around
-  const roots = 5;
-  for (let i = 0; i < roots; i++) {
-    const start = i / roots * 0.6, gr = clamp((grow - start) / 0.45);
-    if (gr <= 0) continue;
-    const x0 = tx + 20 + (i * tw) / (roots - 1) * 0.86;
-    let d = `M${x0} ${top - 10}`;
-    const steps = 24, amp = 50 + (i % 3) * 14, phase = i * 1.3;
-    for (let s = 1; s <= steps; s++) {
-      const y = top - 10 + (ground - top + 10) * s / steps;
-      const x = clamp(x0 + amp * Math.sin(s / steps * Math.PI * 2.2 + phase), tx - 30, tx + tw + 30);
-      d += ` L${x.toFixed(1)} ${y.toFixed(1)}`;
-    }
-    const path = el("path", { d, fill: "none", stroke: C.green, "stroke-width": 11 + (i % 2) * 5, "stroke-linecap": "round", "stroke-linejoin": "round", filter: "url(#wobble)" }, g);
-    const L = path.getTotalLength();
-    path.setAttribute("stroke-dasharray", `${L * gr} ${L}`);
+  // roots behind the trunk (lighter), drawn first
+  for (let i = 0; i < N; i++) {
+    if (reach(i) <= 0) continue;
+    runs(rootPoints(i, N, reach(i)), false).forEach((d) =>
+      el("path", { d, fill: "none", stroke: FIG, "stroke-width": 12, "stroke-linecap": "round", "stroke-linejoin": "round", opacity: lerp(0.35, 0.9, hollow) }, g));
   }
-  // fig leaves on top once grown
-  const lv = seg(p, c.year, c.own + 0.1);
-  [[380, 520], [470, 470], [600, 480], [700, 530], [540, 540], [650, 610], [420, 600]].forEach(([x, y], i) => {
-    const s = back(clamp(lv * 1.6 - i * 0.08));
-    if (s > 0) el("ellipse", { cx: x, cy: y, rx: 44 * s, ry: 26 * s, fill: C.fill.green, stroke: C.green, "stroke-width": 3, transform: `rotate(${i * 37} ${x} ${y})` }, g);
-  });
 
-  // the seed drops onto the old tree and sprouts
+  // the old tree: trunk + two branches, bark lines; it turns into a hollow outline at the end
+  const trunk = `M${CX - 150} ${GROUND} Q ${CX - 88} ${GROUND - 20} ${CX - 86} ${GROUND - 100} L ${CX - 84} 780
+    C ${CX - 84} 720, ${CX - 115} 665, ${CX - 160} 590 L ${CX - 128} 576 C ${CX - 92} 640, ${CX - 45} 686, ${CX - 8} 694
+    C ${CX + 30} 680, ${CX + 80} 625, ${CX + 118} 568 L ${CX + 150} 584 C ${CX + 112} 650, ${CX + 84} 720, ${CX + 84} 780
+    L ${CX + 86} ${GROUND - 100} Q ${CX + 88} ${GROUND - 20} ${CX + 150} ${GROUND} Z`;
+  el("path", { d: trunk, fill: BARK_FILL, stroke: BARK, "stroke-width": 5, "stroke-linejoin": "round", filter: "url(#wobble)", opacity: lerp(1, 0, hollow) }, g);
+  el("path", { d: trunk, fill: "none", stroke: BARK, "stroke-width": 4, "stroke-dasharray": "14 12", opacity: hollow * 0.7 }, g);
+  const bark = el("g", { opacity: lerp(1, 0, hollow), stroke: BARK, "stroke-width": 3, fill: "none", "stroke-linecap": "round" }, g);
+  [[-50, 820, 120], [-10, 900, 160], [35, 800, 110], [55, 960, 140], [-40, 1040, 100], [10, 1110, 70]].forEach(([dx, y, h]) =>
+    el("path", { d: `M${CX + dx} ${y} q 6 ${h / 2} -3 ${h}`, }, bark));
+
+  // old crown fades as the fig crown grows over it
+  const figC = back(seg(p, c.year - 0.05, c.own + 0.05));
+  crown(g, OLD_CROWN, { fill: OLD_LEAF, stroke: C.soft, o: lerp(1, 0.0, seg(p, c.year, c.own + 0.05)) });
+  if (figC > 0) {
+    crown(g, FIG_CROWN, { fill: FIG_LEAF, stroke: FIG_DARK, s: figC, oy: 640 });
+    // a few fig leaves with a midrib
+    [[420, 470, 30], [520, 400, -20], [650, 420, 15], [740, 520, -35], [330, 560, 40], [600, 540, 10], [470, 570, -15]].forEach(([x, y, r], k) => {
+      const ls = clamp(figC * 1.4 - k * 0.06);
+      if (ls <= 0) return;
+      const lg = group(g, { x, y, r, s: ls });
+      el("path", { d: "M-34 0 Q 0 -24 34 0 Q 0 24 -34 0 Z", fill: FIG, stroke: FIG_DARK, "stroke-width": 3 }, lg);
+      el("path", { d: "M-28 0 L 28 0", stroke: FIG_DARK, "stroke-width": 2 }, lg);
+    });
+  }
+
+  // roots in front of the trunk: dark outline + green body = a round, woody look
+  for (let i = 0; i < N; i++) {
+    if (reach(i) <= 0) continue;
+    const w = 12 + (i % 3) * 3;
+    runs(rootPoints(i, N, reach(i)), true).forEach((d) => {
+      el("path", { d, fill: "none", stroke: FIG_DARK, "stroke-width": w + 6, "stroke-linecap": "round", "stroke-linejoin": "round", filter: "url(#wobble)" }, g);
+      el("path", { d, fill: "none", stroke: FIG, "stroke-width": w, "stroke-linecap": "round", "stroke-linejoin": "round", filter: "url(#wobble)" }, g);
+    });
+  }
+
+  // the seed drops into the fork of the old tree and sprouts
   const fall = easeOut(seg(p, c.seed - 0.04, c.seed + 0.06)), sprout = back(seg(p, c.seed + 0.06, c.seed + 0.14));
-  if (fall > 0 && grow < 0.3) {
-    const sy = lerp(440, 610, fall), so = 1 - seg(grow, 0.1, 0.3);
-    el("ellipse", { cx: 470, cy: sy, rx: 16, ry: 11, fill: C.green, opacity: so }, g);
-    if (sprout > 0) el("path", { d: `M470 ${sy - 8} q -6 ${-40 * sprout} 26 ${-60 * sprout}`, stroke: C.green, "stroke-width": 6, fill: "none", "stroke-linecap": "round", opacity: so }, g);
-    if (sprout > 0) text(g, 900, 455, "a seed lands", { size: 50, font: F.head, color: C.green, weight: 700, o: so * sprout });
+  if (fall > 0 && grow < 0.25) {
+    const sy = lerp(420, 680, fall), so = 1 - seg(grow, 0.08, 0.25);
+    el("ellipse", { cx: CX, cy: sy, rx: 15, ry: 11, fill: FIG_DARK, opacity: so }, g);
+    if (sprout > 0) {
+      el("path", { d: `M${CX} ${sy - 8} q -4 ${-36 * sprout} 24 ${-56 * sprout}`, stroke: FIG_DARK, "stroke-width": 6, fill: "none", "stroke-linecap": "round", opacity: so }, g);
+      const lg = group(g, { x: CX + 24 * sprout, y: sy - 8 - 56 * sprout, r: -30, s: sprout, o: so });
+      el("path", { d: "M0 0 Q 14 -16 30 0 Q 14 14 0 0 Z", fill: FIG, stroke: FIG_DARK, "stroke-width": 3 }, lg);
+      text(L, 880, 470, "a seed lands", { size: 50, font: F.head, color: FIG_DARK, weight: 700, o: so * sprout });
+    }
   }
 
-  el("path", { d: `M80 ${ground} C 300 ${ground - 8}, 760 ${ground + 8}, 1000 ${ground}`, stroke: C.ink, "stroke-width": 5, fill: "none", "stroke-linecap": "round" }, g);
-  // seed + year counter
-  text(g, 860, 760, `year ${year}`, { size: 80, font: F.letter, weight: 700, color: C.green });
-  text(g, 200, 700, "old tree", { size: 46, font: F.head, color: C.soft, weight: 700, o: trunkO });
-  text(g, 860, 1060, p > c.own ? "stands on\nits own" : "a root at\na time", { size: 50, font: F.head, color: C.green, weight: 700 });
+  // labels
+  g = L;
+  text(g, 930, 800, `year ${year}`, { size: 84, font: F.letter, weight: 700, color: FIG_DARK });
+  text(g, 190, 860, "old tree", { size: 48, font: F.head, color: BARK, weight: 700, o: lerp(1, 0.4, hollow) });
+  arrow(g, 210, 880, 455, 930, { color: BARK, sw: 3, bend: 30, o: lerp(1, 0.4, hollow) });
+  text(g, 930, 1060, p > c.own ? "stands on\nits own" : "a root at\na time", { size: 52, font: F.head, color: FIG_DARK, weight: 700 });
 }
 
 // ---------------------------------------------------------------- 4 · how it works
 function how(g, p, c) {
   // route state: 0 = monolith, 1 = new service; orders moves, is switched back, then moves again
   const search = ease(seg(p, c.search - 0.02, c.search + 0.06));
-  const ordersOut = ease(seg(p, c.orders, c.orders + 0.06)), ordersBack = ease(seg(p, c.back - 0.03, c.back + 0.01)), ordersAgain = ease(seg(p, c.back + 0.04, c.back + 0.075));
+  const ordersOut = ease(seg(p, c.orders, c.orders + 0.06)), ordersBack = ease(seg(p, c.back, c.back + 0.03)), ordersAgain = ease(seg(p, c.back + 0.04, c.back + 0.075));
   const orders = ordersOut - ordersBack + ordersAgain;
 
   const ci = seg(p, 0, 0.06), fi = seg(p, c.facade, c.facade + 0.08);
@@ -155,7 +221,7 @@ function how(g, p, c) {
     text(g, r.lx, 900, r.name, { size: 38, font: F.head, weight: 700, color: col, o: rd, anchor: r.lx > 800 ? "middle" : "middle" });
   });
   if (ordersBack > 0 && ordersAgain < 1) {
-    const o = seg(p, c.back - 0.03, c.back) * (1 - seg(p, c.back + 0.05, c.back + 0.08));
+    const o = seg(p, c.back, c.back + 0.02) * (1 - seg(p, c.back + 0.06, c.back + 0.09));
     stamp(g, 540, 1300, "↺ switch it back", { color: C.red, size: 50, r: -4, o });
   }
 }

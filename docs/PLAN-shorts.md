@@ -105,20 +105,30 @@ shorts/
                    out/ (git-ignored: voice.wav, timeline.json, storyboard, MP4s)
 ```
 
-Build steps:
+Build: `npm run short -- strangler-fig` (runs `shorts/_kit/build.sh`), about 3 minutes. Steps:
 
-1. `python3 shorts/_kit/voice.py strangler-fig`: one Kokoro clip per beat, joined with 0.35 s gaps
-   into `out/voice.wav`, and `out/timeline.json` with each beat's start and end.
-2. `node shorts/_kit/render.mjs strangler-fig [--from s --to s]`: draws every frame (30 fps) in
-   Chromium and pipes it into ffmpeg with the voice. A scene's animation runs while its beat is spoken.
-3. **Cues**: each scene names phrases in its beat (`cues: { search: "like search" }`) and animates at
-   those points, so the picture follows the words. For now a cue's time is its character position in
-   the beat; phase 3 replaces this with real word timings.
+1. `voice.py`: one Kokoro clip per beat, joined with 0.35 s gaps into `out/voice.wav`;
+   `out/timeline.json` has each beat's start and end.
+2. `align.py`: word times. Kokoro gives audio only and the speech-recognition model hosts are
+   blocked here, so times are measured from the audio: each beat is split into phrases at punctuation,
+   phrase breaks are matched to the pauses in the audio (ordered best match), and a phrase's time is
+   shared between its words by phoneme count. Writes `out/words.json` (words + caption chunks of up to
+   3 words / 18 characters) and `out/<slug>.srt` for upload.
+3. `audio.py`: synthesised lo-fi music (pad chords, Karplus-Strong plucks, soft kick, brushed hat;
+   chords and tempo in `script.json`), sound effects (whoosh on each scene change; tick / pop / stamp
+   cues listed in `script.json` as `"beat:phrase"`), then the mix: voice levelled, music ducked under
+   the voice (sidechain), normalised to −14 LUFS → `out/mix.wav`.
+4. `storyboard.mjs`: one still per scene + contact sheet.
+5. `render.mjs`: every frame (30 fps) drawn in Chromium and piped into ffmpeg with the mix.
+   Scenes slide in like a page turn; captions pop in, the spoken word highlighted in mustard.
+   **Cues**: each scene names phrases in its beat (`cues: { search: "like search" }`); the renderer
+   times them from `words.json`, so the picture lands on the word. (Storyboard stills fall back to
+   the phrase's character position.) `--from s --to s` renders a quick `preview.mp4`.
 
 Work goes one phase at a time, with a stop for review after each.
 
 - [x] **Phase 1 · Storyboard**: `node shorts/_kit/storyboard.mjs strangler-fig` writes six stills and a contact sheet.
 - [x] **Phase 2 · Animatic**: `out/strangler-fig-animatic.mp4`, 53.4 s, voice `am_michael`, no captions or music yet.
-- [ ] Phase 3 · Voice + captions
-- [ ] Phase 4 · Polish + music
+- [x] **Phase 3 · Voice + captions**: word times from pause matching, word-highlight captions, `.srt`.
+- [x] **Phase 4 · Polish + music**: redrawn tree and fig (roots wrap in front of and behind the trunk), page-slide transitions, caption pop, synthesised music bed, sound effects, −14 LUFS mix. Output `out/strangler-fig.mp4` (53.4 s) + `out/strangler-fig.srt`.
 - [ ] Phase 5 · Template a second pattern
