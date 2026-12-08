@@ -101,13 +101,24 @@ dropped into `shorts/<slug>/music.mp3`. Ducked under the voice with ffmpeg `side
 shorts/
   _kit/            shared: kit.js (drawing helpers, chrome, captions), stage.html,
                    serve.mjs, storyboard.mjs, fonts/ (OFL, local copies)
-  strangler-fig/   scenes.js (six scenes, each draw(g, p) for p in 0..1), out/ (git-ignored)
+  strangler-fig/   script.json (voice, beats), scenes.js (six scenes, each draw(g, p, cues)),
+                   out/ (git-ignored: voice.wav, timeline.json, storyboard, MP4s)
 ```
+
+Build steps:
+
+1. `python3 shorts/_kit/voice.py strangler-fig`: one Kokoro clip per beat, joined with 0.35 s gaps
+   into `out/voice.wav`, and `out/timeline.json` with each beat's start and end.
+2. `node shorts/_kit/render.mjs strangler-fig [--from s --to s]`: draws every frame (30 fps) in
+   Chromium and pipes it into ffmpeg with the voice. A scene's animation runs while its beat is spoken.
+3. **Cues**: each scene names phrases in its beat (`cues: { search: "like search" }`) and animates at
+   those points, so the picture follows the words. For now a cue's time is its character position in
+   the beat; phase 3 replaces this with real word timings.
 
 Work goes one phase at a time, with a stop for review after each.
 
 - [x] **Phase 1 · Storyboard**: `node shorts/_kit/storyboard.mjs strangler-fig` writes six stills and a contact sheet.
-- [ ] Phase 2 · Animatic
+- [x] **Phase 2 · Animatic**: `out/strangler-fig-animatic.mp4`, 53.4 s, voice `am_michael`, no captions or music yet.
 - [ ] Phase 3 · Voice + captions
 - [ ] Phase 4 · Polish + music
 - [ ] Phase 5 · Template a second pattern
