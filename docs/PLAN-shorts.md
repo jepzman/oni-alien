@@ -68,7 +68,7 @@ ffmpeg: frames + voice + music  ──►  short.mp4  (+ short.srt)
 No account or key; output can be used commercially. Model files come from the `kokoro-onnx`
 GitHub releases (`kokoro-v1.0.int8.onnx`, `voices-v1.0.bin`, ~120 MB, git-ignored).
 Tested in this environment: the script above renders in 37–48 s depending on voice.
-Candidate voices: `af_heart`, `am_michael`, `bf_emma`, `am_fenrir`.
+Chosen voice: `am_michael` (also tried `af_heart`, `bf_emma`, `am_fenrir`).
 A paid voice (ElevenLabs etc.) can be swapped in later; nothing else changes.
 
 **Word timings for captions:** Kokoro gives audio only, so align words afterwards. Free options:
@@ -91,6 +91,23 @@ dropped into `shorts/<slug>/music.mp3`. Ducked under the voice with ffmpeg `side
 ## 6 · Decisions
 
 - Pilot pattern: **Strangler Fig**.
-- Voice: **free, local (Kokoro)**; voice to be picked from the samples.
+- Voice: **free, local (Kokoro)**, voice **`am_michael`** (calm US male), speed 1.05.
 - Music: **yes**, generated in-repo (or a free library track).
 - End card: **“Jef's Notes”** only.
+
+## 7 · Files and progress
+
+```
+shorts/
+  _kit/            shared: kit.js (drawing helpers, chrome, captions), stage.html,
+                   serve.mjs, storyboard.mjs, fonts/ (OFL, local copies)
+  strangler-fig/   scenes.js (six scenes, each draw(g, p) for p in 0..1), out/ (git-ignored)
+```
+
+Work goes one phase at a time, with a stop for review after each.
+
+- [x] **Phase 1 · Storyboard**: `node shorts/_kit/storyboard.mjs strangler-fig` writes six stills and a contact sheet.
+- [ ] Phase 2 · Animatic
+- [ ] Phase 3 · Voice + captions
+- [ ] Phase 4 · Polish + music
+- [ ] Phase 5 · Template a second pattern

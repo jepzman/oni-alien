@@ -1,0 +1,157 @@
+// Pattern Shorts kit: shared drawing helpers, page chrome and captions.
+// Everything is drawn from a time value, never from the wall clock, so each frame is repeatable.
+// Canvas: 1080 x 1920. Keep content in y 440–1300; captions sit in y 1340–1520.
+
+export const W = 1080, H = 1920;
+export const C = {
+  paper: "#FCFBF7", dot: "#C7C1B4", ink: "#232323", soft: "#66625A",
+  pen: "#23395B", red: "#B5452F", green: "#55755C", mustard: "#D9A33A", pink: "#CC8478",
+  fill: {
+    blue: "rgba(35,57,91,.10)", green: "rgba(122,156,128,.35)", y: "rgba(217,163,58,.38)",
+    pink: "rgba(204,132,120,.32)", paper: "#FCFBF7", none: "none",
+  },
+};
+export const F = {
+  letter: "'Amatic SC', cursive", head: "'Caveat', cursive", body: "'Kalam', cursive", hand: "'Patrick Hand', cursive",
+};
+
+// ---------- timing ----------
+export const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+export const seg = (p, a, b) => clamp((p - a) / (b - a)); // local 0..1 progress of p inside [a, b]
+export const ease = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+export const easeOut = (x) => 1 - Math.pow(1 - x, 3);
+export const back = (x) => { const c = 1.7; return 1 + (c + 1) * Math.pow(x - 1, 3) + c * Math.pow(x - 1, 2); };
+export const lerp = (a, b, x) => a + (b - a) * x;
+
+// ---------- svg ----------
+const NS = "http://www.w3.org/2000/svg";
+export function el(tag, attrs = {}, parent) {
+  const n = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) if (v !== undefined && v !== null) n.setAttribute(k, v);
+  if (parent) parent.appendChild(n);
+  return n;
+}
+export function group(parent, { x = 0, y = 0, s = 1, r = 0, o = 1, ox = 0, oy = 0 } = {}) {
+  return el("g", {
+    transform: `translate(${x} ${y}) translate(${ox} ${oy}) rotate(${r}) scale(${s}) translate(${-ox} ${-oy})`,
+    opacity: o,
+  }, parent);
+}
+
+// text with \n line breaks; anchor: start | middle | end
+export function text(parent, x, y, str, { size = 40, font = F.body, color = C.ink, anchor = "middle", weight = 400, lh = 1.15, o = 1 } = {}) {
+  const t = el("text", { x, y, "font-size": size, "font-family": font, fill: color, "text-anchor": anchor, "font-weight": weight, opacity: o }, parent);
+  String(str).split("\n").forEach((line, i) => {
+    const s = el("tspan", { x, dy: i ? size * lh : 0 }, t);
+    s.textContent = line;
+  });
+  return t;
+}
+
+// hand-drawn box: wobbly stroke (filter), soft fill, optional label + sub
+export function box(parent, x, y, w, h, label, { fill = "paper", stroke = C.ink, size = 46, sub, subsize = 32, dash, o = 1, sw = 4, r = 16 } = {}) {
+  const g = el("g", { opacity: o }, parent);
+  el("rect", { x, y, width: w, height: h, rx: r, fill: C.fill[fill] ?? fill, stroke, "stroke-width": sw, "stroke-dasharray": dash ? "14 10" : null, filter: "url(#wobble)" }, g);
+  if (label) {
+    const cy = y + h / 2 + size * 0.35 - (sub ? subsize * 0.65 : 0);
+    text(g, x + w / 2, cy, label, { size, font: F.body, weight: 700 });
+    if (sub) text(g, x + w / 2, cy + subsize * 1.25, sub, { size: subsize, font: F.head, color: C.soft });
+  }
+  return g;
+}
+
+// arrow drawn from (x1,y1) to (x2,y2), bent by `bend` px; `draw` 0..1 animates the stroke
+export function arrow(parent, x1, y1, x2, y2, { color = C.ink, draw = 1, bend = 0, dash, sw = 5, label, lx, ly, lsize = 34, lcolor, o = 1 } = {}) {
+  const g = el("g", { opacity: o }, parent);
+  const mx = (x1 + x2) / 2, my = (y1 + y2) / 2, dx = x2 - x1, dy = y2 - y1, len = Math.hypot(dx, dy) || 1;
+  const cx = mx - (dy / len) * bend, cy = my + (dx / len) * bend;
+  const d = `M${x1} ${y1} Q${cx} ${cy} ${x2} ${y2}`;
+  const p = el("path", { d, fill: "none", stroke: color, "stroke-width": sw, "stroke-linecap": "round", filter: "url(#wobble)" }, g);
+  const L = p.getTotalLength();
+  if (dash) p.setAttribute("stroke-dasharray", "16 12");
+  if (draw < 1) { p.setAttribute("stroke-dasharray", `${L * draw} ${L}`); }
+  if (draw > 0.92) {
+    const a = Math.atan2(y2 - cy, x2 - cx), hl = 24;
+    el("path", {
+      d: `M${x2 - hl * Math.cos(a - 0.45)} ${y2 - hl * Math.sin(a - 0.45)} L${x2} ${y2} L${x2 - hl * Math.cos(a + 0.45)} ${y2 - hl * Math.sin(a + 0.45)}`,
+      fill: "none", stroke: color, "stroke-width": sw, "stroke-linecap": "round", "stroke-linejoin": "round",
+    }, g);
+  }
+  if (label && draw > 0.5) text(g, lx ?? cx, ly ?? cy - 14, label, { size: lsize, font: F.head, weight: 700, color: lcolor ?? color, o: seg(draw, 0.5, 0.9) });
+  return g;
+}
+
+// highlighter swipe behind a region
+export function highlight(parent, x, y, w, h, { color = C.fill.y, draw = 1 } = {}) {
+  return el("rect", { x, y, width: w * draw, height: h, rx: h / 3, fill: color, transform: `rotate(-1.2 ${x} ${y})` }, parent);
+}
+
+// washi tape strip with a label
+export function washi(parent, x, y, w, label, { color = "rgba(217,163,58,.55)", r = -2, size = 34 } = {}) {
+  const g = el("g", { transform: `rotate(${r} ${x} ${y})` }, parent);
+  el("path", { d: `M${x} ${y} l${w} 0 l-8 12 l8 12 l-8 12 l8 12 l-${w} 0 l8 -12 l-8 -12 l8 -12 z`, fill: color }, g);
+  if (label) text(g, x + w / 2, y + 36, label, { size, font: F.letter, weight: 700, color: C.ink });
+  return g;
+}
+
+// round rubber stamp
+export function stamp(parent, x, y, label, { color = C.red, r = -10, size = 56, o = 1, s = 1 } = {}) {
+  const g = group(parent, { x, y, r, s, o });
+  const w = label.length * size * 0.42 + 60;
+  el("rect", { x: -w / 2, y: -size * 0.95, width: w, height: size * 1.6, rx: 14, fill: "none", stroke: color, "stroke-width": 6, filter: "url(#rough)" }, g);
+  el("rect", { x: -w / 2 + 9, y: -size * 0.95 + 9, width: w - 18, height: size * 1.6 - 18, rx: 9, fill: "none", stroke: color, "stroke-width": 2.5, filter: "url(#rough)" }, g);
+  text(g, 0, size * 0.32, label, { size, font: F.letter, weight: 700, color, });
+  return g;
+}
+
+// ---------- page ----------
+export function setupStage(root) {
+  root.innerHTML = "";
+  const svg = el("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}` }, root);
+  const defs = el("defs", {}, svg);
+  const wob = el("filter", { id: "wobble", filterUnits: "userSpaceOnUse", x: -W, y: -H, width: 3 * W, height: 3 * H }, defs);
+  el("feTurbulence", { type: "fractalNoise", baseFrequency: "0.018", numOctaves: 2, seed: 3, result: "n" }, wob);
+  el("feDisplacementMap", { in: "SourceGraphic", in2: "n", scale: 5 }, wob);
+  const rough = el("filter", { id: "rough", filterUnits: "userSpaceOnUse", x: -W, y: -H, width: 3 * W, height: 3 * H }, defs);
+  el("feTurbulence", { type: "fractalNoise", baseFrequency: "0.6", numOctaves: 1, seed: 7, result: "n" }, rough);
+  el("feDisplacementMap", { in: "SourceGraphic", in2: "n", scale: 3 }, rough);
+  const dots = el("pattern", { id: "dots", width: 40, height: 40, patternUnits: "userSpaceOnUse" }, defs);
+  el("circle", { cx: 20, cy: 20, r: 2.2, fill: C.dot }, dots);
+  el("rect", { width: W, height: H, fill: C.paper }, svg);
+  el("rect", { width: W, height: H, fill: "url(#dots)" }, svg);
+  return svg;
+}
+
+// header: volume tape, pattern title, beat chip
+export function chrome(svg, { vol, title, beat, beatNo, beats }) {
+  const g = el("g", {}, svg);
+  washi(g, 64, 232, 380, vol, { size: 34 });
+  text(g, 66, 392, title, { size: 120, font: F.letter, weight: 700, anchor: "start" });
+  el("path", { d: "M66 412 C 300 402, 520 418, 760 406", stroke: C.mustard, "stroke-width": 7, fill: "none", "stroke-linecap": "round", filter: "url(#wobble)" }, g);
+  if (beat) {
+    text(g, 1014, 300, `${beatNo}/${beats}`, { size: 34, font: F.head, color: C.soft, anchor: "end", weight: 700 });
+    text(g, 1014, 352, beat, { size: 48, font: F.head, color: C.pen, anchor: "end", weight: 700 });
+  }
+  return g;
+}
+
+// caption: words appear in a paper card; `hi` is the index of the word being spoken
+export function caption(svg, words, hi = -1, { y = 1430 } = {}) {
+  if (!words || !words.length) return;
+  const g = el("g", {}, svg);
+  const size = 62, gap = 18;
+  const probe = text(g, 0, -100, "x", { size, font: F.body, weight: 700, anchor: "start" });
+  const widths = words.map((w) => { probe.firstChild.textContent = w; return probe.getComputedTextLength(); });
+  probe.remove();
+  const total = widths.reduce((a, b) => a + b, 0) + gap * (words.length - 1);
+  const pad = 34, cw = total + pad * 2, ch = size * 1.7;
+  el("rect", { x: W / 2 - cw / 2 + 6, y: y - ch / 2 + 8, width: cw, height: ch, rx: 18, fill: "rgba(60,50,30,.18)" }, g);
+  el("rect", { x: W / 2 - cw / 2, y: y - ch / 2, width: cw, height: ch, rx: 18, fill: C.paper, stroke: C.ink, "stroke-width": 3, filter: "url(#wobble)" }, g);
+  let x = W / 2 - total / 2;
+  words.forEach((w, i) => {
+    if (i === hi) el("rect", { x: x - 8, y: y - size * 0.55, width: widths[i] + 16, height: size * 1.05, rx: 12, fill: "rgba(217,163,58,.6)" }, g);
+    text(g, x, y + size * 0.33, w, { size, font: F.body, weight: 700, anchor: "start", color: i === hi ? C.ink : C.ink });
+    x += widths[i] + gap;
+  });
+  return g;
+}
