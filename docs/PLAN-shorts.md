@@ -101,8 +101,9 @@ dropped into `shorts/<slug>/music.mp3`. Ducked under the voice with ffmpeg `side
 shorts/
   _kit/            shared: kit.js (drawing helpers, chrome, captions), stage.html,
                    serve.mjs, storyboard.mjs, fonts/ (OFL, local copies)
-  strangler-fig/   script.json (voice, beats), scenes.js (six scenes, each draw(g, p, cues)),
-                   out/ (git-ignored: voice.wav, timeline.json, storyboard, MP4s)
+  strangler-fig/   script.json (voice, beats, music, sfx), scenes.js (six scenes, each draw(g, p, cues)),
+                   out/ (git-ignored: voice.wav, timeline.json, words.json, mix.wav, storyboard, MP4, SRT)
+  retry-backoff/   the second short, same shape
 ```
 
 Build: `npm run short -- strangler-fig` (runs `shorts/_kit/build.sh`), about 3 minutes. Steps:
@@ -131,4 +132,15 @@ Work goes one phase at a time, with a stop for review after each.
 - [x] **Phase 2 · Animatic**: `out/strangler-fig-animatic.mp4`, 53.4 s, voice `am_michael`, no captions or music yet.
 - [x] **Phase 3 · Voice + captions**: word times from pause matching, word-highlight captions, `.srt`.
 - [x] **Phase 4 · Polish + music**: redrawn tree and fig (roots wrap in front of and behind the trunk), page-slide transitions, caption pop, synthesised music bed, sound effects, −14 LUFS mix. Output `out/strangler-fig.mp4` (53.4 s) + `out/strangler-fig.srt`.
-- [ ] Phase 5 · Template a second pattern
+- [x] **Phase 5 · Template a second pattern**: **Retry with Backoff** (Vol. 1, note 1; there is no
+  Circuit Breaker note in the journals, so it stood in). Made from a new `script.json` + `scenes.js`
+  only; the kit gained two shared layouts (`gainPay`, `closeTitle`) that both shorts now use.
+  Output `out/retry-backoff.mp4` (57.4 s) + `.srt`.
+
+## 8 · Making the next short
+
+1. `mkdir shorts/<note-slug>`; write `script.json`: six beats (hook, problem, analogy, how, trade-off,
+   close), about 130 words, under 60 s once voiced. Use words, not symbols (“five oh three”, not “503”).
+2. Write `scenes.js`: one `draw(g, p, c)` per beat, with `cues` naming phrases from that beat; use
+   `gainPay` and `closeTitle` for beats 5 and 6. Keep drawings in y 440–1300 (captions sit below).
+3. `npm run short -- <slug>`; check `out/storyboard/contact-sheet.png`, then the MP4.

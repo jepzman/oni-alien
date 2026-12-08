@@ -156,3 +156,32 @@ export function caption(svg, words, hi = -1, { y = 1430, pop = 1 } = {}) {
   });
   return g;
 }
+
+// ---------- shared scene layouts ----------
+// "you gain / you pay" cards. gain and pay: [[text, cueP], ...]; each card appears with its first item.
+export function gainPay(g, p, { gain, pay }) {
+  const card = (y, title, color, fill, items, mark) => {
+    const t0 = items[0][1], o = seg(p, t0 - 0.06, t0 + 0.02);
+    const cg = group(g, { x: 0, y: lerp(40, 0, easeOut(o)), o });
+    box(cg, 80, y, 920, 340, null, { fill: "paper" });
+    el("rect", { x: 80, y, width: 920, height: 86, rx: 16, fill, filter: "url(#wobble)" }, cg);
+    text(cg, 120, y + 64, title, { size: 64, font: F.letter, weight: 700, anchor: "start" });
+    items.forEach(([str, at], i) => {
+      const io = seg(p, at, at + 0.08);
+      text(cg, 130, y + 170 + i * 90, mark, { size: 62, font: F.body, weight: 700, color, anchor: "start", o: io });
+      text(cg, 200, y + 166 + i * 90, str, { size: 50, font: F.body, anchor: "start", o: io });
+    });
+  };
+  card(480, "you gain", C.green, C.fill.green, gain, "✓");
+  card(880, "you pay", C.red, C.fill.pink, pay, "✗");
+}
+
+// closing card: big pattern name on a highlighter swipe, tagline, Jef's Notes stamp
+export function closeTitle(g, p, { title, tagline, titleAt, taglineAt, size = 150, y = 1080 }) {
+  const t = seg(p, titleAt, titleAt + 0.2);
+  highlight(g, 120, y - 100, 840, 120, { draw: easeOut(t), color: C.fill.green });
+  text(g, 540, y, title, { size, font: F.letter, weight: 700, o: t });
+  text(g, 540, y + 85, tagline, { size: 58, font: F.head, weight: 700, color: C.pen, o: seg(p, taglineAt, taglineAt + 0.15) });
+  const s = seg(p, taglineAt + 0.3, taglineAt + 0.5);
+  if (s > 0) stamp(g, 820, y + 188, "Jef's Notes", { color: C.mustard, size: 60, r: -8, s: lerp(1.6, 1, back(s)), o: s });
+}

@@ -1,6 +1,6 @@
 // Strangler Fig short: six scenes. Each draw(g, p, c) paints its scene at local progress p (0..1)
 // of its beat; c holds the cue points (same 0..1 scale) where the phrases in `cues` are spoken.
-import { C, F, el, group, text, box, arrow, highlight, stamp, seg, ease, easeOut, back, lerp, clamp } from "../_kit/kit.js";
+import { C, F, el, group, text, box, arrow, highlight, stamp, gainPay, closeTitle, seg, ease, easeOut, back, lerp, clamp } from "../_kit/kit.js";
 
 export const meta = { vol: "VOL. 1 · DISTRIBUTED", title: "Strangler Fig" };
 
@@ -228,20 +228,10 @@ function how(g, p, c) {
 
 // ---------------------------------------------------------------- 5 · trade-off
 function tradeoff(g, p, c) {
-  const card = (y, title, color, fill, items, t0, t1) => {
-    const o = seg(p, t0 - 0.06, t0 + 0.02);
-    const cg = group(g, { x: 0, y: lerp(40, 0, easeOut(o)), o });
-    box(cg, 80, y, 920, 340, null, { fill: "paper" });
-    el("rect", { x: 80, y, width: 920, height: 86, rx: 16, fill, filter: "url(#wobble)" }, cg);
-    text(cg, 120, y + 64, title, { size: 64, font: F.letter, weight: 700, anchor: "start" });
-    items.forEach(([mark, str], i) => {
-      const io = seg(p, [t0, t1][i], [t0, t1][i] + 0.08);
-      text(cg, 130, y + 170 + i * 90, mark, { size: 62, font: F.body, weight: 700, color, anchor: "start", o: io });
-      text(cg, 200, y + 166 + i * 90, str, { size: 50, font: F.body, anchor: "start", o: io });
-    });
-  };
-  card(480, "you gain", C.green, C.fill.green, [["✓", "ship value at every step"], ["✓", "small risk · easy rollback"]], 0.0);
-  card(880, "you pay", C.red, C.fill.pink, [["✗", "run old + new side by side"], ["✗", "keep their data in sync"]], 0.45);
+  gainPay(g, p, {
+    gain: [["ship value at every step", c.gain], ["small risk · easy rollback", c.risk]],
+    pay: [["run old + new side by side", c.side], ["keep their data in sync", c.sync]],
+  });
 }
 
 // ---------------------------------------------------------------- 6 · close
@@ -255,12 +245,7 @@ function close(g, p, c) {
   const off = seg(p, 0.1, 0.3);
   box(g, 260, 835, 560, 90, off > 0.5 ? "old system · switched off" : "old system", { fill: "blue", dash: true, o: o * lerp(1, 0.45, off), size: 42 });
 
-  const t = seg(p, c.title, c.title + 0.2);
-  highlight(g, 170, 980, 740, 120, { draw: easeOut(t), color: C.fill.green });
-  text(g, 540, 1080, "Strangler Fig", { size: 150, font: F.letter, weight: 700, o: t });
-  text(g, 540, 1165, "replace it, one route at a time", { size: 58, font: F.head, weight: 700, color: C.pen, o: seg(p, c.route, c.route + 0.15) });
-  const s = seg(p, c.route + 0.3, c.route + 0.5);
-  if (s > 0) stamp(g, 820, 1268, "Jef's Notes", { color: C.mustard, size: 60, r: -8, s: lerp(1.6, 1, back(s)), o: s });
+  closeTitle(g, p, { title: "Strangler Fig", tagline: "replace it, one route at a time", titleAt: c.title, taglineAt: c.route });
 }
 
 export const scenes = [
