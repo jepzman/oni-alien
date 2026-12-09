@@ -1,5 +1,6 @@
 // One-way vs Two-way Doors: the second Solution Architect short (architect theme).
-// Shape: a quick quiz. Hook with the Larder queue, the airport doors, three questions each with a silent
+// Shape: a quick quiz. Hook with the Larder queue, the test (how hard is it to undo?) on the airport doors, three
+// questions each answered with the reason, after a silent
 // countdown ("||" in the script is a held pause), then Larder's score and a one-line rule.
 import { C, F, T, el, group, text, box, arrow, highlight, washi, stamp, seg, ease, easeOut, back, lerp, clamp } from "../_kit/kit.js";
 
@@ -48,11 +49,11 @@ function answerDoors(g, pick, pp, { lockTwo = 0 } = {}) {
   const dimTwo = pick === "one" ? lerp(1, 0.3, pp) : 1, dimOne = pick === "two" ? lerp(1, 0.3, pp) : 1;
   door(g, 170, 720, 220, 320, { open: pick === "two" ? pp : 0, color: lockTwo > 0.5 ? C.red : C.green, o: dimTwo,
     sign: lockTwo > 0 ? "no re-entry" : null });
-  text(g, 280, 1110, "two-way", { size: 54, font: F.letter, color: lockTwo > 0.5 ? C.red : C.green, o: dimTwo });
-  text(g, 280, 1156, "⇄ walk back out", { size: 34, font: F.head, weight: 700, color: C.soft, o: dimTwo });
+  text(g, 280, 1110, lockTwo > 0.5 ? "was two-way" : "two-way", { size: 54, font: F.letter, color: lockTwo > 0.5 ? C.red : C.green, o: dimTwo });
+  text(g, 280, 1156, lockTwo > 0.5 ? "hard to undo now" : "easy to undo", { size: 34, font: F.head, weight: 700, color: C.soft, o: dimTwo });
   door(g, 690, 720, 220, 320, { open: pick === "one" ? pp : 0, color: C.red, o: dimOne, sign: "no re-entry" });
   text(g, 800, 1110, "one-way", { size: 54, font: F.letter, color: C.red, o: dimOne });
-  text(g, 800, 1156, "→ no way back", { size: 34, font: F.head, weight: 700, color: C.soft, o: dimOne });
+  text(g, 800, 1156, "hard to undo", { size: 34, font: F.head, weight: 700, color: C.soft, o: dimOne });
 }
 function lines(g, p, items, y0 = 1215) {
   items.forEach(([t, at, color], i) => {
@@ -101,28 +102,28 @@ function hook(g, p, c) {
 
 // ---------------------------------------------------------------- 2 · the airport doors
 function doors(g, p, c) {
-  washi(g, 70, 452, 300, "THE AIRPORT", { size: 34, r: -2, color: T.tapes[1] });
+  // the test, stated once; every answer applies it
+  const ts = seg(p, 0, 0.08);
+  highlight(g, 70, 462, 940 * easeOut(ts) + 1, 64, { color: C.fill.y });
+  text(g, 540, 510, "if you're wrong, how hard is it to undo?", { size: 46, font: F.letter, o: ts });
   const sh = seg(p, c.shop - 0.03, c.shop + 0.05);
   const swing = sh > 0 ? 0.5 + 0.5 * Math.sin(p * 18) : 0;
-  door(g, 150, 640, 250, 380, { open: swing * sh, color: C.green, o: Math.max(0.25, sh) });
-  el("rect", { x: 175, y: 560, width: 200, height: 54, rx: 8, fill: C.fill.green, stroke: C.green, "stroke-width": 3 }, g);
-  text(g, 275, 600, "SHOP", { size: 38, font: F.letter, color: C.ink });
+  door(g, 150, 680, 250, 360, { open: swing * sh, color: C.green, o: Math.max(0.25, sh) });
+  el("rect", { x: 175, y: 590, width: 200, height: 54, rx: 8, fill: C.fill.green, stroke: C.green, "stroke-width": 3, opacity: Math.max(0.25, sh) }, g);
+  text(g, 275, 630, "SHOP", { size: 38, font: F.letter, color: C.ink, o: Math.max(0.25, sh) });
   const io = seg(p, c.walk - 0.02, c.walk + 0.06);
-  arrow(g, 100, 1080, 300, 1080, { color: C.green, draw: Math.max(0.001, io), sw: 5 });
-  arrow(g, 450, 1130, 250, 1130, { color: C.green, draw: Math.max(0.001, seg(p, c.out - 0.02, c.out + 0.06)), sw: 5 });
-  text(g, 275, 1200, "in and out", { size: 40, font: F.head, weight: 700, color: C.green, o: io });
-  const pp = seg(p, c.passport - 0.03, c.passport + 0.05);
-  door(g, 640, 640, 250, 380, { o: Math.max(0.25, pp), color: C.red, sign: seg(p, c.nore - 0.01, c.nore + 0.04) > 0 ? "NO RE-ENTRY" : null });
-  text(g, 765, 600 - (seg(p, c.nore, 1) > 0 ? 70 : 0), "PASSPORT EXIT", { size: 34, font: F.letter, color: C.ink, o: pp });
-  arrow(g, 590, 1080, 860, 1080, { color: C.red, draw: Math.max(0.001, pp), sw: 5 });
-  const bag = seg(p, c.bag - 0.02, c.bag + 0.06);
-  if (bag > 0) {
-    const bg = group(g, { x: 900, y: 1190, o: bag, s: lerp(1.4, 1, back(bag)) });
-    el("rect", { x: -60, y: -40, width: 120, height: 84, rx: 12, fill: C.fill.orange, stroke: C.ink, "stroke-width": 4 }, bg);
-    el("path", { d: "M-22 -40 V -58 H 22 V -40", fill: "none", stroke: C.ink, "stroke-width": 4 }, bg);
-    text(bg, 0, 18, "✓", { size: 50, font: F.body, weight: 700, color: C.green });
-    text(g, 740, 1205, "stop.", { size: 46, font: F.letter, color: C.red, o: seg(p, c.stop - 0.02, c.stop + 0.04) });
+  if (io > 0) {
+    arrow(g, 100, 1090, 300, 1090, { color: C.green, draw: io, sw: 5 });
+    arrow(g, 450, 1130, 250, 1130, { color: C.green, draw: io, sw: 5 });
   }
+  text(g, 275, 1210, "easy to undo", { size: 50, font: F.letter, color: C.green, o: seg(p, c.easy - 0.02, c.easy + 0.05) });
+  text(g, 275, 1262, "= two-way", { size: 40, font: F.head, weight: 700, color: C.green, o: io });
+  const pp = seg(p, c.passport - 0.03, c.passport + 0.05), nr = seg(p, c.nore - 0.01, c.nore + 0.04);
+  door(g, 640, 680, 250, 360, { o: Math.max(0.25, pp), color: C.red, sign: nr > 0 ? "NO RE-ENTRY" : null });
+  if (nr <= 0) text(g, 765, 630, "PASSPORT EXIT", { size: 34, font: F.letter, color: C.ink, o: Math.max(0.25, pp) });
+  if (pp > 0) arrow(g, 590, 1100, 860, 1100, { color: C.red, draw: pp, sw: 5 });
+  text(g, 765, 1210, "hard to undo", { size: 50, font: F.letter, color: C.red, o: nr });
+  text(g, 765, 1262, "= one-way: stop, check", { size: 40, font: F.head, weight: 700, color: C.red, o: seg(p, c.stop - 0.02, c.stop + 0.05) });
 }
 
 // ---------------------------------------------------------------- 3-5 · the three questions
@@ -131,8 +132,8 @@ function q1(g, p, c) {
   const pp = seg(p, c.ans - 0.01, c.ans + 0.08);
   answerDoors(g, pp > 0 ? "two" : null, pp);
   countdown(g, 540, 880, seg(p, c.last + 0.07, c.ans - 0.01));
-  if (pp > 0) stamp(g, 540, 960, "TWO-WAY ✓", { color: C.green, size: 46, r: -8, s: lerp(1.6, 1, back(pp)), o: pp });
-  lines(g, p, [["one line of config", c.config], ["undo it tomorrow", c.undo, C.green]]);
+  if (pp > 0) stamp(g, 540, 960, "TWO-WAY", { color: C.green, size: 46, r: -8, s: lerp(1.6, 1, back(pp)), o: pp });
+  lines(g, p, [["why? one line of config", c.why], ["wrong? change it back tomorrow", c.undo, C.green]]);
 }
 function q2(g, p, c) {
   question(g, 2, "a two-year payment contract?", seg(p, 0, 0.06));
@@ -140,21 +141,23 @@ function q2(g, p, c) {
   answerDoors(g, pp > 0 ? "one" : null, pp);
   countdown(g, 540, 880, seg(p, c.last + 0.1, c.ans - 0.01));
   if (pp > 0) stamp(g, 540, 960, "ONE-WAY", { color: C.red, size: 46, r: 8, s: lerp(1.6, 1, back(pp)), o: pp });
-  lines(g, p, [["slow down · write the record", c.slow], ["bring the right people", c.people, C.pen]]);
+  lines(g, p, [["why? wrong = stuck paying for 2 years", c.why, C.red], ["so: slow down, bring the right people", c.slow, C.pen]]);
 }
 function q3(g, p, c) {
   question(g, 3, "a new event schema?", seg(p, 0, 0.06));
-  const tr = seg(p, c.ans - 0.01, c.ans + 0.05), tw = seg(p, c.two - 0.01, c.two + 0.06), lk = seg(p, c.contract - 0.01, c.contract + 0.05);
+  const tw = seg(p, c.ans - 0.01, c.ans + 0.06), rd = seg(p, c.reads - 0.02, c.reads + 0.06),
+    br = seg(p, c.breaks - 0.02, c.breaks + 0.05), lk = seg(p, c.now - 0.01, c.now + 0.05);
   answerDoors(g, tw > 0 ? "two" : null, tw * (1 - lk), { lockTwo: lk });
   countdown(g, 540, 880, seg(p, c.last + 0.12, c.ans - 0.01));
-  if (tr > 0 && lk <= 0) stamp(g, 540, 960, "TRICK?!", { color: C.mustard, size: 50, r: -8, s: lerp(1.5, 1, back(tr)), o: tr });
-  const rd = seg(p, c.reads - 0.02, c.reads + 0.06);
+  if (tw > 0 && lk <= 0) stamp(g, 540, 960, "TWO-WAY…", { color: C.green, size: 46, r: -8, s: lerp(1.5, 1, back(tw)), o: tw });
+  if (tw > 0 && rd <= 0) text(g, 540, 1240, "why? only your team uses it", { size: 44, font: F.body, weight: 700, o: seg(p, c.only - 0.02, c.only + 0.05) });
   if (rd > 0) {
     // another team starts reading the schema
-    box(g, 430, 1190, 340, 100, "dispatch team", { fill: "blue", size: 40, o: rd });
-    arrow(g, 425, 1240, 330, 1170, { color: C.pen, draw: easeOut(rd), sw: 5, label: "reads it", lx: 330, ly: 1250, lsize: 34 });
+    box(g, 640, 1190, 340, 96, "dispatch team", { fill: "blue", size: 40, o: rd });
+    arrow(g, 636, 1220, 410, 1000, { color: C.pen, draw: easeOut(rd), sw: 5, bend: -30, label: "reads it", lx: 560, ly: 1100, lsize: 34 });
+    if (br > 0) text(g, 70, 1250, "a change breaks them ✗", { size: 42, font: F.body, weight: 700, color: C.red, anchor: "start", o: br });
   }
-  if (lk > 0) stamp(g, 540, 960, "CONTRACT", { color: C.red, size: 46, r: 8, s: lerp(1.6, 1, back(lk)), o: lk });
+  if (lk > 0) stamp(g, 540, 960, "NOW ONE-WAY", { color: C.red, size: 42, r: 8, s: lerp(1.6, 1, back(lk)), o: lk });
 }
 
 // ---------------------------------------------------------------- 6 · the score and the rule
@@ -192,19 +195,19 @@ function close(g, p, c) {
 }
 
 export const scenes = [
-  { id: "hook", beat: "quick quiz", draw: hook, cues: { door: "one-way door", two: "two-way door", stuck: "were stuck", ben: "Ben waited", nine: "nine days" } },
-  { id: "doors", beat: "the doors", draw: doors, cues: { shop: "A shop door", walk: "walk in", out: "walk out", passport: "The passport", nore: "no re-entry", stop: "you stop", bag: "check your bag" } },
-  { id: "q1", beat: "question 1", draw: q1, cues: { last: "a hundred and twenty", ans: "Two-way. One", config: "One line", undo: "Undo it" } },
-  { id: "q2", beat: "question 2", draw: q2, cues: { last: "payment contract", ans: "One-way. Slow", slow: "Slow down", people: "bring the right" } },
-  { id: "q3", beat: "question 3", draw: q3, cues: { last: "event schema", ans: "Trick question", two: "Two-way, until", reads: "another team", contract: "it's a contract" } },
+  { id: "hook", beat: "quick quiz", draw: hook, cues: { door: "one-way door", two: "two-way door", stuck: "sat in one meeting", ben: "Ben waited", nine: "nine days" } },
+  { id: "doors", beat: "the doors", draw: doors, cues: { shop: "A shop door", easy: "easy", walk: "walk back out", passport: "The passport", nore: "no re-entry", stop: "Stop, and check" } },
+  { id: "q1", beat: "question 1", draw: q1, cues: { last: "a hundred and twenty", ans: "Two-way. Why", why: "one line of config", undo: "change it back" } },
+  { id: "q2", beat: "question 2", draw: q2, cues: { last: "payment contract", ans: "One-way. Why", why: "stuck paying", slow: "So slow down" } },
+  { id: "q3", beat: "question 3", draw: q3, cues: { last: "event schema", ans: "Two-way, while", only: "only your team", reads: "another team", breaks: "every change", now: "Now it's one-way" } },
   { id: "close", beat: "the score", draw: close, cues: { sorted: "Larder sorted", tw: "Twenty-four", undo: "if you can undo", book: "don't book" } },
 ];
 
 export const storyboard = [
   { p: 1, cap: ["to", "change", "one", "number."], hi: 3 },
-  { p: 1, cap: ["check", "your", "bag."], hi: 2 },
-  { p: 1, cap: ["Undo", "it", "tomorrow."], hi: 2 },
+  { p: 1, cap: ["Stop,", "and", "check."], hi: 2 },
+  { p: 1, cap: ["back", "tomorrow."], hi: 1 },
   { p: 1, cap: ["the", "right", "people."], hi: 2 },
-  { p: 1, cap: ["it's", "a", "contract."], hi: 2 },
+  { p: 1, cap: ["it's", "one-way."], hi: 1 },
   { p: 1, cap: ["book", "a", "meeting."], hi: 2 },
 ];

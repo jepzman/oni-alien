@@ -35,7 +35,7 @@ for i, b in enumerate(cfg["beats"]):
     dur = len(a) / sr
     beats.append({"scene": b["scene"], "text": b["text"], "start": round(t, 3), "end": round(t + dur, 3)})
     audio.append(a); t += dur
-    gap = cfg["gap"] if i < len(cfg["beats"]) - 1 else cfg["tail"]
+    gap = b.get("after", cfg["gap"]) if i < len(cfg["beats"]) - 1 else cfg["tail"]  # a beat may hold longer after itself
     audio.append(np.zeros(int(gap * sr), dtype=np.float32)); t += gap
 
 sf.write(out / "voice.wav", np.concatenate(audio), sr)
