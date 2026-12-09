@@ -105,6 +105,7 @@ shorts/
                    out/ (git-ignored: voice.wav, timeline.json, words.json, mix.wav, storyboard, MP4, SRT)
   retry-backoff/   the second short, same shape
   transactional-outbox/   the third short
+  bulkhead/        the fourth short
 ```
 
 Build: `npm run short -- strangler-fig` (runs `shorts/_kit/build.sh`), about 3 minutes. Steps:
@@ -153,5 +154,6 @@ Work goes one phase at a time, with a stop for review after each.
 | `strangler-fig` | Vol. 1 · 19 Strangler Fig | 53.4 s | the strangler fig tree |
 | `retry-backoff` | Vol. 1 · 01 Retry with Backoff | 57.4 s | calling a busy pizza place |
 | `transactional-outbox` | Vol. 1 · 06 Transactional Outbox | 57.6 s | the office out-tray and mail clerk |
+| `bulkhead` | Vol. 1 · 03 Bulkhead | 56.3 s | a ship's watertight compartments |
 
 The kit gained `db` (database cylinder with rows), `envelope`, and auto-shrinking titles for the outbox short.
