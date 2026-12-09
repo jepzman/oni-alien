@@ -126,7 +126,9 @@ export function setupStage(root) {
 export function chrome(svg, { vol, title, beat, beatNo, beats }) {
   const g = el("g", {}, svg);
   washi(g, 64, 232, 380, vol, { size: 34 });
-  text(g, 66, 392, title, { size: 120, font: F.letter, weight: 700, anchor: "start" });
+  const tt = text(g, 66, 392, title, { size: 120, font: F.letter, weight: 700, anchor: "start" });
+  const tw = tt.getComputedTextLength(), maxW = 660; // long titles shrink so they clear the beat label
+  if (tw > maxW) tt.setAttribute("font-size", Math.floor(120 * maxW / tw));
   el("path", { d: "M66 412 C 300 402, 520 418, 760 406", stroke: C.mustard, "stroke-width": 7, fill: "none", "stroke-linecap": "round", filter: "url(#wobble)" }, g);
   if (beat) {
     text(g, 1014, 300, `${beatNo}/${beats}`, { size: 34, font: F.head, color: C.soft, anchor: "end", weight: 700 });
@@ -184,4 +186,27 @@ export function closeTitle(g, p, { title, tagline, titleAt, taglineAt, size = 15
   text(g, 540, y + 85, tagline, { size: 58, font: F.head, weight: 700, color: C.pen, o: seg(p, taglineAt, taglineAt + 0.15) });
   const s = seg(p, taglineAt + 0.3, taglineAt + 0.5);
   if (s > 0) stamp(g, 820, y + 188, "Jef's Notes", { color: C.mustard, size: 60, r: -8, s: lerp(1.6, 1, back(s)), o: s });
+}
+
+// database cylinder; rows: [[label, fill, opacity], ...] drawn as lines inside
+export function db(parent, x, y, w, h, label, { fill = "paper", stroke = C.ink, size = 40, o = 1, rows = [] } = {}) {
+  const g = el("g", { opacity: o }, parent), ry = Math.min(26, w * 0.14);
+  const f = C.fill[fill] ?? fill;
+  el("path", { d: `M${x} ${y + ry} L${x} ${y + h - ry} A ${w / 2} ${ry} 0 0 0 ${x + w} ${y + h - ry} L${x + w} ${y + ry}`, fill: f, stroke, "stroke-width": 4, filter: "url(#wobble)" }, g);
+  el("ellipse", { cx: x + w / 2, cy: y + ry, rx: w / 2, ry, fill: f, stroke, "stroke-width": 4, filter: "url(#wobble)" }, g);
+  rows.forEach(([str, rf, ro = 1], i) => {
+    const rgp = el("g", { opacity: ro }, g), yy = y + ry * 2 + 18 + i * 58;
+    el("rect", { x: x + 18, y: yy, width: w - 36, height: 46, rx: 8, fill: C.fill[rf] ?? rf, stroke: C.soft, "stroke-width": 2 }, rgp);
+    text(rgp, x + w / 2, yy + 33, str, { size: 30, font: F.head, weight: 700 });
+  });
+  if (label) text(g, x + w / 2, y + h + size * 1.1, label, { size, font: F.head, weight: 700, color: C.soft });
+  return g;
+}
+
+// envelope centred on (x, y)
+export function envelope(parent, x, y, { s = 1, r = 0, o = 1, fill = C.fill.y } = {}) {
+  const g = group(parent, { x, y, s, r, o });
+  el("rect", { x: -48, y: -32, width: 96, height: 64, rx: 6, fill, stroke: C.ink, "stroke-width": 3.5 }, g);
+  el("path", { d: "M-48 -30 L0 6 L48 -30", fill: "none", stroke: C.ink, "stroke-width": 3.5, "stroke-linejoin": "round" }, g);
+  return g;
 }
