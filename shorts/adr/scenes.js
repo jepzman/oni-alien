@@ -1,5 +1,5 @@
 // Architecture Decision Records: the first Solution Architect short (architect theme).
-// Shape: a story from the Larder case study (month eight, "why not just Kafka?"), told in order, with a
+// Shape: a story (month eight on a project, "why not just Kafka?"), told in order, with a
 // court-judgement picture in the middle, a balance-scale trade-off and a callback close with a one-line rule.
 // Each draw(g, p, c) paints its scene at local progress p (0..1) of its beat; c holds the cue points.
 import { C, F, T, el, group, text, box, arrow, highlight, washi, stamp, db, seg, ease, easeOut, back, lerp, clamp } from "../_kit/kit.js";
@@ -66,7 +66,7 @@ function architecture(g, { o = 1, kafka = 0, y = 610 } = {}) {
   return ag;
 }
 function hook(g, p, c) {
-  washi(g, 70, 452, 360, "LARDER · MONTH 8", { size: 34, r: -2 });
+  washi(g, 70, 452, 220, "MONTH 8", { size: 34, r: -2 });
   architecture(g, { o: 1, kafka: seg(p, c.kafka - 0.04, c.kafka + 0.12) });
   const ask = seg(p, c.asks - 0.03, c.asks + 0.05);
   person(g, 170, 1000, { o: ask, label: "new engineer" });

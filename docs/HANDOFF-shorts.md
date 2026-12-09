@@ -37,8 +37,8 @@ repetitive-content rule is aimed at (see §7).
 | `retry-backoff` | Vol. 1 · 01 Retry with Backoff | 57.4 s | calling a busy pizza place |
 | `transactional-outbox` | Vol. 1 · 06 Transactional Outbox | 57.6 s | the office out-tray and mail clerk |
 | `bulkhead` | Vol. 1 · 03 Bulkhead | 56.3 s | a ship's watertight compartments |
-| `adr` | Architect Vol. 2 · 01 Architecture Decision Records | 58.1 s | a court judgement (story shape, Larder month eight) |
-| `doors` | Architect Vol. 2 · 07 One-way vs Two-way Doors | 58.8 s | airport shop door vs passport exit (quiz shape) |
+| `adr` | Architect Vol. 2 · 01 Architecture Decision Records | 58.4 s | a court judgement (story shape, month eight on a project) |
+| `doors` | Architect Vol. 2 · 07 One-way vs Two-way Doors | 58.3 s | airport shop door vs passport exit (quiz shape) |
 | `doors` | quick quiz (one test: “how hard is it to undo?”, 3 questions, 3-2-1 countdown, every answer says why) | TTS 1.08 | doors + countdown ring | none: the cost sits in Q2's answer | Larder's score + rule (crossed-out meeting invite) | G Em7 Cmaj9 D6, 92 bpm, marimba | draft, owner to confirm: “if you can undo it before lunch, don't book a meeting” |
 
 All mixes measure about −14 LUFS. Nobody in a session can listen: the owner should check music and sound
@@ -130,7 +130,8 @@ own chords, tempo and lead sound (§7). Before the architect set, decide the voi
 
 - Notes: `content/architect-1/` … `content/architect-6/` (Python content files, 15 notes per volume);
   volumes and ★ notes are listed in `docs/HANDOFF-solution-architect.md` §2.
-- Case study: **Larder** (`docs/larder-casebook.md`), an Amsterdam grocery dark-store startup. Ana is the
+- Case study: **Larder** (`docs/larder-casebook.md`), an Amsterdam grocery dark-store startup. **Not named in the
+  videos** (owner, 2026-12-09): borrow its scenes and numbers, keep them generic. Ana is the
   solution architect and the book's narrator; Series B demands six cities by end of 2027; King's Day 2025
   checkout outage (40 min at 5× peak); the second store took 5 months of code changes. Use these as the
   hooks: architect notes are about decisions and documents, so the "problem" beat is often a meeting or a
@@ -221,8 +222,10 @@ Each video is good; together, they look like one template.
    scales, a two-column list, a single "the cost is…" line), the close (question to the viewer, a
    callback to the hook, a one-line rule), and per short its own chords, tempo and lead instrument.
    Use sound effects where something happens, not on a timer.
-5. **One concrete thing per short**: a number, a name or a real scene (from the Larder casebook for the
-   architect set). Concrete detail is what separates a note from generic AI content.
+5. **One concrete thing per short**: a number or a real scene. Concrete detail is what separates a note from
+   generic AI content. **Owner's decision (2026-12-09): no Larder in the videos**, for simplicity: no company
+   name, no cast names (Ana, Ben…). Use the casebook's numbers and scenes as generic ones ("month eight on the
+   project", "thirty-one decisions sat in one meeting").
 6. **Unique metadata.** Write each title, description and hashtag set by hand. No keyword stuffing, no
    titles that promise more than the video shows, no "like and subscribe" bait. The description can link
    to the full note on the site. Upload the `.srt` as captions.
@@ -240,7 +243,7 @@ Each video is good; together, they look like one template.
 | `retry-backoff` | explainer | TTS 1.05 | pizza-place calls | gainPay | closeTitle | as built | — |
 | `transactional-outbox` | explainer | TTS 1.05 | out-tray + clerk | gainPay | closeTitle | as built | — |
 | `bulkhead` | explainer | TTS 1.05 | ship compartments | gainPay | closeTitle | as built | — |
-| `adr` | story (Larder, month eight) | TTS 1.0 (owner: keep TTS for now) | comic panels + court judgement + the record | balance scales (1 hour vs 2 weeks) | callback to the hook + a joke rule | Dm9 Bbmaj7 Fmaj7 C6, 80 bpm, level 0.7 (lead not yet configurable) | owner's: newcomers know why it's built like a broken pile of junk. On purpose. |
+| `adr` | story (month eight on a project) | TTS 1.0 (owner: keep TTS for now) | comic panels + court judgement + the record | balance scales (1 hour vs 2 weeks) | callback to the hook + a joke rule | Dm9 Bbmaj7 Fmaj7 C6, 80 bpm, level 0.7 (lead not yet configurable) | owner's: newcomers know why it's built like a broken pile of junk. On purpose. |
 
 The first four rows show the problem: the columns are all the same. Before uploading these four, consider
 giving two of them a different close or trade-off layout, and re-voicing with the owner's voice if

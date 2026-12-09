@@ -1,7 +1,7 @@
 // One-way vs Two-way Doors: the second Solution Architect short (architect theme).
-// Shape: a quick quiz. Hook with the Larder queue, the test (how hard is it to undo?) on the airport doors, three
+// Shape: a quick quiz. Hook with the decision queue, the test (how hard is it to undo?) on the airport doors, three
 // questions each answered with the reason, after a silent
-// countdown ("||" in the script is a held pause), then Larder's score and a one-line rule.
+// countdown ("||" in the script is a held pause), then the score and a one-line rule.
 import { C, F, T, el, group, text, box, arrow, highlight, washi, stamp, seg, ease, easeOut, back, lerp, clamp } from "../_kit/kit.js";
 
 export const meta = {
@@ -87,7 +87,7 @@ function hook(g, p, c) {
   if (bn > 0) {
     const bg = group(g, { o: bn, y: lerp(40, 0, easeOut(bn)) });
     box(bg, 120, 1040, 560, 120, null, { fill: "paper", stroke: C.pen });
-    text(bg, 150, 1092, "Ben: cache timeout", { size: 40, font: F.body, weight: 700, anchor: "start" });
+    text(bg, 150, 1092, "a cache timeout", { size: 40, font: F.body, weight: 700, anchor: "start" });
     text(bg, 150, 1138, "60 s → 120 s?  (one number)", { size: 34, font: F.head, weight: 700, color: C.soft, anchor: "start" });
     // nine days ticking off
     const d = seg(p, c.nine - 0.06, c.nine + 0.04);
@@ -153,7 +153,7 @@ function q3(g, p, c) {
   if (tw > 0 && rd <= 0) text(g, 540, 1240, "why? only your team uses it", { size: 44, font: F.body, weight: 700, o: seg(p, c.only - 0.02, c.only + 0.05) });
   if (rd > 0) {
     // another team starts reading the schema
-    box(g, 640, 1190, 340, 96, "dispatch team", { fill: "blue", size: 40, o: rd });
+    box(g, 640, 1190, 340, 96, "another team", { fill: "blue", size: 40, o: rd });
     arrow(g, 636, 1220, 410, 1000, { color: C.pen, draw: easeOut(rd), sw: 5, bend: -30, label: "reads it", lx: 560, ly: 1100, lsize: 34 });
     if (br > 0) text(g, 70, 1250, "a change breaks them ✗", { size: 42, font: F.body, weight: 700, color: C.red, anchor: "start", o: br });
   }
@@ -162,7 +162,7 @@ function q3(g, p, c) {
 
 // ---------------------------------------------------------------- 6 · the score and the rule
 function close(g, p, c) {
-  washi(g, 70, 452, 380, "LARDER'S SCORE", { size: 34, r: -2 });
+  washi(g, 70, 452, 260, "THE SCORE", { size: 34, r: -2 });
   const s1 = seg(p, c.sorted - 0.02, c.sorted + 0.08), s2 = seg(p, c.tw - 0.02, c.tw + 0.1);
   text(g, 1010, 495, "sorted in 1 hour", { size: 38, font: F.head, weight: 700, color: C.soft, anchor: "end", o: s1 });
   // 31 squares: 24 go green (two-way), 7 red (one-way)
@@ -195,12 +195,12 @@ function close(g, p, c) {
 }
 
 export const scenes = [
-  { id: "hook", beat: "quick quiz", draw: hook, cues: { door: "one-way door", two: "two-way door", stuck: "sat in one meeting", ben: "Ben waited", nine: "nine days" } },
+  { id: "hook", beat: "quick quiz", draw: hook, cues: { door: "one-way door", two: "two-way door", stuck: "sat in one meeting", ben: "One engineer waited", nine: "nine days" } },
   { id: "doors", beat: "the doors", draw: doors, cues: { shop: "A shop door", easy: "easy", walk: "walk back out", passport: "The passport", nore: "no re-entry", stop: "Stop, and check" } },
   { id: "q1", beat: "question 1", draw: q1, cues: { last: "a hundred and twenty", ans: "Two-way. Why", why: "one line of config", undo: "change it back" } },
   { id: "q2", beat: "question 2", draw: q2, cues: { last: "payment contract", ans: "One-way. Why", why: "stuck paying", slow: "So slow down" } },
   { id: "q3", beat: "question 3", draw: q3, cues: { last: "event schema", ans: "Two-way, while", only: "only your team", reads: "another team", breaks: "every change", now: "Now it's one-way" } },
-  { id: "close", beat: "the score", draw: close, cues: { sorted: "Larder sorted", tw: "Twenty-four", undo: "if you can undo", book: "don't book" } },
+  { id: "close", beat: "the score", draw: close, cues: { sorted: "Sorting all", tw: "Twenty-four", undo: "if you can undo", book: "don't book" } },
 ];
 
 export const storyboard = [
