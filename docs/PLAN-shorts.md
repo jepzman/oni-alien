@@ -104,6 +104,7 @@ shorts/
   strangler-fig/   script.json (voice, beats, music, sfx), scenes.js (six scenes, each draw(g, p, cues)),
                    out/ (git-ignored: voice.wav, timeline.json, words.json, mix.wav, storyboard, MP4, SRT)
   retry-backoff/   the second short, same shape
+  transactional-outbox/   the third short
 ```
 
 Build: `npm run short -- strangler-fig` (runs `shorts/_kit/build.sh`), about 3 minutes. Steps:
@@ -144,3 +145,13 @@ Work goes one phase at a time, with a stop for review after each.
 2. Write `scenes.js`: one `draw(g, p, c)` per beat, with `cues` naming phrases from that beat; use
    `gainPay` and `closeTitle` for beats 5 and 6. Keep drawings in y 440–1300 (captions sit below).
 3. `npm run short -- <slug>`; check `out/storyboard/contact-sheet.png`, then the MP4.
+
+## 9 · Shorts made
+
+| Short | Note | Length | Analogy |
+|---|---|---|---|
+| `strangler-fig` | Vol. 1 · 19 Strangler Fig | 53.4 s | the strangler fig tree |
+| `retry-backoff` | Vol. 1 · 01 Retry with Backoff | 57.4 s | calling a busy pizza place |
+| `transactional-outbox` | Vol. 1 · 06 Transactional Outbox | 57.6 s | the office out-tray and mail clerk |
+
+The kit gained `db` (database cylinder with rows), `envelope`, and auto-shrinking titles for the outbox short.
