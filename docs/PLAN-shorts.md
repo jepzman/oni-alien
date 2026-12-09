@@ -157,5 +157,6 @@ Work goes one phase at a time, with a stop for review after each.
 | `bulkhead` | Vol. 1 · 03 Bulkhead | 56.3 s | a ship's watertight compartments |
 | `adr` | Architect Vol. 2 · 01 Architecture Decision Records | 58.4 s | a court judgement (story shape, architect theme) |
 | `doors` | Architect Vol. 2 · 07 One-way vs Two-way Doors | 58.3 s | airport doors (quick quiz shape) |
+| `c4` | Architect Vol. 3 · 01 C4 Model | 57.7 s | map-app zoom (before / after shape) |
 
 The kit gained `db` (database cylinder with rows), `envelope`, and auto-shrinking titles for the outbox short.

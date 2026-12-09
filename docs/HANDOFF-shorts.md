@@ -39,7 +39,9 @@ repetitive-content rule is aimed at (see §7).
 | `bulkhead` | Vol. 1 · 03 Bulkhead | 56.3 s | a ship's watertight compartments |
 | `adr` | Architect Vol. 2 · 01 Architecture Decision Records | 58.4 s | a court judgement (story shape, month eight on a project) |
 | `doors` | Architect Vol. 2 · 07 One-way vs Two-way Doors | 58.3 s | airport shop door vs passport exit (quiz shape) |
+| `c4` | Architect Vol. 3 · 01 C4 Model | 57.7 s | zoom levels in a map app (before / after shape) |
 | `doors` | quick quiz (one test: “how hard is it to undo?”, 3 questions, 3-2-1 countdown, every answer says why) | TTS 1.08 | doors + countdown ring | none: the cost sits in Q2's answer | Larder's score + rule (crossed-out meeting invite) | G Em7 Cmaj9 D6, 92 bpm, marimba | draft, owner to confirm: “if you can undo it before lunch, don't book a meeting” |
+| `c4` | before / after (messy wiki → four levels) | TTS 1.02 | wiki thumbnails, map-app zoom, nested level bands | one line: “boring, that's the point” on a labelled box | callback count (11 → 4) + question to the viewer | Am7 Fmaj7 Cmaj7 G6, 74 bpm, bell | draft, owner to confirm: “Boring. That's the point.” |
 
 All mixes measure about −14 LUFS. Nobody in a session can listen: the owner should check music and sound
 levels by ear (music level is `music.level` in `script.json`, 0.75 now).
@@ -162,6 +164,7 @@ brand mark, but the close beat around it should change from short to short (§7)
    flats and m9 / maj9 / m / add9 chords.
    Kit additions for `doors`: `||` in a beat's text = a held pause of `hold` s (quiz countdowns); per-beat
    `speed` and `after` (gap after the beat); `music.lead` = pluck (default) | bell | marimba; `music.pattern` = arpeggio order.
+   The architect header's volume tape now widens to fit long volume names (`c4`).
 3. Then one short at a time, same phases as before; fill in the §7 variation table for each one before
    the storyboard; add rows to `docs/PLAN-shorts.md` §9 and to the artifact page.
 

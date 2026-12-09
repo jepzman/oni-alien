@@ -178,7 +178,9 @@ export function chrome(svg, opts) {
 // that carries the beat: book/vol., sheet n of N, and the beat name.
 function chromeArchitect(svg, { vol, title, beat, beatNo, beats, block = {} }) {
   const g = el("g", {}, svg);
-  washi(g, 64, 232, 400, vol, { size: 34, r: -1.5 });
+  const probe = text(g, 0, -200, vol, { size: 34 * 0.8, font: F.letter, anchor: "start" });
+  const vw = Math.max(400, probe.getComputedTextLength() + 70); probe.remove(); // long volume names widen the tape
+  washi(g, 64, 232, vw, vol, { size: 34, r: -1.5 });
   const tt = text(g, 66, 388, title, { size: 96, font: F.letter, weight: 400, anchor: "start" });
   const tw = tt.getComputedTextLength(), maxW = 600;
   if (tw > maxW) tt.setAttribute("font-size", Math.floor(96 * maxW / tw));
