@@ -190,7 +190,7 @@ function close(g, p, c) {
       text(g, 540, 1260, "don't book a meeting.", { size: 66, font: F.letter, color: C.red, o: x });
     }
   }
-  const s = seg(p, c.book + 0.1, c.book + 0.16);
+  const s = seg(p, lerp(c.book, 1, 0.6), 1); // p stops at the last word: land by p = 1
   if (s > 0) stamp(g, 870, 1340, "Jef's Notes", { color: C.mustard, size: 42, r: 8, s: lerp(1.6, 1, back(s)), o: s });
 }
 

@@ -221,12 +221,12 @@ function close(g, p, c) {
     person(g, 790, 700, { s: 0.8, o: gr });
     text(g, 795, 1110, "…no way round", { size: 40, font: F.head, weight: 700, color: C.green, o: gr });
   }
-  const s = seg(p, c.nobody + 0.25, c.nobody + 0.4);
+  const s = seg(p, lerp(c.nobody, 1, 0.35), lerp(c.nobody, 1, 0.7)); // p stops at the last word
   if (s > 0) {
     highlight(g, 120, 1170, 840, 90, { color: C.fill.y });
     text(g, 540, 1235, "build the rail, not the gate.", { size: 58, font: F.letter, o: s });
   }
-  const st = seg(p, c.nobody + 0.42, c.nobody + 0.55);
+  const st = seg(p, lerp(c.nobody, 1, 0.72), 1);
   if (st > 0) stamp(g, 860, 1330, "Jef's Notes", { color: C.mustard, size: 42, r: 8, s: lerp(1.6, 1, back(st)), o: st });
 }
 

@@ -257,7 +257,7 @@ function close(g, p, c) {
     text(g, 640, 1200, "broken pile of junk", { size: 58, font: F.letter, color: C.red, o: j });
   }
   if (pu > 0) stamp(g, 560, 1295, "on purpose ✓", { color: C.green, size: 52, r: -6, s: lerp(1.7, 1, back(pu)), o: pu });
-  const s = seg(p, c.purpose + 0.05, c.purpose + 0.11);
+  const s = seg(p, lerp(c.purpose, 1, 0.5), 1); // p stops at the last word: land by p = 1
   if (s > 0) stamp(g, 885, 1300, "Jef's Notes", { color: C.mustard, size: 42, r: 8, s: lerp(1.6, 1, back(s)), o: s });
 }
 

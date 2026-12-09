@@ -41,9 +41,11 @@ repetitive-content rule is aimed at (see §7).
 | `doors` | Architect Vol. 2 · 07 One-way vs Two-way Doors | 58.3 s | airport shop door vs passport exit (quiz shape) |
 | `c4` | Architect Vol. 3 · 01 C4 Model | 57.7 s | zoom levels in a map app (before / after shape) |
 | `guardrails` | Architect Vol. 6 · 05 Guardrails Not Gates | 54.8 s | guardrails on a mountain road (myth vs fact shape) |
+| `acl` | Architect Vol. 4 · 05 Anti-Corruption Layer | 56.7 s | an interpreter at a summit (mistake shape) |
 | `doors` | quick quiz (one test: “how hard is it to undo?”, 3 questions, 3-2-1 countdown, every answer says why) | TTS 1.08 | doors + countdown ring | none: the cost sits in Q2's answer | Larder's score + rule (crossed-out meeting invite) | G Em7 Cmaj9 D6, 92 bpm, marimba | draft, owner to confirm: “if you can undo it before lunch, don't book a meeting” |
 | `c4` | before / after (messy wiki → four levels) | TTS 1.02 | wiki thumbnails, map-app zoom, nested level bands | one line: “boring, that's the point” on a labelled box | callback count (11 → 4) + question to the viewer | Am7 Fmaj7 Cmaj7 G6, 74 bpm, bell | draft, owner to confirm: “Boring. That's the point.” |
 | `guardrails` | myth vs fact | TTS 0.98 | gate + queue, mountain road from above, pipeline checklist | two columns (gain / pay side by side) | the fact as a joke + on-screen rule | Ebmaj7 Cm7 Abmaj7 Bb6, 86 bpm, pluck | draft, owner to confirm: “people sneak around a gate. Nobody sneaks around a guardrail.” |
+| `acl` | the mistake (vendor words leak in) | TTS 1.04 | leaking words, a summit interpreter, a three-column translation layer | a price tag + bars (1 adapter vs half your system) | a joke close: plugged in, not moving in | Dm7 G7 Cmaj7 Am7, 96 bpm, bell | draft, owner to confirm: “plug the vendor in. Just don't let it move in.” |
 
 All mixes measure about −14 LUFS. Nobody in a session can listen: the owner should check music and sound
 levels by ear (music level is `music.level` in `script.json`, 0.75 now).
@@ -99,6 +101,9 @@ About 3 minutes per short. Outputs in `shorts/<slug>/out/` (git-ignored).
   It's good to a word or so; punctuation in the script is what makes it work, so write with commas.
 - **Under 60 s**: voice the script first (`python shorts/_kit/voice.py <slug>`) and read the total from
   `timeline.json`; trim words if over ~58 s. After a trim, re-check `sfx` cue phrases still exist.
+- **The last beat's `p` stops at its last word**: the tail is a held frame, not more progress. Anything that
+  should appear after the final word (the "Jef's Notes" stamp) must finish by p = 1, e.g.
+  `seg(p, lerp(c.last, 1, 0.6), 1)`. Check the final frame of every render.
 - **Words, not symbols** in `text`: "five oh three", not "503"; spell out acronyms the way they're said.
 - **Wobble filter**: uses `filterUnits="userSpaceOnUse"` with a big region; don't change it, or straight
   lines and translated groups vanish.

@@ -159,5 +159,6 @@ Work goes one phase at a time, with a stop for review after each.
 | `doors` | Architect Vol. 2 · 07 One-way vs Two-way Doors | 58.3 s | airport doors (quick quiz shape) |
 | `c4` | Architect Vol. 3 · 01 C4 Model | 57.7 s | map-app zoom (before / after shape) |
 | `guardrails` | Architect Vol. 6 · 05 Guardrails Not Gates | 54.8 s | mountain-road guardrails (myth vs fact shape) |
+| `acl` | Architect Vol. 4 · 05 Anti-Corruption Layer | 56.7 s | summit interpreter (mistake shape) |
 
 The kit gained `db` (database cylinder with rows), `envelope`, and auto-shrinking titles for the outbox short.
