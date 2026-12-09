@@ -16,7 +16,9 @@ look, animated in Chromium, voiced by a free local TTS voice, with word-highligh
 lo-fi music bed and small sound effects. Everything is scripted in this repo; there are no paid services
 and no manual editing.
 
-Six beats, about 130 words of voice-over:
+The four made so far all use the same six beats, about 130 words of voice-over. Treat this as **one** of
+several shapes, not the rule: a channel where every video has the same structure is what YouTube's
+repetitive-content rule is aimed at (see §7).
 
 | Beat | Job | Typical drawing |
 | --- | --- | --- |
@@ -118,8 +120,8 @@ The kit is hard-wired to the Vol. 1 skin. Add a theme (e.g. `meta.theme = "archi
 | Headline font | Amatic SC | **Architects Daughter** (OFL; site loads it from Google Fonts, so download the woff2 into `_kit/fonts/` and add to `fonts.css`) |
 | Extras | — | a drafting **title block** (small boxed table in a corner: series, vol., note no.) fits the blueprint look |
 
-Caption highlight should switch to the orange accent too. Keep `am_michael` and the music engine; pick
-cooler chords if the owner wants the series to sound different.
+Caption highlight should switch to the orange accent too. Keep the music engine but give every short its
+own chords, tempo and lead sound (§7). Before the architect set, decide the voice question in §7.
 
 ### Content
 
@@ -144,11 +146,93 @@ cooler chords if the owner wants the series to sound different.
 | Anti-Corruption Layer | an interpreter at a meeting |
 | Guardrails Not Gates | bowling bumpers vs a ticket barrier |
 
-`meta.vol` for these: e.g. `"ARCHITECT · VOL. 2 · DECISIONS"`; end card stays "Jef's Notes".
+`meta.vol` for these: e.g. `"ARCHITECT · VOL. 2 · DECISIONS"`. The "Jef's Notes" stamp stays as the
+brand mark, but the close beat around it should change from short to short (§7).
 
 ### Steps
 
 1. Theme the kit (above); rebuild `strangler-fig` to check the Vol. 1 skin is unchanged.
 2. Make a small test short in the architect skin; storyboard → stop for review.
-3. Then one short at a time, same phases as before; add rows to `docs/PLAN-shorts.md` §9 and to the
-   artifact page.
+3. Then one short at a time, same phases as before; fill in the §7 variation table for each one before
+   the storyboard; add rows to `docs/PLAN-shorts.md` §9 and to the artifact page.
+
+## 7. YouTube: avoiding spam flags, staying monetizable
+
+Checked 2026-12-09 from search results only: YouTube's own help pages were blocked from this
+environment, so **re-read these three pages before the first upload**: Channel monetization policies
+(support.google.com/youtube/answer/1311392), Shorts monetization policies (answer/12504220), and
+Disclosing altered or synthetic content (answer/14328491).
+
+### What the rules are (as reported)
+
+- **Generic or repetitive content** (called "repetitious" until July 2025, then "inauthentic", clarified
+  again July 2026): no ads for a channel whose videos are so similar that viewers can't tell them apart,
+  or that look mass-produced from a template. It's judged **across the channel**, and the penalty is
+  usually the whole channel losing monetization, not one video.
+- **AI tools are allowed.** A synthetic voice reading an original script is not a violation in itself;
+  sameness and lack of a human contribution are what get flagged.
+- **AI personas** posing as human experts on sensitive topics (health, finance, legal, political) are
+  out. Architecture isn't on that list, but the narrator should never claim to be a person.
+- **Reused content**: content that isn't yours, with little added. Not a risk here: notes, drawings,
+  scripts and music are all made in this repo, so there are no Content ID claims either.
+- **Disclosure**: needed for *realistic* altered or synthetic content that viewers could mistake for real.
+  A drawn explainer isn't realistic, but the Kokoro voice sounds like a real person. Ticking "altered or
+  synthetic content" when uploading reportedly doesn't reduce reach or monetization, so tick it: it costs
+  nothing and settles the question.
+- **Shorts monetization**: the channel must be in the YouTube Partner Program and meet its thresholds
+  (subscribers plus Shorts views in 90 days, or long-form watch hours). The numbers have changed more than
+  once; check them on the page above, not here.
+
+### Where this pipeline is exposed
+
+The kit is built to make many videos fast, which is exactly what the rule looks for. With four shorts
+done, these are the same in all four: the voice (`am_michael`, speed 1.05), the six-beat order, the
+hook → problem → analogy → how → trade-off → close script, the music sound (same instruments, similar
+tempo), the whoosh on every scene change, the `gainPay` trade-off layout, and the `closeTitle` end card.
+Each video is good; together, they look like one template.
+
+### Rules for every new short
+
+1. **Human authorship you can see.** The script comes from the owner's own note and the owner approves it
+   (the phase stops already do this). Put at least one thing in each short that only this author would
+   say: an opinion, a mistake they've seen, a "what I'd actually do".
+2. **The voice: best is the owner's own.** Recording the voice-over (a phone in a quiet room is fine;
+   `voice.py` needs a small change to take one recorded WAV per beat instead of calling Kokoro; the rest
+   of the pipeline works unchanged) is the strongest single
+   signal that a person made the channel. If TTS stays: keep one narrator as the brand voice, but vary the
+   delivery (speed 0.95–1.1, sentence length, pauses), and never script it as "I'm an architect who…".
+3. **Vary the shape.** Rotate between structures, and don't use the same one twice in a row:
+   - Explainer (the six beats used so far)
+   - Story: a Larder moment told in order (King's Day outage → what Ana decided → outcome)
+   - Myth vs fact: "You need microservices to scale. No."
+   - Before / after: the same diagram, wrong then right
+   - Quick quiz: a question, a pause, then the answer
+   - Mistake: "The ADR mistake I see most"
+4. **Vary the look and sound inside the theme**: the main drawing device (diagram, map, timeline, comic
+   panels, whiteboard), the colour used for highlights, the trade-off layout (not `gainPay` every time:
+   scales, a two-column list, a single "the cost is…" line), the close (question to the viewer, a
+   callback to the hook, a one-line rule), and per short its own chords, tempo and lead instrument.
+   Use sound effects where something happens, not on a timer.
+5. **One concrete thing per short**: a number, a name or a real scene (from the Larder casebook for the
+   architect set). Concrete detail is what separates a note from generic AI content.
+6. **Unique metadata.** Write each title, description and hashtag set by hand. No keyword stuffing, no
+   titles that promise more than the video shows, no "like and subscribe" bait. The description can link
+   to the full note on the site. Upload the `.srt` as captions.
+7. **Pace uploads.** A few a week, not a batch of 20 in a day. Watch retention per short and change the
+   format when one stops working, rather than producing more of the same.
+8. **Not only Shorts.** A channel that is only templated Shorts looks the most automated. A longer video now
+   and then (e.g. a 6–8 min walk through one architect volume, in the owner's voice) helps, and makes the
+   watch-hours route to the Partner Program possible.
+
+### Variation table (fill in per short before the storyboard)
+
+| Short | Shape | Voice | Main device | Trade-off layout | Close | Music (key, bpm, lead) | Author's own line |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `strangler-fig` | explainer | TTS 1.05 | tree analogy | gainPay | closeTitle | as built | — |
+| `retry-backoff` | explainer | TTS 1.05 | pizza-place calls | gainPay | closeTitle | as built | — |
+| `transactional-outbox` | explainer | TTS 1.05 | out-tray + clerk | gainPay | closeTitle | as built | — |
+| `bulkhead` | explainer | TTS 1.05 | ship compartments | gainPay | closeTitle | as built | — |
+
+The first four rows show the problem: the columns are all the same. Before uploading these four, consider
+giving two of them a different close or trade-off layout, and re-voicing with the owner's voice if
+they're up for it. New rows should differ from the row above them in at least three columns.
