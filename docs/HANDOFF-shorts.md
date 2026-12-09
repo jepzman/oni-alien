@@ -42,10 +42,12 @@ repetitive-content rule is aimed at (see §7).
 | `c4` | Architect Vol. 3 · 01 C4 Model | 57.7 s | zoom levels in a map app (before / after shape) |
 | `guardrails` | Architect Vol. 6 · 05 Guardrails Not Gates | 54.8 s | guardrails on a mountain road (myth vs fact shape) |
 | `acl` | Architect Vol. 4 · 05 Anti-Corruption Layer | 56.7 s | an interpreter at a summit (mistake shape) |
+| `envelope` | Architect Vol. 5 · 01 Back-of-the-Envelope Estimation | 56.5 s | a road trip on a napkin (explainer shape) |
 | `doors` | quick quiz (one test: “how hard is it to undo?”, 3 questions, 3-2-1 countdown, every answer says why) | TTS 1.08 | doors + countdown ring | none: the cost sits in Q2's answer | Larder's score + rule (crossed-out meeting invite) | G Em7 Cmaj9 D6, 92 bpm, marimba | draft, owner to confirm: “if you can undo it before lunch, don't book a meeting” |
 | `c4` | before / after (messy wiki → four levels) | TTS 1.02 | wiki thumbnails, map-app zoom, nested level bands | one line: “boring, that's the point” on a labelled box | callback count (11 → 4) + question to the viewer | Am7 Fmaj7 Cmaj7 G6, 74 bpm, bell | draft, owner to confirm: “Boring. That's the point.” |
 | `guardrails` | myth vs fact | TTS 0.98 | gate + queue, mountain road from above, pipeline checklist | two columns (gain / pay side by side) | the fact as a joke + on-screen rule | Ebmaj7 Cm7 Abmaj7 Bb6, 86 bpm, pluck | draft, owner to confirm: “people sneak around a gate. Nobody sneaks around a guardrail.” |
 | `acl` | the mistake (vendor words leak in) | TTS 1.04 | leaking words, a summit interpreter, a three-column translation layer | a price tag + bars (1 adapter vs half your system) | a joke close: plugged in, not moving in | Dm7 G7 Cmaj7 Am7, 96 bpm, bell | draft, owner to confirm: “plug the vendor in. Just don't let it move in.” |
+| `envelope` | explainer, as handwriting (napkin, then envelope) | TTS 1.06 | live handwritten sums, a load gauge | gainPay (first use in the architect set) | callback answer: Kafka holds, watch the database | Fmaj7 Dm7 Bbmaj7 C6, 70 bpm, marimba | draft, owner to confirm: “twenty minutes of maths beat an hour of opinions” (on screen) |
 
 All mixes measure about −14 LUFS. Nobody in a session can listen: the owner should check music and sound
 levels by ear (music level is `music.level` in `script.json`, 0.75 now).

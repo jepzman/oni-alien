@@ -160,5 +160,6 @@ Work goes one phase at a time, with a stop for review after each.
 | `c4` | Architect Vol. 3 · 01 C4 Model | 57.7 s | map-app zoom (before / after shape) |
 | `guardrails` | Architect Vol. 6 · 05 Guardrails Not Gates | 54.8 s | mountain-road guardrails (myth vs fact shape) |
 | `acl` | Architect Vol. 4 · 05 Anti-Corruption Layer | 56.7 s | summit interpreter (mistake shape) |
+| `envelope` | Architect Vol. 5 · 01 Back-of-the-Envelope Estimation | 56.5 s | napkin road trip (explainer shape) |
 
 The kit gained `db` (database cylinder with rows), `envelope`, and auto-shrinking titles for the outbox short.
