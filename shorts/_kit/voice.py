@@ -16,11 +16,21 @@ k = Kokoro(str(kit / "models/kokoro-v1.0.int8.onnx"), str(kit / "models/voices-v
 audio, beats, t, sr = [], [], 0.0, 24000
 lead = 0.3  # a breath of silence before the first word
 audio.append(np.zeros(int(lead * sr), dtype=np.float32)); t = lead
-for i, b in enumerate(cfg["beats"]):
-    a, sr = k.create(b["text"], voice=cfg["voice"], speed=cfg["speed"], lang="en-us")
+def say(txt, speed):
+    a, sr = k.create(txt, voice=cfg["voice"], speed=speed, lang="en-us")
     a = a.astype(np.float32)
     nz = np.flatnonzero(np.abs(a) > 0.01)  # trim leading/trailing silence
-    a = a[max(nz[0] - 600, 0): nz[-1] + 2400]
+    return a[max(nz[0] - 600, 0): nz[-1] + 2400], sr
+
+# A beat may set its own "speed". "||" in a beat's text is a held pause of `hold` seconds (default 1.5),
+# e.g. a quiz question, a silent count, then the answer; it is removed from the text used for captions.
+for i, b in enumerate(cfg["beats"]):
+    parts = [x.strip() for x in b["text"].split("||")]
+    hold = np.zeros(int(cfg.get("hold", 1.5) * sr), dtype=np.float32)
+    clips = [say(x, b.get("speed", cfg["speed"])) for x in parts]
+    sr = clips[0][1]; a = clips[0][0]
+    for c, _ in clips[1:]: a = np.concatenate([a, hold, c])
+    b = {**b, "text": " ".join(parts)}
     sf.write(out / "voice" / f"{i + 1:02d}-{b['scene']}.wav", a, sr)
     dur = len(a) / sr
     beats.append({"scene": b["scene"], "text": b["text"], "start": round(t, 3), "end": round(t + dur, 3)})

@@ -41,7 +41,7 @@ hz = lambda m: 440 * 2 ** ((m - 69) / 12)
 # ------------------------------------------------------------------ music
 def music():
     m = cfg.get("music", {}); bpm = m.get("bpm", 72); beat = 60 / bpm; bar = 4 * beat
-    chords = m.get("chords", ["Fmaj7", "Em7", "Dm7", "Cmaj7"])
+    chords = m.get("chords", ["Fmaj7", "Em7", "Dm7", "Cmaj7"]); lead = m.get("lead", "pluck")
     n = int((DUR + 1) * SR); pad = np.zeros(n); pl = np.zeros(n); drums = np.zeros(n)
     bars = int(np.ceil(DUR / bar)) + 1
     for b in range(bars):
@@ -54,11 +54,22 @@ def music():
             for det in (-0.12, 0.12):
                 ph = 2 * np.pi * f * 2 ** (det / 12) * t
                 pad[t0:t0 + L] += (np.sin(ph) + 0.18 * np.sin(3 * ph)) * env(L, int(0.9 * SR), int(0.8 * SR)) * 0.05
-        # pluck arpeggio, eighth notes, octave 5
-        arp = chord_notes(ch, 4); order = [0, 2, 1, 3, 2, 1, 3, 2]
+        # lead arpeggio, eighth notes, octave 5: "pluck" (Karplus-Strong, default), "bell" or "marimba"
+        arp = chord_notes(ch, 4); order = m.get("pattern", [0, 2, 1, 3, 2, 1, 3, 2])
         for k in range(8):
             if rng.random() < 0.18: continue  # leave some gaps so it breathes
-            s = t0 + int(k * beat / 2 * SR); f = hz(arp[order[k]] + 12)
+            s = t0 + int(k * beat / 2 * SR); f = hz(arp[order[k] % len(arp)] + 12)
+            if lead != "pluck":
+                Ls = min(int(1.4 * SR), n - s)
+                if Ls <= 0: continue
+                tt = np.arange(Ls) / SR
+                if lead == "bell":  # soft FM bell
+                    y = np.sin(2 * np.pi * f * tt + 1.2 * np.exp(-tt * 3) * np.sin(2 * np.pi * f * 3.5 * tt)) * np.exp(-tt * 2.6)
+                else:  # marimba: sine with a quick 4th-partial knock
+                    y = (np.sin(2 * np.pi * f * tt) + 0.35 * np.sin(2 * np.pi * f * 4 * tt) * np.exp(-tt * 40)) * np.exp(-tt * 6)
+                y *= env(Ls, int(0.004 * SR), int(0.05 * SR))
+                pl[s:s + Ls] += y * (0.07 + 0.03 * rng.random())
+                continue
             N = int(SR / f); buf = rng.uniform(-1, 1, N); Ls = int(1.2 * SR)
             if s + Ls > n: Ls = n - s
             if Ls <= 0: continue

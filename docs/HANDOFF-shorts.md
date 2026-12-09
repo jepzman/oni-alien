@@ -38,6 +38,8 @@ repetitive-content rule is aimed at (see §7).
 | `transactional-outbox` | Vol. 1 · 06 Transactional Outbox | 57.6 s | the office out-tray and mail clerk |
 | `bulkhead` | Vol. 1 · 03 Bulkhead | 56.3 s | a ship's watertight compartments |
 | `adr` | Architect Vol. 2 · 01 Architecture Decision Records | 58.1 s | a court judgement (story shape, Larder month eight) |
+| `doors` | Architect Vol. 2 · 07 One-way vs Two-way Doors | 51.6 s | airport shop door vs passport exit (quiz shape) |
+| `doors` | quick quiz (3 questions, silent 3-2-1 countdown) | TTS 1.08 | doors + countdown ring | none: the cost sits in Q2's answer | Larder's score + rule (crossed-out meeting invite) | G Em7 Cmaj9 D6, 92 bpm, marimba | draft, owner to confirm: “if you can undo it before lunch, don't book a meeting” |
 
 All mixes measure about −14 LUFS. Nobody in a session can listen: the owner should check music and sound
 levels by ear (music level is `music.level` in `script.json`, 0.75 now).
@@ -157,6 +159,8 @@ brand mark, but the close beat around it should change from short to short (§7)
    in `T.tapes`). Strangler Fig storyboard stills are byte-identical before and after.
 2. [x] First architect short: `shorts/adr/` (Architecture Decision Records), 58.1 s, −14.1 LUFS. `audio.py` now takes
    flats and m9 / maj9 / m / add9 chords.
+   Kit additions for `doors`: `||` in a beat's text = a held pause of `hold` s (quiz countdowns); per-beat
+   `speed`; `music.lead` = pluck (default) | bell | marimba; `music.pattern` = arpeggio order.
 3. Then one short at a time, same phases as before; fill in the §7 variation table for each one before
    the storyboard; add rows to `docs/PLAN-shorts.md` §9 and to the artifact page.
 
