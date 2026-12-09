@@ -14,6 +14,28 @@ export const C = {
 export const F = {
   letter: "'Amatic SC', cursive", head: "'Caveat', cursive", body: "'Kalam', cursive", hand: "'Patrick Hand', cursive",
 };
+// theme-only values (tape colours, caption highlight, grid); C and F above are switched in place by applyTheme
+export const T = { name: "vol1", tape: "rgba(217,163,58,.55)", tapes: ["rgba(217,163,58,.55)"], hi: "rgba(217,163,58,.6)", letterWeight: 700 };
+
+// Themes. "vol1" is the pattern shelf (default). "architect" follows .theme-architect in public/assets/bujo.css:
+// drafting sheet, cobalt blueprint grid, orange accent, Architects Daughter headlines, a title block.
+const THEMES = {
+  architect: {
+    C: { paper: "#FFFDF7", dot: "rgba(39,83,201,.13)", ink: "#24211E", soft: "#6B645A", pen: "#2753C9", red: "#D64545",
+      green: "#0E9A8A", mustard: "#EE6A2F", pink: "#E58A7A",
+      fill: { blue: "rgba(39,83,201,.10)", green: "rgba(14,154,138,.22)", y: "rgba(255,214,0,.45)", pink: "rgba(214,69,69,.16)",
+        orange: "rgba(238,106,47,.20)", paper: "#FFFDF7", none: "none" } },
+    F: { letter: "'Architects Daughter', cursive" },
+    T: { name: "architect", tape: "rgba(238,106,47,.42)", tapes: ["rgba(238,106,47,.42)", "rgba(14,154,138,.36)", "rgba(255,196,30,.52)"],
+      hi: "rgba(238,106,47,.45)", letterWeight: 400 },
+  },
+};
+export function applyTheme(name) {
+  const th = THEMES[name];
+  if (!th) return;
+  Object.assign(C, th.C, { fill: { ...C.fill, ...th.C.fill } });
+  Object.assign(F, th.F); Object.assign(T, th.T);
+}
 
 // ---------- timing ----------
 export const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
@@ -87,10 +109,10 @@ export function highlight(parent, x, y, w, h, { color = C.fill.y, draw = 1 } = {
 }
 
 // washi tape strip with a label
-export function washi(parent, x, y, w, label, { color = "rgba(217,163,58,.55)", r = -2, size = 34 } = {}) {
+export function washi(parent, x, y, w, label, { color = T.tape, r = -2, size = 34 } = {}) {
   const g = el("g", { transform: `rotate(${r} ${x} ${y})` }, parent);
   el("path", { d: `M${x} ${y} l${w} 0 l-8 12 l8 12 l-8 12 l8 12 l-${w} 0 l8 -12 l-8 -12 l8 -12 z`, fill: color }, g);
-  if (label) text(g, x + w / 2, y + 36, label, { size, font: F.letter, weight: 700, color: C.ink });
+  if (label) text(g, x + w / 2, y + 36, label, { size: T.name === "architect" ? size * 0.8 : size, font: F.letter, weight: T.letterWeight, color: C.ink });
   return g;
 }
 
@@ -100,7 +122,7 @@ export function stamp(parent, x, y, label, { color = C.red, r = -10, size = 56, 
   const w = label.length * size * 0.42 + 60;
   el("rect", { x: -w / 2, y: -size * 0.95, width: w, height: size * 1.6, rx: 14, fill: "none", stroke: color, "stroke-width": 6, filter: "url(#rough)" }, g);
   el("rect", { x: -w / 2 + 9, y: -size * 0.95 + 9, width: w - 18, height: size * 1.6 - 18, rx: 9, fill: "none", stroke: color, "stroke-width": 2.5, filter: "url(#rough)" }, g);
-  text(g, 0, size * 0.32, label, { size, font: F.letter, weight: 700, color, });
+  text(g, 0, size * 0.32, label, { size: T.name === "architect" ? size * 0.8 : size, font: F.letter, weight: T.letterWeight, color, });
   return g;
 }
 
@@ -115,6 +137,19 @@ export function setupStage(root) {
   const rough = el("filter", { id: "rough", filterUnits: "userSpaceOnUse", x: -W, y: -H, width: 3 * W, height: 3 * H }, defs);
   el("feTurbulence", { type: "fractalNoise", baseFrequency: "0.6", numOctaves: 1, seed: 7, result: "n" }, rough);
   el("feDisplacementMap", { in: "SourceGraphic", in2: "n", scale: 3 }, rough);
+  if (T.name === "architect") {
+    // blueprint grid: minor every 36 px, major every 180 px (the site's 24/120 scaled up for 1080 px), double frame
+    const minor = el("pattern", { id: "gmin", width: 36, height: 36, patternUnits: "userSpaceOnUse" }, defs);
+    el("path", { d: "M36 0 H0 V36", fill: "none", stroke: "rgba(39,83,201,.07)", "stroke-width": 1.5 }, minor);
+    const major = el("pattern", { id: "gmaj", width: 180, height: 180, patternUnits: "userSpaceOnUse" }, defs);
+    el("path", { d: "M180 0 H0 V180", fill: "none", stroke: "rgba(39,83,201,.13)", "stroke-width": 2 }, major);
+    el("rect", { width: W, height: H, fill: C.paper }, svg);
+    el("rect", { width: W, height: H, fill: "url(#gmin)" }, svg);
+    el("rect", { width: W, height: H, fill: "url(#gmaj)" }, svg);
+    el("rect", { x: 20, y: 20, width: W - 40, height: H - 40, fill: "none", stroke: "rgba(36,33,30,.55)", "stroke-width": 3 }, svg);
+    el("rect", { x: 30, y: 30, width: W - 60, height: H - 60, fill: "none", stroke: "rgba(36,33,30,.35)", "stroke-width": 1.5 }, svg);
+    return svg;
+  }
   const dots = el("pattern", { id: "dots", width: 40, height: 40, patternUnits: "userSpaceOnUse" }, defs);
   el("circle", { cx: 20, cy: 20, r: 2.2, fill: C.dot }, dots);
   el("rect", { width: W, height: H, fill: C.paper }, svg);
@@ -123,7 +158,9 @@ export function setupStage(root) {
 }
 
 // header: volume tape, pattern title, beat chip
-export function chrome(svg, { vol, title, beat, beatNo, beats }) {
+export function chrome(svg, opts) {
+  if (T.name === "architect") return chromeArchitect(svg, opts);
+  const { vol, title, beat, beatNo, beats } = opts;
   const g = el("g", {}, svg);
   washi(g, 64, 232, 380, vol, { size: 34 });
   const tt = text(g, 66, 392, title, { size: 120, font: F.letter, weight: 700, anchor: "start" });
@@ -133,6 +170,32 @@ export function chrome(svg, { vol, title, beat, beatNo, beats }) {
   if (beat) {
     text(g, 1014, 300, `${beatNo}/${beats}`, { size: 34, font: F.head, color: C.soft, anchor: "end", weight: 700 });
     text(g, 1014, 352, beat, { size: 48, font: F.head, color: C.pen, anchor: "end", weight: 700 });
+  }
+  return g;
+}
+
+// architect header: tape, title with a leader line ending in a dot, and a drafting title block (top right)
+// that carries the beat: book/vol., sheet n of N, and the beat name.
+function chromeArchitect(svg, { vol, title, beat, beatNo, beats, block = {} }) {
+  const g = el("g", {}, svg);
+  washi(g, 64, 232, 400, vol, { size: 34, r: -1.5 });
+  const tt = text(g, 66, 388, title, { size: 96, font: F.letter, weight: 400, anchor: "start" });
+  const tw = tt.getComputedTextLength(), maxW = 600;
+  if (tw > maxW) tt.setAttribute("font-size", Math.floor(96 * maxW / tw));
+  const lw = Math.min(maxW, tw) + 30;
+  el("path", { d: `M66 412 L ${66 + lw} 412`, stroke: C.mustard, "stroke-width": 6, fill: "none", "stroke-linecap": "round", filter: "url(#wobble)" }, g);
+  el("circle", { cx: 66 + lw + 12, cy: 412, r: 9, fill: C.mustard }, g);
+  if (beat) {
+    const x = 714, y = 236, w = 310, rh = 52;
+    const rows = [[block.top ?? "BOOK 1 · " + (block.vol ?? ""), null], [`SHEET ${beatNo} / ${beats}`, block.no ? `NOTE ${block.no}` : null], [beat, null]];
+    el("rect", { x, y, width: w, height: rh * 3, fill: C.paper, stroke: C.ink, "stroke-width": 3 }, g);
+    for (let i = 1; i < 3; i++) el("path", { d: `M${x} ${y + rh * i} H ${x + w}`, stroke: C.ink, "stroke-width": 1.5 }, g);
+    el("path", { d: `M${x + w / 2 + 20} ${y + rh} V ${y + rh * 2}`, stroke: C.ink, "stroke-width": 1.5 }, g);
+    text(g, x + 14, y + 36, rows[0][0], { size: 26, font: F.letter, anchor: "start", color: C.soft });
+    text(g, x + 14, y + rh + 36, rows[1][0], { size: 26, font: F.letter, anchor: "start", color: C.soft });
+    if (rows[1][1]) text(g, x + w - 14, y + rh + 36, rows[1][1], { size: 26, font: F.letter, anchor: "end", color: C.soft });
+    el("rect", { x: x + 2, y: y + rh * 2 + 2, width: w - 4, height: rh - 4, fill: C.fill.orange }, g);
+    text(g, x + w / 2, y + rh * 2 + 38, beat, { size: 36, font: F.head, weight: 700, color: C.ink });
   }
   return g;
 }
@@ -152,7 +215,7 @@ export function caption(svg, words, hi = -1, { y = 1430, pop = 1 } = {}) {
   el("rect", { x: W / 2 - cw / 2, y: y - ch / 2, width: cw, height: ch, rx: 18, fill: C.paper, stroke: C.ink, "stroke-width": 3, filter: "url(#wobble)" }, g);
   let x = W / 2 - total / 2;
   words.forEach((w, i) => {
-    if (i === hi) el("rect", { x: x - 8, y: y - size * 0.55, width: widths[i] + 16, height: size * 1.05, rx: 12, fill: "rgba(217,163,58,.6)" }, g);
+    if (i === hi) el("rect", { x: x - 8, y: y - size * 0.55, width: widths[i] + 16, height: size * 1.05, rx: 12, fill: T.hi }, g);
     text(g, x, y + size * 0.33, w, { size, font: F.body, weight: 700, anchor: "start", color: i === hi ? C.ink : C.ink });
     x += widths[i] + gap;
   });
