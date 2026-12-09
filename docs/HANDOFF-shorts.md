@@ -40,8 +40,10 @@ repetitive-content rule is aimed at (see §7).
 | `adr` | Architect Vol. 2 · 01 Architecture Decision Records | 58.4 s | a court judgement (story shape, month eight on a project) |
 | `doors` | Architect Vol. 2 · 07 One-way vs Two-way Doors | 58.3 s | airport shop door vs passport exit (quiz shape) |
 | `c4` | Architect Vol. 3 · 01 C4 Model | 57.7 s | zoom levels in a map app (before / after shape) |
+| `guardrails` | Architect Vol. 6 · 05 Guardrails Not Gates | 54.8 s | guardrails on a mountain road (myth vs fact shape) |
 | `doors` | quick quiz (one test: “how hard is it to undo?”, 3 questions, 3-2-1 countdown, every answer says why) | TTS 1.08 | doors + countdown ring | none: the cost sits in Q2's answer | Larder's score + rule (crossed-out meeting invite) | G Em7 Cmaj9 D6, 92 bpm, marimba | draft, owner to confirm: “if you can undo it before lunch, don't book a meeting” |
 | `c4` | before / after (messy wiki → four levels) | TTS 1.02 | wiki thumbnails, map-app zoom, nested level bands | one line: “boring, that's the point” on a labelled box | callback count (11 → 4) + question to the viewer | Am7 Fmaj7 Cmaj7 G6, 74 bpm, bell | draft, owner to confirm: “Boring. That's the point.” |
+| `guardrails` | myth vs fact | TTS 0.98 | gate + queue, mountain road from above, pipeline checklist | two columns (gain / pay side by side) | the fact as a joke + on-screen rule | Ebmaj7 Cm7 Abmaj7 Bb6, 86 bpm, pluck | draft, owner to confirm: “people sneak around a gate. Nobody sneaks around a guardrail.” |
 
 All mixes measure about −14 LUFS. Nobody in a session can listen: the owner should check music and sound
 levels by ear (music level is `music.level` in `script.json`, 0.75 now).
