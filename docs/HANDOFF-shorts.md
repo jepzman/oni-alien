@@ -37,6 +37,7 @@ repetitive-content rule is aimed at (see §7).
 | `retry-backoff` | Vol. 1 · 01 Retry with Backoff | 57.4 s | calling a busy pizza place |
 | `transactional-outbox` | Vol. 1 · 06 Transactional Outbox | 57.6 s | the office out-tray and mail clerk |
 | `bulkhead` | Vol. 1 · 03 Bulkhead | 56.3 s | a ship's watertight compartments |
+| `adr` | Architect Vol. 2 · 01 Architecture Decision Records | 58.1 s | a court judgement (story shape, Larder month eight) |
 
 All mixes measure about −14 LUFS. Nobody in a session can listen: the owner should check music and sound
 levels by ear (music level is `music.level` in `script.json`, 0.75 now).
@@ -154,7 +155,8 @@ brand mark, but the close beat around it should change from short to short (§7)
 1. [x] Theme the kit: `meta.theme = "architect"` → `applyTheme()` in `kit.js` (colours, Architects Daughter,
    blueprint grid + double frame, title block in place of the beat chip, orange caption highlight, tape colours
    in `T.tapes`). Strangler Fig storyboard stills are byte-identical before and after.
-2. [~] First architect short: `shorts/adr/` (Architecture Decision Records), storyboard done, waiting for review.
+2. [x] First architect short: `shorts/adr/` (Architecture Decision Records), 58.1 s, −14.1 LUFS. `audio.py` now takes
+   flats and m9 / maj9 / m / add9 chords.
 3. Then one short at a time, same phases as before; fill in the §7 variation table for each one before
    the storyboard; add rows to `docs/PLAN-shorts.md` §9 and to the artifact page.
 
@@ -234,7 +236,7 @@ Each video is good; together, they look like one template.
 | `retry-backoff` | explainer | TTS 1.05 | pizza-place calls | gainPay | closeTitle | as built | — |
 | `transactional-outbox` | explainer | TTS 1.05 | out-tray + clerk | gainPay | closeTitle | as built | — |
 | `bulkhead` | explainer | TTS 1.05 | ship compartments | gainPay | closeTitle | as built | — |
-| `adr` | story (Larder, month eight) | TTS 1.0 (voice question open) | comic panels + court judgement + the record | balance scales (1 hour vs 2 weeks) | callback to the hook + one-line rule | Dm9 Bb F C, 80 bpm, lead not yet configurable | draft, owner to confirm: “if a newcomer would ask why, write it down” |
+| `adr` | story (Larder, month eight) | TTS 1.0 (owner: keep TTS for now) | comic panels + court judgement + the record | balance scales (1 hour vs 2 weeks) | callback to the hook + a joke rule | Dm9 Bbmaj7 Fmaj7 C6, 80 bpm, level 0.7 (lead not yet configurable) | owner's: newcomers know why it's built like a broken pile of junk. On purpose. |
 
 The first four rows show the problem: the columns are all the same. Before uploading these four, consider
 giving two of them a different close or trade-off layout, and re-voicing with the owner's voice if

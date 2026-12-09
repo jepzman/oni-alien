@@ -155,5 +155,6 @@ Work goes one phase at a time, with a stop for review after each.
 | `retry-backoff` | Vol. 1 · 01 Retry with Backoff | 57.4 s | calling a busy pizza place |
 | `transactional-outbox` | Vol. 1 · 06 Transactional Outbox | 57.6 s | the office out-tray and mail clerk |
 | `bulkhead` | Vol. 1 · 03 Bulkhead | 56.3 s | a ship's watertight compartments |
+| `adr` | Architect Vol. 2 · 01 Architecture Decision Records | 58.1 s | a court judgement (story shape, architect theme) |
 
 The kit gained `db` (database cylinder with rows), `envelope`, and auto-shrinking titles for the outbox short.

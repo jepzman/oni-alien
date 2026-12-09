@@ -229,35 +229,45 @@ function close(g, p, c) {
   const op = seg(p, c.opens - 0.03, c.opens + 0.06);
   if (op > 0) {
     const dg = group(g, { o: op, y: lerp(40, 0, easeOut(op)) });
-    sheet(dg, 270, 700, 480, 300);
-    text(dg, 300, 770, "ADR 0007", { size: 50, font: F.letter, anchor: "start" });
-    ["context", "options", "decision", "cost"].forEach((t, i) => {
-      text(dg, 300, 830 + i * 42, "· " + t, { size: 34, font: F.head, weight: 700, anchor: "start", color: C.soft });
-    });
+    sheet(dg, 270, 690, 480, 220);
+    text(dg, 300, 760, "ADR 0007", { size: 50, font: F.letter, anchor: "start" });
+    text(dg, 300, 820, "· context  · options", { size: 34, font: F.head, weight: 700, anchor: "start", color: C.soft });
+    text(dg, 300, 866, "· decision  · cost", { size: 34, font: F.head, weight: 700, anchor: "start", color: C.soft });
   }
   const fm = seg(p, c.five - 0.02, c.five + 0.06);
   if (fm > 0) {
-    const fg = group(g, { o: fm, s: lerp(1.3, 1, back(fm)), ox: 890, oy: 850 });
-    clock(fg, 890, 830, 70, 5 / 60, C.green);
-    text(fg, 890, 950, "5 min ✓", { size: 50, font: F.body, weight: 700, color: C.green });
+    const fg = group(g, { o: fm, s: lerp(1.3, 1, back(fm)), ox: 890, oy: 790 });
+    clock(fg, 890, 770, 60, 5 / 60, C.green);
+    text(fg, 890, 880, "5 min ✓", { size: 50, font: F.body, weight: 700, color: C.green });
   }
-  const r = seg(p, c.rule - 0.02, c.rule + 0.08), w = seg(p, c.write - 0.02, c.write + 0.06);
-  if (r > 0) {
-    text(g, 540, 1100, "if a newcomer would ask why,", { size: 58, font: F.letter, o: r });
-    highlight(g, 200, 1135, 680 * easeOut(w) + 1, 96, { color: C.fill.y });
-    text(g, 540, 1210, "write it down.", { size: 84, font: F.letter, color: C.ink, o: w });
+  const w = seg(p, c.write - 0.02, c.write + 0.05), j = seg(p, c.junk - 0.02, c.junk + 0.05), pu = seg(p, c.purpose - 0.01, c.purpose + 0.05);
+  if (w > 0) {
+    highlight(g, 250, 955, 580 * easeOut(w) + 1, 90, { color: C.fill.y });
+    text(g, 540, 1025, "write it down.", { size: 80, font: F.letter, o: w });
   }
-  const s = seg(p, c.write + 0.04, c.write + 0.1);
-  if (s > 0) stamp(g, 850, 1300, "Jef's Notes", { color: C.mustard, size: 56, r: -8, s: lerp(1.6, 1, back(s)), o: s });
+  const nk = seg(p, c.newcomers - 0.02, c.newcomers + 0.05);
+  if (nk > 0) text(g, 540, 1105, "so newcomers know why it's built like a", { size: 42, font: F.head, weight: 700, color: C.soft, o: nk });
+  if (j > 0) {
+    // a wobbly little pile of junk: tilted boxes, a loose cable
+    const jg = group(g, { x: 260, y: 1200, o: j, r: Math.sin(p * 40) * 1.5 * (1 - pu) });
+    box(jg, -150, -20, 90, 60, null, { fill: "pink", stroke: C.red, sw: 3, r: 4 });
+    el("rect", { x: -120, y: -66, width: 70, height: 46, rx: 4, fill: C.fill.blue, stroke: C.pen, "stroke-width": 3, transform: "rotate(-14 -85 -43)" }, jg);
+    el("rect", { x: -70, y: -4, width: 54, height: 44, rx: 4, fill: C.fill.y, stroke: C.ink, "stroke-width": 3, transform: "rotate(10 -43 18)" }, jg);
+    el("path", { d: "M-160 40 q 30 -30 60 0 t 60 -10 t 40 6", fill: "none", stroke: C.ink, "stroke-width": 3 }, jg);
+    text(g, 640, 1200, "broken pile of junk", { size: 58, font: F.letter, color: C.red, o: j });
+  }
+  if (pu > 0) stamp(g, 560, 1295, "on purpose ✓", { color: C.green, size: 52, r: -6, s: lerp(1.7, 1, back(pu)), o: pu });
+  const s = seg(p, c.purpose + 0.05, c.purpose + 0.11);
+  if (s > 0) stamp(g, 885, 1300, "Jef's Notes", { color: C.mustard, size: 42, r: 8, s: lerp(1.6, 1, back(s)), o: s });
 }
 
 export const scenes = [
   { id: "hook", beat: "month eight", draw: hook, cues: { asks: "A new engineer", kafka: "straight to Kafka", silence: "Silence" } },
-  { id: "problem", beat: "nobody knows", draw: problem, cues: { left: "have left", chat: "The chat", wiki: "The wiki", argues: "argues", nearly: "nearly undoes" } },
+  { id: "problem", beat: "nobody knows", draw: problem, cues: { left: "The people", chat: "The chat", wiki: "The wiki", argues: "argues", nearly: "nearly undoes" } },
   { id: "analogy", beat: "the court", draw: analogy, cues: { writes: "writes down", facts: "the facts", args: "the arguments", reason: "the reasoning", numbered: "numbered", never: "never rewritten" } },
   { id: "how", beat: "the record", draw: how, cues: { context: "the context", options: "the options", decision: "the decision", cost: "its cost", pr: "pull request", next: "next to the code", newone: "Write a new" } },
   { id: "tradeoff", beat: "the cost", draw: tradeoff, cues: { hour: "An hour", weeks: "Two weeks" } },
-  { id: "close", beat: "the rule", draw: close, cues: { opens: "opens record", five: "five minutes", rule: "The rule", write: "write it down" } },
+  { id: "close", beat: "the rule", draw: close, cues: { opens: "opens record", five: "five minutes", write: "Write it down", newcomers: "newcomers know", junk: "pile of junk", purpose: "On purpose" } },
 ];
 
 export const storyboard = [
@@ -266,5 +276,5 @@ export const storyboard = [
   { p: 1, cap: ["never", "rewritten."], hi: 1 },
   { p: 1, cap: ["Write", "a", "new", "one."], hi: 2 },
   { p: 1, cap: ["if", "you", "don't."], hi: 2 },
-  { p: 1, cap: ["write", "it", "down."], hi: 2 },
+  { p: 1, cap: ["On", "purpose."], hi: 1 },
 ];

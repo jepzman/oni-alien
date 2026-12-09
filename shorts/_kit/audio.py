@@ -29,10 +29,12 @@ def lowpass_fast(x, cutoff, passes=2):
     return x
 
 NOTE = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
-CHORD = {"maj7": [0, 4, 7, 11], "m7": [0, 3, 7, 10], "7": [0, 4, 7, 10], "6": [0, 4, 7, 9], "": [0, 4, 7]}
+CHORD = {"maj7": [0, 4, 7, 11], "m7": [0, 3, 7, 10], "7": [0, 4, 7, 10], "6": [0, 4, 7, 9], "": [0, 4, 7],
+         "m9": [0, 3, 7, 10, 14], "maj9": [0, 4, 7, 11, 14], "m": [0, 3, 7], "add9": [0, 4, 7, 14]}
 def chord_notes(name, octave):
-    root = NOTE[name[0]] + (1 if len(name) > 1 and name[1] == "#" else 0)
-    qual = name[1:].lstrip("#")
+    acc = name[1] if len(name) > 1 and name[1] in "#b" else ""  # sharp or flat, e.g. C#m7, Bbmaj7
+    root = NOTE[name[0]] + {"#": 1, "b": -1, "": 0}[acc]
+    qual = name[1 + len(acc):]
     return [12 * (octave + 1) + root + iv for iv in CHORD[qual]]
 hz = lambda m: 440 * 2 ** ((m - 69) / 12)
 
