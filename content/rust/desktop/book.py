@@ -1,7 +1,9 @@
 # Series 7 · The Rust Workshop · Book 2 · Rust on the Desktop. The outline and book metadata.
 # Rendered by scripts/build_handbooks.py (build_rust) into public/rust/desktop/. Plan: docs/PLAN-rust.md.
-# The till is one app, rust/crates/pos-till (Tauri 2 + Svelte 5 + TypeScript), grown chapter by chapter; each
-# chapter's state is a git tag book2-chNN, and listings quote it with {{listing path#anchor@book2-chNN}}.
+# The till is one app, rust/crates/pos-till (Tauri 2 + Svelte 5 + TypeScript), grown chapter by chapter. At the end
+# of each chapter: python3 scripts/rust_snapshot.py book2-chNN copies its source to rust/book2/chNN/snapshot/, and
+# listings quote that copy with {{listing rust/crates/pos-till/<file>#anchor@book2-chNN}}. (Git tags would be neater,
+# but the build sessions can only push the main branch.)
 # Screenshots: bash rust/crates/pos-till/screenshots.sh content/rust/desktop/img (real app, Xvfb, real clicks).
 
 BOOK = dict(

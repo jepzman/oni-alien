@@ -261,6 +261,14 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   can use `{{listing}}` and `{{output}}` too. Deployed on the owner's request. **Next: Book 2, Rust on the Desktop**
   (Tauri; check first whether WebKitGTK can be installed in the build session, see §7), and the accountant's
   answers to the questions in `docs/pos-reference.md` §4.
+- **2026-12-15: Book 2 started** (owner: "start Book 2"; then "finish as much as we can tonight"). Owner decision:
+  the till's screen is **TypeScript with a framework**; chosen: **Svelte 5 + TypeScript + Vite** (Tauri's own
+  template; say if React is wanted). Tauri 2.13 (3.0 is alpha), WebKitGTK 2.52 installed from Ubuntu 24.04 in the
+  build session, plus Xvfb, xdotool and ImageMagick for real screenshots (`rust/crates/pos-till/screenshots.sh`).
+  The till is `rust/crates/pos-till` (workspace member, **not** a default member: it needs `npm run build` in `ui/`
+  first). Code per chapter: **committed snapshots** in `rust/book2/chNN/snapshot/` (`scripts/rust_snapshot.py`),
+  because tags can't be pushed from the build session (HTTP 403 on refs/tags). Book 2 outline: 21 chapters, five
+  parts (`content/rust/desktop/book.py`); Part II restructured: ch. 6 local data, ch. 7 till hardware.
 - `scripts/rust_outputs.py` also replays `session/*.sh` terminal sessions (`! ` = expected to fail, `@ ` = hidden
   setup), and its `--check` ignores timings, thread ids and the order of parallel test lines.
   `{{output name lines=N}}` shows only the first N lines of a long error.

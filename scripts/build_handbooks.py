@@ -14,7 +14,8 @@ Series 7, The Rust Workshop (docs/PLAN-rust.md), uses the same machinery: its bo
 are written to public/rust/<key>/ (RUST_BOOKS, build_rust()). A book's optional fields: label ("Book" instead of
 "Handbook"), body_class (a theme class on <body>), pdf_name. Rust chapters can also include, on a line of their own:
   {{listing rust/<path>.rs#anchor}}  the lines between `// ANCHOR: anchor` and `// ANCHOR_END: anchor` (no #: whole file);
-                                     add @tag to quote the file as it was at a git tag (Book 2: book2-chNN)
+                                     add @book2-chNN to quote the till's committed snapshot
+                                     for that chapter (scripts/rust_snapshot.py)
   {{output ch05-name}}               content/rust/<key>/out/ch05-name.txt, made by scripts/rust_outputs.py
 
 Run by scripts/build_notes.py (which also puts the books on the landing page and in journals.json for the PDFs),
@@ -222,12 +223,13 @@ def listing(spec):
     """{{listing rust/<path>#anchor}} → the code between the ANCHOR markers, with its file path as the title."""
     spec, _, ref = spec.partition("@")  # rust/…/file.rs#anchor@book2-ch03: the file as it was at that git tag
     path, _, anchor = spec.partition("#")
-    if ref:
-        import subprocess
-        shown = subprocess.run(["git", "show", f"{ref}:{path}"], cwd=ROOT, capture_output=True, text=True)
-        if shown.returncode != 0:
-            raise SystemExit(f"listing {spec}@{ref}: {shown.stderr.strip()}")
-        lines = shown.stdout.splitlines()
+    if ref:  # a committed snapshot of the till: rust/book2/chNN/snapshot/ (scripts/rust_snapshot.py)
+        book_no, chapter = ref.split("-")
+        rel = Path(path).relative_to("rust/crates/pos-till")
+        snap = ROOT / "rust" / book_no / chapter / "snapshot" / rel
+        if not snap.exists():
+            raise SystemExit(f"listing {spec}@{ref}: {snap} is missing; run scripts/rust_snapshot.py {ref}")
+        lines = snap.read_text(encoding="utf-8").splitlines()
     else:
         lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
     if anchor:
