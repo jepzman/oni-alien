@@ -2,7 +2,8 @@
 """Runs the Rust Workshop's chapter examples and saves what they print, so the books only show real output.
 
 For each chapter crate in rust/book<N>/ch<NN>/:
-  - every examples/<name>.rs is run with `cargo run --example <name>`; stdout is saved
+  - every examples/<name>.rs is run with `cargo run --example <name>` (with --release if the file contains a
+    `// run: --release` line); stdout is saved
   - every broken/<name>.rs is compiled with rustc (it must fail); the error message is saved
   - `cargo test` is run on the crate; its output is saved as ch<NN>-cargo-test.txt
   - every session/<name>.sh is replayed line by line in a fresh empty folder, as a terminal transcript
@@ -90,7 +91,9 @@ def outputs():
         for ch in sorted((RUST / folder).glob("ch[0-9][0-9]")):
             package = run(["cargo", "pkgid"], ch).stdout.strip().split("#")[1].split("@")[0]
             for ex in sorted((ch / "examples").glob("*.rs")):
-                r = run(["cargo", "run", "--quiet", "--package", package, "--example", ex.stem], RUST)
+                # an example that measures speed says so with a `// run: --release` line, and runs optimised
+                release = ["--release"] if "// run: --release" in ex.read_text(encoding="utf-8") else []
+                r = run(["cargo", "run", "--quiet", *release, "--package", package, "--example", ex.stem], RUST)
                 if r.returncode != 0:
                     sys.exit(f"example {ex} failed:\n{r.stderr}")
                 yield out_dir / f"{ch.name}-{ex.stem}.txt", r.stdout

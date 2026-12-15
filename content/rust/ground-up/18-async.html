@@ -1,0 +1,193 @@
+<!-- The Rust Workshop · Book 1 · Rust from the Ground Up · Chapter 18. Body only.
+     Code: rust/book1/ch18 · outputs: scripts/rust_outputs.py → content/rust/ground-up/out/ -->
+<header class="opener">
+  <p class="eyebrow">Part V · Async and beyond</p>
+  <p class="chno">18</p>
+  <h1>Async Rust and Tokio</h1>
+  <p class="promise">A card terminal takes a few hundred milliseconds to hear back from the bank; a web server waits on databases and other servers all day. Threads can wait, but each costs memory and the operating system's attention. <em>Async</em> lets one thread juggle thousands of waits. This chapter explains futures, <code>async</code> and <code>.await</code>, the Tokio runtime that drives them, tasks, timeouts and channels, the two mistakes everyone makes, and when async is the wrong tool. It's the foundation for Book 3's web server.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain what a future is, and why one does nothing until it is awaited.</li><li>Write <code>async</code> functions and run them on Tokio.</li><li>Run work concurrently with <code>join!</code>, tasks and <code>JoinSet</code>.</li><li>Put a time limit on any operation with <code>timeout</code>.</li><li>Avoid blocking the runtime and holding a lock across <code>.await</code>, and choose between async and threads.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch17">Chapter 17</a> (threads, <code>Send</code>, channels) and <a href="#ch12">Chapter 12</a> (closures, <code>move</code>).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Build step</dt><dd>25 minutes: card terminals with time limits</dd>
+      <dt>Code</dt><dd><code>rust/book1/ch18</code>, using <code>tokio</code>; every output below was pasted from a real run</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">A customer taps a card. The terminal sends the request to the bank and waits, 300 milliseconds on a good day, much longer on a bad one. If the till's code waits by blocking its only thread, the screen freezes and the next customer's scans are ignored. The till needs to be able to say "tell me when the bank answers" and get on with something else. That is what async is for.</p>
+
+<h2 class="sec" id="s18-1"><span class="n">18.1</span>Futures, <code>async</code> and <code>.await</code></h2>
+<p>An <code>async fn</code> doesn't run when you call it. It returns a <span class="term">future</span>: a value describing work that will produce a result later. Nothing happens until the future is <em>awaited</em>, with <code>.await</code>, which runs it to completion and gives you the result. Here is the simulated card terminal the chapter uses:</p>
+{{listing rust/book1/ch18/src/lib.rs#terminal}}
+<p><code>sleep(self.delay).await</code> stands in for waiting on the bank. The key word is <em>await</em>: while this future waits, the thread running it is free to make progress on other futures. Forget the <code>.await</code> and you have the future itself, not its result:</p>
+{{listing rust/book1/ch18/broken/forgot_await.rs}}
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+{{output ch18-forgot_await}}
+<p>"expected <code>u64</code>, found future": the call returned a description of the work, not the work's answer. Add <code>.await</code>, inside an async function. (A future that's created and never awaited at all is a warning: "futures do nothing unless you <code>.await</code> or poll them".)</p>
+</div>
+<p>Futures are lazy, like iterators (<a href="#ch12">Chapter 12</a>), and for the same reason: the compiler turns each <code>async fn</code> into a state machine, a value that remembers where it stopped at each <code>.await</code>, so it can be paused and resumed without a thread of its own.</p>
+
+<h2 class="sec" id="s18-2"><span class="n">18.2</span>The runtime: Tokio</h2>
+<p>Something has to run the futures: notice when a timer fires or data arrives, and resume the future that was waiting for it. Rust's standard library defines futures but deliberately doesn't include that something, the <span class="term">runtime</span>. <span class="term">Tokio</span> is by far the most used one, and what Book 3's web server is built on. <code>#[tokio::main]</code> turns an <code>async fn main</code> into a normal <code>main</code> that starts the runtime and runs the future.</p>
+{{listing rust/book1/ch18/examples/concurrent.rs#main}}
+{{output ch18-concurrent}}
+<p>The first three payments are awaited one after another: 300 ms each, 900 ms in all. <code>tokio::join!</code> awaits all three <em>at the same time</em> and returns when every one has finished: 300 ms. No extra threads were started. The three waits simply overlap, the way a cashier can hand a customer the card terminal and start bagging the next customer's shopping.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Async is about waiting well. <code>.await</code> means "pause here and let this thread do something else until the answer comes". The gain is in programs that spend most of their time waiting: on networks, databases, terminals and timers.</p>
+</div>
+
+<h2 class="sec" id="s18-3"><span class="n">18.3</span>Tasks</h2>
+<p><code>join!</code> needs to know the futures in advance. For a number decided at run time, spawn <span class="term">tasks</span>. A task is to async what a thread is to ordinary code: <code>tokio::spawn</code> starts a future running on its own, and returns a handle to await its result, but a task costs a few hundred bytes, not a thread's megabytes, so a server can run hundreds of thousands. A <code>JoinSet</code> holds a group of tasks and hands back their results as they finish:</p>
+{{listing rust/book1/ch18/src/lib.rs#many}}
+<p>Tasks finish in any order, so each returns its position along with its answer, and the answers are put back in order, the same habit as <a href="#ch17">Chapter 17</a>. Like <code>thread::spawn</code>, <code>tokio::spawn</code> may run the task on another thread, so the future must be <code>Send</code> and <code>'static</code>: that's why each task gets its own <code>Arc&lt;Terminal&gt;</code>.</p>
+<p>Tasks talk through async channels, which work like the channels of <a href="#ch17">Chapter 17</a> except that <code>send</code> and <code>recv</code> are awaited instead of blocking:</p>
+{{listing rust/book1/ch18/examples/tasks.rs#main}}
+{{output ch18-tasks}}
+
+<h2 class="sec" id="s18-4"><span class="n">18.4</span>Timeouts</h2>
+<p>A future can be dropped before it finishes, and that is how async cancels work. <code>tokio::time::timeout</code> runs a future with a time limit: if the limit passes first, the future is dropped, and you get an error instead of waiting for ever on a terminal whose network cable came out.</p>
+{{listing rust/book1/ch18/src/lib.rs#timeout}}
+{{listing rust/book1/ch18/examples/timeout.rs#main}}
+{{output ch18-timeout}}
+<p>The stuck terminal would have taken a minute; after half a second the till gives up and asks for another payment method. <code>tokio::select!</code> generalises the idea: wait for whichever of several futures finishes first, and drop the others.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: a timeout isn't a "no"</p>
+<p>When a card payment times out, the bank may still have approved it a moment later. A real till must ask the terminal for the transaction's status before charging again, or the customer pays twice. Book 2 handles this; for now, remember that dropping a future stops <em>waiting</em>, not necessarily the thing being waited for.</p>
+</div>
+
+<h2 class="sec" id="s18-5"><span class="n">18.5</span>The two classic mistakes</h2>
+<p><strong>Blocking the runtime.</strong> A runtime has a few threads, each running many tasks, switching between them only at <code>.await</code>. Code that blocks instead of awaiting (<code>std::thread::sleep</code>, reading a file with <code>std::fs</code>, a long calculation) holds its thread and stalls every task queued behind it. Use the async versions (<code>tokio::time::sleep</code>, <code>tokio::fs</code>), and move heavy or blocking work off with <code>tokio::task::spawn_blocking</code>.</p>
+<p><strong>Holding a lock across <code>.await</code>.</strong> A standard <code>Mutex</code> guard held while the task pauses can't move to another thread with it, and the compiler catches this when the task is spawned:</p>
+{{listing rust/book1/ch18/broken/guard_across_await.rs}}
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+{{output ch18-guard_across_await}}
+<p>The note pinpoints it: the <code>MutexGuard</code> is still alive at the <code>.await</code>. (The <code>spawn</code> here is a stand-in with the same bound as <code>tokio::spawn</code>, so the file compiles without Tokio.) Fix it by ending the guard before awaiting: put the locked part in its own block. If a lock truly must be held across an <code>.await</code>, use <code>tokio::sync::Mutex</code>, whose <code>lock()</code> is itself awaited.</p>
+</div>
+
+<h2 class="sec" id="s18-6"><span class="n">18.6</span>Async or threads?</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 18.1 · Choosing between async and threads</caption>
+<thead><tr><th>The work is mostly…</th><th>Use</th><th>Example</th></tr></thead>
+<tbody>
+<tr><td>waiting on I/O, many things at once</td><td>async (Tokio)</td><td>a web server; talking to many terminals; a database client</td></tr>
+<tr><td>calculating, using every core</td><td>threads (<code>thread::scope</code>, or the <code>rayon</code> crate)</td><td>the month-end report over a million sales</td></tr>
+<tr><td>a few blocking things, simply</td><td>threads</td><td>a desktop till's printer thread</td></tr>
+<tr><td>both</td><td>async, with <code>spawn_blocking</code> for the heavy parts</td><td>a server that also renders PDFs</td></tr>
+</tbody>
+</table>
+</div>
+<p>Async has real costs: a runtime dependency, longer compile times, and functions that are "coloured" (an async function can only be awaited from another async function). A command-line tool like <a href="#ch16">Chapter 16</a>'s <code>till</code> doesn't need it. A web server does.</p>
+<div class="box box-from">
+<p class="label">Coming from JavaScript, Python or C#</p>
+<p><code>async</code>/<code>await</code> will look familiar. Two differences: Rust futures are lazy (a JavaScript promise starts running when created; a Rust future only when awaited or spawned), and the runtime is a library you choose, not part of the language. Tokio's multi-threaded runtime also runs tasks on several cores, which Node and Python's asyncio don't.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 18 · Card terminals with time limits</p>
+<p><strong>You'll</strong> write the simulated <code>Terminal</code>, a payment with a timeout, and concurrent authorisation of many payments, and test them without waiting in real time. <strong>Time:</strong> about 25 minutes. The finished code is <code>rust/book1/ch18</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add Tokio:</strong> <code>cargo add tokio --features rt-multi-thread,macros,time,sync</code>, and for tests <code>cargo add tokio --dev --features test-util</code>.</li>
+  <li><strong>Write</strong> <code>Terminal</code> (18.1), <code>pay_with_timeout</code> (18.4) and <code>authorise_all</code> (18.3).</li>
+  <li><strong>Test with paused time.</strong> <code>#[tokio::test(start_paused = true)]</code> runs each test on a clock that jumps forward whenever every task is waiting, so a 5-second timeout test finishes instantly, and elapsed times are exact:
+{{listing rust/book1/ch18/src/lib.rs#tests}}
+{{output ch18-cargo-test}}
+  </li>
+  <li><strong>Break it on purpose.</strong> In <code>Terminal::authorise</code>, replace the Tokio sleep with <code>std::thread::sleep(self.delay)</code>. It compiles. Run the <code>concurrent</code> example: how long does the "at the same time" line take now, and why?</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Use <code>tokio::select!</code> to race two terminals and take the first approval. (2) Give <code>authorise_all</code> a limit of three payments in flight at once, using a <code>tokio::sync::Semaphore</code>. (3) Add a retry: if a payment times out, ask once more, with a longer limit.</p>
+
+<h2 class="sec" id="s18-7"><span class="n">18.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 18.2 · Common mistakes with async</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Forgetting <code>.await</code></td><td>a type error (expected the value, found a future), or a warning and nothing happens</td><td>await it, or spawn it</td></tr>
+<tr><td>Blocking calls in async code</td><td>every task on that thread stalls</td><td>async APIs; <code>spawn_blocking</code> for the rest</td></tr>
+<tr><td>A <code>std::sync::Mutex</code> guard across <code>.await</code></td><td>"future cannot be sent between threads safely"</td><td>drop the guard first, or use <code>tokio::sync::Mutex</code></td></tr>
+<tr><td>Awaiting independent operations one by one</td><td>their waits add up instead of overlapping</td><td><code>join!</code>, <code>JoinSet</code></td></tr>
+<tr><td>No time limit on network calls</td><td>one stuck peer holds a task for ever</td><td><code>timeout</code> around every external call</td></tr>
+<tr><td>Async for a small CPU-bound tool</td><td>complexity and compile time, no gain</td><td>plain functions, or threads</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum18">
+  <h2 id="sum18">Summary</h2>
+  <ul>
+    <li>An <code>async fn</code> returns a <strong>future</strong>, which does nothing until awaited; <code>.await</code> pauses the current task and frees the thread.</li>
+    <li>A <strong>runtime</strong> such as <strong>Tokio</strong> drives futures; <code>#[tokio::main]</code> starts one.</li>
+    <li><code>join!</code> awaits several futures at once; <strong>tasks</strong> (<code>tokio::spawn</code>, <code>JoinSet</code>) run futures independently, cheaply, possibly on other threads.</li>
+    <li><code>timeout</code> and <code>select!</code> cancel work by dropping its future.</li>
+    <li>Never block a runtime thread, and don't hold a standard lock across <code>.await</code>.</li>
+    <li>Async for many waits; threads for using many cores.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Future</dt><dd>A value representing work that will produce a result later; it does nothing until polled, usually by <code>.await</code>.</dd>
+    <dt>async fn</dt><dd>A function that returns a future instead of running immediately.</dd>
+    <dt>.await</dt><dd>Waits for a future's result, letting the thread run other tasks in the meantime.</dd>
+    <dt>Runtime</dt><dd>The library that runs futures: polls them, and wakes them when what they wait for is ready.</dd>
+    <dt>Tokio</dt><dd>The most widely used async runtime for Rust, with timers, networking, channels and tasks.</dd>
+    <dt>Task</dt><dd>A future spawned to run independently on the runtime, like a very light thread.</dd>
+    <dt>Cancellation</dt><dd>Stopping async work by dropping its future, as <code>timeout</code> and <code>select!</code> do.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What does <code>let f = terminal.authorise(38_500);</code> do, without <code>.await</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It creates a future describing the authorisation, and nothing else: no sleep starts, no answer is computed. Only awaiting it (or spawning it as a task) runs it.</p></details>
+    </li>
+    <li>
+      <p>Why did three 300 ms authorisations take 900 ms one after another, but 300 ms with <code>join!</code>, on the same single thread? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Awaiting them in turn waits for each before starting the next. <code>join!</code> starts all three; each pauses at its sleep, and the runtime resumes each when its timer fires, so the three waits overlap. No extra thread is needed because nothing is computing, only waiting.</p></details>
+    </li>
+    <li>
+      <p>Your async server slows to a crawl when one request generates a big report. What's the likely cause and fix? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The report is CPU-heavy code running on a runtime thread without awaiting, so other tasks on that thread can't run. Move it to <code>tokio::task::spawn_blocking</code> (or a thread pool) and await its result.</p></details>
+    </li>
+    <li>
+      <p>Why does spawning a task that holds a <code>std::sync::MutexGuard</code> across <code>.await</code> fail to compile, and what are two fixes? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>tokio::spawn</code> requires a <code>Send</code> future, and a future that keeps a standard <code>MutexGuard</code> alive across an await point isn't <code>Send</code>. Fix: end the guard before the <code>.await</code> (a separate block), or use <code>tokio::sync::Mutex</code> if the lock must be held while awaiting.</p></details>
+    </li>
+    <li>
+      <p>A card payment hits its 500 ms timeout. Is it safe to charge the card again straight away? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>No. The timeout only stopped the till from waiting; the bank may have approved the payment after the till gave up. Ask the terminal for the transaction's status first (or use an idempotency key), or the customer may pay twice.</p></details>
+    </li>
+    <li>
+      <p>Async or threads: (a) a server talking to 500 tills; (b) summing a year of sales once a night? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>(a) Async: almost all the time is spent waiting on 500 network connections, and tasks are cheap. (b) Threads (or a single thread): it's pure calculation, so async adds nothing; parallelise with scoped threads or <code>rayon</code> if it's slow.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The Rust Programming Language, chapter 17: <a href="https://doc.rust-lang.org/book/ch17-00-async-await.html">Async and await</a>.</li>
+    <li>The <a href="https://tokio.rs/tokio/tutorial">Tokio tutorial</a>: tasks, channels, <code>select!</code> and I/O.</li>
+    <li>Alice Ryhl, "Async: what is blocking?", on the Tokio blog: the clearest guide to the first classic mistake.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch17">17 · Concurrency with threads and channels</a></div>
+  <div><span>Next</span><a href="#ch19">19 · Talking to a database</a></div>
+</nav>

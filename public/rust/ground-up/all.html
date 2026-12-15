@@ -86,9 +86,9 @@
 <h2 class="sec" id="s1-3"><span class="n">1.3</span>Checking the installation</h2>
 <p>Ask each tool for its version, and list the components rustup installed:</p>
 <pre class="output"><code>$ rustup --version
-rustup 1.28.2 (e4f3ad6f8 2025-04-28)
+rustup 1.29.3 (edbc831ce 2026-11-02)
 info: This is the version for the rustup toolchain manager, not the rustc compiler.
-info: The currently active `rustc` version is `rustc 1.97.0 (2d8144b78 2026-07-07)`
+info: the currently active `rustc` version is `rustc 1.97.0 (2d8144b78 2026-07-07)`
 $ rustc --version
 rustc 1.97.0 (2d8144b78 2026-07-07)
 $ cargo --version
@@ -7051,26 +7051,459 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 
 </article>
+<article class="sheet chapter" id="chapter-18-async">
+<header class="opener">
+  <p class="eyebrow">Part V · Async and beyond</p>
+  <p class="chno">18</p>
+  <h1>Async Rust and Tokio</h1>
+  <p class="promise">A card terminal takes a few hundred milliseconds to hear back from the bank; a web server waits on databases and other servers all day. Threads can wait, but each costs memory and the operating system's attention. <em>Async</em> lets one thread juggle thousands of waits. This chapter explains futures, <code>async</code> and <code>.await</code>, the Tokio runtime that drives them, tasks, timeouts and channels, the two mistakes everyone makes, and when async is the wrong tool. It's the foundation for Book 3's web server.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain what a future is, and why one does nothing until it is awaited.</li><li>Write <code>async</code> functions and run them on Tokio.</li><li>Run work concurrently with <code>join!</code>, tasks and <code>JoinSet</code>.</li><li>Put a time limit on any operation with <code>timeout</code>.</li><li>Avoid blocking the runtime and holding a lock across <code>.await</code>, and choose between async and threads.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-17-threads">Chapter 17</a> (threads, <code>Send</code>, channels) and <a href="#chapter-12-closures-and-iterators">Chapter 12</a> (closures, <code>move</code>).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Build step</dt><dd>25 minutes: card terminals with time limits</dd>
+      <dt>Code</dt><dd><code>rust/book1/ch18</code>, using <code>tokio</code>; every output below was pasted from a real run</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">A customer taps a card. The terminal sends the request to the bank and waits, 300 milliseconds on a good day, much longer on a bad one. If the till's code waits by blocking its only thread, the screen freezes and the next customer's scans are ignored. The till needs to be able to say "tell me when the bank answers" and get on with something else. That is what async is for.</p>
+
+<h2 class="sec" id="s18-1"><span class="n">18.1</span>Futures, <code>async</code> and <code>.await</code></h2>
+<p>An <code>async fn</code> doesn't run when you call it. It returns a <span class="term">future</span>: a value describing work that will produce a result later. Nothing happens until the future is <em>awaited</em>, with <code>.await</code>, which runs it to completion and gives you the result. Here is the simulated card terminal the chapter uses:</p>
+<p class="code-title"><span>book1/ch18/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">enum</span> TerminalError {
+    Declined,
+    TimedOut,
+}
+
+<span class="c">/// A simulated card terminal: it answers after `delay`, and approves amounts up to `limit`.</span>
+<span class="k">pub</span> <span class="k">struct</span> Terminal {
+    <span class="k">pub</span> name: &amp;&#x27;<span class="k">static</span> str,
+    <span class="k">pub</span> delay: Duration,
+    <span class="k">pub</span> limit: i64,
+}
+
+<span class="k">impl</span> Terminal {
+    <span class="c">/// Asks the bank to approve a payment. Returns an approval code.</span>
+    <span class="k">pub</span> async <span class="k">fn</span> authorise(&amp;<span class="k">self</span>, amount: i64) -&gt; Result&lt;u64, TerminalError&gt; {
+        sleep(<span class="k">self</span>.delay).await; <span class="c">// waiting for the bank: the thread is free to do other work meanwhile</span>
+        <span class="k">if</span> amount &lt;= <span class="k">self</span>.limit {
+            <span class="k">Ok</span>(amount <span class="k">as</span> u64 % 997 * 1_000 + 42)
+        } <span class="k">else</span> {
+            <span class="k">Err</span>(TerminalError::Declined)
+        }
+    }
+}</code></pre>
+<p><code>sleep(self.delay).await</code> stands in for waiting on the bank. The key word is <em>await</em>: while this future waits, the thread running it is free to make progress on other futures. Forget the <code>.await</code> and you have the future itself, not its result:</p>
+<p class="code-title"><span>book1/ch18/broken/forgot_await.rs</span><span>does not compile (on purpose)</span></p>
+<pre><code class="lang-rust">async <span class="k">fn</span> authorise(amount: i64) -&gt; u64 {
+    amount <span class="k">as</span> u64 % 997
+}
+
+<span class="k">fn</span> main() {
+    <span class="k">let</span> code: u64 = authorise(38_500);
+    <span class="m">println!</span>(<span class="s">&quot;{code}&quot;</span>);
+}</code></pre>
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+<pre class="output"><code>error[E0308]: mismatched types
+ --&gt; broken/forgot_await.rs:6:21
+  |
+6 |     let code: u64 = authorise(38_500);
+  |               ---   ^^^^^^^^^^^^^^^^^ expected `u64`, found future
+  |               |
+  |               expected due to this
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0308`.</code></pre>
+<p>"expected <code>u64</code>, found future": the call returned a description of the work, not the work's answer. Add <code>.await</code>, inside an async function. (A future that's created and never awaited at all is a warning: "futures do nothing unless you <code>.await</code> or poll them".)</p>
+</div>
+<p>Futures are lazy, like iterators (<a href="#chapter-12-closures-and-iterators">Chapter 12</a>), and for the same reason: the compiler turns each <code>async fn</code> into a state machine, a value that remembers where it stopped at each <code>.await</code>, so it can be paused and resumed without a thread of its own.</p>
+
+<h2 class="sec" id="s18-2"><span class="n">18.2</span>The runtime: Tokio</h2>
+<p>Something has to run the futures: notice when a timer fires or data arrives, and resume the future that was waiting for it. Rust's standard library defines futures but deliberately doesn't include that something, the <span class="term">runtime</span>. <span class="term">Tokio</span> is by far the most used one, and what Book 3's web server is built on. <code>#[tokio::main]</code> turns an <code>async fn main</code> into a normal <code>main</code> that starts the runtime and runs the future.</p>
+<p class="code-title"><span>book1/ch18/examples/concurrent.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[tokio::main]</span>
+async <span class="k">fn</span> main() {
+    <span class="k">let</span> front = Terminal {
+        name: <span class="s">&quot;front&quot;</span>,
+        delay: Duration::from_millis(300),
+        limit: 50_000,
+    };
+    <span class="k">let</span> back = Terminal {
+        name: <span class="s">&quot;back&quot;</span>,
+        delay: Duration::from_millis(300),
+        limit: 50_000,
+    };
+    <span class="k">let</span> kiosk = Terminal {
+        name: <span class="s">&quot;kiosk&quot;</span>,
+        delay: Duration::from_millis(300),
+        limit: 50_000,
+    };
+
+    <span class="k">let</span> start = Instant::now();
+    <span class="k">let</span> a = front.authorise(38_500).await;
+    <span class="k">let</span> b = back.authorise(12_000).await;
+    <span class="k">let</span> c = kiosk.authorise(9_000).await;
+    <span class="m">println!</span>(
+        <span class="s">&quot;one after another: about {} ms, {:?} {:?} {:?}&quot;</span>,
+        about(start),
+        a,
+        b,
+        c
+    );
+
+    <span class="k">let</span> start = Instant::now();
+    <span class="k">let</span> (a, b, c) = tokio::<span class="m">join!</span>(
+        front.authorise(38_500),
+        back.authorise(12_000),
+        kiosk.authorise(9_000)
+    );
+    <span class="m">println!</span>(
+        <span class="s">&quot;at the same time:  about {} ms, {:?} {:?} {:?}&quot;</span>,
+        about(start),
+        a,
+        b,
+        c
+    );
+}</code></pre>
+<pre class="output"><code>one after another: about 900 ms, Ok(614042) Ok(36042) Ok(27042)
+at the same time:  about 300 ms, Ok(614042) Ok(36042) Ok(27042)</code></pre>
+<p>The first three payments are awaited one after another: 300 ms each, 900 ms in all. <code>tokio::join!</code> awaits all three <em>at the same time</em> and returns when every one has finished: 300 ms. No extra threads were started. The three waits simply overlap, the way a cashier can hand a customer the card terminal and start bagging the next customer's shopping.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Async is about waiting well. <code>.await</code> means "pause here and let this thread do something else until the answer comes". The gain is in programs that spend most of their time waiting: on networks, databases, terminals and timers.</p>
+</div>
+
+<h2 class="sec" id="s18-3"><span class="n">18.3</span>Tasks</h2>
+<p><code>join!</code> needs to know the futures in advance. For a number decided at run time, spawn <span class="term">tasks</span>. A task is to async what a thread is to ordinary code: <code>tokio::spawn</code> starts a future running on its own, and returns a handle to await its result, but a task costs a few hundred bytes, not a thread's megabytes, so a server can run hundreds of thousands. A <code>JoinSet</code> holds a group of tasks and hands back their results as they finish:</p>
+<p class="code-title"><span>book1/ch18/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Authorises many payments at once, one task each, and returns the answers in the order asked.</span>
+<span class="k">pub</span> async <span class="k">fn</span> authorise_all(
+    terminal: Arc&lt;Terminal&gt;,
+    amounts: &amp;[i64],
+) -&gt; Vec&lt;Result&lt;u64, TerminalError&gt;&gt; {
+    <span class="k">let</span> <span class="k">mut</span> tasks = JoinSet::new();
+    <span class="k">for</span> (i, &amp;amount) <span class="k">in</span> amounts.iter().enumerate() {
+        <span class="k">let</span> terminal = Arc::clone(&amp;terminal);
+        tasks.spawn(async <span class="k">move</span> { (i, terminal.authorise(amount).await) });
+    }
+    <span class="k">let</span> <span class="k">mut</span> answers = <span class="m">vec!</span>[<span class="k">Err</span>(TerminalError::TimedOut); amounts.len()];
+    <span class="k">while</span> <span class="k">let</span> <span class="k">Some</span>(done) = tasks.join_next().await {
+        <span class="k">let</span> (i, answer) = done.expect(<span class="s">&quot;a task panicked&quot;</span>);
+        answers[i] = answer;
+    }
+    answers
+}</code></pre>
+<p>Tasks finish in any order, so each returns its position along with its answer, and the answers are put back in order, the same habit as <a href="#chapter-17-threads">Chapter 17</a>. Like <code>thread::spawn</code>, <code>tokio::spawn</code> may run the task on another thread, so the future must be <code>Send</code> and <code>'static</code>: that's why each task gets its own <code>Arc&lt;Terminal&gt;</code>.</p>
+<p>Tasks talk through async channels, which work like the channels of <a href="#chapter-17-threads">Chapter 17</a> except that <code>send</code> and <code>recv</code> are awaited instead of blocking:</p>
+<p class="code-title"><span>book1/ch18/examples/tasks.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[tokio::main]</span>
+async <span class="k">fn</span> main() {
+    <span class="k">let</span> (sender, <span class="k">mut</span> receiver) = mpsc::channel::&lt;(&amp;str, i64)&gt;(16);
+
+    <span class="k">let</span> printer = tokio::spawn(async <span class="k">move</span> {
+        <span class="k">let</span> <span class="k">mut</span> printed = BTreeMap::new();
+        <span class="k">while</span> <span class="k">let</span> <span class="k">Some</span>((till, amount)) = receiver.recv().await {
+            *printed.entry(till).or_insert(0) += amount;
+        }
+        printed
+    });
+
+    <span class="k">for</span> (till, sales) <span class="k">in</span> [(<span class="s">&quot;front&quot;</span>, <span class="m">vec!</span>[15_000, 8_500]), (<span class="s">&quot;back&quot;</span>, <span class="m">vec!</span>[39_500])] {
+        <span class="k">let</span> sender = sender.clone();
+        tokio::spawn(async <span class="k">move</span> {
+            <span class="k">for</span> amount <span class="k">in</span> sales {
+                tokio::time::sleep(Duration::from_millis(10)).await; <span class="c">// ringing up takes a moment</span>
+                sender.send((till, amount)).await.expect(<span class="s">&quot;printer stopped&quot;</span>);
+            }
+        });
+    }
+    drop(sender);
+
+    <span class="k">for</span> (till, total) <span class="k">in</span> printer.await.expect(<span class="s">&quot;printer panicked&quot;</span>) {
+        <span class="m">println!</span>(<span class="s">&quot;{till}: {total}&quot;</span>);
+    }
+}</code></pre>
+<pre class="output"><code>back: 39500
+front: 23500</code></pre>
+<h2 class="sec" id="s18-4"><span class="n">18.4</span>Timeouts</h2>
+<p>A future can be dropped before it finishes, and that is how async cancels work. <code>tokio::time::timeout</code> runs a future with a time limit: if the limit passes first, the future is dropped, and you get an error instead of waiting for ever on a terminal whose network cable came out.</p>
+<p class="code-title"><span>book1/ch18/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Gives the terminal `wait` to answer, and gives up after that.</span>
+<span class="k">pub</span> async <span class="k">fn</span> pay_with_timeout(
+    terminal: &amp;Terminal,
+    amount: i64,
+    wait: Duration,
+) -&gt; Result&lt;u64, TerminalError&gt; {
+    <span class="k">match</span> timeout(wait, terminal.authorise(amount)).await {
+        <span class="k">Ok</span>(answer) =&gt; answer,
+        <span class="k">Err</span>(_elapsed) =&gt; <span class="k">Err</span>(TerminalError::TimedOut),
+    }
+}</code></pre>
+<p class="code-title"><span>book1/ch18/examples/timeout.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[tokio::main]</span>
+async <span class="k">fn</span> main() {
+    <span class="k">let</span> ok = Terminal {
+        name: <span class="s">&quot;front&quot;</span>,
+        delay: Duration::from_millis(200),
+        limit: 50_000,
+    };
+    <span class="k">let</span> stuck = Terminal {
+        name: <span class="s">&quot;back&quot;</span>,
+        delay: Duration::from_secs(60),
+        limit: 50_000,
+    };
+    <span class="k">let</span> wait = Duration::from_millis(500);
+
+    <span class="k">for</span> (terminal, amount) <span class="k">in</span> [(&amp;ok, 38_500), (&amp;ok, 80_000), (&amp;stuck, 38_500)] {
+        <span class="k">match</span> pay_with_timeout(terminal, amount, wait).await {
+            <span class="k">Ok</span>(code) =&gt; <span class="m">println!</span>(<span class="s">&quot;{}: approved, code {code}&quot;</span>, terminal.name),
+            <span class="k">Err</span>(problem) =&gt; <span class="m">println!</span>(
+                <span class="s">&quot;{}: {problem:?}, ask for another payment method&quot;</span>,
+                terminal.name
+            ),
+        }
+    }
+}</code></pre>
+<pre class="output"><code>front: approved, code 614042
+front: Declined, ask for another payment method
+back: TimedOut, ask for another payment method</code></pre>
+<p>The stuck terminal would have taken a minute; after half a second the till gives up and asks for another payment method. <code>tokio::select!</code> generalises the idea: wait for whichever of several futures finishes first, and drop the others.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: a timeout isn't a "no"</p>
+<p>When a card payment times out, the bank may still have approved it a moment later. A real till must ask the terminal for the transaction's status before charging again, or the customer pays twice. Book 2 handles this; for now, remember that dropping a future stops <em>waiting</em>, not necessarily the thing being waited for.</p>
+</div>
+
+<h2 class="sec" id="s18-5"><span class="n">18.5</span>The two classic mistakes</h2>
+<p><strong>Blocking the runtime.</strong> A runtime has a few threads, each running many tasks, switching between them only at <code>.await</code>. Code that blocks instead of awaiting (<code>std::thread::sleep</code>, reading a file with <code>std::fs</code>, a long calculation) holds its thread and stalls every task queued behind it. Use the async versions (<code>tokio::time::sleep</code>, <code>tokio::fs</code>), and move heavy or blocking work off with <code>tokio::task::spawn_blocking</code>.</p>
+<p><strong>Holding a lock across <code>.await</code>.</strong> A standard <code>Mutex</code> guard held while the task pauses can't move to another thread with it, and the compiler catches this when the task is spawned:</p>
+<p class="code-title"><span>book1/ch18/broken/guard_across_await.rs</span><span>does not compile (on purpose)</span></p>
+<pre><code class="lang-rust"><span class="k">use</span> std::future::Future;
+<span class="k">use</span> std::sync::{Arc, Mutex};
+
+async <span class="k">fn</span> print_receipt() {}
+
+<span class="c">/// Stands in for tokio::spawn, which has the same bound: the future must be Send.</span>
+<span class="k">fn</span> spawn&lt;F: Future + Send + &#x27;<span class="k">static</span>&gt;(_future: F) {}
+
+<span class="k">fn</span> main() {
+    <span class="k">let</span> drawer = Arc::new(Mutex::new(0_i64));
+    spawn(async <span class="k">move</span> {
+        <span class="k">let</span> <span class="k">mut</span> total = drawer.lock().unwrap();
+        *total += 38_500;
+        print_receipt().await;
+    });
+}</code></pre>
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+<pre class="output"><code>error: future cannot be sent between threads safely
+  --&gt; broken/guard_across_await.rs:11:5
+   |
+11 | /     spawn(async move {
+12 | |         let mut total = drawer.lock().unwrap();
+13 | |         *total += 38_500;
+14 | |         print_receipt().await;
+15 | |     });
+   | |______^ future created by async block is not `Send`
+   |
+   = help: within `{async block@broken/guard_across_await.rs:11:11: 11:21}`, the trait `Send` is not implemented for `std::sync::MutexGuard&lt;&#x27;_, i64&gt;`
+note: future is not `Send` as this value is used across an await
+  --&gt; broken/guard_across_await.rs:14:25
+   |
+12 |         let mut total = drawer.lock().unwrap();
+   |             --------- has type `std::sync::MutexGuard&lt;&#x27;_, i64&gt;` which is not `Send`
+13 |         *total += 38_500;
+14 |         print_receipt().await;
+   |                         ^^^^^ await occurs here, with `mut total` maybe used later
+note: required by a bound in `spawn`
+  --&gt; broken/guard_across_await.rs:7:22
+   |
+ 7 | fn spawn&lt;F: Future + Send + &#x27;static&gt;(_future: F) {}
+   |                      ^^^^ required by this bound in `spawn`
+
+error: aborting due to 1 previous error</code></pre>
+<p>The note pinpoints it: the <code>MutexGuard</code> is still alive at the <code>.await</code>. (The <code>spawn</code> here is a stand-in with the same bound as <code>tokio::spawn</code>, so the file compiles without Tokio.) Fix it by ending the guard before awaiting: put the locked part in its own block. If a lock truly must be held across an <code>.await</code>, use <code>tokio::sync::Mutex</code>, whose <code>lock()</code> is itself awaited.</p>
+</div>
+
+<h2 class="sec" id="s18-6"><span class="n">18.6</span>Async or threads?</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 18.1 · Choosing between async and threads</caption>
+<thead><tr><th>The work is mostly…</th><th>Use</th><th>Example</th></tr></thead>
+<tbody>
+<tr><td>waiting on I/O, many things at once</td><td>async (Tokio)</td><td>a web server; talking to many terminals; a database client</td></tr>
+<tr><td>calculating, using every core</td><td>threads (<code>thread::scope</code>, or the <code>rayon</code> crate)</td><td>the month-end report over a million sales</td></tr>
+<tr><td>a few blocking things, simply</td><td>threads</td><td>a desktop till's printer thread</td></tr>
+<tr><td>both</td><td>async, with <code>spawn_blocking</code> for the heavy parts</td><td>a server that also renders PDFs</td></tr>
+</tbody>
+</table>
+</div>
+<p>Async has real costs: a runtime dependency, longer compile times, and functions that are "coloured" (an async function can only be awaited from another async function). A command-line tool like <a href="#chapter-16-cli">Chapter 16</a>'s <code>till</code> doesn't need it. A web server does.</p>
+<div class="box box-from">
+<p class="label">Coming from JavaScript, Python or C#</p>
+<p><code>async</code>/<code>await</code> will look familiar. Two differences: Rust futures are lazy (a JavaScript promise starts running when created; a Rust future only when awaited or spawned), and the runtime is a library you choose, not part of the language. Tokio's multi-threaded runtime also runs tasks on several cores, which Node and Python's asyncio don't.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 18 · Card terminals with time limits</p>
+<p><strong>You'll</strong> write the simulated <code>Terminal</code>, a payment with a timeout, and concurrent authorisation of many payments, and test them without waiting in real time. <strong>Time:</strong> about 25 minutes. The finished code is <code>rust/book1/ch18</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add Tokio:</strong> <code>cargo add tokio --features rt-multi-thread,macros,time,sync</code>, and for tests <code>cargo add tokio --dev --features test-util</code>.</li>
+  <li><strong>Write</strong> <code>Terminal</code> (18.1), <code>pay_with_timeout</code> (18.4) and <code>authorise_all</code> (18.3).</li>
+  <li><strong>Test with paused time.</strong> <code>#[tokio::test(start_paused = true)]</code> runs each test on a clock that jumps forward whenever every task is waiting, so a 5-second timeout test finishes instantly, and elapsed times are exact:
+<p class="code-title"><span>book1/ch18/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[tokio::test(start_paused = true)]</span>
+async <span class="k">fn</span> approves_and_declines() {
+    <span class="k">let</span> t = terminal(300);
+    <span class="m">assert!</span>(t.authorise(38_500).await.is_ok());
+    <span class="m">assert_eq!</span>(t.authorise(80_000).await, <span class="k">Err</span>(TerminalError::Declined));
+}
+
+<span class="m">#[tokio::test(start_paused = true)]</span>
+async <span class="k">fn</span> slow_terminal_times_out() {
+    <span class="k">let</span> answer = pay_with_timeout(&amp;terminal(5_000), 38_500, Duration::from_millis(500)).await;
+    <span class="m">assert_eq!</span>(answer, <span class="k">Err</span>(TerminalError::TimedOut));
+}
+
+<span class="m">#[tokio::test(start_paused = true)]</span>
+async <span class="k">fn</span> many_payments_take_as_long_as_one() {
+    <span class="k">let</span> start = Instant::now();
+    <span class="k">let</span> answers = authorise_all(Arc::new(terminal(300)), &amp;[100, 200, 90_000]).await;
+    <span class="m">assert_eq!</span>(start.elapsed(), Duration::from_millis(300)); <span class="c">// paused time: exactly 300 ms</span>
+    <span class="m">assert_eq!</span>(answers[2], <span class="k">Err</span>(TerminalError::Declined));
+}</code></pre>
+<pre class="output"><code>
+running 3 tests
+test tests::approves_and_declines ... ok
+test tests::slow_terminal_times_out ... ok
+test tests::many_payments_take_as_long_as_one ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s</code></pre>
+  </li>
+  <li><strong>Break it on purpose.</strong> In <code>Terminal::authorise</code>, replace the Tokio sleep with <code>std::thread::sleep(self.delay)</code>. It compiles. Run the <code>concurrent</code> example: how long does the "at the same time" line take now, and why?</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Use <code>tokio::select!</code> to race two terminals and take the first approval. (2) Give <code>authorise_all</code> a limit of three payments in flight at once, using a <code>tokio::sync::Semaphore</code>. (3) Add a retry: if a payment times out, ask once more, with a longer limit.</p>
+
+<h2 class="sec" id="s18-7"><span class="n">18.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 18.2 · Common mistakes with async</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Forgetting <code>.await</code></td><td>a type error (expected the value, found a future), or a warning and nothing happens</td><td>await it, or spawn it</td></tr>
+<tr><td>Blocking calls in async code</td><td>every task on that thread stalls</td><td>async APIs; <code>spawn_blocking</code> for the rest</td></tr>
+<tr><td>A <code>std::sync::Mutex</code> guard across <code>.await</code></td><td>"future cannot be sent between threads safely"</td><td>drop the guard first, or use <code>tokio::sync::Mutex</code></td></tr>
+<tr><td>Awaiting independent operations one by one</td><td>their waits add up instead of overlapping</td><td><code>join!</code>, <code>JoinSet</code></td></tr>
+<tr><td>No time limit on network calls</td><td>one stuck peer holds a task for ever</td><td><code>timeout</code> around every external call</td></tr>
+<tr><td>Async for a small CPU-bound tool</td><td>complexity and compile time, no gain</td><td>plain functions, or threads</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum18">
+  <h2 id="sum18">Summary</h2>
+  <ul>
+    <li>An <code>async fn</code> returns a <strong>future</strong>, which does nothing until awaited; <code>.await</code> pauses the current task and frees the thread.</li>
+    <li>A <strong>runtime</strong> such as <strong>Tokio</strong> drives futures; <code>#[tokio::main]</code> starts one.</li>
+    <li><code>join!</code> awaits several futures at once; <strong>tasks</strong> (<code>tokio::spawn</code>, <code>JoinSet</code>) run futures independently, cheaply, possibly on other threads.</li>
+    <li><code>timeout</code> and <code>select!</code> cancel work by dropping its future.</li>
+    <li>Never block a runtime thread, and don't hold a standard lock across <code>.await</code>.</li>
+    <li>Async for many waits; threads for using many cores.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Future</dt><dd>A value representing work that will produce a result later; it does nothing until polled, usually by <code>.await</code>.</dd>
+    <dt>async fn</dt><dd>A function that returns a future instead of running immediately.</dd>
+    <dt>.await</dt><dd>Waits for a future's result, letting the thread run other tasks in the meantime.</dd>
+    <dt>Runtime</dt><dd>The library that runs futures: polls them, and wakes them when what they wait for is ready.</dd>
+    <dt>Tokio</dt><dd>The most widely used async runtime for Rust, with timers, networking, channels and tasks.</dd>
+    <dt>Task</dt><dd>A future spawned to run independently on the runtime, like a very light thread.</dd>
+    <dt>Cancellation</dt><dd>Stopping async work by dropping its future, as <code>timeout</code> and <code>select!</code> do.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What does <code>let f = terminal.authorise(38_500);</code> do, without <code>.await</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It creates a future describing the authorisation, and nothing else: no sleep starts, no answer is computed. Only awaiting it (or spawning it as a task) runs it.</p></details>
+    </li>
+    <li>
+      <p>Why did three 300 ms authorisations take 900 ms one after another, but 300 ms with <code>join!</code>, on the same single thread? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Awaiting them in turn waits for each before starting the next. <code>join!</code> starts all three; each pauses at its sleep, and the runtime resumes each when its timer fires, so the three waits overlap. No extra thread is needed because nothing is computing, only waiting.</p></details>
+    </li>
+    <li>
+      <p>Your async server slows to a crawl when one request generates a big report. What's the likely cause and fix? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The report is CPU-heavy code running on a runtime thread without awaiting, so other tasks on that thread can't run. Move it to <code>tokio::task::spawn_blocking</code> (or a thread pool) and await its result.</p></details>
+    </li>
+    <li>
+      <p>Why does spawning a task that holds a <code>std::sync::MutexGuard</code> across <code>.await</code> fail to compile, and what are two fixes? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>tokio::spawn</code> requires a <code>Send</code> future, and a future that keeps a standard <code>MutexGuard</code> alive across an await point isn't <code>Send</code>. Fix: end the guard before the <code>.await</code> (a separate block), or use <code>tokio::sync::Mutex</code> if the lock must be held while awaiting.</p></details>
+    </li>
+    <li>
+      <p>A card payment hits its 500 ms timeout. Is it safe to charge the card again straight away? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>No. The timeout only stopped the till from waiting; the bank may have approved the payment after the till gave up. Ask the terminal for the transaction's status first (or use an idempotency key), or the customer may pay twice.</p></details>
+    </li>
+    <li>
+      <p>Async or threads: (a) a server talking to 500 tills; (b) summing a year of sales once a night? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>(a) Async: almost all the time is spent waiting on 500 network connections, and tasks are cheap. (b) Threads (or a single thread): it's pure calculation, so async adds nothing; parallelise with scoped threads or <code>rayon</code> if it's slow.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The Rust Programming Language, chapter 17: <a href="https://doc.rust-lang.org/book/ch17-00-async-await.html">Async and await</a>.</li>
+    <li>The <a href="https://tokio.rs/tokio/tutorial">Tokio tutorial</a>: tasks, channels, <code>select!</code> and I/O.</li>
+    <li>Alice Ryhl, "Async: what is blocking?", on the Tokio blog: the clearest guide to the first classic mistake.</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 136 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 143 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
-<p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-D">D</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-G">G</a> · <a href="#gloss-H">H</a> · <a href="#gloss-I">I</a> · <a href="#gloss-J">J</a> · <a href="#gloss-L">L</a> · <a href="#gloss-M">M</a> · <a href="#gloss-N">N</a> · <a href="#gloss-O">O</a> · <a href="#gloss-P">P</a> · <a href="#gloss-Q">Q</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-#">#</a> · <a href="#gloss-T">T</a> · <a href="#gloss-U">U</a> · <a href="#gloss-V">V</a> · <a href="#gloss-W">W</a> · <a href="#gloss-Z">Z</a></p>
+<p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-#">#</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-D">D</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-G">G</a> · <a href="#gloss-H">H</a> · <a href="#gloss-I">I</a> · <a href="#gloss-J">J</a> · <a href="#gloss-L">L</a> · <a href="#gloss-M">M</a> · <a href="#gloss-N">N</a> · <a href="#gloss-O">O</a> · <a href="#gloss-P">P</a> · <a href="#gloss-Q">Q</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-T">T</a> · <a href="#gloss-U">U</a> · <a href="#gloss-V">V</a> · <a href="#gloss-W">W</a> · <a href="#gloss-Z">Z</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
-<dl class="terms"><dt>Adapter</dt><dd>An iterator method that returns a new iterator, such as <code>map</code> or <code>filter</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>anyhow</dt><dd>A crate providing one error type for applications, with context and error chains. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Arc</dt><dd>An atomically reference-counted pointer: shared ownership across threads. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>Arm</dt><dd>One <code>pattern =&gt; expression</code> line of a <code>match</code>. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Array</dt><dd>A fixed-size list of values of one type, such as <code>[i64; 6]</code>. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Associated function</dt><dd>A function in an <code>impl</code> block called on the type, such as <code>Product::new</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Associated type</dt><dd>A type named inside a trait and chosen by each implementation, such as <code>Iterator::Item</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd></dl>
+<dl class="terms"><dt>Adapter</dt><dd>An iterator method that returns a new iterator, such as <code>map</code> or <code>filter</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>anyhow</dt><dd>A crate providing one error type for applications, with context and error chains. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Arc</dt><dd>An atomically reference-counted pointer: shared ownership across threads. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>Arm</dt><dd>One <code>pattern =&gt; expression</code> line of a <code>match</code>. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Array</dt><dd>A fixed-size list of values of one type, such as <code>[i64; 6]</code>. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Associated function</dt><dd>A function in an <code>impl</code> block called on the type, such as <code>Product::new</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Associated type</dt><dd>A type named inside a trait and chosen by each implementation, such as <code>Iterator::Item</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>async fn</dt><dd>A function that returns a future instead of running immediately. <a class="ref" href="#chapter-18-async">Ch. 18</a></dd></dl>
+<h2 class="sec" id="gloss-#"><span class="n"></span>#</h2>
+<dl class="terms"><dt>.await</dt><dd>Waits for a future's result, letting the thread run other tasks in the meantime. <a class="ref" href="#chapter-18-async">Ch. 18</a></dd><dt>'static</dt><dd>The lifetime of the whole program run; the lifetime of string literals. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd></dl>
 <h2 class="sec" id="gloss-B"><span class="n"></span>B</h2>
 <dl class="terms"><dt>Borrowing</dt><dd>Making a reference to a value; the owner lends it and keeps ownership. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Borrowing rule</dt><dd>Any number of shared references or exactly one mutable reference at a time, and none outliving the value. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Box</dt><dd>A pointer to a single owned value on the heap. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>BTreeMap</dt><dd>A map that keeps its keys sorted. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-C"><span class="n"></span>C</h2>
-<dl class="terms"><dt>Capture</dt><dd>A closure's use of a variable from where it was written, by reference, mutable reference or value. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>Cargo</dt><dd>Rust's build tool and package manager. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>Centavo</dt><dd>One hundredth of a Philippine peso; the unit the POS stores money in. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Channel</dt><dd>A queue between threads: values sent at one end come out of the other, moving ownership. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>Character boundary</dt><dd>A byte position in a string where a character starts; string slices must begin and end on one. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Check digit</dt><dd>A digit computed from the others so that most misreadings are detected. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>clap</dt><dd>The most used crate for parsing command-line arguments, with a derive that turns a struct into a parser. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Clone</dt><dd>The trait, and method, for making an explicit independent copy of a value, often with a heap allocation. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Closure</dt><dd>An anonymous function that can capture variables from its surroundings, written <code>|args| body</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>compile_fail</dt><dd>A documentation test that passes only if its code fails to compile. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>const</dt><dd>A named value fixed at compile time, with its type written out. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Consumer</dt><dd>An iterator method that runs the iterator to produce a result, such as <code>sum</code> or <code>collect</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>Copy</dt><dd>A marker trait for types whose values are duplicated bit for bit on assignment, leaving both usable. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Crate</dt><dd>The unit the compiler builds: a binary (an executable) or a library. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>crates.io</dt><dd>The public registry of Rust crates. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd></dl>
+<dl class="terms"><dt>Cancellation</dt><dd>Stopping async work by dropping its future, as <code>timeout</code> and <code>select!</code> do. <a class="ref" href="#chapter-18-async">Ch. 18</a></dd><dt>Capture</dt><dd>A closure's use of a variable from where it was written, by reference, mutable reference or value. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>Cargo</dt><dd>Rust's build tool and package manager. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>Centavo</dt><dd>One hundredth of a Philippine peso; the unit the POS stores money in. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Channel</dt><dd>A queue between threads: values sent at one end come out of the other, moving ownership. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>Character boundary</dt><dd>A byte position in a string where a character starts; string slices must begin and end on one. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Check digit</dt><dd>A digit computed from the others so that most misreadings are detected. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>clap</dt><dd>The most used crate for parsing command-line arguments, with a derive that turns a struct into a parser. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Clone</dt><dd>The trait, and method, for making an explicit independent copy of a value, often with a heap allocation. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Closure</dt><dd>An anonymous function that can capture variables from its surroundings, written <code>|args| body</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>compile_fail</dt><dd>A documentation test that passes only if its code fails to compile. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>const</dt><dd>A named value fixed at compile time, with its type written out. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Consumer</dt><dd>An iterator method that runs the iterator to produce a result, such as <code>sum</code> or <code>collect</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>Copy</dt><dd>A marker trait for types whose values are duplicated bit for bit on assignment, leaving both usable. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Crate</dt><dd>The unit the compiler builds: a binary (an executable) or a library. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>crates.io</dt><dd>The public registry of Rust crates. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd></dl>
 <h2 class="sec" id="gloss-D"><span class="n"></span>D</h2>
 <dl class="terms"><dt>Dangling reference</dt><dd>A reference to memory that has been freed; Rust's compiler rejects every program that could create one. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd><dt>Data race</dt><dd>Two threads accessing the same data at the same time, at least one writing, without synchronisation. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>Deadlock</dt><dd>Threads each waiting for a lock another holds, so none can proceed. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>Deep copy</dt><dd>A copy that duplicates the heap data too, not only the pointer to it. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Default method</dt><dd>A trait method with a body, which implementations get for free and may override. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Dereference</dt><dd>Following a reference to the value it points to, written <code>*r</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Deserialize</dt><dd>The serde trait for building a Rust value from data such as a CSV row or JSON. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Display</dt><dd>The standard trait for formatting a value for people with <code>{}</code>. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Documentation test</dt><dd>A code example in a doc comment that <code>cargo test</code> compiles and runs. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Drop</dt><dd>Ending a value's life when its owner goes out of scope; also the trait whose method runs at that moment. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Dynamic dispatch</dt><dd>Choosing which method implementation to call at run time, through a table of function pointers. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd></dl>
 <h2 class="sec" id="gloss-E"><span class="n"></span>E</h2>
 <dl class="terms"><dt>EAN-13</dt><dd>The 13-digit retail barcode; the last digit is a check digit computed from the first twelve. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Edition</dt><dd>A set of language changes a project opts into (2015, 2018, 2021, 2024); crates of different editions work together. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>Elision rules</dt><dd>The three rules by which the compiler fills in lifetimes that aren't written. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd><dt>Entry API</dt><dd>The <code>entry(key)</code> method of maps, which gives access to a key's slot whether or not it's filled. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Enum</dt><dd>A type whose value is exactly one of a fixed list of variants. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Error source</dt><dd>The underlying error that caused another, linked so the whole chain can be reported. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Error type</dt><dd>A type describing what went wrong; it implements <code>std::error::Error</code> and <code>Display</code>. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Exhaustive</dt><dd>Covering every possible value; required of every <code>match</code>. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Exit code</dt><dd>The number a program returns to whatever ran it: 0 for success, non-zero for failure. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Expression</dt><dd>Code that produces a value, such as <code>a * b</code> or a block whose last line has no semicolon. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd></dl>
 <h2 class="sec" id="gloss-F"><span class="n"></span>F</h2>
-<dl class="terms"><dt>Feature</dt><dd>An optional part of a crate, switched on in the dependency line. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd><dt>Fn, FnMut, FnOnce</dt><dd>The traits for closures that only read, that change, or that consume what they captured. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>From</dt><dd>The standard trait for converting one type into another; implementing it provides <code>Into</code>. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd></dl>
+<dl class="terms"><dt>Feature</dt><dd>An optional part of a crate, switched on in the dependency line. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd><dt>Fn, FnMut, FnOnce</dt><dd>The traits for closures that only read, that change, or that consume what they captured. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>From</dt><dd>The standard trait for converting one type into another; implementing it provides <code>Into</code>. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Future</dt><dd>A value representing work that will produce a result later; it does nothing until polled, usually by <code>.await</code>. <a class="ref" href="#chapter-18-async">Ch. 18</a></dd></dl>
 <h2 class="sec" id="gloss-G"><span class="n"></span>G</h2>
 <dl class="terms"><dt>Generic</dt><dd>Code written with type parameters, so that it works for many types. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Guard</dt><dd>An <code>if</code> condition added to a <code>match</code> arm that must also hold for the arm to run. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-H"><span class="n"></span>H</h2>
@@ -7092,13 +7525,11 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 <h2 class="sec" id="gloss-Q"><span class="n"></span>Q</h2>
 <dl class="terms"><dt>Question mark operator</dt><dd><code>?</code>: unwraps an <code>Ok</code>, or returns the <code>Err</code> from the current function, converted with <code>From</code>. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd></dl>
 <h2 class="sec" id="gloss-R"><span class="n"></span>R</h2>
-<dl class="terms"><dt>RAII</dt><dd>Resource acquisition is initialisation: tying a resource's release to the end of its owner's life. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Range</dt><dd>A sequence of values written <code>a..b</code> (excluding <code>b</code>) or <code>a..=b</code> (including it). <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Rc</dt><dd>A reference-counted pointer for shared, read-only ownership within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Re-export</dt><dd>Making an item available under another path with <code>pub use</code>. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd><dt>RefCell</dt><dd>A container that provides interior mutability within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Reference</dt><dd>A pointer to a value that doesn't own it, written <code>&amp;T</code> or <code>&amp;mut T</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Reference counting</dt><dd>Tracking how many owners share a value, and freeing it when the count reaches zero. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Required method</dt><dd>A trait method without a body, which every implementation must provide. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Result</dt><dd>The standard enum <code>Ok(T)</code> or <code>Err(E)</code>, returned by functions that can fail. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Rust</dt><dd>A compiled, statically typed systems language that is memory-safe without a garbage collector. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rust-analyzer</dt><dd>The language server that gives editors Rust errors, types and completion as you type. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rustup</dt><dd>The official installer and manager for Rust toolchains, components and targets. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd></dl>
+<dl class="terms"><dt>RAII</dt><dd>Resource acquisition is initialisation: tying a resource's release to the end of its owner's life. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Range</dt><dd>A sequence of values written <code>a..b</code> (excluding <code>b</code>) or <code>a..=b</code> (including it). <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Rc</dt><dd>A reference-counted pointer for shared, read-only ownership within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Re-export</dt><dd>Making an item available under another path with <code>pub use</code>. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd><dt>RefCell</dt><dd>A container that provides interior mutability within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Reference</dt><dd>A pointer to a value that doesn't own it, written <code>&amp;T</code> or <code>&amp;mut T</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Reference counting</dt><dd>Tracking how many owners share a value, and freeing it when the count reaches zero. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Required method</dt><dd>A trait method without a body, which every implementation must provide. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Result</dt><dd>The standard enum <code>Ok(T)</code> or <code>Err(E)</code>, returned by functions that can fail. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Runtime</dt><dd>The library that runs futures: polls them, and wakes them when what they wait for is ready. <a class="ref" href="#chapter-18-async">Ch. 18</a></dd><dt>Rust</dt><dd>A compiled, statically typed systems language that is memory-safe without a garbage collector. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rust-analyzer</dt><dd>The language server that gives editors Rust errors, types and completion as you type. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rustup</dt><dd>The official installer and manager for Rust toolchains, components and targets. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
 <dl class="terms"><dt>Scope</dt><dd>The region of code, usually a block, in which a variable exists. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Scoped thread</dt><dd>A thread spawned in <code>thread::scope</code>, guaranteed to finish before the scope ends, and so allowed to borrow. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>Send, Sync</dt><dd>Marker traits for types that can be moved to, or shared between, threads. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>serde</dt><dd>The framework for serialising Rust values into data formats and deserialising them back. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Shadowing</dt><dd>Declaring a new variable with the same name as an earlier one, which it hides from then on. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Shared reference</dt><dd>An <code>&amp;T</code>: many may exist at once; none may change the value. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>should_panic</dt><dd>An attribute for a test that passes only if the code panics. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Shrinking</dt><dd>Reducing a failing generated input to the simplest one that still fails. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Slice</dt><dd>A reference to a run of elements in a collection, such as <code>&amp;[Line]</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Smart pointer</dt><dd>A type that points to data it owns and adds behaviour, such as <code>Box</code>, <code>Rc</code>, <code>String</code> and <code>Vec</code>. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Stack</dt><dd>Memory for each function's local, fixed-size values; freed all at once when the function returns. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Standard error</dt><dd>The output stream for error messages, separate from standard output so the two can be redirected separately. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Statement</dt><dd>Code that does something and produces no value; ends with a semicolon. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>String slice</dt><dd>An <code>&amp;str</code>: borrowed UTF-8 text, owned by a <code>String</code> or built into the program. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Struct</dt><dd>A type made of named fields. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Struct update syntax</dt><dd><code>..other</code> at the end of a struct expression: take the remaining fields from <code>other</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Subcommand</dt><dd>A command within a command, such as <code>till ring</code>, modelled as an enum variant. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd></dl>
-<h2 class="sec" id="gloss-#"><span class="n"></span>#</h2>
-<dl class="terms"><dt>'static</dt><dd>The lifetime of the whole program run; the lifetime of string literals. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd></dl>
 <h2 class="sec" id="gloss-T"><span class="n"></span>T</h2>
-<dl class="terms"><dt>thiserror</dt><dd>A crate whose <code>#[derive(Error)]</code> writes the boilerplate of an error type. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Thread</dt><dd>A path of execution that runs alongside the rest of the program. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>Trait</dt><dd>A named set of methods that types can implement, like an interface. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Trait bound</dt><dd>A requirement that a type parameter implement a trait, such as <code>T: PartialOrd</code>. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Trait object</dt><dd>A value of type <code>dyn Trait</code> behind a pointer, whose methods are found at run time. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Tuple</dt><dd>A fixed-size group of values of possibly different types, such as <code>(i64, bool)</code>. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Tuple struct</dt><dd>A struct whose fields have no names, read as <code>.0</code>, <code>.1</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Turbofish</dt><dd>The syntax <code>::&lt;T&gt;</code> for naming a type parameter explicitly at a call. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Type alias</dt><dd>A new name for an existing type, declared with <code>type</code>. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Type parameter</dt><dd>A placeholder for a type, such as <code>T</code> in <code>fn largest&lt;T&gt;</code>. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd></dl>
+<dl class="terms"><dt>Task</dt><dd>A future spawned to run independently on the runtime, like a very light thread. <a class="ref" href="#chapter-18-async">Ch. 18</a></dd><dt>thiserror</dt><dd>A crate whose <code>#[derive(Error)]</code> writes the boilerplate of an error type. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Thread</dt><dd>A path of execution that runs alongside the rest of the program. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>Tokio</dt><dd>The most widely used async runtime for Rust, with timers, networking, channels and tasks. <a class="ref" href="#chapter-18-async">Ch. 18</a></dd><dt>Trait</dt><dd>A named set of methods that types can implement, like an interface. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Trait bound</dt><dd>A requirement that a type parameter implement a trait, such as <code>T: PartialOrd</code>. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Trait object</dt><dd>A value of type <code>dyn Trait</code> behind a pointer, whose methods are found at run time. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Tuple</dt><dd>A fixed-size group of values of possibly different types, such as <code>(i64, bool)</code>. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Tuple struct</dt><dd>A struct whose fields have no names, read as <code>.0</code>, <code>.1</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Turbofish</dt><dd>The syntax <code>::&lt;T&gt;</code> for naming a type parameter explicitly at a call. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Type alias</dt><dd>A new name for an existing type, declared with <code>type</code>. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Type parameter</dt><dd>A placeholder for a type, such as <code>T</code> in <code>fn largest&lt;T&gt;</code>. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd></dl>
 <h2 class="sec" id="gloss-U"><span class="n"></span>U</h2>
 <dl class="terms"><dt>Unit test</dt><dd>A <code>#[test]</code> function next to the code it tests, compiled only for testing. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Unit type</dt><dd><code>()</code>, the type of "no value", returned by functions that return nothing. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>UTF-8</dt><dd>The text encoding Rust strings use, in which each character takes one to four bytes. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-V"><span class="n"></span>V</h2>
@@ -7149,6 +7580,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 <ol class="answers"><li><p class="q">How does clap know that <code>barcode</code> must be a number, and what happens if the user types <code>till check twelve</code>?</p><p>From the field's type, <code>u64</code>. clap tries to parse the argument as one, fails, prints an error saying the value is invalid, and exits with code 2, before any of your code runs.</p></li><li><p class="q">Why does <code>load_prices</code> take <code>impl Read</code> instead of a path?</p><p>So that the same function reads from a file, from standard input, or from a string in a test, without touching the disk. The caller decides where the bytes come from.</p></li><li><p class="q">A nightly script runs <code>till ring …</code>. Why does it matter that a missing price list gives exit code 1 rather than 0?</p><p>Scripts decide what to do next from the exit code, not from reading messages. With 0, the script would carry on as if the sale was priced; with 1, it can stop, retry or alert someone.</p></li><li><p class="q">What did serde do with the row <code>4800001112223,"Tablea, 100 g",120.00</code>, and why is its error message good?</p><p>It split the quoted name correctly (the comma inside quotes is part of the name), then failed to parse <code>120.00</code> as an <code>i64</code>. The message gives the record, line, byte and field number, and the cause, so the owner can find and fix the cell.</p></li><li><p class="q">Why print errors with <code>eprintln!</code> and receipts with <code>println!</code>?</p><p>They go to different streams. A user who runs <code>till ring … &gt; receipt.txt</code> gets only the receipt in the file and still sees errors on screen; a script can capture one without the other.</p></li><li><p class="q">Design: the owner wants <code>till report sales.csv</code> to print the day's totals by payment method. What would you add, and where?</p><p>A <code>Report { sales: PathBuf }</code> variant in the <code>Command</code> enum; a <code>SaleRow</code> struct with <code>#[derive(Deserialize)]</code>; a library function <code>totals_by_method(impl Read) -&gt; Result&lt;BTreeMap&lt;String, i64&gt;&gt;</code> with tests; and in <code>run</code>, a new <code>match</code> arm that opens the file and prints the map. The compiler points at the <code>match</code> as soon as the variant exists.</p></li></ol>
 <h2 class="sec" id="ans17"><span class="n">17</span><a href="#chapter-17-threads">Concurrency with threads and channels</a></h2>
 <ol class="answers"><li><p class="q">Why does <code>thread::spawn(|| prices.iter().sum())</code> fail to compile, and what are two fixes?</p><p>The closure borrows <code>prices</code>, but the thread may outlive the function that owns it (<code>E0373</code>). Fix it with <code>move</code>, giving the thread ownership, or spawn inside <code>thread::scope</code>, where threads are joined before the scope ends and may borrow.</p></li><li><p class="q">The program in Section 17.2 with two threads each adding to <code>drawer</code> compiles in Java. What goes wrong there, and what does Rust do?</p><p>In Java both threads can read the same old value and each write its own sum, losing one sale: a data race that shows up only sometimes. Rust rejects it with <code>E0499</code>, two mutable borrows at once.</p></li><li><p class="q">When does the <code>for … in receiver</code> loop in the channel example end?</p><p>When the channel is empty and every sender has been dropped: each till thread's clone when its thread ends, and the original by <code>drop(sender)</code>.</p></li><li><p class="q">Why does <code>sell_from_tills</code> always sell exactly 1,000 units, never 1,001?</p><p>Each till checks the count and decrements it while holding the same lock guard, so no other till can read the count between the check and the change. The shelf can't go below zero, and every unit is sold once.</p></li><li><p class="q">What do <code>Send</code> and <code>Sync</code> mean, and why isn't <code>Rc</code> <code>Send</code>?</p><p><code>Send</code>: a value can be moved to another thread. <code>Sync</code>: a reference to it can be shared between threads. <code>Rc</code> changes its reference count with ordinary instructions, so two threads cloning or dropping clones at once could corrupt the count and free the data too early.</p></li><li><p class="q">Design: three tills record sales and a fourth thread writes them to disk. Channel or <code>Arc&lt;Mutex&lt;Vec&lt;Sale&gt;&gt;&gt;</code>?</p><p>A channel: each sale is produced by one till and consumed by the writer, so passing ownership fits exactly. Tills never wait for each other or for the disk, and there's no lock to hold too long. A shared vector would make tills contend for the lock while the writer copies it out.</p></li></ol>
+<h2 class="sec" id="ans18"><span class="n">18</span><a href="#chapter-18-async">Async Rust and Tokio</a></h2>
+<ol class="answers"><li><p class="q">What does <code>let f = terminal.authorise(38_500);</code> do, without <code>.await</code>?</p><p>It creates a future describing the authorisation, and nothing else: no sleep starts, no answer is computed. Only awaiting it (or spawning it as a task) runs it.</p></li><li><p class="q">Why did three 300 ms authorisations take 900 ms one after another, but 300 ms with <code>join!</code>, on the same single thread?</p><p>Awaiting them in turn waits for each before starting the next. <code>join!</code> starts all three; each pauses at its sleep, and the runtime resumes each when its timer fires, so the three waits overlap. No extra thread is needed because nothing is computing, only waiting.</p></li><li><p class="q">Your async server slows to a crawl when one request generates a big report. What's the likely cause and fix?</p><p>The report is CPU-heavy code running on a runtime thread without awaiting, so other tasks on that thread can't run. Move it to <code>tokio::task::spawn_blocking</code> (or a thread pool) and await its result.</p></li><li><p class="q">Why does spawning a task that holds a <code>std::sync::MutexGuard</code> across <code>.await</code> fail to compile, and what are two fixes?</p><p><code>tokio::spawn</code> requires a <code>Send</code> future, and a future that keeps a standard <code>MutexGuard</code> alive across an await point isn't <code>Send</code>. Fix: end the guard before the <code>.await</code> (a separate block), or use <code>tokio::sync::Mutex</code> if the lock must be held while awaiting.</p></li><li><p class="q">A card payment hits its 500 ms timeout. Is it safe to charge the card again straight away?</p><p>No. The timeout only stopped the till from waiting; the bank may have approved the payment after the till gave up. Ask the terminal for the transaction's status first (or use an idempotency key), or the customer may pay twice.</p></li><li><p class="q">Async or threads: (a) a server talking to 500 tills; (b) summing a year of sales once a night?</p><p>(a) Async: almost all the time is spent waiting on 500 network connections, and tasks are cheap. (b) Threads (or a single thread): it's pure calculation, so async adds nothing; parallelise with scoped threads or <code>rayon</code> if it's slow.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 1 · Rust from the Ground Up</span><span>by Jefrey Romel Tagunicar</span></footer>
