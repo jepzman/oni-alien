@@ -80,6 +80,19 @@ case "$scenario" in
     ls -la "$XDG_DATA_HOME"/dev.rustworkshop.till >&2
     rm -rf "$XDG_DATA_HOME"
     ;;
+  ch07)
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    # A settings file naming a printer device that isn't plugged in: the sale is saved, the print fails visibly.
+    export XDG_DATA_HOME="$(mktemp -d)" XDG_CONFIG_HOME="$(mktemp -d)"
+    mkdir -p "$XDG_CONFIG_HOME/dev.rustworkshop.till"
+    printf '{ "printer": "/dev/usb/lp9", "receiptWidth": 32 }\n' > "$XDG_CONFIG_HOME/dev.rustworkshop.till/settings.json"
+    with_till "$ws/target/debug/pos-till" "
+      tap 100 185; tap 440 185
+      xdotool mousemove 780 558 click 1; sleep 1.5
+      xdotool mousemove 0 0
+      shot '$out/ch07-printer-failed.png'"
+    rm -rf "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+    ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac
 echo "wrote $out/$scenario-*.png"

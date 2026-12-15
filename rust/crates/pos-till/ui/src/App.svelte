@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import {
-    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, onPrinter, removeLine, scan, setQuantity,
-    type CartView, type CheckoutView, type CommandError, type DaySummary, type PrinterEvent, type ProductView,
+    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity,
+    type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type PrinterEvent, type ProductView,
   } from "./lib/api";
 
   let products = $state<ProductView[]>([]);
@@ -12,6 +12,7 @@
   let receipt = $state<CheckoutView | null>(null);
   let printer = $state<PrinterEvent | null>(null);
   let today = $state<DaySummary | null>(null);
+  let hardware = $state<HardwareInfo | null>(null);
   let scanBox: HTMLInputElement;
   let stopListening: (() => void) | undefined;
 
@@ -21,6 +22,7 @@
     products = await catalogue();
     cart = await clearCart();
     today = await daySummary(); // from the database: survives a restart
+    hardware = await hardwareInfo();
     scanBox.focus();
   });
   onDestroy(() => stopListening?.());
@@ -64,12 +66,17 @@
 <main>
   <section class="products">
     {#if today}
-      <p class="today">Today: {today.sales} {today.sales === 1 ? "sale" : "sales"} · ₱{today.total}</p>
+      <p class="today">Today: {today.sales} {today.sales === 1 ? "sale" : "sales"} · ₱{today.total}
+        {#if hardware}· {hardware.printer}, {hardware.receiptWidth} columns{/if}</p>
     {/if}
     <h1>Kape't Tinapay
       {#if printer}
         <span class="printer {printer.status}">
-          {printer.status === "printing" ? "Printing" : "Printed"} invoice {printer.invoiceNumber}
+          {#if printer.status === "failed"}
+            Invoice {printer.invoiceNumber} not printed: {printer.reason}
+          {:else}
+            {printer.status === "printing" ? "Printing" : "Printed"} invoice {printer.invoiceNumber}
+          {/if}
         </span>
       {/if}
     </h1>
@@ -159,6 +166,7 @@
   .printer { margin-left: 12px; font-size: 13px; font-weight: 600; padding: 4px 10px; border-radius: 999px; vertical-align: middle; }
   .printer.printing { background: #fff4c2; color: #5a4a00; }
   .printer.printed { background: #e3f1e7; color: #2b6e45; }
+  .printer.failed { background: #fbeadc; color: #8a3208; display: inline-block; margin: 6px 0 0; }
   .actions { display: grid; grid-template-columns: 1fr 2fr; gap: 10px; margin-top: 12px; }
   .actions .clear { margin-top: 0; }
   .secondary { padding: 12px; font: inherit; border: 1px solid #5c544c; border-radius: 8px; background: none; color: inherit; }

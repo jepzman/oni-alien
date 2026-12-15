@@ -229,7 +229,12 @@ impl Till {
     // ANCHOR: checkout
     /// Turns the cart into a numbered invoice and empties the cart, ready for the next customer.
     /// Printing is not done here: it's slow, and happens in the background (lib.rs).
-    pub fn checkout(&mut self, hour: u8, minute: u8) -> Result<(Invoice, CheckoutView), TillError> {
+    pub fn checkout(
+        &mut self,
+        hour: u8,
+        minute: u8,
+        width: usize,
+    ) -> Result<(Invoice, CheckoutView), TillError> {
         if self.cart.is_empty() {
             return Err(TillError::EmptySale);
         }
@@ -246,7 +251,7 @@ impl Till {
         let view = CheckoutView {
             invoice_number: invoice.number_text(),
             total: invoice.amounts.amount_due.to_string(),
-            receipt: render(&invoice, 32),
+            receipt: render(&invoice, width.max(32)),
         };
         Ok((invoice, view))
     }
@@ -339,9 +344,9 @@ mod tests {
     #[test]
     fn checkout_numbers_the_invoice_and_empties_the_cart() {
         let mut till = Till::new();
-        assert_eq!(till.checkout(9, 42).unwrap_err(), TillError::EmptySale);
+        assert_eq!(till.checkout(9, 42, 32).unwrap_err(), TillError::EmptySale);
         till.add(0).unwrap();
-        let (_, first) = till.checkout(9, 42).unwrap();
+        let (_, first) = till.checkout(9, 42, 32).unwrap();
         assert_eq!(
             (first.invoice_number.as_str(), first.total.as_str()),
             ("0000001024", "150.00")
@@ -349,7 +354,10 @@ mod tests {
         assert!(first.receipt.contains("INVOICE"));
         assert!(till.cart_view().lines.is_empty());
         till.add(1).unwrap();
-        assert_eq!(till.checkout(9, 50).unwrap().1.invoice_number, "0000001025");
+        assert_eq!(
+            till.checkout(9, 50, 32).unwrap().1.invoice_number,
+            "0000001025"
+        );
     }
     // ANCHOR_END: tests
 }

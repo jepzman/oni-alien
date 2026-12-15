@@ -7,10 +7,11 @@ import type { CartView } from "./bindings/CartView";
 import type { CheckoutView } from "./bindings/CheckoutView";
 import type { CommandError } from "./bindings/CommandError";
 import type { DaySummary } from "./bindings/DaySummary";
+import type { HardwareInfo } from "./bindings/HardwareInfo";
 import type { PrinterEvent } from "./bindings/PrinterEvent";
 import type { ProductView } from "./bindings/ProductView";
 
-export type { CartView, CheckoutView, CommandError, DaySummary, PrinterEvent, ProductView };
+export type { CartView, CheckoutView, CommandError, DaySummary, HardwareInfo, PrinterEvent, ProductView };
 
 export const catalogue = () => invoke<ProductView[]>("catalogue");
 export const addToCart = (id: number) => invoke<CartView>("add_to_cart", { id });
@@ -21,6 +22,7 @@ export const removeLine = (index: number) => invoke<CartView>("remove_line", { i
 export const clearCart = () => invoke<CartView>("clear_cart");
 export const checkout = () => invoke<CheckoutView>("checkout");
 export const daySummary = () => invoke<DaySummary>("day_summary");
+export const hardwareInfo = () => invoke<HardwareInfo>("hardware_info");
 
 /** Calls `handler` for every "printer" event from Rust; returns the function that stops listening. */
 export const onPrinter = (handler: (event: PrinterEvent) => void): Promise<UnlistenFn> =>

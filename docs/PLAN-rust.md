@@ -272,6 +272,11 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
 - `scripts/rust_outputs.py` also replays `session/*.sh` terminal sessions (`! ` = expected to fail, `@ ` = hidden
   setup), and its `--check` ignores timings, thread ids and the order of parallel test lines.
   `{{output name lines=N}}` shows only the first N lines of a long error.
+- Book 2 sessions run against the chapter's own snapshot: `rust_outputs.py` builds a temporary workspace in which
+  `crates/pos-till` is `rust/book2/chNN/snapshot` (other crates linked, builds share `rust/target`), so ch. 3's
+  `cargo test` shows ch. 3's two tests, not today's eighteen. Take the snapshot **before** capturing outputs.
+- Ch. 7 (hardware) wrote ESC/POS bytes and a `Printer` trait; **no physical printer was tested** (the chapter says
+  so). CPA question 11 added: must a reprinted receipt be marked or recorded? The till doesn't reprint until answered.
 
 ### How a Rust Workshop chapter is built
 

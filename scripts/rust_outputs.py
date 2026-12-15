@@ -11,6 +11,8 @@ For each chapter crate in rust/book<N>/ch<NN>/:
     "! " is expected to fail (a compiler error shown on purpose); a line starting with "@ " is run but left out of the
     transcript (setup, such as writing a file). The folder appears as ~/workshop. Its bin/ folder is on PATH, and
     $WORKSHOP_RUST is the rust/ workspace, so a hidden setup line can build a workshop binary and link it there.
+    In Book 2, whose chapters grow one app (crates/pos-till), $WORKSHOP_RUST is instead a copy of the workspace in
+    which pos-till is the chapter's snapshot/, so each chapter's output shows the till as it was in that chapter.
 Saved to content/rust/<book key>/out/ch<NN>-<name>.txt. The chapters include them with {{output ch05-<name>}}.
 
     python3 scripts/rust_outputs.py           # run everything and save
@@ -24,7 +26,9 @@ import os
 import re
 import subprocess
 import sys
+import shutil
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,7 +58,32 @@ def run(cmd, cwd):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env={**os.environ, "CARGO_TERM_COLOR": "never"})
 
 
-def session(script):
+@contextmanager
+def snapshot_workspace(snapshot):
+    """A temporary rust/ workspace whose crates/pos-till is `snapshot` (Book 2's till as one chapter left it).
+    Everything else is linked to the real workspace, and builds share its target/ folder."""
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp) / "rust"
+        ws.mkdir()
+        for entry in RUST.iterdir():
+            if entry.name in ("crates", "target"):
+                continue
+            if entry.name == "Cargo.lock":
+                shutil.copy(entry, ws / entry.name)  # cargo may rewrite it
+            else:
+                (ws / entry.name).symlink_to(entry)
+        (ws / "crates").mkdir()
+        for crate in (RUST / "crates").iterdir():
+            if crate.name != "pos-till":
+                (ws / "crates" / crate.name).symlink_to(crate)
+        till, live = ws / "crates" / "pos-till", RUST / "crates" / "pos-till"
+        shutil.copytree(snapshot, till)
+        (till / "icons").symlink_to(live / "icons")
+        (till / "ui" / "node_modules").symlink_to(live / "ui" / "node_modules")
+        yield ws
+
+
+def session(script, workspace=RUST):
     """Replays a session/<name>.sh file in a fresh folder and returns the transcript."""
     lines = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -68,17 +97,19 @@ def session(script):
             if not hidden:
                 lines.append(f"$ {cmd}")
             if cmd.startswith("cd "):
-                target = cmd[3:].strip().replace("$WORKSHOP_RUST", str(RUST))
+                target = cmd[3:].strip().replace("$WORKSHOP_RUST", str(workspace))
                 cwd = (cwd / target).resolve()
                 continue
-            env = {**os.environ, "CARGO_TERM_COLOR": "never", "WORKSHOP_RUST": str(RUST),
+            env = {**os.environ, "CARGO_TERM_COLOR": "never", "WORKSHOP_RUST": str(workspace),
                    "PATH": f"{Path(tmp) / 'bin'}:{os.environ['PATH']}"}
+            if workspace != RUST:  # a snapshot workspace builds into the real target/ folder
+                env["CARGO_TARGET_DIR"] = str(RUST / "target")
             r = subprocess.run(["bash", "-c", cmd], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                env=env)
             if (r.returncode != 0) != expect_fail:
                 sys.exit(f"{script}: `{cmd}` exited with {r.returncode}:\n{r.stdout}")
             out = r.stdout.replace(str(Path(tmp).resolve()), "~/workshop").replace(tmp, "~/workshop")
-            out = out.replace(str(RUST), "~/oni-alien/rust").rstrip("\n")
+            out = out.replace(str(workspace), "~/oni-alien/rust").replace(str(RUST), "~/oni-alien/rust").rstrip("\n")
             if out and not hidden:
                 lines.append(out)
     return "\n".join(lines) + "\n"
@@ -92,8 +123,14 @@ def outputs():
         yield out_dir / "TOOLCHAIN", version + "\n"
         for ch in sorted((RUST / folder).glob("ch[0-9][0-9]")):
             if not (ch / "Cargo.toml").exists():  # Book 2's chapters grow one app: sessions only
-                for sh in sorted((ch / "session").glob("*.sh")):
-                    yield out_dir / f"{ch.name}-{sh.stem}.txt", session(sh)
+                scripts = sorted((ch / "session").glob("*.sh"))
+                if scripts and (ch / "snapshot").is_dir():
+                    with snapshot_workspace(ch / "snapshot") as ws:
+                        texts = [session(sh, ws) for sh in scripts]
+                else:
+                    texts = [session(sh) for sh in scripts]
+                for sh, text in zip(scripts, texts):
+                    yield out_dir / f"{ch.name}-{sh.stem}.txt", text
                 continue
             package = run(["cargo", "pkgid"], ch).stdout.strip().split("#")[1].split("@")[0]
             for ex in sorted((ch / "examples").glob("*.rs")):

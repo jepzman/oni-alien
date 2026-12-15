@@ -3,4 +3,4 @@
 /**
  * Sent from Rust to the page while a receipt prints, as the "printer" event.
  */
-export type PrinterEvent = { "status": "printing", invoiceNumber: string, } | { "status": "printed", invoiceNumber: string, };
+export type PrinterEvent = { "status": "printing", invoiceNumber: string, } | { "status": "printed", invoiceNumber: string, } | { "status": "failed", invoiceNumber: string, reason: string, };

@@ -79,6 +79,8 @@ the answer and the date here; then set the row's status to **confirmed (CPA, dat
    account** (debit), and output VAT payable? Is that how the discount should be booked so it can be claimed as a
    deduction (RR 7-2010)? (Book 1 ch. 24)
 10. Rounding: is half away from zero, to the centavo, acceptable on invoices and in the books? (Book 1 ch. 21)
+11. When a receipt fails to print and is printed again, must the reprint be marked as a copy or reprint, and must the
+    reprint be recorded (in the e-journal or elsewhere)? (Book 2 ch. 7)
 
 ## 5. Sources read (2026-12-15)
 

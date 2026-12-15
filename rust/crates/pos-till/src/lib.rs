@@ -1,14 +1,14 @@
 //! The till as a Tauri app. The commands are thin: each locks the till's state, calls one method of
 //! `Till`, and returns what the screen needs, or an error the screen can show.
 use std::sync::Mutex;
-use std::time::Duration;
 
-use pos_core::Invoice;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+pub mod hardware;
 pub mod store;
 pub mod till;
+use hardware::{Printer, Settings, escpos};
 use store::Store;
 use till::{CartView, CheckoutView, ProductView, Till, TillError};
 
@@ -127,8 +127,16 @@ fn clear_cart(till: State<'_, Mutex<Till>>) -> CartView {
     rename_all_fields = "camelCase"
 )]
 pub enum PrinterEvent {
-    Printing { invoice_number: String },
-    Printed { invoice_number: String },
+    Printing {
+        invoice_number: String,
+    },
+    Printed {
+        invoice_number: String,
+    },
+    Failed {
+        invoice_number: String,
+        reason: String,
+    },
 }
 // ANCHOR_END: events
 
@@ -139,31 +147,49 @@ async fn checkout(
     app: AppHandle,
     till: State<'_, Mutex<Till>>,
     store: State<'_, Store>,
+    settings: State<'_, Settings>,
 ) -> Result<CheckoutView, CommandError> {
     let (invoice, view) = {
         let mut till = till.lock().expect("till state poisoned");
-        till.checkout(9, 42)? // the till uses Book 1's sample date until chapter 12 gives it a clock
+        till.checkout(9, 42, settings.receipt_width)? // the till uses Book 1's sample date until chapter 12 gives it a clock
     }; // the lock is released here, before anything slow happens
     store
         .save_sale(&invoice, &view.receipt)
         .await
         .map_err(CommandError::storage)?; // saved before we say "done"
-    tauri::async_runtime::spawn_blocking(move || print_receipt(&app, &invoice));
+    let (number, receipt, drawer) = (
+        invoice.number_text(),
+        view.receipt.clone(),
+        settings.open_drawer,
+    );
+    tauri::async_runtime::spawn_blocking(move || print_receipt(&app, number, &receipt, drawer));
     Ok(view)
 }
 
-/// Stands in for the receipt printer until chapter 7: takes as long as a real one, and reports progress.
-fn print_receipt(app: &AppHandle, invoice: &Invoice) {
-    let invoice_number = invoice.number_text();
+// ANCHOR: print
+/// Sends the receipt to whichever printer the settings chose, and reports how it went.
+fn print_receipt(app: &AppHandle, invoice_number: String, receipt: &str, open_drawer: bool) {
     let _ = app.emit(
         "printer",
         PrinterEvent::Printing {
             invoice_number: invoice_number.clone(),
         },
     );
-    std::thread::sleep(Duration::from_millis(1_500));
-    let _ = app.emit("printer", PrinterEvent::Printed { invoice_number });
+    let printer = app.state::<Mutex<Box<dyn Printer>>>();
+    let result = printer
+        .lock()
+        .expect("printer state poisoned")
+        .print(&escpos::receipt(receipt, open_drawer));
+    let event = match result {
+        Ok(()) => PrinterEvent::Printed { invoice_number },
+        Err(error) => PrinterEvent::Failed {
+            invoice_number,
+            reason: error.to_string(),
+        },
+    };
+    let _ = app.emit("printer", event);
 }
+// ANCHOR_END: print
 // ANCHOR_END: checkout
 
 // ANCHOR: summary
@@ -193,6 +219,32 @@ async fn day_summary(store: State<'_, Store>) -> Result<DaySummary, CommandError
 }
 // ANCHOR_END: summary
 
+// ANCHOR: hardware_info
+/// What the till is connected to, for its header.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareInfo {
+    pub printer: String,
+    pub receipt_width: u32,
+}
+
+#[tauri::command]
+fn hardware_info(
+    printer: State<'_, Mutex<Box<dyn Printer>>>,
+    settings: State<'_, Settings>,
+) -> HardwareInfo {
+    HardwareInfo {
+        printer: printer.lock().expect("printer state poisoned").describe(),
+        receipt_width: settings.receipt_width as u32,
+    }
+}
+// ANCHOR_END: hardware_info
+
 // ANCHOR: run
 pub fn run() {
     tauri::Builder::default()
@@ -209,6 +261,10 @@ pub fn run() {
             })?;
             app.manage(Mutex::new(Till::from_parts(catalogue, next)));
             app.manage(store);
+            // Settings live in the config folder; the printer they name becomes managed state too.
+            let settings = Settings::load(&app.path().app_config_dir()?.join("settings.json"));
+            app.manage(Mutex::new(settings.printer()));
+            app.manage(settings);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -219,7 +275,8 @@ pub fn run() {
             remove_line,
             clear_cart,
             checkout,
-            day_summary
+            day_summary,
+            hardware_info
         ])
         .run(tauri::generate_context!())
         .expect("error while running the till");
@@ -251,7 +308,7 @@ mod tests {
 
         let mut till = Till::from_parts(store.catalogue().await.unwrap(), 1_024);
         till.add(0).unwrap();
-        let (invoice, view) = till.checkout(9, 42).unwrap();
+        let (invoice, view) = till.checkout(9, 42, 32).unwrap();
         store.save_sale(&invoice, &view.receipt).await.unwrap();
 
         assert_eq!(store.next_invoice_number(1_024).await.unwrap(), 1_025);
