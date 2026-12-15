@@ -316,4 +316,53 @@ mod tests {
         assert_eq!((sales, total.to_string()), (1, "150.00".to_string()));
     }
     // ANCHOR_END: store_test
+
+    // ANCHOR: acl_test
+    /// Sends one IPC call from `page`, as the page's JavaScript would, and returns Tauri's answer.
+    fn call(
+        page: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+        cmd: &str,
+    ) -> Result<(), String> {
+        let request = tauri::webview::InvokeRequest {
+            cmd: cmd.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::default(),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        };
+        tauri::test::get_ipc_response(page, request)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn the_page_may_call_only_what_its_capability_grants() {
+        // The real tauri.conf.json and capabilities/, with a mock window system instead of a screen.
+        let app = tauri::test::mock_builder()
+            .invoke_handler(tauri::generate_handler![hardware_info])
+            .build(tauri::generate_context!(test = true))
+            .unwrap();
+        app.manage(Mutex::new(Settings::default().printer()));
+        app.manage(Settings::default());
+        let main = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let other = tauri::WebviewWindowBuilder::new(&app, "other", Default::default())
+            .build()
+            .unwrap();
+
+        assert_eq!(call(&main, "hardware_info"), Ok(())); // granted to "main"
+        let refused = [
+            call(&main, "plugin:path|resolve_directory"), // a core command the capability doesn't grant
+            call(&other, "hardware_info"),                // a window no capability names
+        ];
+        for answer in refused {
+            let message = answer.unwrap_err();
+            println!("refused: {message}");
+            assert!(message.contains("not allowed"), "{message}");
+        }
+    }
+    // ANCHOR_END: acl_test
 }

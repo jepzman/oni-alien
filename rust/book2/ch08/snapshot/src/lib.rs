@@ -1,0 +1,368 @@
+//! The till as a Tauri app. The commands are thin: each locks the till's state, calls one method of
+//! `Till`, and returns what the screen needs, or an error the screen can show.
+use std::sync::Mutex;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+pub mod hardware;
+pub mod store;
+pub mod till;
+use hardware::{Printer, Settings, escpos};
+use store::Store;
+use till::{CartView, CheckoutView, ProductView, Till, TillError};
+
+// ANCHOR: command_error
+/// What a failed command sends to the page: a kind the code can test, and a message for the cashier.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
+pub struct CommandError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
+#[serde(rename_all = "camelCase")]
+pub enum ErrorKind {
+    UnknownProduct,
+    NotABarcode,
+    MisreadBarcode,
+    UnknownBarcode,
+    NoSuchLine,
+    BadQuantity,
+    EmptySale,
+    InvoiceRefused,
+    Storage,
+}
+
+impl CommandError {
+    fn storage(error: sqlx::Error) -> CommandError {
+        CommandError {
+            kind: ErrorKind::Storage,
+            message: format!("the till's database failed: {error}"),
+        }
+    }
+}
+
+impl From<TillError> for CommandError {
+    fn from(error: TillError) -> CommandError {
+        let kind = match &error {
+            TillError::UnknownProduct(_) => ErrorKind::UnknownProduct,
+            TillError::NotABarcode(_) => ErrorKind::NotABarcode,
+            TillError::MisreadBarcode(_) => ErrorKind::MisreadBarcode,
+            TillError::UnknownBarcode(_) => ErrorKind::UnknownBarcode,
+            TillError::NoSuchLine(_) => ErrorKind::NoSuchLine,
+            TillError::BadQuantity(_) => ErrorKind::BadQuantity,
+            TillError::EmptySale => ErrorKind::EmptySale,
+            TillError::InvoiceRefused(_) => ErrorKind::InvoiceRefused,
+        };
+        CommandError {
+            kind,
+            message: error.to_string(),
+        }
+    }
+}
+
+type Answer = Result<CartView, CommandError>;
+// ANCHOR_END: command_error
+
+// ANCHOR: commands
+#[tauri::command]
+fn catalogue(till: State<'_, Mutex<Till>>) -> Vec<ProductView> {
+    till.lock().expect("till state poisoned").catalogue()
+}
+
+#[tauri::command]
+fn add_to_cart(id: usize, till: State<'_, Mutex<Till>>) -> Answer {
+    Ok(till.lock().expect("till state poisoned").add(id)?)
+}
+
+#[tauri::command]
+fn scan(code: String, till: State<'_, Mutex<Till>>) -> Answer {
+    Ok(till.lock().expect("till state poisoned").scan(&code)?)
+}
+
+#[tauri::command]
+fn set_quantity(index: usize, quantity: u32, till: State<'_, Mutex<Till>>) -> Answer {
+    Ok(till
+        .lock()
+        .expect("till state poisoned")
+        .set_quantity(index, quantity)?)
+}
+
+#[tauri::command]
+fn remove_line(index: usize, till: State<'_, Mutex<Till>>) -> Answer {
+    Ok(till
+        .lock()
+        .expect("till state poisoned")
+        .remove_line(index)?)
+}
+
+#[tauri::command]
+fn clear_cart(till: State<'_, Mutex<Till>>) -> CartView {
+    till.lock().expect("till state poisoned").clear()
+}
+// ANCHOR_END: commands
+
+// ANCHOR: events
+/// Sent from Rust to the page while a receipt prints, as the "printer" event.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PrinterEvent {
+    Printing {
+        invoice_number: String,
+    },
+    Printed {
+        invoice_number: String,
+    },
+    Failed {
+        invoice_number: String,
+        reason: String,
+    },
+}
+// ANCHOR_END: events
+
+// ANCHOR: checkout
+/// Issues the invoice, answers the page at once, and prints in the background.
+#[tauri::command]
+async fn checkout(
+    app: AppHandle,
+    till: State<'_, Mutex<Till>>,
+    store: State<'_, Store>,
+    settings: State<'_, Settings>,
+) -> Result<CheckoutView, CommandError> {
+    let (invoice, view) = {
+        let mut till = till.lock().expect("till state poisoned");
+        till.checkout(9, 42, settings.receipt_width)? // the till uses Book 1's sample date until chapter 12 gives it a clock
+    }; // the lock is released here, before anything slow happens
+    store
+        .save_sale(&invoice, &view.receipt)
+        .await
+        .map_err(CommandError::storage)?; // saved before we say "done"
+    let (number, receipt, drawer) = (
+        invoice.number_text(),
+        view.receipt.clone(),
+        settings.open_drawer,
+    );
+    tauri::async_runtime::spawn_blocking(move || print_receipt(&app, number, &receipt, drawer));
+    Ok(view)
+}
+
+// ANCHOR: print
+/// Sends the receipt to whichever printer the settings chose, and reports how it went.
+fn print_receipt(app: &AppHandle, invoice_number: String, receipt: &str, open_drawer: bool) {
+    let _ = app.emit(
+        "printer",
+        PrinterEvent::Printing {
+            invoice_number: invoice_number.clone(),
+        },
+    );
+    let printer = app.state::<Mutex<Box<dyn Printer>>>();
+    let result = printer
+        .lock()
+        .expect("printer state poisoned")
+        .print(&escpos::receipt(receipt, open_drawer));
+    let event = match result {
+        Ok(()) => PrinterEvent::Printed { invoice_number },
+        Err(error) => PrinterEvent::Failed {
+            invoice_number,
+            reason: error.to_string(),
+        },
+    };
+    let _ = app.emit("printer", event);
+}
+// ANCHOR_END: print
+// ANCHOR_END: checkout
+
+// ANCHOR: summary
+/// Today's sales so far, for the till's header.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
+pub struct DaySummary {
+    /// A count, so a u32: ts-rs would make an i64 a TypeScript `bigint`, but JSON delivers plain numbers.
+    pub sales: u32,
+    pub total: String,
+}
+
+#[tauri::command]
+async fn day_summary(store: State<'_, Store>) -> Result<DaySummary, CommandError> {
+    let (sales, total) = store
+        .day_summary("2026-12-15")
+        .await
+        .map_err(CommandError::storage)?;
+    Ok(DaySummary {
+        sales: u32::try_from(sales).unwrap_or(u32::MAX),
+        total: total.to_string(),
+    })
+}
+// ANCHOR_END: summary
+
+// ANCHOR: hardware_info
+/// What the till is connected to, for its header.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareInfo {
+    pub printer: String,
+    pub receipt_width: u32,
+}
+
+#[tauri::command]
+fn hardware_info(
+    printer: State<'_, Mutex<Box<dyn Printer>>>,
+    settings: State<'_, Settings>,
+) -> HardwareInfo {
+    HardwareInfo {
+        printer: printer.lock().expect("printer state poisoned").describe(),
+        receipt_width: settings.receipt_width as u32,
+    }
+}
+// ANCHOR_END: hardware_info
+
+// ANCHOR: run
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            // The database lives in the app's own data folder, named after its identifier.
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let url = format!("sqlite://{}", dir.join("till.db").display());
+            let (store, catalogue, next) = tauri::async_runtime::block_on(async {
+                let store = Store::open(&url).await?;
+                let catalogue = store.catalogue().await?;
+                let next = store.next_invoice_number(1_024).await?;
+                Ok::<_, sqlx::Error>((store, catalogue, next))
+            })?;
+            app.manage(Mutex::new(Till::from_parts(catalogue, next)));
+            app.manage(store);
+            // Settings live in the config folder; the printer they name becomes managed state too.
+            let settings = Settings::load(&app.path().app_config_dir()?.join("settings.json"));
+            app.manage(Mutex::new(settings.printer()));
+            app.manage(settings);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            catalogue,
+            add_to_cart,
+            scan,
+            set_quantity,
+            remove_line,
+            clear_cart,
+            checkout,
+            day_summary,
+            hardware_info
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running the till");
+}
+// ANCHOR_END: run
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ANCHOR: error_test
+    #[test]
+    fn errors_reach_the_page_as_kind_and_message() {
+        let error = CommandError::from(TillError::MisreadBarcode("4801000000031".into()));
+        let json = serde_json::to_string(&error).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"misreadBarcode","message":"barcode 4801000000031 was misread (wrong check digit): scan it again"}"#
+        );
+    }
+    // ANCHOR_END: error_test
+
+    // ANCHOR: store_test
+    #[tokio::test]
+    async fn sales_survive_in_the_store() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        assert_eq!(store.catalogue().await.unwrap().len(), 6); // seeded on first open
+        assert_eq!(store.next_invoice_number(1_024).await.unwrap(), 1_024);
+
+        let mut till = Till::from_parts(store.catalogue().await.unwrap(), 1_024);
+        till.add(0).unwrap();
+        let (invoice, view) = till.checkout(9, 42, 32).unwrap();
+        store.save_sale(&invoice, &view.receipt).await.unwrap();
+
+        assert_eq!(store.next_invoice_number(1_024).await.unwrap(), 1_025);
+        let (sales, total) = store.day_summary("2026-12-15").await.unwrap();
+        assert_eq!((sales, total.to_string()), (1, "150.00".to_string()));
+    }
+    // ANCHOR_END: store_test
+
+    // ANCHOR: acl_test
+    /// Sends one IPC call from `page`, as the page's JavaScript would, and returns Tauri's answer.
+    fn call(
+        page: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+        cmd: &str,
+    ) -> Result<(), String> {
+        let request = tauri::webview::InvokeRequest {
+            cmd: cmd.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::default(),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        };
+        tauri::test::get_ipc_response(page, request)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn the_page_may_call_only_what_its_capability_grants() {
+        // The real tauri.conf.json and capabilities/, with a mock window system instead of a screen.
+        let app = tauri::test::mock_builder()
+            .invoke_handler(tauri::generate_handler![hardware_info])
+            .build(tauri::generate_context!(test = true))
+            .unwrap();
+        app.manage(Mutex::new(Settings::default().printer()));
+        app.manage(Settings::default());
+        let main = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let other = tauri::WebviewWindowBuilder::new(&app, "other", Default::default())
+            .build()
+            .unwrap();
+
+        assert_eq!(call(&main, "hardware_info"), Ok(())); // granted to "main"
+        let refused = [
+            call(&main, "plugin:path|resolve_directory"), // a core command the capability doesn't grant
+            call(&other, "hardware_info"),                // a window no capability names
+        ];
+        for answer in refused {
+            let message = answer.unwrap_err();
+            println!("refused: {message}");
+            assert!(message.contains("not allowed"), "{message}");
+        }
+    }
+    // ANCHOR_END: acl_test
+}

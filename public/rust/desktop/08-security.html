@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Security: capabilities and the IPC boundary · Rust on the Desktop</title>
+<meta name="description" content="What the web page may ask the Rust side to do, and how Tauri&#x27;s capabilities and a content security policy enforce it.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=a44f5b230c">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 2</a> · <a href="index.html">Rust on the Desktop</a></span><span>Part II · Chapter 8</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · The till with Tauri</p>
+  <p class="chno">8</p>
+  <h1>Security: capabilities and the IPC boundary</h1>
+  <p class="promise">The till's screen is a web page, and web pages can be made to run code their authors never wrote. This chapter asks what such code could do to the till, and then makes the answer "very little". The till's commands get permissions of their own, the main window is granted exactly those and nothing else, a test proves the refusals, and a tampered product name shows why the page never builds HTML from data. Underneath it all is one rule: the page asks, Rust decides.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Describe what an attacker gains by running script in a Tauri page.</li><li>Give the app's own commands permissions, and grant them to one window in a capability.</li><li>Test that a window is refused what it wasn't granted.</li><li>Explain what the content security policy blocks, and why Svelte's escaping matters.</li><li>Design commands that validate their input and never trust the page with prices or totals.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="07-till-hardware.html">Chapter 7</a>. <a href="03-first-tauri-app.html">Chapter 3</a>'s section on what <code>invoke</code> does.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>30 minutes: a till with least privilege</dd>
+      <dt>Code</dt><dd><code>rust/book2/ch08/snapshot</code>: the till at the end of this chapter</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">A till handles money and issues documents the BIR relies on. Nobody is going to attack a bakery's till from the internet, you might think, and the till isn't on the internet. But its screen runs JavaScript from npm packages written by hundreds of people, and it shows text that came from a database, a supplier's price list or a customer. Security here is about limiting the damage when one of those turns out to be hostile.</p>
+
+<h2 class="sec" id="s8-1"><span class="n">8.1</span>The threat model</h2>
+<p>A <span class="term">threat model</span> answers three questions: what are we protecting, from whom, and what can they reach? For the till:</p>
+<ul>
+  <li><strong>What we protect:</strong> the sales records and invoice series (a gap or a changed sale is a legal problem), the printer and the drawer, and the computer itself (its files, its other programs).</li>
+  <li><strong>From what:</strong> script running in the page that we didn't write. It can arrive through <span class="term">script injection</span> (data shown as HTML: a product name, a customer's name on an invoice), through a compromised npm dependency, or through remote content loaded into the window.</li>
+  <li><strong>What it reaches:</strong> everything the page can reach. Script in the page can call <code>invoke</code> just as the till's own code does, with any command name and any arguments.</li>
+</ul>
+<p>That last point is the important one. The boundary isn't between "our JavaScript" and "their JavaScript": once script runs in the page, it <em>is</em> the page. The real boundary is the <span class="term">IPC boundary</span>, where messages from the page enter Rust. Everything on the Rust side of it has to assume the message could be hostile.</p>
+<figure class="wide" id="fig8-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 210" role="img" aria-labelledby="fig8-1-t fig8-1-d">
+      <title id="fig8-1-t">Two checks at the IPC boundary</title>
+      <desc id="fig8-1-d">On the left, the page: the till's Svelte code, its npm dependencies and possibly injected script, all of which can call invoke. Their messages cross the IPC boundary, a dashed line. On the Rust side, Tauri first checks the window's capability, then the command validates its arguments, and only then does the till compute and save.</desc>
+      <defs><marker id="c8ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker></defs>
+      <rect class="priv" x="10" y="20" width="230" height="170" rx="8"/>
+      <text class="t-title" x="125" y="46" text-anchor="middle">The page (web view)</text>
+      <text class="t-small" x="125" y="78" text-anchor="middle">the till's Svelte code</text>
+      <text class="t-small" x="125" y="100" text-anchor="middle">npm dependencies</text>
+      <text class="t-small t-warn" x="125" y="122" text-anchor="middle">injected script?</text>
+      <text class="t-mono" x="125" y="164" text-anchor="middle">all can call invoke()</text>
+      <path class="wire-dash" d="M270 10V188"/>
+      <text class="t-small" x="270" y="204" text-anchor="middle">IPC boundary</text>
+      <path class="wire" d="M240 105H296" marker-end="url(#c8ah1)"/>
+      <rect class="node" x="300" y="75" width="130" height="60" rx="6"/>
+      <text class="t-label" x="365" y="100" text-anchor="middle">1 · capability</text>
+      <text class="t-small" x="365" y="120" text-anchor="middle">this window allowed?</text>
+      <path class="wire" d="M430 105H456" marker-end="url(#c8ah1)"/>
+      <rect class="node" x="460" y="75" width="140" height="60" rx="6"/>
+      <text class="t-label" x="530" y="100" text-anchor="middle">2 · the command</text>
+      <text class="t-small" x="530" y="120" text-anchor="middle">arguments valid?</text>
+      <path class="wire" d="M600 105H626" marker-end="url(#c8ah1)"/>
+      <rect class="node-accent" x="630" y="75" width="120" height="60" rx="6"/>
+      <text class="t-label on-accent" x="690" y="100" text-anchor="middle">3 · the till</text>
+      <text class="t-small on-accent" x="690" y="120" text-anchor="middle">computes, saves</text>
+    </svg>
+  </div>
+  <figcaption>Figure 8.1 · Every message from the page crosses two checks before the till acts on it.</figcaption>
+</figure>
+
+<h2 class="sec" id="s8-2"><span class="n">8.2</span>Capabilities: what each window may call</h2>
+<p>Tauri 2 checks every IPC message against an <span class="term">access control list</span> built from the app's <span class="term">capabilities</span>. A capability is a JSON file in <code>capabilities/</code> that names some windows and the <span class="term">permissions</span> they get. Tauri's own features (events, windows, paths, menus) come in groups with a permission for each command; plugins such as the file system or the shell add more.</p>
+<p>Until now the till's capability granted <code>core:default</code>, which is a large set: reading and changing windows, resolving paths, menus, the tray, images. The page uses one of those features, listening for events. And the till's own commands weren't in the list at all, because Tauri allows an app's commands from every window unless the app declares them. Both are fixed by being specific. First, the build script declares the till's commands, so Tauri generates an <code>allow-…</code> and <code>deny-…</code> permission for each:</p>
+<p class="code-title"><span>crates/pos-till/build.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The till&#x27;s own commands, listed so Tauri generates an `allow-…` permission for each. From then on a command is</span>
+<span class="c">/// callable only from windows whose capability grants it (capabilities/default.json).</span>
+<span class="k">const</span> COMMANDS: &amp;[&amp;str] = &amp;[
+    <span class="s">&quot;catalogue&quot;</span>,
+    <span class="s">&quot;add_to_cart&quot;</span>,
+    <span class="s">&quot;scan&quot;</span>,
+    <span class="s">&quot;set_quantity&quot;</span>,
+    <span class="s">&quot;remove_line&quot;</span>,
+    <span class="s">&quot;clear_cart&quot;</span>,
+    <span class="s">&quot;checkout&quot;</span>,
+    <span class="s">&quot;day_summary&quot;</span>,
+    <span class="s">&quot;hardware_info&quot;</span>,
+];
+
+<span class="k">fn</span> main() {
+    tauri_build::try_build(
+        tauri_build::Attributes::new()
+            .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
+    )
+    .expect(<span class="s">&quot;failed to run the Tauri build script&quot;</span>);
+}</code></pre>
+<p>Then the capability grants the main window those commands and the two event permissions it needs, and nothing more:</p>
+<p class="code-title"><span>crates/pos-till/capabilities/default.json</span><span>from the repository</span></p>
+<pre><code>{
+  &quot;$schema&quot;: &quot;../gen/schemas/desktop-schema.json&quot;,
+  &quot;identifier&quot;: &quot;default&quot;,
+  &quot;description&quot;: &quot;What the till&#x27;s main window may do: the till&#x27;s commands, and listening for its events. Nothing else.&quot;,
+  &quot;windows&quot;: [&quot;main&quot;],
+  &quot;permissions&quot;: [
+    &quot;core:event:allow-listen&quot;,
+    &quot;core:event:allow-unlisten&quot;,
+    &quot;allow-catalogue&quot;,
+    &quot;allow-add-to-cart&quot;,
+    &quot;allow-scan&quot;,
+    &quot;allow-set-quantity&quot;,
+    &quot;allow-remove-line&quot;,
+    &quot;allow-clear-cart&quot;,
+    &quot;allow-checkout&quot;,
+    &quot;allow-day-summary&quot;,
+    &quot;allow-hardware-info&quot;
+  ]
+}</code></pre>
+<p>The permission names are checked when the till is built: a misspelt <code>allow-day-sumary</code> stops the build with a list of every permission that does exist. A permission that's correctly spelt but missing is only found when the page calls the command, and that's what the next section's test is for.</p>
+<div class="box box-from">
+<p class="label">Coming from Electron</p>
+<p>Electron's equivalent is a preload script that exposes chosen functions through <code>contextBridge</code>, with <code>contextIsolation</code> on and <code>nodeIntegration</code> off. Tauri's page never has Node or the file system to begin with; capabilities decide which Rust commands it may reach, per window, in configuration instead of code.</p>
+</div>
+
+<h2 class="sec" id="s8-3"><span class="n">8.3</span>Testing the refusals</h2>
+<p>A security setting that isn't tested quietly disappears in the next refactor. Tauri's <code>test</code> feature (a dev-dependency here) provides a mock window system: the app is built with its real configuration and capabilities, and IPC messages are sent as the page would send them, without a screen.</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Sends one IPC call from `page`, as the page&#x27;s JavaScript would, and returns Tauri&#x27;s answer.</span>
+<span class="k">fn</span> call(
+    page: &amp;tauri::WebviewWindow&lt;tauri::test::MockRuntime&gt;,
+    cmd: &amp;str,
+) -&gt; Result&lt;(), String&gt; {
+    <span class="k">let</span> request = tauri::webview::InvokeRequest {
+        cmd: cmd.into(),
+        callback: tauri::ipc::CallbackFn(0),
+        error: tauri::ipc::CallbackFn(1),
+        url: <span class="s">&quot;tauri://localhost&quot;</span>.parse().unwrap(),
+        body: tauri::ipc::InvokeBody::default(),
+        headers: Default::default(),
+        invoke_key: tauri::test::INVOKE_KEY.to_string(),
+    };
+    tauri::test::get_ipc_response(page, request)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> the_page_may_call_only_what_its_capability_grants() {
+    <span class="c">// The real tauri.conf.json and capabilities/, with a mock window system instead of a screen.</span>
+    <span class="k">let</span> app = tauri::test::mock_builder()
+        .invoke_handler(tauri::<span class="m">generate_handler!</span>[hardware_info])
+        .build(tauri::<span class="m">generate_context!</span>(test = <span class="k">true</span>))
+        .unwrap();
+    app.manage(Mutex::new(Settings::default().printer()));
+    app.manage(Settings::default());
+    <span class="k">let</span> main = tauri::WebviewWindowBuilder::new(&amp;app, <span class="s">&quot;main&quot;</span>, Default::default())
+        .build()
+        .unwrap();
+    <span class="k">let</span> other = tauri::WebviewWindowBuilder::new(&amp;app, <span class="s">&quot;other&quot;</span>, Default::default())
+        .build()
+        .unwrap();
+
+    <span class="m">assert_eq!</span>(call(&amp;main, <span class="s">&quot;hardware_info&quot;</span>), <span class="k">Ok</span>(())); <span class="c">// granted to &quot;main&quot;</span>
+    <span class="k">let</span> refused = [
+        call(&amp;main, <span class="s">&quot;plugin:path|resolve_directory&quot;</span>), <span class="c">// a core command the capability doesn&#x27;t grant</span>
+        call(&amp;other, <span class="s">&quot;hardware_info&quot;</span>),                <span class="c">// a window no capability names</span>
+    ];
+    <span class="k">for</span> answer <span class="k">in</span> refused {
+        <span class="k">let</span> message = answer.unwrap_err();
+        <span class="m">println!</span>(<span class="s">&quot;refused: {message}&quot;</span>);
+        <span class="m">assert!</span>(message.contains(<span class="s">&quot;not allowed&quot;</span>), <span class="s">&quot;{message}&quot;</span>);
+    }
+}</code></pre>
+<pre class="output"><code>$ cargo test --quiet -p pos-till the_page_may -- --nocapture
+
+running 1 test
+refused: &quot;path.resolve_directory not allowed. Permissions associated with this command: core:path:allow-resolve-directory, core:path:default&quot;
+refused: &quot;hardware_info not allowed on window \&quot;other\&quot;, webview \&quot;other\&quot;, URL: local\n\nallowed on: [windows: \&quot;main\&quot;, URL: local]\n\nreferenced by: capability: default, permission: allow-hardware-info&quot;
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s</code></pre>
+<p>Both refusals are the ones we want. A Tauri command the capability doesn't grant (here, resolving a path) is refused, with the permissions that would allow it. And a window the capability doesn't name can't call even the till's own commands. That matters as soon as the till has a second window (a customer-facing display, say), which should see the sale but never take a payment.</p>
+<p>Now the mistake you will make: adding a command and forgetting to grant it. Remove <code>allow-hardware-info</code> from the capability and run the test again:</p>
+<pre class="output"><code>$ sed -i &#x27;/&quot;allow-hardware-info&quot;/d; s/&quot;allow-day-summary&quot;,/&quot;allow-day-summary&quot;/&#x27; crates/pos-till/capabilities/default.json
+$ cargo test --quiet -p pos-till the_page_may 2&gt;&amp;1 | grep -A3 panicked
+thread &#x27;tests::the_page_may_call_only_what_its_capability_grants&#x27; (15671) panicked at crates/pos-till/src/lib.rs:356:9:
+assertion `left == right` failed
+  left: Err(&quot;\&quot;hardware_info not allowed. Permissions associated with this command: allow-hardware-info\&quot;&quot;)
+ right: Ok(())</code></pre>
+<p>The same message reaches the page as a rejected <code>invoke</code>. In the till, a missing grant on <code>catalogue</code> shows an empty screen with no products, which is exactly what happened while this chapter was being written, so keep the test, and grant each command when you write it.</p>
+
+<h2 class="sec" id="s8-4"><span class="n">8.4</span>Keeping script out: escaping and the CSP</h2>
+<p>Capabilities limit what injected script can do. The first defence is not letting it run. Two things in the till already do that.</p>
+<p><strong>Svelte escapes text.</strong> <code>{product.name}</code> in a Svelte template inserts text, never HTML, so a name containing tags is shown as those characters. To see it, the product name below was changed directly in the till's database to <code>&lt;img src=x onerror=alert(1)&gt;Pandesal</code>, the textbook injection test, and a sale made:</p>
+<figure class="wide" id="fig8-2">
+  <div class="fig-frame"><img src="img/ch08-escaped.png" width="900" height="600" alt="The till's product grid. One tile is labelled, as literal text, <img src=x onerror=alert(1)>Pandesal, priced ₱50.00. The receipt shows the same literal text on its first line. A green chip reads Printed invoice 0000001024." loading="lazy"></div>
+  <figcaption>Figure 8.2 · A tampered product name is shown as text on the tile and the receipt. No image tag is created and no script runs. The green chip shows events still arrive under the narrowed capability.</figcaption>
+</figure>
+<p>Svelte's one way around this is <code>{@html …}</code>, which inserts a string as HTML. The till never uses it, and a rule worth keeping is that it never takes data: not product names, not customers, not anything that was ever typed.</p>
+<p><strong>The content security policy</strong> (CSP), set in <code>tauri.conf.json</code> since <a href="03-first-tauri-app.html">Chapter 3</a>, tells the web view where code and data may come from:</p>
+<pre><code>"security": { "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'" }</code></pre>
+<p><code>default-src 'self'</code> means scripts, images, fonts and network requests may only come from the app's own pages: no script from another site, and no <code>fetch</code> that sends the day's sales somewhere else. Inline scripts are refused too; Tauri adds hashes for the scripts in its own bundled pages when it builds. <code>style-src 'unsafe-inline'</code> lets the page set <code>style</code> attributes, a much smaller risk than inline script. If the till ever needs a remote API (Book 4's server), name that one origin in <code>connect-src</code> rather than loosening <code>default-src</code>.</p>
+<aside class="side"><b>Never load remote pages</b>The till's window shows only its own bundled pages. Pointing a window that has commands at a remote URL hands those commands to whoever controls that site; Tauri requires a capability to name remote URLs explicitly before they can call anything.</aside>
+
+<h2 class="sec" id="s8-5"><span class="n">8.5</span>Commands that don't trust the page</h2>
+<p>Suppose script does run and is allowed to call <code>add_to_cart</code>. What can it do? Look at what the till's commands accept:</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[tauri::command]</span>
+<span class="k">fn</span> catalogue(till: State&lt;&#x27;_, Mutex&lt;Till&gt;&gt;) -&gt; Vec&lt;ProductView&gt; {
+    till.lock().expect(<span class="s">&quot;till state poisoned&quot;</span>).catalogue()
+}
+
+<span class="m">#[tauri::command]</span>
+<span class="k">fn</span> add_to_cart(id: usize, till: State&lt;&#x27;_, Mutex&lt;Till&gt;&gt;) -&gt; Answer {
+    <span class="k">Ok</span>(till.lock().expect(<span class="s">&quot;till state poisoned&quot;</span>).add(id)?)
+}
+
+<span class="m">#[tauri::command]</span>
+<span class="k">fn</span> scan(code: String, till: State&lt;&#x27;_, Mutex&lt;Till&gt;&gt;) -&gt; Answer {
+    <span class="k">Ok</span>(till.lock().expect(<span class="s">&quot;till state poisoned&quot;</span>).scan(&amp;code)?)
+}
+
+<span class="m">#[tauri::command]</span>
+<span class="k">fn</span> set_quantity(index: usize, quantity: u32, till: State&lt;&#x27;_, Mutex&lt;Till&gt;&gt;) -&gt; Answer {
+    <span class="k">Ok</span>(till
+        .lock()
+        .expect(<span class="s">&quot;till state poisoned&quot;</span>)
+        .set_quantity(index, quantity)?)
+}
+
+<span class="m">#[tauri::command]</span>
+<span class="k">fn</span> remove_line(index: usize, till: State&lt;&#x27;_, Mutex&lt;Till&gt;&gt;) -&gt; Answer {
+    <span class="k">Ok</span>(till
+        .lock()
+        .expect(<span class="s">&quot;till state poisoned&quot;</span>)
+        .remove_line(index)?)
+}
+
+<span class="m">#[tauri::command]</span>
+<span class="k">fn</span> clear_cart(till: State&lt;&#x27;_, Mutex&lt;Till&gt;&gt;) -&gt; CartView {
+    till.lock().expect(<span class="s">&quot;till state poisoned&quot;</span>).clear()
+}</code></pre>
+<p>The page sends a product's position, a typed barcode, a line number and a quantity. It never sends a price, a VAT treatment, a total or an invoice number: those are worked out in Rust from the catalogue and <code>pos-core</code>. A hostile page can add pandesal to the cart; it can't make pandesal cost ₱1. Each argument is checked before use: the position must exist, the barcode must be 13 digits with a correct check digit, the quantity must be between 1 and 99, the line must exist. Those checks are the till's ordinary tests from <a href="04-commands-and-types.html">Chapter 4</a>, and that's the point: input validation isn't a separate security layer, it's what a well-typed command does anyway.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">The page asks; Rust decides. Send identifiers and intentions across the boundary, never facts the till should compute itself.</p>
+</div>
+<p>Three more habits complete the picture. Keep the command list short: every command is a door, so the till has no "run SQL" or "write file" command, however convenient in development. Add plugins (file system, shell, HTTP) only when needed, and grant their narrowest permissions, scoped to specific folders or URLs. And treat npm dependencies as code that runs with the page's rights: commit the lock file, install with <code>npm ci</code>, and look at what a new package pulls in before adding it.</p>
+
+<div class="box box-build">
+<p class="label">Build step 8 · A till with least privilege</p>
+<p><strong>You'll</strong> declare the till's commands, narrow the capability, and test it. <strong>Time:</strong> about 30 minutes. The finished code is <code>rust/book2/ch08/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Declare the commands</strong> in <code>build.rs</code> with <code>AppManifest::new().commands(…)</code>, and look at the permissions Tauri generates in <code>permissions/autogenerated/</code> (ignored by git).</li>
+  <li><strong>Narrow the capability</strong> to <code>core:event:allow-listen</code>, <code>core:event:allow-unlisten</code> and an <code>allow-…</code> for each command.</li>
+  <li><strong>Add the test</strong>: <code>tauri</code> with the <code>test</code> feature as a dev-dependency, and <code>the_page_may_call_only_what_its_capability_grants</code>.</li>
+  <li><strong>Break it on purpose</strong>, twice: misspell a permission and build; remove one and run the test.</li>
+  <li><strong>Try an injection</strong>: change a product's name in <code>till.db</code> to contain HTML, start the till, and check it's shown as text.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add a second window, <code>customer</code>, with a capability that may only listen for events, and test that it can't call <code>checkout</code>. (2) In the browser's developer tools (<code>cargo tauri dev</code>, right-click, Inspect), call <code>window.__TAURI_INTERNALS__.invoke("plugin:path|resolve_directory", { directory: 1 })</code> and read the refusal. (3) Read about Tauri's <a href="https://v2.tauri.app/concept/inter-process-communication/isolation/">isolation pattern</a>, which checks every IPC message in a separate sandboxed frame, and decide whether the till needs it.</p>
+
+<h2 class="sec" id="s8-6"><span class="n">8.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 8.1 · Common security mistakes in a Tauri app</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Granting <code>core:default</code> or a plugin's whole set</td><td>injected script can use features the app never needed</td><td>grant the individual permissions the page uses</td></tr>
+<tr><td>App commands not declared in <code>build.rs</code></td><td>every window can call every command</td><td>declare them, and grant them per window</td></tr>
+<tr><td>A new command without a grant</td><td>"not allowed" in the page; a blank screen</td><td>grant it when you write it; keep the refusal test</td></tr>
+<tr><td><code>{@html …}</code> with data</td><td>script injection from a product or customer name</td><td>plain <code>{…}</code>, which escapes</td></tr>
+<tr><td>Prices or totals sent from the page</td><td>a hostile page sets its own prices</td><td>send identifiers; compute in Rust</td></tr>
+<tr><td>Loosening the CSP to make an error go away</td><td>remote script and data exfiltration become possible</td><td>add the one origin needed to the one directive needed</td></tr>
+<tr><td>A "debug" command left in the build</td><td>a door nobody remembers to guard</td><td>no command that does more than the till needs</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum8">
+  <h2 id="sum8">Summary</h2>
+  <ul>
+    <li>Script running in the page can call anything the page can; the IPC boundary is where Rust must stop trusting.</li>
+    <li>Declare the app's commands in <code>build.rs</code>, and grant each window only the permissions it uses.</li>
+    <li>Test the refusals with Tauri's mock runtime and the real capabilities.</li>
+    <li>Svelte's escaping and a strict CSP keep injected script from running in the first place.</li>
+    <li>Commands take identifiers and validate them; prices, totals and invoice numbers are computed in Rust.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Threat model</dt><dd>A statement of what is protected, from what, and what an attacker could reach.</dd>
+    <dt>IPC boundary</dt><dd>Where messages from the web page enter the Rust side of a Tauri app.</dd>
+    <dt>Capability</dt><dd>A Tauri configuration file granting a set of permissions to named windows.</dd>
+    <dt>Permission</dt><dd>A named right to call one command (or a group of commands), such as <code>allow-checkout</code>.</dd>
+    <dt>Script injection (XSS)</dt><dd>Getting a page to run attacker-supplied script, usually by having data treated as HTML.</dd>
+    <dt>Content security policy</dt><dd>A rule set telling the web view where scripts, styles and data may come from.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Before this chapter, which windows could call <code>checkout</code>, and why? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Every window. Tauri allows an app's own commands everywhere unless the app declares them in its build script, which generates permissions that must then be granted.</p></details>
+    </li>
+    <li>
+      <p>Why is it a mistake to think "our JavaScript is trusted, only other people's isn't"? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Once injected or third-party script runs in the page, it has the same access as the page's own code, including <code>invoke</code>. Rust can't tell them apart, so it must treat every message as possibly hostile.</p></details>
+    </li>
+    <li>
+      <p>A hostile script may call <code>add_to_cart</code> and <code>checkout</code>. What's the worst it can do to the sale's amounts? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Add real products at their real prices and complete a sale. It can't change a price, the VAT or the invoice number, because the page never sends those.</p></details>
+    </li>
+    <li>
+      <p>A misspelt permission and a missing permission: when is each discovered? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The misspelt one at build time: <code>tauri-build</code> refuses unknown permission names. The missing one only when the command is called, which is why the refusal test exists.</p></details>
+    </li>
+    <li>
+      <p>Book 4 sends sales to a server at <code>https://api.example.ph</code>. What do you change in the CSP? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Add that origin to <code>connect-src</code> only, leaving <code>default-src 'self'</code> alone. Better still, send the sales from Rust, so the page needs no network access at all.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Tauri 2: <a href="https://v2.tauri.app/security/">security overview</a>, <a href="https://v2.tauri.app/security/capabilities/">capabilities</a>, <a href="https://v2.tauri.app/security/csp/">CSP</a>.</li>
+    <li>OWASP's <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html">XSS prevention cheat sheet</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="07-till-hardware.html">7 · The till's hardware</a></div>
+  <div><span>Next</span><a href="index.html#ch9">9 · egui: the till in immediate mode</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 2 · Rust on the Desktop</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

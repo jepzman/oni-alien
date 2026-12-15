@@ -93,6 +93,20 @@ case "$scenario" in
       shot '$out/ch07-printer-failed.png'"
     rm -rf "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
     ;;
+  ch08)
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    # A product name with HTML in it, as if the catalogue had been tampered with: it must show as text, never run.
+    export XDG_DATA_HOME="$(mktemp -d)"
+    with_till "$ws/target/debug/pos-till" "true"
+    python3 -c 'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute("UPDATE products SET name = ? WHERE barcode = ?", ("<img src=x onerror=alert(1)>Pandesal", "4801000000047")); db.commit()' \
+      "$XDG_DATA_HOME/dev.rustworkshop.till/till.db"
+    with_till "$ws/target/debug/pos-till" "
+      tap 100 290; tap 100 185
+      xdotool mousemove 780 558 click 1; sleep 2.2
+      xdotool mousemove 0 0
+      shot '$out/ch08-escaped.png'"
+    rm -rf "$XDG_DATA_HOME"
+    ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac
 echo "wrote $out/$scenario-*.png"
