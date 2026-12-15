@@ -155,6 +155,20 @@ case "$scenario" in
       shot '$out/ch12-business-invoice.png'"
     sleep 1; rm -rf "$XDG_DATA_HOME"
     ;;
+  ch13)
+    # Two sales, then the second is voided with a reason.
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    export XDG_DATA_HOME="$(mktemp -d)" TILL_CLOCK="2026-12-15 10:20"
+    with_till "$ws/target/debug/pos-till" "
+      tap 100 170; tap 776 547; sleep 2
+      tap 720 558
+      tap 270 170; tap 776 547; sleep 2
+      tap 683 506; xdotool type --delay 15 'Rang up iced; customer wanted hot'
+      tap 847 506
+      xdotool mousemove 0 0; sleep 0.8
+      shot '$out/ch13-voided.png'"
+    sleep 1; rm -rf "$XDG_DATA_HOME"
+    ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac
 echo "wrote $out/$scenario-*.png"

@@ -297,6 +297,10 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   clock for screenshots only), `BuyerInput` (business buyer's name/address/TIN; pos-core applies the ₱1,000 rule,
   still "to verify"), and a bug fix: `checkout` issues from a copy of the cart, so a refusal keeps it. Listings can
   now use `<!-- ANCHOR: x -->` in Svelte/HTML markup.
+- Ch. 13 (serial numbers): `Store::begin_sale` (BEGIN IMMEDIATE, next number read inside; `NewSale` rolls back on
+  drop), `checkout_numbered`/`restore` in the logic crate, voids in their own table (`0002_voids.sql`) with
+  `void_invoice` (declared and granted), day totals count voids apart. Returns wait for CPA question 12. Page fix:
+  the receipt panel scrolls (`min-height: 0`); before, long receipts pushed the buttons off screen.
 
 ### How a Rust Workshop chapter is built
 

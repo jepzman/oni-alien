@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import {
-    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity,
+    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity, voidInvoice,
     type BuyerInput, type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type PrinterEvent, type ProductView,
   } from "./lib/api";
 
@@ -15,6 +15,22 @@
   let hardware = $state<HardwareInfo | null>(null);
   const noBuyer = (): BuyerInput => ({ business: false, name: "", address: "", tin: "" });
   let buyer = $state<BuyerInput>(noBuyer());
+  let voidReason = $state("");
+  let voided = $state<string | null>(null); // the invoice number just voided
+
+  // ANCHOR: void
+  async function voidReceipt(number: string) {
+    try {
+      await voidInvoice(number, voidReason);
+      voided = number;
+      voidReason = "";
+      today = await daySummary();
+      problem = null;
+    } catch (error) {
+      problem = asCommandError(error);
+    }
+  }
+  // ANCHOR_END: void
   let scanBox: HTMLInputElement;
   let stopListening: (() => void) | undefined;
 
@@ -70,6 +86,7 @@
   <section class="products">
     {#if today}
       <p class="today">Today: {today.sales} {today.sales === 1 ? "sale" : "sales"} · ₱{today.total}
+        {#if today.voids > 0}· {today.voids} {today.voids === 1 ? "void" : "voids"}{/if}
         {#if hardware}· {hardware.printer}, {hardware.receiptWidth} columns{/if}</p>
     {/if}
     <h1>Kape't Tinapay
@@ -104,7 +121,15 @@
     {#if receipt}
       <h2>Invoice {receipt.invoiceNumber} · ₱{receipt.total}</h2>
       <pre class="receipt">{receipt.receipt}</pre>
-      <button class="clear" onclick={() => { receipt = null; scanBox.focus(); }}>Next customer</button>
+      {#if voided === receipt.invoiceNumber}
+        <p class="voided">Invoice {receipt.invoiceNumber} is void. Its number stays used.</p>
+      {:else}
+        <div class="void">
+          <input placeholder="Reason for voiding" aria-label="Reason for voiding" bind:value={voidReason} />
+          <button class="secondary" onclick={() => receipt && voidReceipt(receipt.invoiceNumber)}>Void</button>
+        </div>
+      {/if}
+      <button class="clear" onclick={() => { receipt = null; voided = null; scanBox.focus(); }}>Next customer</button>
     {:else}
     <h2>Sale</h2>
     {#if cart && cart.lines.length > 0}
@@ -150,7 +175,7 @@
 
 <style>
   :global(body) { margin: 0; font-family: system-ui, sans-serif; background: #fbf8f3; color: #1e1b18; }
-  main { display: grid; grid-template-columns: 3fr 2fr; height: 100vh; }
+  main { display: grid; grid-template-columns: 3fr 2fr; height: 100vh; overflow: hidden; }
   .products { padding: 20px; overflow: auto; }
   h1 { margin: 0 0 12px; font-size: 22px; }
   .scan { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; }
@@ -164,7 +189,7 @@
   .price { color: #a63c0c; }
   .problem { margin: 0 0 12px; padding: 10px 12px; border-radius: 6px; background: #fbeadc; color: #8a3208; }
   .problem.misreadBarcode { background: #fff4c2; color: #5a4a00; }
-  .cart { background: #2b2622; color: #ece5dc; padding: 20px; display: flex; flex-direction: column; }
+  .cart { background: #2b2622; color: #ece5dc; padding: 20px; display: flex; flex-direction: column; min-height: 0; }
   h2 { margin: 0 0 12px; font-size: 18px; }
   ul { list-style: none; margin: 0; padding: 0; flex: 1; overflow: auto; }
   li { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center; padding: 6px 0; }
@@ -186,6 +211,12 @@
   .buyer { border: 0; padding: 0; margin: 10px 0 0; display: grid; gap: 6px; font-size: 13px; }
   .buyer input:not([type]) { font: inherit; padding: 7px 9px; border: 1px solid #5c544c; border-radius: 6px;
     background: #3a332e; color: inherit; }
-  .receipt { flex: 1; overflow: auto; margin: 0; padding: 12px; background: #fbf8f3; color: #1e1b18; border-radius: 6px;
+  .void { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: 10px; }
+  .void input { font: inherit; font-size: 13px; padding: 7px 9px; border: 1px solid #5c544c; border-radius: 6px;
+    background: #3a332e; color: inherit; }
+  .void .secondary { padding: 7px 14px; }
+  .voided { margin: 10px 0 0; font-size: 13px; color: #f0b48a; }
+  /* min-height: 0 lets the receipt shrink and scroll inside the panel, so the buttons below it stay on screen */
+  .receipt { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 12px; background: #fbf8f3; color: #1e1b18; border-radius: 6px;
     font: 12px/1.35 ui-monospace, monospace; }
 </style>

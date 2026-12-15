@@ -2,8 +2,8 @@
 //! Holds the catalogue, every sale and its receipt, and so the next invoice number.
 use pos_core::sample::line;
 use pos_core::{Invoice, Line, Money, TaxTreatment};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
-use sqlx::{FromRow, Row};
+use sqlx::sqlite::{Sqlite, SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::{FromRow, Row, Transaction};
 
 // ANCHOR: open
 pub struct Store {
@@ -83,28 +83,21 @@ impl Store {
     }
     // ANCHOR_END: catalogue
 
-    // ANCHOR: save
-    /// Saves an issued invoice and its lines, all or nothing.
-    pub async fn save_sale(&self, invoice: &Invoice, receipt: &str) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("INSERT INTO sales VALUES (?, ?, ?, ?)")
-            .bind(invoice.number as i64)
-            .bind(invoice.draft.at.to_string())
-            .bind(invoice.amounts.amount_due.as_centavos())
-            .bind(receipt)
-            .execute(&mut *tx)
+    // ANCHOR: begin
+    /// Starts saving a sale: takes SQLite's write lock (BEGIN IMMEDIATE), so no other sale can be saved meanwhile,
+    /// and reads the next invoice number inside that lock. Dropping the result without `save` rolls back: the
+    /// number was never used.
+    pub async fn begin_sale(&self, first: u64) -> Result<NewSale, sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let last: Option<i64> = sqlx::query_scalar("SELECT MAX(invoice_number) FROM sales")
+            .fetch_one(&mut *tx)
             .await?;
-        for l in &invoice.draft.lines {
-            sqlx::query("INSERT INTO sale_lines VALUES (?, ?, ?, ?)")
-                .bind(invoice.number as i64)
-                .bind(&l.description)
-                .bind(l.quantity)
-                .bind(l.amount().as_centavos())
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await
+        Ok(NewSale {
+            tx,
+            number: last.map_or(first, |n| n as u64 + 1),
+        })
     }
+    // ANCHOR_END: begin
 
     /// The number the next invoice gets: one more than the last saved, or the series' first number.
     pub async fn next_invoice_number(&self, first: u64) -> Result<u64, sqlx::Error> {
@@ -114,13 +107,117 @@ impl Store {
         Ok(last.map_or(first, |n| n as u64 + 1))
     }
 
-    /// How many sales on `day` (YYYY-MM-DD), and their total.
-    pub async fn day_summary(&self, day: &str) -> Result<(i64, Money), sqlx::Error> {
-        let row = sqlx::query("SELECT COUNT(*), COALESCE(SUM(total_centavos), 0) FROM sales WHERE substr(sold_at, 1, 10) = ?")
-            .bind(day)
-            .fetch_one(&self.pool)
+    // ANCHOR: void
+    /// Voids an issued invoice. Nothing is deleted or changed: the sale keeps its row and its number, and the void
+    /// is recorded beside it, with when and why.
+    pub async fn void_sale(&self, number: u64, at: &str, reason: &str) -> Result<(), VoidRefused> {
+        if reason.trim().is_empty() {
+            return Err(VoidRefused::NoReason);
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (sold, voided): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM sales WHERE invoice_number = ?1),
+                    (SELECT COUNT(*) FROM voids WHERE invoice_number = ?1)",
+        )
+        .bind(number as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+        match (sold, voided) {
+            (0, _) => return Err(VoidRefused::NoSuchInvoice(number)),
+            (_, 1) => return Err(VoidRefused::AlreadyVoided(number)),
+            _ => {}
+        }
+        sqlx::query("INSERT INTO voids (invoice_number, voided_at, reason) VALUES (?, ?, ?)")
+            .bind(number as i64)
+            .bind(at)
+            .bind(reason.trim())
+            .execute(&mut *tx)
             .await?;
-        Ok((row.get(0), Money::centavos(row.get(1))))
+        Ok(tx.commit().await?)
     }
-    // ANCHOR_END: save
+    // ANCHOR_END: void
+
+    // ANCHOR: summary
+    /// The day's (YYYY-MM-DD) valid sales and voids, each counted and totalled.
+    pub async fn day_summary(&self, day: &str) -> Result<DayTotals, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) FILTER (WHERE v.invoice_number IS NULL),
+                    COALESCE(SUM(s.total_centavos) FILTER (WHERE v.invoice_number IS NULL), 0),
+                    COUNT(v.invoice_number),
+                    COALESCE(SUM(s.total_centavos) FILTER (WHERE v.invoice_number IS NOT NULL), 0)
+             FROM sales s LEFT JOIN voids v USING (invoice_number)
+             WHERE substr(s.sold_at, 1, 10) = ?",
+        )
+        .bind(day)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(DayTotals {
+            sales: row.get(0),
+            total: Money::centavos(row.get(1)),
+            voids: row.get(2),
+            voided: Money::centavos(row.get(3)),
+        })
+    }
+    // ANCHOR_END: summary
+}
+
+// ANCHOR: new_sale
+/// A sale being saved: holds the database's write lock and the number the invoice must carry.
+pub struct NewSale {
+    tx: Transaction<'static, Sqlite>,
+    number: u64,
+}
+
+impl NewSale {
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// Saves the invoice (which must carry this sale's number) and its lines, and releases the lock.
+    pub async fn save(mut self, invoice: &Invoice, receipt: &str) -> Result<(), sqlx::Error> {
+        assert_eq!(
+            invoice.number, self.number,
+            "the invoice must carry the number this sale was given"
+        );
+        sqlx::query("INSERT INTO sales (invoice_number, sold_at, total_centavos, receipt) VALUES (?, ?, ?, ?)")
+            .bind(invoice.number as i64)
+            .bind(invoice.draft.at.to_string())
+            .bind(invoice.amounts.amount_due.as_centavos())
+            .bind(receipt)
+            .execute(&mut *self.tx)
+            .await?;
+        for l in &invoice.draft.lines {
+            sqlx::query("INSERT INTO sale_lines VALUES (?, ?, ?, ?)")
+                .bind(invoice.number as i64)
+                .bind(&l.description)
+                .bind(l.quantity)
+                .bind(l.amount().as_centavos())
+                .execute(&mut *self.tx)
+                .await?;
+        }
+        self.tx.commit().await
+    }
+}
+// ANCHOR_END: new_sale
+
+/// A day's totals. Voided sales are counted apart, never subtracted silently.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayTotals {
+    pub sales: i64,
+    pub total: Money,
+    pub voids: i64,
+    pub voided: Money,
+}
+
+/// Why a void was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum VoidRefused {
+    #[error("a void needs a reason")]
+    NoReason,
+    #[error("there is no invoice {0:010}")]
+    NoSuchInvoice(u64),
+    #[error("invoice {0:010} is already void")]
+    AlreadyVoided(u64),
+    #[error("the till's database failed: {0}")]
+    Storage(#[from] sqlx::Error),
 }

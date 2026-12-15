@@ -23,6 +23,7 @@ export const removeLine = (index: number) => invoke<CartView>("remove_line", { i
 export const clearCart = () => invoke<CartView>("clear_cart");
 export const checkout = (buyer: BuyerInput) => invoke<CheckoutView>("checkout", { buyer });
 export const daySummary = () => invoke<DaySummary>("day_summary");
+export const voidInvoice = (number: string, reason: string) => invoke<void>("void_invoice", { number, reason });
 export const hardwareInfo = () => invoke<HardwareInfo>("hardware_info");
 
 /** Calls `handler` for every "printer" event from Rust; returns the function that stops listening. */

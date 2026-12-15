@@ -45,6 +45,7 @@ pub enum ErrorKind {
     InvoiceRefused,
     IncompleteBuyer,
     BadTin,
+    VoidRefused,
     Storage,
 }
 
@@ -146,6 +147,9 @@ pub enum PrinterEvent {
 }
 // ANCHOR_END: events
 
+/// The first number of the till's invoice series (the sample's; a registered till's is on its acknowledgement).
+const FIRST_INVOICE: u64 = 1_024;
+
 // ANCHOR: now
 /// Now, in Philippine time. Setting TILL_CLOCK="2026-12-15 09:42" stops the clock at that minute: for screenshots
 /// and demonstrations only, never on a till that issues real invoices.
@@ -167,14 +171,20 @@ async fn checkout(
     settings: State<'_, Settings>,
     buyer: BuyerInput,
 ) -> Result<CheckoutView, CommandError> {
+    // The database's write lock, and the next number read inside it (chapter 13).
+    let sale = store
+        .begin_sale(FIRST_INVOICE)
+        .await
+        .map_err(CommandError::storage)?;
     let (invoice, view) = {
         let mut till = till.lock().expect("till state poisoned");
-        till.checkout(now(), &buyer, settings.receipt_width)?
-    }; // the lock is released here, before anything slow happens
-    store
-        .save_sale(&invoice, &view.receipt)
-        .await
-        .map_err(CommandError::storage)?; // saved before we say "done"
+        till.checkout_numbered(sale.number(), now(), &buyer, settings.receipt_width)?
+        // refused? `sale` is dropped on the way out: rolled back, no number used
+    }; // the till's lock is released here, before anything slow happens
+    if let Err(error) = sale.save(&invoice, &view.receipt).await {
+        till.lock().expect("till state poisoned").restore(&invoice); // the cart comes back for a retry
+        return Err(CommandError::storage(error));
+    } // saved before we say "done"
     let (number, receipt, drawer) = (
         invoice.number_text(),
         view.receipt.clone(),
@@ -222,20 +232,44 @@ pub struct DaySummary {
     /// A count, so a u32: ts-rs would make an i64 a TypeScript `bigint`, but JSON delivers plain numbers.
     pub sales: u32,
     pub total: String,
+    pub voids: u32,
 }
 
 #[tauri::command]
 async fn day_summary(store: State<'_, Store>) -> Result<DaySummary, CommandError> {
-    let (sales, total) = store
+    let day = store
         .day_summary(&now().date.to_string())
         .await
         .map_err(CommandError::storage)?;
     Ok(DaySummary {
-        sales: u32::try_from(sales).unwrap_or(u32::MAX),
-        total: total.to_string(),
+        sales: u32::try_from(day.sales).unwrap_or(u32::MAX),
+        total: day.total.to_string(),
+        voids: u32::try_from(day.voids).unwrap_or(u32::MAX),
     })
 }
 // ANCHOR_END: summary
+
+// ANCHOR: void_command
+/// Voids an issued invoice, with a reason. The page sends the number as text, as it shows it ("0000001024").
+#[tauri::command]
+async fn void_invoice(
+    store: State<'_, Store>,
+    number: String,
+    reason: String,
+) -> Result<(), CommandError> {
+    let n: u64 = number.trim().parse().map_err(|_| CommandError {
+        kind: ErrorKind::VoidRefused,
+        message: format!("{number:?} is not an invoice number"),
+    })?;
+    store
+        .void_sale(n, &now().to_string(), &reason)
+        .await
+        .map_err(|refused| CommandError {
+            kind: ErrorKind::VoidRefused,
+            message: refused.to_string(),
+        })
+}
+// ANCHOR_END: void_command
 
 // ANCHOR: hardware_info
 /// What the till is connected to, for its header.
@@ -274,7 +308,7 @@ pub fn run() {
             let (store, catalogue, next) = tauri::async_runtime::block_on(async {
                 let store = Store::open(&url).await?;
                 let catalogue = store.catalogue().await?;
-                let next = store.next_invoice_number(1_024).await?;
+                let next = store.next_invoice_number(FIRST_INVOICE).await?;
                 Ok::<_, sqlx::Error>((store, catalogue, next))
             })?;
             app.manage(Mutex::new(Till::from_parts(catalogue, next)));
@@ -294,6 +328,7 @@ pub fn run() {
             clear_cart,
             checkout,
             day_summary,
+            void_invoice,
             hardware_info
         ])
         .run(tauri::generate_context!())
@@ -304,6 +339,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use store::VoidRefused;
 
     // ANCHOR: error_test
     #[test]
@@ -318,23 +354,83 @@ mod tests {
     // ANCHOR_END: error_test
 
     // ANCHOR: store_test
+    /// One sale through the store, the way the checkout command does it.
+    async fn sell(store: &Store, till: &mut Till, product: usize) -> u64 {
+        let sale = store.begin_sale(FIRST_INVOICE).await.unwrap();
+        till.add(product).unwrap();
+        let at = pos_core::sample::at(9, 42);
+        let (invoice, view) = till
+            .checkout_numbered(sale.number(), at, &Default::default(), 32)
+            .unwrap();
+        sale.save(&invoice, &view.receipt).await.unwrap();
+        invoice.number
+    }
+
     #[tokio::test]
     async fn sales_survive_in_the_store() {
         let store = Store::open("sqlite::memory:").await.unwrap();
         assert_eq!(store.catalogue().await.unwrap().len(), 6); // seeded on first open
-        assert_eq!(store.next_invoice_number(1_024).await.unwrap(), 1_024);
-
-        let mut till = Till::from_parts(store.catalogue().await.unwrap(), 1_024);
-        till.add(0).unwrap();
-        let at = pos_core::sample::at(9, 42);
-        let (invoice, view) = till.checkout(at, &Default::default(), 32).unwrap();
-        store.save_sale(&invoice, &view.receipt).await.unwrap();
-
-        assert_eq!(store.next_invoice_number(1_024).await.unwrap(), 1_025);
-        let (sales, total) = store.day_summary("2026-12-15").await.unwrap();
-        assert_eq!((sales, total.to_string()), (1, "150.00".to_string()));
+        let mut till = Till::from_parts(store.catalogue().await.unwrap(), FIRST_INVOICE);
+        assert_eq!(sell(&store, &mut till, 0).await, 1_024);
+        assert_eq!(
+            store.next_invoice_number(FIRST_INVOICE).await.unwrap(),
+            1_025
+        );
+        let day = store.day_summary("2026-12-15").await.unwrap();
+        assert_eq!(
+            (day.sales, day.total.to_string()),
+            (1, "150.00".to_string())
+        );
     }
     // ANCHOR_END: store_test
+
+    // ANCHOR: series_test
+    #[tokio::test]
+    async fn an_abandoned_sale_uses_no_number() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let mut till = Till::from_parts(store.catalogue().await.unwrap(), FIRST_INVOICE);
+        let sale = store.begin_sale(FIRST_INVOICE).await.unwrap();
+        assert_eq!(sale.number(), 1_024);
+        drop(sale); // refused, or the till crashed before saving: rolled back
+        assert_eq!(sell(&store, &mut till, 0).await, 1_024); // the same number, no gap
+        assert_eq!(sell(&store, &mut till, 1).await, 1_025);
+    }
+
+    #[tokio::test]
+    async fn a_void_keeps_the_number_and_is_counted_apart() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let mut till = Till::from_parts(store.catalogue().await.unwrap(), FIRST_INVOICE);
+        let (first, second) = (
+            sell(&store, &mut till, 0).await,
+            sell(&store, &mut till, 1).await,
+        );
+
+        let at = "2026-12-15 09:50";
+        let void = |n, reason| store.void_sale(n, at, reason);
+        assert!(matches!(void(first, " ").await, Err(VoidRefused::NoReason)));
+        assert!(matches!(
+            void(9_999, "typo").await,
+            Err(VoidRefused::NoSuchInvoice(9_999))
+        ));
+        void(first, "wrong item rung up").await.unwrap();
+        assert!(matches!(
+            void(first, "again").await,
+            Err(VoidRefused::AlreadyVoided(_))
+        ));
+
+        let day = store.day_summary("2026-12-15").await.unwrap();
+        assert_eq!(
+            (day.sales, day.total.to_string()),
+            (1, "165.00".to_string())
+        ); // the iced coffee, invoice 1025
+        assert_eq!(
+            (day.voids, day.voided.to_string()),
+            (1, "150.00".to_string())
+        );
+        assert_eq!(second, 1_025);
+        assert_eq!(sell(&store, &mut till, 2).await, 1_026); // the voided number is never reused
+    }
+    // ANCHOR_END: series_test
 
     // ANCHOR: acl_test
     /// Sends one IPC call from `page`, as the page's JavaScript would, and returns Tauri's answer.

@@ -81,6 +81,9 @@ the answer and the date here; then set the row's status to **confirmed (CPA, dat
 10. Rounding: is half away from zero, to the centavo, acceptable on invoices and in the books? (Book 1 ch. 21)
 11. When a receipt fails to print and is printed again, must the reprint be marked as a copy or reprint, and must the
     reprint be recorded (in the e-journal or elsewhere)? (Book 2 ch. 7)
+12. Voids and returns on a POS: may an issued invoice be voided on the till (and by whom, with what record), and how
+    must a return or refund after the sale be documented: a credit memo or return slip referencing the original
+    invoice, its own serial series, and how it appears in the Z reading? (Book 2 ch. 13)
 
 ## 5. Sources read (2026-12-15)
 

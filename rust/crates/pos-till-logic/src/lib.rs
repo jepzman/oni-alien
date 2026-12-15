@@ -307,6 +307,27 @@ impl Till {
     }
     // ANCHOR_END: checkout
 
+    // ANCHOR: numbered
+    /// Like `checkout`, but with the number the database gave this sale (chapter 13): the database, not the till's
+    /// memory, is the authority on which number is next.
+    pub fn checkout_numbered(
+        &mut self,
+        number: u64,
+        at: DateTime,
+        buyer: &BuyerInput,
+        width: usize,
+    ) -> Result<(Invoice, CheckoutView), TillError> {
+        self.series = InvoiceSeries::starting_at(number);
+        self.checkout(at, buyer, width)
+    }
+
+    /// Puts an issued invoice's lines back in the cart: for when it couldn't be saved, so the cashier can retry.
+    pub fn restore(&mut self, invoice: &Invoice) -> CartView {
+        self.cart = invoice.draft.lines.clone();
+        self.cart_view()
+    }
+    // ANCHOR_END: numbered
+
     pub fn clear(&mut self) -> CartView {
         self.cart.clear();
         self.cart_view()

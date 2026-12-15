@@ -7,4 +7,4 @@ export type DaySummary = {
 /**
  * A count, so a u32: ts-rs would make an i64 a TypeScript `bigint`, but JSON delivers plain numbers.
  */
-sales: number, total: string, };
+sales: number, total: string, voids: number, };
