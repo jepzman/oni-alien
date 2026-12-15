@@ -301,6 +301,11 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   drop), `checkout_numbered`/`restore` in the logic crate, voids in their own table (`0002_voids.sql`) with
   `void_invoice` (declared and granted), day totals count voids apart. Returns wait for CPA question 12. Page fix:
   the receipt panel scrolls (`min-height: 0`); before, long receipts pushed the buttons off screen.
+- Ch. 14 (X and Z readings): `0003_readings.sql` stores each sale's breakdown and a `z_readings` table; periods
+  are bounded by invoice numbers; `Store::x_reading` / `z_reading` (BEGIN IMMEDIATE); `readings::render`. Fields
+  and the grand total's definition are "to verify" (pos-reference §2b, CPA question 13).
+- **Stopped here on the owner's request (2026-12-15).** Next: ch. 15 (e-journal), ch. 16 (registration), Part V
+  (17–21), appendices A–C.
 
 ### How a Rust Workshop chapter is built
 

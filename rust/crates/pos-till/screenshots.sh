@@ -169,6 +169,21 @@ case "$scenario" in
       shot '$out/ch13-voided.png'"
     sleep 1; rm -rf "$XDG_DATA_HOME"
     ;;
+  ch14)
+    # Three sales, one voided, then the day's Z reading.
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    export XDG_DATA_HOME="$(mktemp -d)" TILL_CLOCK="2026-12-15 21:05"
+    with_till "$ws/target/debug/pos-till" "
+      tap 100 170; tap 776 547; sleep 2; tap 720 558
+      tap 270 285; tap 776 547; sleep 2; tap 720 558
+      tap 270 170; tap 776 547; sleep 2
+      tap 683 506; xdotool type --delay 15 'Wrong item'
+      tap 847 506; sleep 0.5; tap 720 558
+      tap 212 366
+      xdotool mousemove 0 0; sleep 0.8
+      shot '$out/ch14-z-reading.png'"
+    sleep 1; rm -rf "$XDG_DATA_HOME"
+    ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac
 echo "wrote $out/$scenario-*.png"

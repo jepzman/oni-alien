@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import {
-    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity, voidInvoice,
-    type BuyerInput, type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type PrinterEvent, type ProductView,
+    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity, voidInvoice, xReading, zReading,
+    type BuyerInput, type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type PrinterEvent, type ProductView, type ReadingView,
   } from "./lib/api";
 
   let products = $state<ProductView[]>([]);
@@ -16,6 +16,16 @@
   const noBuyer = (): BuyerInput => ({ business: false, name: "", address: "", tin: "" });
   let buyer = $state<BuyerInput>(noBuyer());
   let voidReason = $state("");
+  let report = $state<ReadingView | null>(null); // an X or Z reading on screen
+
+  async function showReading(take: () => Promise<ReadingView>) {
+    try {
+      report = await take();
+      problem = null;
+    } catch (error) {
+      problem = asCommandError(error);
+    }
+  }
   let voided = $state<string | null>(null); // the invoice number just voided
 
   // ANCHOR: void
@@ -115,10 +125,18 @@
         </button>
       {/each}
     </div>
+    <div class="readings">
+      <button class="light" onclick={() => showReading(xReading)}>X reading</button>
+      <button class="light" onclick={() => showReading(zReading)}>Z reading (end of day)</button>
+    </div>
   </section>
 
   <section class="cart">
-    {#if receipt}
+    {#if report}
+      <h2>{report.title}</h2>
+      <pre class="receipt">{report.text}</pre>
+      <button class="clear" onclick={() => { report = null; scanBox.focus(); }}>Close</button>
+    {:else if receipt}
       <h2>Invoice {receipt.invoiceNumber} · ₱{receipt.total}</h2>
       <pre class="receipt">{receipt.receipt}</pre>
       {#if voided === receipt.invoiceNumber}
@@ -217,6 +235,9 @@
   .void .secondary { padding: 7px 14px; }
   .voided { margin: 10px 0 0; font-size: 13px; color: #f0b48a; }
   /* min-height: 0 lets the receipt shrink and scroll inside the panel, so the buttons below it stay on screen */
+  .readings { display: flex; gap: 10px; margin-top: 16px; }
+  .light { padding: 10px 14px; font: inherit; font-size: 14px; border: 1px solid #ddd3c6; border-radius: 8px;
+    background: #fff; color: inherit; }
   .receipt { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 12px; background: #fbf8f3; color: #1e1b18; border-radius: 6px;
     font: 12px/1.35 ui-monospace, monospace; }
 </style>

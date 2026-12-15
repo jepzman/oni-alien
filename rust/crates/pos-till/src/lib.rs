@@ -6,6 +6,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 pub mod hardware;
+pub mod readings;
 pub mod store;
 use hardware::{Printer, Settings, escpos};
 use pos_core::invoice::DateTime;
@@ -271,6 +272,52 @@ async fn void_invoice(
 }
 // ANCHOR_END: void_command
 
+// ANCHOR: reading_commands
+/// A reading, ready to show: a title, and the report as printed.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
+pub struct ReadingView {
+    pub title: String,
+    pub text: String,
+}
+
+/// An X reading: the figures since the last Z reading. Changes nothing.
+#[tauri::command]
+async fn x_reading(
+    store: State<'_, Store>,
+    settings: State<'_, Settings>,
+) -> Result<ReadingView, CommandError> {
+    let reading = store
+        .x_reading(&now().to_string())
+        .await
+        .map_err(CommandError::storage)?;
+    Ok(ReadingView {
+        title: "X reading".into(),
+        text: readings::render(&reading, settings.receipt_width),
+    })
+}
+
+/// A Z reading: closes the period under the next reset counter.
+#[tauri::command]
+async fn z_reading(
+    store: State<'_, Store>,
+    settings: State<'_, Settings>,
+) -> Result<ReadingView, CommandError> {
+    let (reading, text) = store
+        .z_reading(&now().to_string(), settings.receipt_width)
+        .await
+        .map_err(CommandError::storage)?;
+    Ok(ReadingView {
+        title: format!("Z reading {}", reading.z_counter),
+        text,
+    })
+}
+// ANCHOR_END: reading_commands
+
 // ANCHOR: hardware_info
 /// What the till is connected to, for its header.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -329,6 +376,8 @@ pub fn run() {
             checkout,
             day_summary,
             void_invoice,
+            x_reading,
+            z_reading,
             hardware_info
         ])
         .run(tauri::generate_context!())
@@ -431,6 +480,52 @@ mod tests {
         assert_eq!(sell(&store, &mut till, 2).await, 1_026); // the voided number is never reused
     }
     // ANCHOR_END: series_test
+
+    // ANCHOR: reading_test
+    #[tokio::test]
+    async fn z_readings_close_periods_and_carry_the_grand_total() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let mut till = Till::from_parts(store.catalogue().await.unwrap(), FIRST_INVOICE);
+        sell(&store, &mut till, 0).await; // ₱150, invoice 1024
+        let voided = sell(&store, &mut till, 1).await; // ₱165, invoice 1025, voided below
+        sell(&store, &mut till, 4).await; // ₱120 bananas, VAT-exempt, invoice 1026
+        store
+            .void_sale(voided, "2026-12-15 12:00", "wrong item")
+            .await
+            .unwrap();
+
+        let x = store.x_reading("2026-12-15 13:00").await.unwrap();
+        assert_eq!(
+            (x.z_counter, x.invoices, x.sales, x.voids),
+            (1, Some((1_024, 1_026)), 2, 1)
+        );
+        assert_eq!(
+            (x.net.to_string(), x.exempt.to_string()),
+            ("270.00".into(), "120.00".into())
+        );
+        assert_eq!(store.x_reading("2026-12-15 13:01").await.unwrap().sales, 2); // X changes nothing
+
+        let (z1, text) = store.z_reading("2026-12-15 21:00", 32).await.unwrap();
+        assert_eq!(
+            (z1.z_counter, z1.new_grand_total.to_string()),
+            (1, "270.00".into())
+        );
+        assert!(text.starts_with("           Z READING"));
+
+        sell(&store, &mut till, 0).await; // the next day: ₱150, invoice 1027
+        let (z2, _) = store.z_reading("2026-12-16 21:00", 32).await.unwrap();
+        assert_eq!(
+            (z2.z_counter, z2.invoices, z2.sales),
+            (2, Some((1_027, 1_027)), 1)
+        );
+        assert_eq!(z2.old_grand_total, z1.new_grand_total); // carried forward
+        assert_eq!(z2.new_grand_total.to_string(), "420.00");
+
+        let (z3, _) = store.z_reading("2026-12-17 21:00", 32).await.unwrap(); // a day with no sales
+        assert_eq!((z3.z_counter, z3.invoices, z3.sales), (3, None, 0));
+        assert_eq!(z3.new_grand_total, z2.new_grand_total);
+    }
+    // ANCHOR_END: reading_test
 
     // ANCHOR: acl_test
     /// Sends one IPC call from `page`, as the page's JavaScript would, and returns Tauri's answer.

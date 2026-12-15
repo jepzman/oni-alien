@@ -2,7 +2,9 @@
 //! Holds the catalogue, every sale and its receipt, and so the next invoice number.
 use pos_core::sample::line;
 use pos_core::{Invoice, Line, Money, TaxTreatment};
-use sqlx::sqlite::{Sqlite, SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+
+use crate::readings::{self, Reading, ReadingKind};
+use sqlx::sqlite::{Sqlite, SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions};
 use sqlx::{FromRow, Row, Transaction};
 
 // ANCHOR: open
@@ -137,6 +139,38 @@ impl Store {
     }
     // ANCHOR_END: void
 
+    // ANCHOR: readings
+    /// What the till sold since the last Z reading, without changing anything.
+    pub async fn x_reading(&self, at: &str) -> Result<Reading, sqlx::Error> {
+        let mut conn = self.pool.acquire().await?;
+        period(&mut conn, ReadingKind::X, at).await
+    }
+
+    /// Closes the period: the same figures, saved under the next reset counter, with the report's text.
+    /// The write lock makes sure no sale is saved between reading the figures and saving the reading.
+    pub async fn z_reading(
+        &self,
+        at: &str,
+        width: usize,
+    ) -> Result<(Reading, String), sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let reading = period(&mut tx, ReadingKind::Z, at).await?;
+        let text = readings::render(&reading, width);
+        sqlx::query("INSERT INTO z_readings VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .bind(reading.z_counter as i64)
+            .bind(at)
+            .bind(reading.invoices.map(|(first, _)| first as i64))
+            .bind(reading.invoices.map(|(_, last)| last as i64))
+            .bind(reading.old_grand_total.as_centavos())
+            .bind(reading.new_grand_total.as_centavos())
+            .bind(&text)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok((reading, text))
+    }
+    // ANCHOR_END: readings
+
     // ANCHOR: summary
     /// The day's (YYYY-MM-DD) valid sales and voids, each counted and totalled.
     pub async fn day_summary(&self, day: &str) -> Result<DayTotals, sqlx::Error> {
@@ -161,6 +195,71 @@ impl Store {
     // ANCHOR_END: summary
 }
 
+// ANCHOR: period
+/// The figures since the last Z reading: every sale with a higher invoice number than its last.
+async fn period(
+    conn: &mut SqliteConnection,
+    kind: ReadingKind,
+    at: &str,
+) -> Result<Reading, sqlx::Error> {
+    let (counter, last_invoice, grand_total): (Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT z_counter, last_invoice, new_grand_total_centavos FROM z_readings ORDER BY z_counter DESC LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or((None, None, None));
+    // after a Z reading with no sales, carry on from the last Z reading that had some
+    let since: i64 = match last_invoice {
+        Some(n) => n,
+        None => {
+            sqlx::query_scalar("SELECT COALESCE(MAX(last_invoice), 0) FROM z_readings")
+                .fetch_one(&mut *conn)
+                .await?
+        }
+    };
+    let row = sqlx::query(
+        "SELECT MIN(s.invoice_number), MAX(s.invoice_number),
+                COUNT(*) FILTER (WHERE v.invoice_number IS NULL),
+                COALESCE(SUM(s.gross_centavos)      FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.vatable_centavos)    FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.vat_centavos)        FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.exempt_centavos)     FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.zero_rated_centavos) FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.discount_centavos)   FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.total_centavos)      FILTER (WHERE v.invoice_number IS NULL), 0),
+                COUNT(v.invoice_number),
+                COALESCE(SUM(s.total_centavos)      FILTER (WHERE v.invoice_number IS NOT NULL), 0)
+         FROM sales s LEFT JOIN voids v USING (invoice_number)
+         WHERE s.invoice_number > ?",
+    )
+    .bind(since)
+    .fetch_one(&mut *conn)
+    .await?;
+    let money = |i| Money::centavos(row.get(i));
+    let old_grand_total = Money::centavos(grand_total.unwrap_or(0));
+    let first: Option<i64> = row.get(0);
+    let last: Option<i64> = row.get(1);
+    Ok(Reading {
+        kind,
+        taken_at: at.to_string(),
+        z_counter: counter.unwrap_or(0) as u64 + 1,
+        invoices: first.zip(last).map(|(f, l)| (f as u64, l as u64)),
+        sales: row.get(2),
+        gross: money(3),
+        vatable: money(4),
+        vat: money(5),
+        exempt: money(6),
+        zero_rated: money(7),
+        discounts: money(8),
+        net: money(9),
+        voids: row.get(10),
+        voided: money(11),
+        old_grand_total,
+        new_grand_total: old_grand_total + money(9),
+    })
+}
+// ANCHOR_END: period
+
 // ANCHOR: new_sale
 /// A sale being saved: holds the database's write lock and the number the invoice must carry.
 pub struct NewSale {
@@ -179,13 +278,24 @@ impl NewSale {
             invoice.number, self.number,
             "the invoice must carry the number this sale was given"
         );
-        sqlx::query("INSERT INTO sales (invoice_number, sold_at, total_centavos, receipt) VALUES (?, ?, ?, ?)")
-            .bind(invoice.number as i64)
-            .bind(invoice.draft.at.to_string())
-            .bind(invoice.amounts.amount_due.as_centavos())
-            .bind(receipt)
-            .execute(&mut *self.tx)
-            .await?;
+        let b = &invoice.amounts;
+        sqlx::query(
+            "INSERT INTO sales (invoice_number, sold_at, total_centavos, receipt, gross_centavos, vatable_centavos,
+                                vat_centavos, exempt_centavos, zero_rated_centavos, discount_centavos)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(invoice.number as i64)
+        .bind(invoice.draft.at.to_string())
+        .bind(b.amount_due.as_centavos())
+        .bind(receipt)
+        .bind(b.gross.as_centavos())
+        .bind(b.vatable_sales.as_centavos())
+        .bind(b.vat_amount.as_centavos())
+        .bind(b.vat_exempt_sales.as_centavos())
+        .bind(b.zero_rated_sales.as_centavos())
+        .bind((b.less_vat + b.less_discount).as_centavos())
+        .execute(&mut *self.tx)
+        .await?;
         for l in &invoice.draft.lines {
             sqlx::query("INSERT INTO sale_lines VALUES (?, ?, ?, ?)")
                 .bind(invoice.number as i64)

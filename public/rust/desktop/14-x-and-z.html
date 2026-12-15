@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>X and Z readings · Rust on the Desktop</title>
+<meta name="description" content="The mid-shift and end-of-day reports, the accumulated grand total and the reset counter.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=a44f5b230c">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 2</a> · <a href="index.html">Rust on the Desktop</a></span><span>Part IV · Chapter 14</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · A BIR-ready till</p>
+  <p class="chno">14</p>
+  <h1>X and Z readings</h1>
+  <p class="promise">A till reports on itself. An X reading, taken any time, shows what has been sold since the last close; a Z reading closes the period, gets the next number of a reset counter that never goes back, and carries forward an accumulated grand total that never resets. This chapter stores each sale's VAT breakdown so the readings can add it up, takes both readings from the database in one query, and saves each Z reading as a record of its own.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain what X and Z readings, the reset counter and the accumulated grand total are for.</li><li>Extend a table with a migration without editing the rows already in it.</li><li>Total a period's sales, VAT categories and voids in one SQL query with <code>FILTER</code>.</li><li>Close a period atomically, so no sale falls between two readings.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="13-serial-numbers.html">Chapter 13</a> (voids and <code>BEGIN IMMEDIATE</code>).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 25 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes: the readings</dd>
+      <dt>Code</dt><dd><code>rust/book2/ch14/</code>: the till at the end of this chapter</dd>
+    </dl>
+  </div>
+</section>
+
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>The exact fields are still to verify</p>
+<p>That a POS keeps Z readings with a reset counter and a non-resettable grand total is long-standing BIR practice; which fields a reading must show today, and exactly what the grand total accumulates, are open questions for the CPA (question 13, and §2b of <code>docs/pos-reference.md</code>). The till's readings show the common set; the layout is one function, easy to change.</p>
+</div>
+
+<p class="lead">At closing time the cashier counts the drawer, and the till says what the drawer should hold. That report, the Z reading, is also what the shop's bookkeeper copies into the sales journal, and what an examiner compares with the printed invoices. It has to be complete, it has to be unchangeable, and two of them must never overlap or leave a gap.</p>
+
+<h2 class="sec" id="s14-1"><span class="n">14.1</span>Two readings and two counters</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 14.1 · The readings and their counters</caption>
+<thead><tr><th></th><th>What it is</th><th>Changes anything?</th></tr></thead>
+<tbody>
+<tr><td>X reading</td><td>the figures since the last Z reading, mid-shift or at a change of cashier</td><td>no</td></tr>
+<tr><td>Z reading</td><td>the same figures, closing the period (normally once a day)</td><td>yes: saved, and the next period starts</td></tr>
+<tr><td>Reset counter</td><td>the Z reading's number: 1, 2, 3, …</td><td>goes up by one with each Z reading, never back</td></tr>
+<tr><td>Accumulated grand total</td><td>the sum of all sales since the till was put into service</td><td>grows with each Z reading, never resets</td></tr>
+</tbody>
+</table>
+</div>
+<p>The two counters are a check on each other. A grand total that went down, or a counter that skipped, means someone tampered with the till or its data; the old and new grand totals printed on each Z reading must chain exactly from one reading to the next.</p>
+
+<h2 class="sec" id="s14-2"><span class="n">14.2</span>Storing what the readings add up</h2>
+<p>Until now a sale was saved with its total only. A reading needs the VATable, VAT, exempt and zero-rated amounts and the discounts, so they're stored with each sale, exactly as <code>pos-core</code> computed them for the invoice. That way the reading can't disagree with the invoices: it adds up the same numbers. The migration adds the columns and the readings' own table:</p>
+<p class="code-title"><span>crates/pos-till/migrations/0003_readings.sql</span><span>from the repository</span></p>
+<pre><code>-- Book 2, chapter 14 · each sale&#x27;s VAT breakdown, for the X and Z readings, and the Z readings themselves.
+-- Sales saved before this migration have zeros here: a real till stores the breakdown from its first sale.
+ALTER TABLE sales ADD COLUMN gross_centavos      INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sales ADD COLUMN vatable_centavos    INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sales ADD COLUMN vat_centavos        INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sales ADD COLUMN exempt_centavos     INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sales ADD COLUMN zero_rated_centavos INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sales ADD COLUMN discount_centavos   INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE z_readings (
+    z_counter                INTEGER PRIMARY KEY,  -- 1, 2, 3, …: the reset counter, never reused
+    taken_at                 TEXT    NOT NULL,
+    first_invoice            INTEGER,              -- NULL when there was no sale since the last Z reading
+    last_invoice             INTEGER,
+    old_grand_total_centavos INTEGER NOT NULL,
+    new_grand_total_centavos INTEGER NOT NULL,
+    report                   TEXT    NOT NULL
+);</code></pre>
+<p><code>ALTER TABLE … ADD COLUMN</code> changes the table's shape, not its data: sales saved before the migration keep their rows, with zeros in the new columns. A till in service would have stored the breakdown from its first sale; the comment in the migration says so, rather than pretending to recompute history.</p>
+
+<h2 class="sec" id="s14-3"><span class="n">14.3</span>One query for a period</h2>
+<p>A reading is a plain struct, and its text is one function, so the layout can follow the CPA's answer without touching anything else:</p>
+<p class="code-title"><span>crates/pos-till/src/readings.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// One reading&#x27;s figures. Voided sales are counted apart and left out of the sales figures.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Reading {
+    <span class="k">pub</span> kind: ReadingKind,
+    <span class="k">pub</span> taken_at: String,
+    <span class="c">/// The reset counter: the number this Z reading has, or the one the next Z reading will have.</span>
+    <span class="k">pub</span> z_counter: u64,
+    <span class="c">/// First and last invoice numbers in the period, voided ones included; None if there were no sales.</span>
+    <span class="k">pub</span> invoices: Option&lt;(u64, u64)&gt;,
+    <span class="k">pub</span> sales: i64,
+    <span class="k">pub</span> gross: Money,
+    <span class="k">pub</span> vatable: Money,
+    <span class="k">pub</span> vat: Money,
+    <span class="k">pub</span> exempt: Money,
+    <span class="k">pub</span> zero_rated: Money,
+    <span class="k">pub</span> discounts: Money,
+    <span class="k">pub</span> net: Money,
+    <span class="k">pub</span> voids: i64,
+    <span class="k">pub</span> voided: Money,
+    <span class="c">/// The accumulated grand total before and after this period: it only ever grows.</span>
+    <span class="k">pub</span> old_grand_total: Money,
+    <span class="k">pub</span> new_grand_total: Money,
+}
+
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">enum</span> ReadingKind {
+    X,
+    Z,
+}</code></pre>
+<p>The period is every sale with a higher invoice number than the last Z reading's last invoice. Periods are defined by invoice numbers rather than dates, because numbers have no time zone, no midnight and no clock that can be wrong (<a href="12-invoice.html">Chapter 12</a>). SQLite's <code>FILTER</code> clause totals valid sales and voided sales side by side in one pass:</p>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The figures since the last Z reading: every sale with a higher invoice number than its last.</span>
+async <span class="k">fn</span> period(
+    conn: &amp;<span class="k">mut</span> SqliteConnection,
+    kind: ReadingKind,
+    at: &amp;str,
+) -&gt; Result&lt;Reading, sqlx::Error&gt; {
+    <span class="k">let</span> (counter, last_invoice, grand_total): (Option&lt;i64&gt;, Option&lt;i64&gt;, Option&lt;i64&gt;) = sqlx::query_as(
+        <span class="s">&quot;SELECT z_counter, last_invoice, new_grand_total_centavos FROM z_readings ORDER BY z_counter DESC LIMIT 1&quot;</span>,
+    )
+    .fetch_optional(&amp;<span class="k">mut</span> *conn)
+    .await?
+    .unwrap_or((<span class="k">None</span>, <span class="k">None</span>, <span class="k">None</span>));
+    <span class="c">// after a Z reading with no sales, carry on from the last Z reading that had some</span>
+    <span class="k">let</span> since: i64 = <span class="k">match</span> last_invoice {
+        <span class="k">Some</span>(n) =&gt; n,
+        <span class="k">None</span> =&gt; {
+            sqlx::query_scalar(<span class="s">&quot;SELECT COALESCE(MAX(last_invoice), 0) FROM z_readings&quot;</span>)
+                .fetch_one(&amp;<span class="k">mut</span> *conn)
+                .await?
+        }
+    };
+    <span class="k">let</span> row = sqlx::query(
+        <span class="s">&quot;SELECT MIN(s.invoice_number), MAX(s.invoice_number),
+                COUNT(*) FILTER (WHERE v.invoice_number IS NULL),
+                COALESCE(SUM(s.gross_centavos)      FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.vatable_centavos)    FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.vat_centavos)        FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.exempt_centavos)     FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.zero_rated_centavos) FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.discount_centavos)   FILTER (WHERE v.invoice_number IS NULL), 0),
+                COALESCE(SUM(s.total_centavos)      FILTER (WHERE v.invoice_number IS NULL), 0),
+                COUNT(v.invoice_number),
+                COALESCE(SUM(s.total_centavos)      FILTER (WHERE v.invoice_number IS NOT NULL), 0)
+         FROM sales s LEFT JOIN voids v USING (invoice_number)
+         WHERE s.invoice_number &gt; ?&quot;</span>,
+    )
+    .bind(since)
+    .fetch_one(&amp;<span class="k">mut</span> *conn)
+    .await?;
+    <span class="k">let</span> money = |i| Money::centavos(row.get(i));
+    <span class="k">let</span> old_grand_total = Money::centavos(grand_total.unwrap_or(0));
+    <span class="k">let</span> first: Option&lt;i64&gt; = row.get(0);
+    <span class="k">let</span> last: Option&lt;i64&gt; = row.get(1);
+    <span class="k">Ok</span>(Reading {
+        kind,
+        taken_at: at.to_string(),
+        z_counter: counter.unwrap_or(0) <span class="k">as</span> u64 + 1,
+        invoices: first.zip(last).map(|(f, l)| (f <span class="k">as</span> u64, l <span class="k">as</span> u64)),
+        sales: row.get(2),
+        gross: money(3),
+        vatable: money(4),
+        vat: money(5),
+        exempt: money(6),
+        zero_rated: money(7),
+        discounts: money(8),
+        net: money(9),
+        voids: row.get(10),
+        voided: money(11),
+        old_grand_total,
+        new_grand_total: old_grand_total + money(9),
+    })
+}</code></pre>
+<p>Taking the readings is then short. The X reading only reads. The Z reading reads and saves under <code>BEGIN IMMEDIATE</code>, the write lock from <a href="13-serial-numbers.html">Chapter 13</a>, so no sale can be saved between computing the figures and recording them: a sale is in exactly one period.</p>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// What the till sold since the last Z reading, without changing anything.</span>
+<span class="k">pub</span> async <span class="k">fn</span> x_reading(&amp;<span class="k">self</span>, at: &amp;str) -&gt; Result&lt;Reading, sqlx::Error&gt; {
+    <span class="k">let</span> <span class="k">mut</span> conn = <span class="k">self</span>.pool.acquire().await?;
+    period(&amp;<span class="k">mut</span> conn, ReadingKind::X, at).await
+}
+
+<span class="c">/// Closes the period: the same figures, saved under the next reset counter, with the report&#x27;s text.</span>
+<span class="c">/// The write lock makes sure no sale is saved between reading the figures and saving the reading.</span>
+<span class="k">pub</span> async <span class="k">fn</span> z_reading(
+    &amp;<span class="k">self</span>,
+    at: &amp;str,
+    width: usize,
+) -&gt; Result&lt;(Reading, String), sqlx::Error&gt; {
+    <span class="k">let</span> <span class="k">mut</span> tx = <span class="k">self</span>.pool.begin_with(<span class="s">&quot;BEGIN IMMEDIATE&quot;</span>).await?;
+    <span class="k">let</span> reading = period(&amp;<span class="k">mut</span> tx, ReadingKind::Z, at).await?;
+    <span class="k">let</span> text = readings::render(&amp;reading, width);
+    sqlx::query(<span class="s">&quot;INSERT INTO z_readings VALUES (?, ?, ?, ?, ?, ?, ?)&quot;</span>)
+        .bind(reading.z_counter <span class="k">as</span> i64)
+        .bind(at)
+        .bind(reading.invoices.map(|(first, _)| first <span class="k">as</span> i64))
+        .bind(reading.invoices.map(|(_, last)| last <span class="k">as</span> i64))
+        .bind(reading.old_grand_total.as_centavos())
+        .bind(reading.new_grand_total.as_centavos())
+        .bind(&amp;text)
+        .execute(&amp;<span class="k">mut</span> *tx)
+        .await?;
+    tx.commit().await?;
+    <span class="k">Ok</span>((reading, text))
+}</code></pre>
+<p>The test runs a small story: three sales, one voided, an X reading (twice, to show it changes nothing), a Z reading, a sale the next day, a second Z reading that carries the grand total forward, and a third on a day with no sales:</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[tokio::test]</span>
+async <span class="k">fn</span> z_readings_close_periods_and_carry_the_grand_total() {
+    <span class="k">let</span> store = Store::open(<span class="s">&quot;sqlite::memory:&quot;</span>).await.unwrap();
+    <span class="k">let</span> <span class="k">mut</span> till = Till::from_parts(store.catalogue().await.unwrap(), FIRST_INVOICE);
+    sell(&amp;store, &amp;<span class="k">mut</span> till, 0).await; <span class="c">// ₱150, invoice 1024</span>
+    <span class="k">let</span> voided = sell(&amp;store, &amp;<span class="k">mut</span> till, 1).await; <span class="c">// ₱165, invoice 1025, voided below</span>
+    sell(&amp;store, &amp;<span class="k">mut</span> till, 4).await; <span class="c">// ₱120 bananas, VAT-exempt, invoice 1026</span>
+    store
+        .void_sale(voided, <span class="s">&quot;2026-12-15 12:00&quot;</span>, <span class="s">&quot;wrong item&quot;</span>)
+        .await
+        .unwrap();
+
+    <span class="k">let</span> x = store.x_reading(<span class="s">&quot;2026-12-15 13:00&quot;</span>).await.unwrap();
+    <span class="m">assert_eq!</span>(
+        (x.z_counter, x.invoices, x.sales, x.voids),
+        (1, <span class="k">Some</span>((1_024, 1_026)), 2, 1)
+    );
+    <span class="m">assert_eq!</span>(
+        (x.net.to_string(), x.exempt.to_string()),
+        (<span class="s">&quot;270.00&quot;</span>.into(), <span class="s">&quot;120.00&quot;</span>.into())
+    );
+    <span class="m">assert_eq!</span>(store.x_reading(<span class="s">&quot;2026-12-15 13:01&quot;</span>).await.unwrap().sales, 2); <span class="c">// X changes nothing</span>
+
+    <span class="k">let</span> (z1, text) = store.z_reading(<span class="s">&quot;2026-12-15 21:00&quot;</span>, 32).await.unwrap();
+    <span class="m">assert_eq!</span>(
+        (z1.z_counter, z1.new_grand_total.to_string()),
+        (1, <span class="s">&quot;270.00&quot;</span>.into())
+    );
+    <span class="m">assert!</span>(text.starts_with(<span class="s">&quot;           Z READING&quot;</span>));
+
+    sell(&amp;store, &amp;<span class="k">mut</span> till, 0).await; <span class="c">// the next day: ₱150, invoice 1027</span>
+    <span class="k">let</span> (z2, _) = store.z_reading(<span class="s">&quot;2026-12-16 21:00&quot;</span>, 32).await.unwrap();
+    <span class="m">assert_eq!</span>(
+        (z2.z_counter, z2.invoices, z2.sales),
+        (2, <span class="k">Some</span>((1_027, 1_027)), 1)
+    );
+    <span class="m">assert_eq!</span>(z2.old_grand_total, z1.new_grand_total); <span class="c">// carried forward</span>
+    <span class="m">assert_eq!</span>(z2.new_grand_total.to_string(), <span class="s">&quot;420.00&quot;</span>);
+
+    <span class="k">let</span> (z3, _) = store.z_reading(<span class="s">&quot;2026-12-17 21:00&quot;</span>, 32).await.unwrap(); <span class="c">// a day with no sales</span>
+    <span class="m">assert_eq!</span>((z3.z_counter, z3.invoices, z3.sales), (3, <span class="k">None</span>, 0));
+    <span class="m">assert_eq!</span>(z3.new_grand_total, z2.new_grand_total);
+}</code></pre>
+<pre class="output"><code>$ cargo test -p pos-till 2&gt;/dev/null | grep -E &quot;^test tests::|^test result: ok. [1-9]&quot; | sort
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test tests::a_void_keeps_the_number_and_is_counted_apart ... ok
+test tests::an_abandoned_sale_uses_no_number ... ok
+test tests::errors_reach_the_page_as_kind_and_message ... ok
+test tests::sales_survive_in_the_store ... ok
+test tests::the_page_may_call_only_what_its_capability_grants ... ok
+test tests::z_readings_close_periods_and_carry_the_grand_total ... ok</code></pre>
+<h2 class="sec" id="s14-4"><span class="n">14.4</span>On the till</h2>
+<p>Two commands, declared in <code>build.rs</code> and granted in the capability, return the reading as a title and its text, which the page shows in the right-hand panel:</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A reading, ready to show: a title, and the report as printed.</span>
+<span class="m">#[derive(Debug, Clone, Serialize, PartialEq)]</span>
+<span class="m">#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = &quot;../ui/src/lib/bindings/&quot;)
+)]</span>
+<span class="k">pub</span> <span class="k">struct</span> ReadingView {
+    <span class="k">pub</span> title: String,
+    <span class="k">pub</span> text: String,
+}
+
+<span class="c">/// An X reading: the figures since the last Z reading. Changes nothing.</span>
+<span class="m">#[tauri::command]</span>
+async <span class="k">fn</span> x_reading(
+    store: State&lt;&#x27;_, Store&gt;,
+    settings: State&lt;&#x27;_, Settings&gt;,
+) -&gt; Result&lt;ReadingView, CommandError&gt; {
+    <span class="k">let</span> reading = store
+        .x_reading(&amp;now().to_string())
+        .await
+        .map_err(CommandError::storage)?;
+    <span class="k">Ok</span>(ReadingView {
+        title: <span class="s">&quot;X reading&quot;</span>.into(),
+        text: readings::render(&amp;reading, settings.receipt_width),
+    })
+}
+
+<span class="c">/// A Z reading: closes the period under the next reset counter.</span>
+<span class="m">#[tauri::command]</span>
+async <span class="k">fn</span> z_reading(
+    store: State&lt;&#x27;_, Store&gt;,
+    settings: State&lt;&#x27;_, Settings&gt;,
+) -&gt; Result&lt;ReadingView, CommandError&gt; {
+    <span class="k">let</span> (reading, text) = store
+        .z_reading(&amp;now().to_string(), settings.receipt_width)
+        .await
+        .map_err(CommandError::storage)?;
+    <span class="k">Ok</span>(ReadingView {
+        title: <span class="m">format!</span>(<span class="s">&quot;Z reading {}&quot;</span>, reading.z_counter),
+        text,
+    })
+}</code></pre>
+<figure class="wide" id="fig14-1">
+  <div class="fig-frame"><img src="img/ch14-z-reading.png" width="900" height="600" alt="The till after three sales, one voided, with X reading and Z reading buttons under the product grid. The right panel shows Z reading 1 dated 2026-12-15 21:05: Z counter 1, first invoice 0000001024, last 0000001026, 2 sales, gross and net sales 270.00, VATable 133.93, VAT 16.07, VAT-exempt 120.00, 1 void of 165.00, old grand total 0.00, new grand total 270.00." loading="lazy"></div>
+  <figcaption>Figure 14.1 · The day's Z reading: a cappuccino and bananas sold, an iced coffee voided. The void is counted apart; the grand total starts its chain at 270.00.</figcaption>
+</figure>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Readings add up the numbers the invoices were printed from, over periods bounded by invoice numbers, and every Z reading is a saved record that chains to the one before.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 14 · The readings</p>
+<p><strong>You'll</strong> store each sale's breakdown and add both readings. <strong>Time:</strong> about 40 minutes. The finished code is <code>rust/book2/ch14/</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>0003_readings.sql</code></strong> and save the breakdown in <code>NewSale::save</code>.</li>
+  <li><strong>Write <code>readings.rs</code></strong>: the struct and <code>render</code>.</li>
+  <li><strong>Add <code>period</code>, <code>x_reading</code> and <code>z_reading</code></strong> to the store, with the test.</li>
+  <li><strong>Add the commands</strong>, declare and grant them, and add the buttons and the report panel to the page.</li>
+  <li><strong>Try it</strong>: a few sales and a void, an X reading, a Z reading, another sale, another Z reading. Check the grand totals chain.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Print readings on the receipt printer. (2) Refuse a second Z reading on the same day unless the cashier confirms. (3) List past Z readings and reprint any of them from the saved text.</p>
+
+<h2 class="sec" id="s14-5"><span class="n">14.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 14.2 · Common mistakes with readings</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Recomputing VAT for the reading</td><td>rounding differs from the printed invoices</td><td>store and add up the invoice's own breakdown</td></tr>
+<tr><td>Periods by date</td><td>sales near midnight, or under a wrong clock, land in the wrong period</td><td>periods by invoice number</td></tr>
+<tr><td>Reading and saving a Z without the write lock</td><td>a sale saved in between belongs to no period</td><td><code>BEGIN IMMEDIATE</code> around both</td></tr>
+<tr><td>Resetting the grand total</td><td>the chain of readings can't be checked</td><td>old and new grand total, carried forward</td></tr>
+<tr><td>Leaving voids out silently</td><td>the readings can't be reconciled with the invoice series</td><td>count and total them apart</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum14">
+  <h2 id="sum14">Summary</h2>
+  <ul>
+    <li>An X reading reports the period so far; a Z reading closes it under the next reset counter.</li>
+    <li>Each sale stores <code>pos-core</code>'s breakdown, so readings add up the invoices' own numbers.</li>
+    <li>A period is the invoices after the last Z reading's last invoice; one query totals it with <code>FILTER</code>.</li>
+    <li>Z readings are saved records whose grand totals chain; the write lock keeps every sale in exactly one period.</li>
+    <li>The exact fields are still to verify; the layout is one function.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>X reading</dt><dd>A report of sales since the last Z reading that resets nothing.</dd>
+    <dt>Z reading</dt><dd>The end-of-period report that closes the period and is kept.</dd>
+    <dt>Reset counter</dt><dd>The sequential number of Z readings, which only increases.</dd>
+    <dt>Accumulated grand total</dt><dd>A running total of sales that is never reset.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the till store each sale's VAT breakdown instead of computing it in the reading? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>So the reading adds up exactly the amounts printed on the invoices. VAT computed again on a total would round differently from the sum of the invoices.</p></details>
+    </li>
+    <li>
+      <p>Why are periods bounded by invoice numbers, not by dates? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Numbers are consecutive and independent of clocks and time zones; every sale has exactly one, so every sale falls in exactly one period.</p></details>
+    </li>
+    <li>
+      <p>Z reading 7 says the new grand total is ₱812,400.50; Z reading 8 says the old grand total is ₱812,350.50. What do you conclude? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The chain is broken: something changed the data between the two readings, or a reading was altered. It's exactly what the grand total exists to reveal.</p></details>
+    </li>
+    <li>
+      <p>What would go wrong if <code>z_reading</code> read the figures and saved the reading in two separate transactions? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>A sale saved in between would have a number at or below the saved last invoice but not be counted in the reading, and the next period would start after it: a sale in no period.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>SQLite: <a href="https://www.sqlite.org/lang_aggfunc.html">aggregate functions</a> and the <code>FILTER</code> clause.</li>
+    <li>The open questions on readings: <code>docs/pos-reference.md</code> §2b and question 13.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="13-serial-numbers.html">13 · Serial numbers that never skip</a></div>
+  <div><span>Next</span><a href="index.html#ch15">15 · The electronic journal</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 2 · Rust on the Desktop</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

@@ -12,6 +12,8 @@ const COMMANDS: &[&str] = &[
     "day_summary",
     "hardware_info",
     "void_invoice",
+    "x_reading",
+    "z_reading",
 ];
 
 fn main() {

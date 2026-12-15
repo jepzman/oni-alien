@@ -48,6 +48,15 @@ check against the BIR's own text (bir.gov.ph) before a chapter states it as fact
 | A sale: Dr cash or receivable (amount due) and Dr sales discounts (SC/PWD); Cr sales by VAT category (net) and Cr output VAT | `sale_entry` | account names and discount booking to verify (question 9) |
 | Posted entries are never edited; corrections are reversing entries | `Ledger::reverse` | standard practice |
 
+## 2b. X and Z readings (built 2026-12-15: `rust/crates/pos-till/src/readings.rs`, `store.rs`)
+
+| Rule | Code | Status |
+| --- | --- | --- |
+| An X reading (any time) reports sales since the last Z reading and resets nothing | `Store::x_reading` | to verify (vendor guides; RR 11-2004 era practice) |
+| A Z reading closes the period, has a reset counter that only increases, and is kept | `Store::z_reading`, `z_readings` table | to verify |
+| An accumulated grand total that is never reset: old and new grand total on each Z reading | `old_grand_total`, `new_grand_total` (net sales of valid invoices) | **to verify**, including what it accumulates (question 13) |
+| Readings show first and last invoice numbers, gross and net sales, discounts, the VAT breakdown, voids | `readings::render` | to verify (exact field list, question 13) |
+
 ## 3. Example data (made up)
 
 Kape't Tinapay Cafe & Pantry, operated by Bahay Kalakal Trading Corp., 12 Mabini St., Brgy. San Roque,
@@ -84,6 +93,9 @@ the answer and the date here; then set the row's status to **confirmed (CPA, dat
 12. Voids and returns on a POS: may an issued invoice be voided on the till (and by whom, with what record), and how
     must a return or refund after the sale be documented: a credit memo or return slip referencing the original
     invoice, its own serial series, and how it appears in the Z reading? (Book 2 ch. 13)
+13. X and Z readings: which fields must they show today (and under which issuance: RR 11-2004, RMO 24-2023,
+    RMC 72-2025?), and what exactly does the accumulated grand total accumulate (gross or net sales; are voids,
+    returns and discounts included)? (Book 2 ch. 14)
 
 ## 5. Sources read (2026-12-15)
 
