@@ -3,20 +3,32 @@
 use pos_core::sample::{at, line, shop};
 use pos_core::{Buyer, InvoiceDraft, Line, TaxTreatment, VatStatus};
 use serde::Serialize;
+use thiserror::Error;
 
 // ANCHOR: views
 /// A product button on the till's screen. Sent to the web page as JSON.
 #[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
 #[serde(rename_all = "camelCase")]
 pub struct ProductView {
     pub id: usize,
     pub name: String,
     pub price: String,
     pub vat_marker: char,
+    pub barcode: String,
 }
 
 /// The cart and its totals, ready to display: every amount is already formatted by pos-core.
 #[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
 #[serde(rename_all = "camelCase")]
 pub struct CartView {
     pub lines: Vec<CartLineView>,
@@ -27,6 +39,11 @@ pub struct CartView {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
 #[serde(rename_all = "camelCase")]
 pub struct CartLineView {
     pub name: String,
@@ -35,22 +52,67 @@ pub struct CartLineView {
 }
 // ANCHOR_END: views
 
+// ANCHOR: errors
+/// Everything a cashier can get wrong at the till, each with a message for the screen.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum TillError {
+    #[error("there is no product {0}")]
+    UnknownProduct(usize),
+    #[error("{0:?} is not a barcode: a barcode is 13 digits")]
+    NotABarcode(String),
+    #[error("barcode {0} was misread (wrong check digit): scan it again")]
+    MisreadBarcode(String),
+    #[error("barcode {0} is not in the catalogue")]
+    UnknownBarcode(String),
+    #[error("there is no line {0} on this sale")]
+    NoSuchLine(usize),
+    #[error("a quantity must be from 1 to 99, not {0}")]
+    BadQuantity(u32),
+}
+// ANCHOR_END: errors
+
+struct Product {
+    barcode: &'static str,
+    line: Line,
+}
+
+/// Whether a 13-digit text is a valid EAN-13 barcode (Book 1, chapter 4).
+fn check_digit_ok(code: &str) -> bool {
+    let digits: Vec<u32> = code.chars().filter_map(|c| c.to_digit(10)).collect();
+    let sum: u32 = digits[..12]
+        .iter()
+        .enumerate()
+        .map(|(i, d)| if i % 2 == 0 { *d } else { d * 3 })
+        .sum();
+    (10 - sum % 10) % 10 == digits[12]
+}
+
 // ANCHOR: till
 pub struct Till {
-    catalogue: Vec<Line>, // one of each product, quantity 1
+    catalogue: Vec<Product>,
     cart: Vec<Line>,
 }
 
 impl Till {
     pub fn new() -> Till {
         use TaxTreatment::*;
+        let product = |barcode, name, price, treatment, discountable| Product {
+            barcode,
+            line: line(name, 1, price, treatment, discountable),
+        };
         let catalogue = vec![
-            line("Cappuccino 12 oz", 1, "150", Vatable, true),
-            line("Iced coffee 16 oz", 1, "165", Vatable, true),
-            line("Ensaymada, ube", 1, "85", Vatable, true),
-            line("Pandesal, 10 pcs", 1, "50", Vatable, true),
-            line("Lakatan bananas, kg", 1, "120", Exempt, true),
-            line("Ground coffee 250 g", 1, "395", Vatable, false),
+            product("4801000000016", "Cappuccino 12 oz", "150", Vatable, true),
+            product("4801000000023", "Iced coffee 16 oz", "165", Vatable, true),
+            product("4801000000030", "Ensaymada, ube", "85", Vatable, true),
+            product("4801000000047", "Pandesal, 10 pcs", "50", Vatable, true),
+            product("4802000000051", "Lakatan bananas, kg", "120", Exempt, true),
+            product(
+                "4801000000061",
+                "Ground coffee 250 g",
+                "395",
+                Vatable,
+                false,
+            ),
         ];
         Till {
             catalogue,
@@ -62,26 +124,67 @@ impl Till {
         self.catalogue
             .iter()
             .enumerate()
-            .map(|(id, l)| ProductView {
+            .map(|(id, p)| ProductView {
                 id,
-                name: l.description.clone(),
-                price: l.unit_price.to_string(),
-                vat_marker: l.treatment.marker(),
+                name: p.line.description.clone(),
+                price: p.line.unit_price.to_string(),
+                vat_marker: p.line.treatment.marker(),
+                barcode: p.barcode.to_string(),
             })
             .collect()
     }
 
-    /// Adds one of product `id`; a second scan of the same product raises its quantity.
-    pub fn add(&mut self, id: usize) -> Result<CartView, String> {
-        let product = self.catalogue.get(id).ok_or(format!("no product {id}"))?;
+    /// Adds one of product `id`; a second tap of the same product raises its quantity.
+    pub fn add(&mut self, id: usize) -> Result<CartView, TillError> {
+        let product = self
+            .catalogue
+            .get(id)
+            .ok_or(TillError::UnknownProduct(id))?;
         match self
             .cart
             .iter_mut()
-            .find(|l| l.description == product.description)
+            .find(|l| l.description == product.line.description)
         {
             Some(existing) => existing.quantity += 1,
-            None => self.cart.push(product.clone()),
+            None => self.cart.push(product.line.clone()),
         }
+        Ok(self.cart_view())
+    }
+
+    /// Adds the product with this barcode, as typed or scanned. Checks the text before looking it up.
+    pub fn scan(&mut self, typed: &str) -> Result<CartView, TillError> {
+        let code = typed.trim();
+        if code.len() != 13 || !code.chars().all(|c| c.is_ascii_digit()) {
+            return Err(TillError::NotABarcode(code.to_string()));
+        }
+        if !check_digit_ok(code) {
+            return Err(TillError::MisreadBarcode(code.to_string()));
+        }
+        let id = self
+            .catalogue
+            .iter()
+            .position(|p| p.barcode == code)
+            .ok_or_else(|| TillError::UnknownBarcode(code.to_string()))?;
+        self.add(id)
+    }
+
+    pub fn set_quantity(&mut self, index: usize, quantity: u32) -> Result<CartView, TillError> {
+        if !(1..=99).contains(&quantity) {
+            return Err(TillError::BadQuantity(quantity));
+        }
+        let line = self
+            .cart
+            .get_mut(index)
+            .ok_or(TillError::NoSuchLine(index))?;
+        line.quantity = quantity;
+        Ok(self.cart_view())
+    }
+
+    pub fn remove_line(&mut self, index: usize) -> Result<CartView, TillError> {
+        if index >= self.cart.len() {
+            return Err(TillError::NoSuchLine(index));
+        }
+        self.cart.remove(index);
         Ok(self.cart_view())
     }
 
@@ -128,7 +231,6 @@ impl Default for Till {
 mod tests {
     use super::*;
 
-    // ANCHOR: tests
     #[test]
     fn a_second_scan_raises_the_quantity() {
         let mut till = Till::new();
@@ -140,11 +242,34 @@ mod tests {
         assert_eq!(cart.vat_amount, "32.14");
     }
 
+    // ANCHOR: tests
     #[test]
-    fn unknown_products_are_refused_and_clear_empties_the_cart() {
+    fn scans_are_checked_before_they_are_looked_up() {
         let mut till = Till::new();
-        assert!(till.add(99).is_err());
+        assert_eq!(till.scan(" 4801000000030 ").unwrap().total, "85.00");
+        assert_eq!(
+            till.scan("48010000"),
+            Err(TillError::NotABarcode("48010000".into()))
+        );
+        assert_eq!(
+            till.scan("4801000000031"),
+            Err(TillError::MisreadBarcode("4801000000031".into()))
+        );
+        assert_eq!(
+            till.scan("4809876543217"),
+            Err(TillError::UnknownBarcode("4809876543217".into()))
+        );
+    }
+
+    #[test]
+    fn quantities_and_lines() {
+        let mut till = Till::new();
+        till.add(0).unwrap();
         till.add(4).unwrap();
+        assert_eq!(till.set_quantity(0, 3).unwrap().total, "570.00");
+        assert_eq!(till.set_quantity(0, 0), Err(TillError::BadQuantity(0)));
+        assert_eq!(till.remove_line(1).unwrap().total, "450.00");
+        assert_eq!(till.remove_line(5), Err(TillError::NoSuchLine(5)));
         assert_eq!(till.clear().total, "0.00");
     }
     // ANCHOR_END: tests
