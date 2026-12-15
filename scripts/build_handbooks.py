@@ -199,6 +199,7 @@ def appendix_body(book, a):
     if a["hand"]:
         body = a["hand"].read_text(encoding="utf-8")
         body = re.sub(r"^<!--.*?-->\s*", "", body, flags=re.S)
+        body = expand(body, book)
     else:
         body = a["gen"](book)
     return link_chapters(body, book)

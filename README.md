@@ -72,8 +72,8 @@ The landing page (`/`) is a **bookcase**: one tile per series (a row of the seri
 
 Learn Rust by building a working point-of-sale system for a Philippine shop (12% VAT, senior citizen and PWD discounts,
 BIR-format invoices, double-entry books): four handbook-style books, Rust from the Ground Up, Rust on the Desktop (Tauri),
-Rust on the Web (Axum and Leptos) and One Core, Every Screen. So far: the plan, the POS core's invoice and the sample
-chapter, Book 1 ch. 5 Ownership and moves (`/rust/ground-up/`). Every listing comes from code that compiles (`rust/`),
+Rust on the Web (Axum and Leptos) and One Core, Every Screen. **Book 1, Rust from the Ground Up, is complete**
+(`/rust/ground-up/`: 24 chapters and five appendices); Books 2–4 are planned. Every listing comes from code that compiles (`rust/`),
 and every output and compiler error from a real run (`scripts/rust_outputs.py`). A teaching system, not BIR-accredited.
 Plan and how a chapter is built: `docs/PLAN-rust.md`; tax rules and sources: `docs/pos-reference.md`.
 

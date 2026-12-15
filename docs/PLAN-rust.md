@@ -255,8 +255,12 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   construction `JournalEntry`, append-only `Ledger` with reversals and a trial balance, `sale_entry` from an invoice),
   a `sample` module (the made-up shop), and `pos invoice --journal`. Solo parent and athlete discounts are
   deliberately not built until confirmed. `docs/pos-reference.md` gained §2a (the books) and CPA questions 9–10.
-  77 tests in the workspace. **Next: appendices A–C** (Rust for other-language programmers, reading compiler errors,
-  toolchain setup), then Book 2.
+  77 tests in the workspace.
+- **2026-12-15: appendices A–C written; Book 1 is complete** (24 chapters, appendices A–E; D and E generated).
+  Appendix B's error table was cross-checked against every error code actually captured. Hand-written appendices
+  can use `{{listing}}` and `{{output}}` too. Deployed on the owner's request. **Next: Book 2, Rust on the Desktop**
+  (Tauri; check first whether WebKitGTK can be installed in the build session, see §7), and the accountant's
+  answers to the questions in `docs/pos-reference.md` §4.
 - `scripts/rust_outputs.py` also replays `session/*.sh` terminal sessions (`! ` = expected to fail, `@ ` = hidden
   setup), and its `--check` ignores timings, thread ids and the order of parallel test lines.
   `{{output name lines=N}}` shows only the first N lines of a long error.
