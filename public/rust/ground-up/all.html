@@ -2901,7 +2901,7 @@ For more information about this error, try `rustc --explain E0515`.</code></pre>
 <p>Look closely at <code>name</code>. Its return type is <code>&amp;'a str</code>, not plain <code>&amp;str</code>. Elision rule 3 would tie the result to <code>&amp;self</code>, the receipt line, which may be a short-lived temporary. Writing <code>'a</code> says the name is borrowed from the <em>product</em>, so it stays usable as long as the product does, even after the receipt line is gone. Annotations are worth writing when they say something more precise than the default.</p>
 <div class="box box-warn">
 <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: references in long-lived structs</p>
-<p>A struct with a lifetime parameter can't outlive what it borrows, which is fine for a receipt printed now and painful for anything kept: a cart that lives for a whole sale, a cache, an app's state. Those usually own their data (a <code>Product</code>, or a product ID to look up), or share it with <code>Rc</code> or <code>Arc</code> (<a href="index.html#ch13">Chapter 13</a>). If you're adding <code>'a</code> to struct after struct, step back and ask who should own the data.</p>
+<p>A struct with a lifetime parameter can't outlive what it borrows, which is fine for a receipt printed now and painful for anything kept: a cart that lives for a whole sale, a cache, an app's state. Those usually own their data (a <code>Product</code>, or a product ID to look up), or share it with <code>Rc</code> or <code>Arc</code> (<a href="#chapter-13-smart-pointers">Chapter 13</a>). If you're adding <code>'a</code> to struct after struct, step back and ask who should own the data.</p>
 </div>
 
 <h2 class="sec" id="s7-6"><span class="n">7.6</span><code>'static</code></h2>
@@ -4213,7 +4213,7 @@ bigger? true</code></pre>
 GCash ref 1000234871     ₱200.00
 Cash                     ₱500.00
 Change                   ₱315.00</code></pre>
-<p><code>tender.amount()</code> works on every element whatever its type; each call goes through the trait object's table to the right <code>impl</code>. <code>Box</code> owns its value on the heap (<a href="index.html#ch13">Chapter 13</a>), and <code>tender.as_ref()</code> lends the value inside it as a <code>&amp;dyn Tender</code>.</p>
+<p><code>tender.amount()</code> works on every element whatever its type; each call goes through the trait object's table to the right <code>impl</code>. <code>Box</code> owns its value on the heap (<a href="#chapter-13-smart-pointers">Chapter 13</a>), and <code>tender.as_ref()</code> lends the value inside it as a <code>&amp;dyn Tender</code>.</p>
 <div class="box box-key">
 <p class="label">Key idea</p>
 <p class="big">Use an enum when you know every variant and own the code that handles them. Use a trait when the set should stay open to types you don't write, or when each type's behaviour belongs with the type.</p>
@@ -5148,18 +5148,386 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 
 </article>
+<article class="sheet chapter" id="chapter-13-smart-pointers">
+<header class="opener">
+  <p class="eyebrow">Part III · Abstractions</p>
+  <p class="chno">13</p>
+  <h1>Smart pointers</h1>
+  <p class="promise">One owner per value covers most of a program, but not all of it. A promotion made of other promotions needs a value that contains itself. Two tills need to share one catalogue, with no single owner. Both tills need to change the same stock count. <em>Smart pointers</em> handle each case: <code>Box</code> for a value on the heap, <code>Rc</code> for shared ownership, <code>RefCell</code> for changing shared data with the borrowing rules checked at run time. This chapter explains each, what it costs, and when reaching for one means the design should change instead.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Say what makes a pointer "smart", and which traits make it so.</li><li>Use <code>Box</code> for recursive types and trait objects.</li><li>Share ownership with <code>Rc</code>, and read its reference count.</li><li>Change shared data with <code>RefCell</code>, and say when it panics.</li><li>Choose between <code>Box</code>, <code>Rc</code>, <code>RefCell</code>, <code>Arc</code>, <code>Mutex</code> and <code>Weak</code>.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-05-ownership">Chapters 5</a>–<a href="#chapter-06-borrowing">6</a> (ownership and borrowing) and <a href="#chapter-10-traits">Chapter 10</a> (traits, <code>Box&lt;dyn Trait&gt;</code>).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>25 minutes: stacked promotions, two tills, one stock</dd>
+      <dt>Code</dt><dd><code>rust/book1/ch13</code>; every output below was pasted from a real run</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">A <span class="term">smart pointer</span> is a value that points to data, owns it, and adds some behaviour. You've already used two: <code>String</code> and <code>Vec</code> own heap buffers and free them when dropped. What makes them feel like pointers is two traits: <code>Deref</code>, which lets <code>*</code> and the dot reach the data inside, and <code>Drop</code>, which cleans up (<a href="#chapter-05-ownership">Chapter 5</a>). This chapter adds the general-purpose ones.</p>
+
+<h2 class="sec" id="s13-1"><span class="n">13.1</span><code>Box</code>: a value on the heap</h2>
+<p><code>Box&lt;T&gt;</code> puts a <code>T</code> on the heap and owns it: when the box is dropped, so is the value. The box itself is one pointer. You need one in two situations. The first is a trait object, as in <a href="#chapter-10-traits">Chapter 10</a>'s <code>Vec&lt;Box&lt;dyn Tender&gt;&gt;</code>. The second is a type that contains itself. A promotion can be "10% off, then ₱5 off", made of two smaller promotions:</p>
+<p class="code-title"><span>book1/ch13/broken/recursive_without_box.rs</span><span>does not compile (on purpose)</span></p>
+<pre><code class="lang-rust"><span class="k">enum</span> Promo {
+    PercentOff(i64),
+    Then(Promo, Promo),
+}
+
+<span class="k">fn</span> main() {
+    <span class="k">let</span> _p = Promo::PercentOff(10);
+}</code></pre>
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+<pre class="output"><code>error[E0072]: recursive type `Promo` has infinite size
+ --&gt; broken/recursive_without_box.rs:1:1
+  |
+1 | enum Promo {
+  | ^^^^^^^^^^
+2 |     PercentOff(i64),
+3 |     Then(Promo, Promo),
+  |          ----- recursive without indirection
+  |
+help: insert some indirection (e.g., a `Box`, `Rc`, or `&amp;`) to break the cycle
+  |
+3 |     Then(Box&lt;Promo&gt;, Promo),
+  |          ++++     +
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0072`.</code></pre>
+<p>To lay out a <code>Promo</code>, the compiler needs its size; a <code>Then</code> holds two <code>Promo</code>s, each of which may hold two more, without end. "Indirection" means storing a pointer instead: a <code>Box&lt;Promo&gt;</code> is one pointer, whatever it points to, so the size is known.</p>
+</div>
+<p class="code-title"><span>book1/ch13/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A promotion: a percentage off, a fixed amount off, or one promotion applied after another.</span>
+<span class="m">#[derive(Debug)]</span>
+<span class="k">pub</span> <span class="k">enum</span> Promo {
+    PercentOff(i64),
+    AmountOff(i64),
+    Then(Box&lt;Promo&gt;, Box&lt;Promo&gt;),
+}
+
+<span class="k">impl</span> Promo {
+    <span class="k">pub</span> <span class="k">fn</span> apply(&amp;<span class="k">self</span>, price: i64) -&gt; i64 {
+        <span class="k">let</span> after = <span class="k">match</span> <span class="k">self</span> {
+            Promo::PercentOff(percent) =&gt; price - price * percent / 100,
+            Promo::AmountOff(centavos) =&gt; price - centavos,
+            Promo::Then(first, second) =&gt; second.apply(first.apply(price)),
+        };
+        after.max(0)
+    }
+}</code></pre>
+<p><code>apply</code> is recursive, like the type: <code>Then</code> applies the first promotion and passes the result to the second. Method calls go straight through the box, <code>first.apply(price)</code>, because <code>Box</code> implements <code>Deref</code>.</p>
+
+<h2 class="sec" id="s13-2"><span class="n">13.2</span><code>Rc</code>: shared ownership</h2>
+<p>The shop has two tills, and both need the catalogue for the whole day. Neither should own it alone: whichever closes first would take the catalogue with it. <code>Rc&lt;T&gt;</code>, a <span class="term">reference-counted</span> pointer, lets several owners share one value. It keeps a count of owners next to the value; <code>Rc::clone</code> adds an owner (and copies only the pointer, never the catalogue), dropping an <code>Rc</code> removes one, and the value is freed when the count reaches zero.</p>
+
+<figure class="wide" id="fig13-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 220" role="img" aria-labelledby="fig13-1-t fig13-1-d">
+      <title id="fig13-1-t">Three Rc pointers sharing one catalogue</title>
+      <desc id="fig13-1-d">On the stack, three pointers: catalogue in main, the front till's catalogue field and the back till's catalogue field. All three point to one block on the heap that holds a strong count of 3 and the catalogue's prices. Below, a note: Rc::clone adds an arrow and increments the count; dropping one removes an arrow and decrements it; at zero the block is freed.</desc>
+      <defs>
+        <marker id="c13ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker>
+      </defs>
+      <text class="t-small" x="40" y="26">stack</text>
+      <rect class="node" x="40" y="36" width="190" height="40" rx="4"/>
+      <text class="t-mono" x="52" y="61">main: catalogue</text>
+      <rect class="node" x="40" y="88" width="190" height="40" rx="4"/>
+      <text class="t-mono" x="52" y="113">front.catalogue</text>
+      <rect class="node" x="40" y="140" width="190" height="40" rx="4"/>
+      <text class="t-mono" x="52" y="165">back.catalogue</text>
+      <text class="t-small" x="420" y="26">heap</text>
+      <rect class="pub" x="420" y="56" width="280" height="104" rx="4"/>
+      <text class="t-label" x="434" y="82">strong count: 3</text>
+      <path class="wire-dash" d="M420 94H700"/>
+      <text class="t-mono" x="434" y="118">11 → 9000</text>
+      <text class="t-mono" x="434" y="140">22 → 15000</text>
+      <path class="wire-accent" d="M230 56C320 56 330 90 416 90" marker-end="url(#c13ah1)" style="color: var(--accent)"/>
+      <path class="wire-accent" d="M230 108C320 108 330 108 416 108" marker-end="url(#c13ah1)" style="color: var(--accent)"/>
+      <path class="wire-accent" d="M230 160C320 160 330 128 416 128" marker-end="url(#c13ah1)" style="color: var(--accent)"/>
+      <text class="t-small" x="40" y="206">Rc::clone adds an arrow and 1 to the count; dropping an Rc removes one; at 0 the catalogue is freed.</text>
+    </svg>
+  </div>
+  <figcaption>Figure 13.1 · Three owners, one catalogue. The count lives on the heap next to the data; cloning an <code>Rc</code> copies a pointer, not the catalogue.</figcaption>
+</figure>
+<p class="code-title"><span>book1/ch13/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Prices by barcode. Large, read-only during the day, and shared by every till.</span>
+<span class="k">pub</span> <span class="k">type</span> Catalogue = HashMap&lt;u64, i64&gt;;
+
+<span class="c">/// Units on the shelf by barcode. Shared by every till, and changed by each sale.</span>
+<span class="k">pub</span> <span class="k">type</span> Stock = HashMap&lt;u64, u32&gt;;
+
+<span class="k">pub</span> <span class="k">struct</span> Till {
+    <span class="k">pub</span> name: String,
+    catalogue: Rc&lt;Catalogue&gt;,
+    stock: Rc&lt;RefCell&lt;Stock&gt;&gt;,
+}
+
+<span class="k">impl</span> Till {
+    <span class="k">pub</span> <span class="k">fn</span> new(name: &amp;str, catalogue: &amp;Rc&lt;Catalogue&gt;, stock: &amp;Rc&lt;RefCell&lt;Stock&gt;&gt;) -&gt; Till {
+        Till {
+            name: name.to_string(),
+            catalogue: Rc::clone(catalogue),
+            stock: Rc::clone(stock),
+        }
+    }
+
+    <span class="c">/// Sells one unit: returns its price, or None if it&#x27;s unknown or out of stock.</span>
+    <span class="k">pub</span> <span class="k">fn</span> sell(&amp;<span class="k">self</span>, barcode: u64) -&gt; Option&lt;i64&gt; {
+        <span class="k">let</span> price = *<span class="k">self</span>.catalogue.get(&amp;barcode)?;
+        <span class="k">let</span> <span class="k">mut</span> stock = <span class="k">self</span>.stock.borrow_mut(); <span class="c">// a run-time checked &amp;mut</span>
+        <span class="k">let</span> on_shelf = stock.get_mut(&amp;barcode)?;
+        *on_shelf = on_shelf.checked_sub(1)?;
+        <span class="k">Some</span>(price)
+    }
+}</code></pre>
+<p class="code-title"><span>book1/ch13/examples/shared.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">let</span> catalogue = Rc::new(Catalogue::from([(11, 9_000), (22, 15_000)]));
+<span class="k">let</span> stock = Rc::new(RefCell::new(Stock::from([(11, 1), (22, 5)])));
+<span class="m">println!</span>(<span class="s">&quot;owners of the catalogue: {}&quot;</span>, Rc::strong_count(&amp;catalogue));
+<span class="k">let</span> front = Till::new(<span class="s">&quot;front&quot;</span>, &amp;catalogue, &amp;stock);
+<span class="k">let</span> back = Till::new(<span class="s">&quot;back&quot;</span>, &amp;catalogue, &amp;stock);
+<span class="m">println!</span>(<span class="s">&quot;owners of the catalogue: {}&quot;</span>, Rc::strong_count(&amp;catalogue));</code></pre>
+<p>The count goes from 1 to 3 as each till takes a share, and back to 1 when they're dropped (the full output is in Section 13.3). Writing <code>Rc::clone(&amp;catalogue)</code> rather than <code>catalogue.clone()</code> is a convention: it tells the reader this is the cheap pointer copy, not a copy of the data.</p>
+<p>Shared ownership has a condition. Since many owners can see the value at once, an <code>Rc</code> only gives out shared references: you can't change what's inside.</p>
+<p class="code-title"><span>book1/ch13/broken/change_through_rc.rs</span><span>does not compile (on purpose)</span></p>
+<pre><code class="lang-rust"><span class="k">use</span> std::rc::Rc;
+
+<span class="k">fn</span> main() {
+    <span class="k">let</span> stock = Rc::new(<span class="m">vec!</span>[2_u32, 5]);
+    <span class="k">let</span> front = Rc::clone(&amp;stock);
+    front.push(1);
+    <span class="m">println!</span>(<span class="s">&quot;{stock:?}&quot;</span>);
+}</code></pre>
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+<pre class="output"><code>error[E0596]: cannot borrow data in an `Rc` as mutable
+ --&gt; broken/change_through_rc.rs:6:5
+  |
+6 |     front.push(1);
+  |     ^^^^^ cannot borrow as mutable
+  |
+  = help: trait `DerefMut` is required to modify through a dereference, but it is not implemented for `Rc&lt;Vec&lt;u32&gt;&gt;`
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0596`.</code></pre>
+<p>This is the borrowing rule (<a href="#chapter-06-borrowing">Chapter 6</a>) applied to shared ownership: several owners means several readers, so no writer. For the catalogue, read-only all day, that's exactly right. For the stock, which every sale changes, it needs one more piece.</p>
+</div>
+
+<h2 class="sec" id="s13-3"><span class="n">13.3</span><code>RefCell</code>: checking the borrowing rule at run time</h2>
+<p><code>RefCell&lt;T&gt;</code> gives <span class="term">interior mutability</span>: you can change the value inside through a shared reference. It doesn't break the borrowing rule; it moves the check from compile time to run time. <code>borrow()</code> hands out a shared borrow, <code>borrow_mut()</code> a mutable one, and the <code>RefCell</code> counts them as they come and go. Combined with <code>Rc</code>, it gives shared, changeable data: <code>Rc&lt;RefCell&lt;Stock&gt;&gt;</code>. In <code>Till::sell</code> above, <code>self.stock.borrow_mut()</code> takes the stock for writing just long enough to take one unit off the shelf.</p>
+<p class="code-title"><span>book1/ch13/examples/shared.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">for</span> (till, code) <span class="k">in</span> [(&amp;front, 11), (&amp;back, 22), (&amp;back, 11)] {
+    <span class="k">match</span> till.sell(code) {
+        <span class="k">Some</span>(price) =&gt; <span class="m">println!</span>(<span class="s">&quot;{} sold {code} for {price}&quot;</span>, till.name),
+        <span class="k">None</span> =&gt; <span class="m">println!</span>(<span class="s">&quot;{} can&#x27;t sell {code}: out of stock&quot;</span>, till.name),
+    }
+}
+<span class="m">println!</span>(<span class="s">&quot;left on the shelf: {:?}&quot;</span>, stock.borrow().get(&amp;22));
+drop(front);
+drop(back);
+<span class="m">println!</span>(<span class="s">&quot;owners of the catalogue: {}&quot;</span>, Rc::strong_count(&amp;catalogue));</code></pre>
+<pre class="output"><code>₱150.00 with Then(PercentOff(10), AmountOff(500)) = 13000
+owners of the catalogue: 1
+owners of the catalogue: 3
+front sold 11 for 9000
+back sold 22 for 15000
+back can&#x27;t sell 11: out of stock
+left on the shelf: Some(4)
+owners of the catalogue: 1</code></pre>
+<p>Both tills sold from one stock: the front till sold the last unit of barcode 11, and the back till found the shelf empty. If the borrowing rule is broken while a <code>RefCell</code> is in use, the compiler can no longer catch it, and the program panics instead:</p>
+<pre class="output"><code>$ cargo new --quiet till
+$ cd till
+$ cat src/main.rs
+use std::cell::RefCell;
+
+fn main() {
+    let stock = RefCell::new(vec![2_u32, 5]);
+    let looking = stock.borrow();
+    stock.borrow_mut().push(1);
+    println!(&quot;{:?}&quot;, looking);
+}
+$ cargo run --quiet
+
+thread &#x27;main&#x27; (11502) panicked at src/main.rs:6:11:
+RefCell already borrowed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace</code></pre>
+<p><code>looking</code> still holds a shared borrow when <code>borrow_mut</code> asks for a mutable one, the same mistake as <code>E0502</code> in <a href="#chapter-06-borrowing">Chapter 6</a>, found one step later: when the program runs.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big"><code>Rc</code> shares ownership; <code>RefCell</code> lets shared data change. Together they buy flexibility with run-time checks, so keep each <code>borrow_mut()</code> short, and use them only where single ownership really doesn't fit.</p>
+</div>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: <code>Rc</code> cycles leak</p>
+<p>If two values hold <code>Rc</code>s to each other, neither count ever reaches zero, and neither is freed. For back-pointers (a product pointing to its category, which points to its products) make one direction a <code>Weak</code>: a pointer that doesn't count as an owner, and that you <code>upgrade()</code> to an <code>Option&lt;Rc&lt;T&gt;&gt;</code> when you use it.</p>
+</div>
+
+<h2 class="sec" id="s13-4"><span class="n">13.4</span>Which pointer</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 13.1 · The smart pointers, and when to use each</caption>
+<thead><tr><th>Type</th><th>Gives you</th><th>Costs</th><th>In the POS</th></tr></thead>
+<tbody>
+<tr><td><code>Box&lt;T&gt;</code></td><td>one owner, value on the heap</td><td>an allocation</td><td>recursive promotions, <code>Box&lt;dyn Tender&gt;</code></td></tr>
+<tr><td><code>Rc&lt;T&gt;</code></td><td>several owners, read-only, one thread</td><td>a count, updated on clone and drop</td><td>the catalogue shared by tills in one program</td></tr>
+<tr><td><code>RefCell&lt;T&gt;</code></td><td>change through a shared reference, one thread</td><td>a run-time check per borrow; a panic if the rule is broken</td><td>stock shared by tills, inside an <code>Rc</code></td></tr>
+<tr><td><code>Weak&lt;T&gt;</code></td><td>a non-owning link to an <code>Rc</code> value</td><td><code>upgrade()</code> may find it gone</td><td>back-pointers, caches</td></tr>
+<tr><td><code>Arc&lt;T&gt;</code></td><td><code>Rc</code> that works across threads</td><td>atomic count updates</td><td>the catalogue shared by threads (<a href="index.html#ch17">Chapter 17</a>)</td></tr>
+<tr><td><code>Mutex&lt;T&gt;</code></td><td><code>RefCell</code> that works across threads: one writer at a time, waiting instead of panicking</td><td>locking</td><td>stock shared by threads, inside an <code>Arc</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>The compiler keeps you honest about threads: an <code>Rc</code> can't be sent to another thread at all, and a <code>RefCell</code> can't be shared between threads, so you can't use them where <code>Arc</code> and <code>Mutex</code> are needed by mistake. <a href="index.html#ch17">Chapter 17</a> explains how.</p>
+<div class="box box-from">
+<p class="label">Coming from Java, C#, Python or JavaScript</p>
+<p>In your language every object is behind something like <code>Rc&lt;RefCell&lt;T&gt;&gt;</code>: shared by anyone, changeable by anyone, freed when nobody refers to it. Rust makes that the exception, spelled out in the type. If you find <code>Rc&lt;RefCell&lt;…&gt;&gt;</code> everywhere in your Rust, you've rebuilt your old language without its garbage collector; ask instead whether one part of the program could own the data and lend it out.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 13 · Stacked promotions, two tills, one stock</p>
+<p><strong>You'll</strong> write the recursive <code>Promo</code> with <code>Box</code>, and a <code>Till</code> that shares a catalogue (<code>Rc</code>) and a stock (<code>Rc&lt;RefCell&lt;…&gt;&gt;</code>) with other tills. <strong>Time:</strong> about 25 minutes. The finished code is <code>rust/book1/ch13</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>Promo</code></strong> (Section 13.1) and <strong><code>Till</code></strong> (13.2) with <code>use std::rc::Rc;</code>, <code>use std::cell::RefCell;</code> and <code>use std::collections::HashMap;</code>. <code>pub type Catalogue = HashMap&lt;u64, i64&gt;;</code> is a <em>type alias</em>: a shorter name for an existing type.</li>
+  <li><strong>Test them:</strong>
+<p class="code-title"><span>book1/ch13/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> promotions_combine() {
+    <span class="k">let</span> promo = Promo::Then(
+        Box::new(Promo::PercentOff(10)),
+        Box::new(Promo::AmountOff(500)),
+    );
+    <span class="m">assert_eq!</span>(promo.apply(15_000), 13_000); <span class="c">// 150.00 → 135.00 → 130.00</span>
+    <span class="m">assert_eq!</span>(Promo::AmountOff(20_000).apply(15_000), 0); <span class="c">// never below zero</span>
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> two_tills_share_one_stock() {
+    <span class="k">let</span> catalogue = Rc::new(Catalogue::from([(11, 9_000)]));
+    <span class="k">let</span> stock = Rc::new(RefCell::new(Stock::from([(11, 2)])));
+    <span class="k">let</span> front = Till::new(<span class="s">&quot;front&quot;</span>, &amp;catalogue, &amp;stock);
+    <span class="k">let</span> back = Till::new(<span class="s">&quot;back&quot;</span>, &amp;catalogue, &amp;stock);
+    <span class="m">assert_eq!</span>(front.sell(11), <span class="k">Some</span>(9_000));
+    <span class="m">assert_eq!</span>(back.sell(11), <span class="k">Some</span>(9_000));
+    <span class="m">assert_eq!</span>(front.sell(11), <span class="k">None</span>); <span class="c">// sold out, whichever till asks</span>
+    <span class="m">assert_eq!</span>(stock.borrow()[&amp;11], 0);
+}</code></pre>
+<pre class="output"><code>
+running 2 tests
+test tests::two_tills_share_one_stock ... ok
+test tests::promotions_combine ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s</code></pre>
+  </li>
+  <li><strong>Break it on purpose.</strong> In <code>Till::sell</code>, keep the <code>borrow_mut()</code> guard alive while calling a second method that calls <code>self.stock.borrow()</code>. Run the test and read the panic: the compiler accepted it, the run-time check didn't.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add <code>Promo::BuyNGetOne(u32)</code> and work out what <code>apply</code> needs to know that it doesn't have yet. (2) Give the catalogue a price update during the day: what has to change, given that it's in an <code>Rc</code>? (3) Rewrite the two tills without <code>Rc</code>, with one <code>Shop</code> that owns the catalogue and stock and lends them to <code>sell(&amp;mut self, till: &amp;str, barcode)</code>. Which version do you prefer, and why?</p>
+
+<h2 class="sec" id="s13-5"><span class="n">13.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 13.2 · Common mistakes with smart pointers</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td><code>Rc&lt;RefCell&lt;T&gt;&gt;</code> as the default for shared state</td><td>run-time panics replace compile-time errors; ownership becomes unclear</td><td>one owner that lends; use <code>Rc&lt;RefCell&gt;</code> only where that doesn't fit</td></tr>
+<tr><td>Holding a <code>borrow_mut()</code> across other calls</td><td>a panic: already borrowed</td><td>keep the guard in a small block, or drop it before calling out</td></tr>
+<tr><td><code>Rc</code>s pointing at each other</td><td>a memory leak: counts never reach zero</td><td><code>Weak</code> for one direction</td></tr>
+<tr><td><code>Rc</code> or <code>RefCell</code> for data shared between threads</td><td>doesn't compile: <code>Rc</code> isn't <code>Send</code>, <code>RefCell</code> isn't <code>Sync</code></td><td><code>Arc</code> and <code>Mutex</code> (<a href="index.html#ch17">Chapter 17</a>)</td></tr>
+<tr><td><code>Box&lt;T&gt;</code> for ordinary values "to put them on the heap"</td><td>an allocation for nothing</td><td>plain values; <code>Box</code> for recursion and trait objects</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum13">
+  <h2 id="sum13">Summary</h2>
+  <ul>
+    <li>A <strong>smart pointer</strong> owns what it points to and adds behaviour; <code>Deref</code> and <code>Drop</code> make it act like a pointer.</li>
+    <li><code>Box</code> puts one owned value on the heap: needed for recursive types and trait objects.</li>
+    <li><code>Rc</code> shares ownership by counting owners; the value is freed at zero. It gives only shared access.</li>
+    <li><code>RefCell</code> allows changing shared data, checking the borrowing rule at run time and panicking if it's broken. <code>Rc&lt;RefCell&lt;T&gt;&gt;</code> is the single-thread pattern for shared, changeable state.</li>
+    <li><code>Weak</code> breaks cycles; <code>Arc</code> and <code>Mutex</code> are the thread-safe versions of <code>Rc</code> and <code>RefCell</code>.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Smart pointer</dt><dd>A type that points to data it owns and adds behaviour, such as <code>Box</code>, <code>Rc</code>, <code>String</code> and <code>Vec</code>.</dd>
+    <dt>Box</dt><dd>A pointer to a single owned value on the heap.</dd>
+    <dt>Reference counting</dt><dd>Tracking how many owners share a value, and freeing it when the count reaches zero.</dd>
+    <dt>Rc</dt><dd>A reference-counted pointer for shared, read-only ownership within one thread.</dd>
+    <dt>Interior mutability</dt><dd>Changing data through a shared reference, with the borrowing rule checked at run time.</dd>
+    <dt>RefCell</dt><dd>A container that provides interior mutability within one thread.</dd>
+    <dt>Weak</dt><dd>A non-owning pointer to an <code>Rc</code> value, used to avoid reference cycles.</dd>
+    <dt>Type alias</dt><dd>A new name for an existing type, declared with <code>type</code>.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does <code>enum Promo { Then(Promo, Promo), … }</code> fail, and why does <code>Box</code> fix it? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A value of a recursive type would have to contain itself, so its size would be infinite (<code>E0072</code>). A <code>Box&lt;Promo&gt;</code> is a pointer of fixed size, so a <code>Then</code> holding two boxes has a known size; the inner promotions live on the heap.</p></details>
+    </li>
+    <li>
+      <p>What happens to the catalogue's strong count when you <code>Rc::clone</code> it, drop a clone, and drop the last one? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Cloning adds 1; dropping a clone subtracts 1; when the last one is dropped the count reaches 0 and the catalogue itself is dropped and freed.</p></details>
+    </li>
+    <li>
+      <p>Why can't you call <code>push</code> on the <code>Vec</code> inside an <code>Rc&lt;Vec&lt;u32&gt;&gt;</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Several owners may be reading the vector at any time, so the borrowing rule forbids a mutable reference: <code>Rc</code> only gives out shared references (<code>E0596</code>). To change it, wrap the data in a <code>RefCell</code>, or restructure so one owner holds it.</p></details>
+    </li>
+    <li>
+      <p>The same borrowing mistake gives <code>E0502</code> with plain references and a panic with a <code>RefCell</code>. Why the difference? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>With plain references the compiler sees every borrow and rejects the program. A <code>RefCell</code> hands out borrows at run time, so the compiler can't see the conflict; the <code>RefCell</code> checks its own counts as the program runs and panics when the rule is broken.</p></details>
+    </li>
+    <li>
+      <p>Which would you use, and why: (a) a catalogue shared by tills in one program; (b) the same, shared by threads; (c) a product's link back to its category? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>(a) <code>Rc&lt;Catalogue&gt;</code>: shared, read-only, one thread. (b) <code>Arc&lt;Catalogue&gt;</code>: the thread-safe version. (c) <code>Weak&lt;Category&gt;</code> if categories own their products through <code>Rc</code>, so the two directions don't form a cycle.</p></details>
+    </li>
+    <li>
+      <p>Design: compare <code>Rc&lt;RefCell&lt;Stock&gt;&gt;</code> shared by two tills with one <code>Shop</code> that owns the stock and has <code>fn sell(&amp;mut self, …)</code>. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>The <code>Shop</code> version has one owner and compile-time checks: two sales can't overlap, and there's nothing to panic. It needs a single place that receives every sale, which suits a server or one program running both tills. <code>Rc&lt;RefCell&gt;</code> lets independent objects hold the stock themselves, at the cost of run-time checks and less obvious ownership. Prefer the owner unless the objects really must be independent.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The Rust Programming Language, chapter 15: <a href="https://doc.rust-lang.org/book/ch15-00-smart-pointers.html">Smart pointers</a>, including <code>Weak</code> and reference cycles.</li>
+    <li>The standard library on <a href="https://doc.rust-lang.org/std/rc/struct.Rc.html"><code>Rc</code></a> and <a href="https://doc.rust-lang.org/std/cell/index.html"><code>std::cell</code></a>.</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 98 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 106 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
 <p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-D">D</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-G">G</a> · <a href="#gloss-H">H</a> · <a href="#gloss-I">I</a> · <a href="#gloss-L">L</a> · <a href="#gloss-M">M</a> · <a href="#gloss-N">N</a> · <a href="#gloss-O">O</a> · <a href="#gloss-P">P</a> · <a href="#gloss-Q">Q</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-#">#</a> · <a href="#gloss-T">T</a> · <a href="#gloss-U">U</a> · <a href="#gloss-V">V</a> · <a href="#gloss-W">W</a> · <a href="#gloss-Z">Z</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
 <dl class="terms"><dt>Adapter</dt><dd>An iterator method that returns a new iterator, such as <code>map</code> or <code>filter</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>anyhow</dt><dd>A crate providing one error type for applications, with context and error chains. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Arm</dt><dd>One <code>pattern =&gt; expression</code> line of a <code>match</code>. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Array</dt><dd>A fixed-size list of values of one type, such as <code>[i64; 6]</code>. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Associated function</dt><dd>A function in an <code>impl</code> block called on the type, such as <code>Product::new</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Associated type</dt><dd>A type named inside a trait and chosen by each implementation, such as <code>Iterator::Item</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd></dl>
 <h2 class="sec" id="gloss-B"><span class="n"></span>B</h2>
-<dl class="terms"><dt>Borrowing</dt><dd>Making a reference to a value; the owner lends it and keeps ownership. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Borrowing rule</dt><dd>Any number of shared references or exactly one mutable reference at a time, and none outliving the value. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>BTreeMap</dt><dd>A map that keeps its keys sorted. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd></dl>
+<dl class="terms"><dt>Borrowing</dt><dd>Making a reference to a value; the owner lends it and keeps ownership. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Borrowing rule</dt><dd>Any number of shared references or exactly one mutable reference at a time, and none outliving the value. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Box</dt><dd>A pointer to a single owned value on the heap. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>BTreeMap</dt><dd>A map that keeps its keys sorted. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-C"><span class="n"></span>C</h2>
 <dl class="terms"><dt>Capture</dt><dd>A closure's use of a variable from where it was written, by reference, mutable reference or value. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>Cargo</dt><dd>Rust's build tool and package manager. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>Centavo</dt><dd>One hundredth of a Philippine peso; the unit the POS stores money in. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Character boundary</dt><dd>A byte position in a string where a character starts; string slices must begin and end on one. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Check digit</dt><dd>A digit computed from the others so that most misreadings are detected. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Clone</dt><dd>The trait, and method, for making an explicit independent copy of a value, often with a heap allocation. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Closure</dt><dd>An anonymous function that can capture variables from its surroundings, written <code>|args| body</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>const</dt><dd>A named value fixed at compile time, with its type written out. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Consumer</dt><dd>An iterator method that runs the iterator to produce a result, such as <code>sum</code> or <code>collect</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>Copy</dt><dd>A marker trait for types whose values are duplicated bit for bit on assignment, leaving both usable. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Crate</dt><dd>The unit the compiler builds: a binary (an executable) or a library. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-D"><span class="n"></span>D</h2>
@@ -5173,7 +5541,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 <h2 class="sec" id="gloss-H"><span class="n"></span>H</h2>
 <dl class="terms"><dt>HashMap</dt><dd>A collection of key–value pairs with fast lookup by key and no defined order. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Heap</dt><dd>Memory requested while the program runs, for data whose size isn't known in advance; must be freed by someone. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd></dl>
 <h2 class="sec" id="gloss-I"><span class="n"></span>I</h2>
-<dl class="terms"><dt>Immutable</dt><dd>Can't be changed after it is set; Rust variables are immutable unless declared with <code>mut</code>. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>impl Trait</dt><dd>Shorthand for "some type that implements this trait", in argument or return position. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Iterator</dt><dd>A value that produces a sequence of items through repeated calls to <code>next</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd></dl>
+<dl class="terms"><dt>Immutable</dt><dd>Can't be changed after it is set; Rust variables are immutable unless declared with <code>mut</code>. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>impl Trait</dt><dd>Shorthand for "some type that implements this trait", in argument or return position. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Interior mutability</dt><dd>Changing data through a shared reference, with the borrowing rule checked at run time. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Iterator</dt><dd>A value that produces a sequence of items through repeated calls to <code>next</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd></dl>
 <h2 class="sec" id="gloss-L"><span class="n"></span>L</h2>
 <dl class="terms"><dt>Laziness</dt><dd>Doing no work until a result is asked for. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>let else</dt><dd>A <code>let</code> with a pattern that, if the pattern doesn't fit, runs an <code>else</code> block that must leave. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Lifetime</dt><dd>The part of a program during which a reference is valid. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd><dt>Lifetime annotation</dt><dd>Writing a lifetime on a reference type, such as <code>&amp;'a Product</code>. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd><dt>Lifetime parameter</dt><dd>A named lifetime such as <code>'a</code>, declared in <code>&lt;'a&gt;</code> and used in reference types to relate them. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd></dl>
 <h2 class="sec" id="gloss-M"><span class="n"></span>M</h2>
@@ -5187,19 +5555,19 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 <h2 class="sec" id="gloss-Q"><span class="n"></span>Q</h2>
 <dl class="terms"><dt>Question mark operator</dt><dd><code>?</code>: unwraps an <code>Ok</code>, or returns the <code>Err</code> from the current function, converted with <code>From</code>. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd></dl>
 <h2 class="sec" id="gloss-R"><span class="n"></span>R</h2>
-<dl class="terms"><dt>RAII</dt><dd>Resource acquisition is initialisation: tying a resource's release to the end of its owner's life. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Range</dt><dd>A sequence of values written <code>a..b</code> (excluding <code>b</code>) or <code>a..=b</code> (including it). <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Reference</dt><dd>A pointer to a value that doesn't own it, written <code>&amp;T</code> or <code>&amp;mut T</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Required method</dt><dd>A trait method without a body, which every implementation must provide. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Result</dt><dd>The standard enum <code>Ok(T)</code> or <code>Err(E)</code>, returned by functions that can fail. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Rust</dt><dd>A compiled, statically typed systems language that is memory-safe without a garbage collector. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rust-analyzer</dt><dd>The language server that gives editors Rust errors, types and completion as you type. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rustup</dt><dd>The official installer and manager for Rust toolchains, components and targets. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd></dl>
+<dl class="terms"><dt>RAII</dt><dd>Resource acquisition is initialisation: tying a resource's release to the end of its owner's life. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Range</dt><dd>A sequence of values written <code>a..b</code> (excluding <code>b</code>) or <code>a..=b</code> (including it). <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Rc</dt><dd>A reference-counted pointer for shared, read-only ownership within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>RefCell</dt><dd>A container that provides interior mutability within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Reference</dt><dd>A pointer to a value that doesn't own it, written <code>&amp;T</code> or <code>&amp;mut T</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Reference counting</dt><dd>Tracking how many owners share a value, and freeing it when the count reaches zero. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Required method</dt><dd>A trait method without a body, which every implementation must provide. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Result</dt><dd>The standard enum <code>Ok(T)</code> or <code>Err(E)</code>, returned by functions that can fail. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Rust</dt><dd>A compiled, statically typed systems language that is memory-safe without a garbage collector. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rust-analyzer</dt><dd>The language server that gives editors Rust errors, types and completion as you type. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rustup</dt><dd>The official installer and manager for Rust toolchains, components and targets. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
-<dl class="terms"><dt>Scope</dt><dd>The region of code, usually a block, in which a variable exists. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Shadowing</dt><dd>Declaring a new variable with the same name as an earlier one, which it hides from then on. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Shared reference</dt><dd>An <code>&amp;T</code>: many may exist at once; none may change the value. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Slice</dt><dd>A reference to a run of elements in a collection, such as <code>&amp;[Line]</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Stack</dt><dd>Memory for each function's local, fixed-size values; freed all at once when the function returns. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Statement</dt><dd>Code that does something and produces no value; ends with a semicolon. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>String slice</dt><dd>An <code>&amp;str</code>: borrowed UTF-8 text, owned by a <code>String</code> or built into the program. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Struct</dt><dd>A type made of named fields. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Struct update syntax</dt><dd><code>..other</code> at the end of a struct expression: take the remaining fields from <code>other</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd></dl>
+<dl class="terms"><dt>Scope</dt><dd>The region of code, usually a block, in which a variable exists. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Shadowing</dt><dd>Declaring a new variable with the same name as an earlier one, which it hides from then on. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Shared reference</dt><dd>An <code>&amp;T</code>: many may exist at once; none may change the value. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Slice</dt><dd>A reference to a run of elements in a collection, such as <code>&amp;[Line]</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Smart pointer</dt><dd>A type that points to data it owns and adds behaviour, such as <code>Box</code>, <code>Rc</code>, <code>String</code> and <code>Vec</code>. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Stack</dt><dd>Memory for each function's local, fixed-size values; freed all at once when the function returns. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Statement</dt><dd>Code that does something and produces no value; ends with a semicolon. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>String slice</dt><dd>An <code>&amp;str</code>: borrowed UTF-8 text, owned by a <code>String</code> or built into the program. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Struct</dt><dd>A type made of named fields. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Struct update syntax</dt><dd><code>..other</code> at the end of a struct expression: take the remaining fields from <code>other</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd></dl>
 <h2 class="sec" id="gloss-#"><span class="n"></span>#</h2>
 <dl class="terms"><dt>'static</dt><dd>The lifetime of the whole program run; the lifetime of string literals. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd></dl>
 <h2 class="sec" id="gloss-T"><span class="n"></span>T</h2>
-<dl class="terms"><dt>thiserror</dt><dd>A crate whose <code>#[derive(Error)]</code> writes the boilerplate of an error type. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Trait</dt><dd>A named set of methods that types can implement, like an interface. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Trait bound</dt><dd>A requirement that a type parameter implement a trait, such as <code>T: PartialOrd</code>. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Trait object</dt><dd>A value of type <code>dyn Trait</code> behind a pointer, whose methods are found at run time. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Tuple</dt><dd>A fixed-size group of values of possibly different types, such as <code>(i64, bool)</code>. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Tuple struct</dt><dd>A struct whose fields have no names, read as <code>.0</code>, <code>.1</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Turbofish</dt><dd>The syntax <code>::&lt;T&gt;</code> for naming a type parameter explicitly at a call. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Type parameter</dt><dd>A placeholder for a type, such as <code>T</code> in <code>fn largest&lt;T&gt;</code>. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd></dl>
+<dl class="terms"><dt>thiserror</dt><dd>A crate whose <code>#[derive(Error)]</code> writes the boilerplate of an error type. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Trait</dt><dd>A named set of methods that types can implement, like an interface. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Trait bound</dt><dd>A requirement that a type parameter implement a trait, such as <code>T: PartialOrd</code>. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Trait object</dt><dd>A value of type <code>dyn Trait</code> behind a pointer, whose methods are found at run time. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Tuple</dt><dd>A fixed-size group of values of possibly different types, such as <code>(i64, bool)</code>. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Tuple struct</dt><dd>A struct whose fields have no names, read as <code>.0</code>, <code>.1</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Turbofish</dt><dd>The syntax <code>::&lt;T&gt;</code> for naming a type parameter explicitly at a call. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Type alias</dt><dd>A new name for an existing type, declared with <code>type</code>. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Type parameter</dt><dd>A placeholder for a type, such as <code>T</code> in <code>fn largest&lt;T&gt;</code>. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd></dl>
 <h2 class="sec" id="gloss-U"><span class="n"></span>U</h2>
 <dl class="terms"><dt>Unit type</dt><dd><code>()</code>, the type of "no value", returned by functions that return nothing. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>UTF-8</dt><dd>The text encoding Rust strings use, in which each character takes one to four bytes. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-V"><span class="n"></span>V</h2>
 <dl class="terms"><dt>Variant</dt><dd>One of the possibilities of an enum, which may carry its own data. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Vec</dt><dd>A growable, heap-allocated list of values of one type. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-W"><span class="n"></span>W</h2>
-<dl class="terms"><dt>where clause</dt><dd>A list of trait bounds written after a signature. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Wildcard</dt><dd>The pattern <code>_</code>, which matches any value and ignores it. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd></dl>
+<dl class="terms"><dt>Weak</dt><dd>A non-owning pointer to an <code>Rc</code> value, used to avoid reference cycles. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>where clause</dt><dd>A list of trait bounds written after a signature. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Wildcard</dt><dd>The pattern <code>_</code>, which matches any value and ignores it. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-Z"><span class="n"></span>Z</h2>
 <dl class="terms"><dt>Zero-cost abstraction</dt><dd>A high-level feature that compiles to the same code you would write by hand. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd></dl>
 </article>
@@ -5234,6 +5602,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 <ol class="answers"><li><p class="q">Why does <code>fn bigger&lt;T&gt;(a: T, b: T) -&gt; T { if a &gt; b { a } else { b } }</code> fail to compile?</p><p>Nothing says <code>T</code> can be compared, and the body must work for every possible <code>T</code>. Adding <code>T: PartialOrd</code> promises that comparison exists (<code>E0369</code> suggests exactly that).</p></li><li><p class="q">Why does <code>largest</code> need <code>Copy</code> as well as <code>PartialOrd</code>, and how could you avoid it?</p><p>It returns a <code>T</code> by value taken out of a borrowed slice, which is only possible by copying. Return <code>Option&lt;&amp;T&gt;</code> instead and no copy is needed, so it works for <code>String</code>s and products too.</p></li><li><p class="q">Rewrite <code>fn total(items: &amp;[impl Priced]) -&gt; i64</code> with a named type parameter and with a <code>where</code> clause.</p><p><code>fn total&lt;T: Priced&gt;(items: &amp;[T]) -&gt; i64</code>, and <code>fn total&lt;T&gt;(items: &amp;[T]) -&gt; i64 where T: Priced</code>. All three mean the same.</p></li><li><p class="q">What does the compiler generate for <code>largest</code> if it's called with <code>i32</code>, <code>char</code> and <code>f64</code>?</p><p>Three separate functions, each specialised for one type (monomorphisation), so each call is as fast as a hand-written version.</p></li><li><p class="q">Generic or trait object: (a) a function that totals a slice of lines; (b) the list of tenders in a split payment?</p><p>(a) Generic: all items in a slice have one type, and static dispatch is faster. (b) A trait object: one payment mixes cash, card and GCash, so the list must hold different types (<code>Vec&lt;Box&lt;dyn Tender&gt;&gt;</code>).</p></li><li><p class="q">Design: the back office will count sales by product, by cashier and by hour. How does <code>Tally&lt;K&gt;</code> cover all three, and what must each key type support?</p><p>One generic type, three uses: <code>Tally&lt;u64&gt;</code> for barcodes, <code>Tally&lt;String&gt;</code> (or an ID newtype) for cashiers, <code>Tally&lt;u8&gt;</code> for hours. Each key must implement <code>Eq</code> and <code>Hash</code>, which integers and strings do, and a newtype gets with <code>#[derive(PartialEq, Eq, Hash)]</code>.</p></li></ol>
 <h2 class="sec" id="ans12"><span class="n">12</span><a href="#chapter-12-closures-and-iterators">Closures and iterators</a></h2>
 <ol class="answers"><li><p class="q">Which closure trait does each implement: (a) <code>|p| p * rate</code>; (b) <code>|p| total += p</code>; (c) <code>move || receipt</code> that returns a captured <code>String</code>?</p><p>(a) <code>Fn</code>: it only reads <code>rate</code>. (b) <code>FnMut</code>: it changes <code>total</code>. (c) <code>FnOnce</code>: it gives the <code>String</code> away, so it can only be called once.</p></li><li><p class="q">What does <code>lines.iter().filter(|l| l.vatable).map(|l| l.amount())</code> compute, on its own?</p><p>Nothing yet: it's a lazy iterator that will produce the amounts of the VATable lines when consumed. Only a consumer such as <code>.sum::&lt;i64&gt;()</code> or <code>.collect::&lt;Vec&lt;_&gt;&gt;()</code> runs it.</p></li><li><p class="q">When do you use <code>iter()</code>, <code>iter_mut()</code> and <code>into_iter()</code>?</p><p><code>iter()</code> to read each element and keep the collection; <code>iter_mut()</code> to change elements in place; <code>into_iter()</code> to take the elements and use up the collection.</p></li><li><p class="q">Write a chain that returns the descriptions of the exempt lines, as a <code>Vec&lt;&amp;str&gt;</code>.</p><p><code>lines.iter().filter(|l| !l.vatable).map(|l| l.description.as_str()).collect::&lt;Vec&lt;&amp;str&gt;&gt;()</code></p></li><li><p class="q">Is an iterator chain slower than a <code>for</code> loop? Why or why not?</p><p>No. The chain's full type is known at compile time, so the compiler inlines the adapters and closures into one loop; it often removes bounds checks a hand-written index loop would have. That's what "zero-cost abstraction" means.</p></li><li><p class="q">Design: the shop wants "every fifth customer gets a free ensaymada". Which iterator pieces would you use to find those sales in the day's list?</p><p><code>sales.iter().enumerate().filter(|(i, _)| (i + 1) % 5 == 0).map(|(_, sale)| sale)</code>, or more simply <code>sales.iter().skip(4).step_by(5)</code>. Either is lazy, so it can run over the live stream of sales too.</p></li></ol>
+<h2 class="sec" id="ans13"><span class="n">13</span><a href="#chapter-13-smart-pointers">Smart pointers</a></h2>
+<ol class="answers"><li><p class="q">Why does <code>enum Promo { Then(Promo, Promo), … }</code> fail, and why does <code>Box</code> fix it?</p><p>A value of a recursive type would have to contain itself, so its size would be infinite (<code>E0072</code>). A <code>Box&lt;Promo&gt;</code> is a pointer of fixed size, so a <code>Then</code> holding two boxes has a known size; the inner promotions live on the heap.</p></li><li><p class="q">What happens to the catalogue's strong count when you <code>Rc::clone</code> it, drop a clone, and drop the last one?</p><p>Cloning adds 1; dropping a clone subtracts 1; when the last one is dropped the count reaches 0 and the catalogue itself is dropped and freed.</p></li><li><p class="q">Why can't you call <code>push</code> on the <code>Vec</code> inside an <code>Rc&lt;Vec&lt;u32&gt;&gt;</code>?</p><p>Several owners may be reading the vector at any time, so the borrowing rule forbids a mutable reference: <code>Rc</code> only gives out shared references (<code>E0596</code>). To change it, wrap the data in a <code>RefCell</code>, or restructure so one owner holds it.</p></li><li><p class="q">The same borrowing mistake gives <code>E0502</code> with plain references and a panic with a <code>RefCell</code>. Why the difference?</p><p>With plain references the compiler sees every borrow and rejects the program. A <code>RefCell</code> hands out borrows at run time, so the compiler can't see the conflict; the <code>RefCell</code> checks its own counts as the program runs and panics when the rule is broken.</p></li><li><p class="q">Which would you use, and why: (a) a catalogue shared by tills in one program; (b) the same, shared by threads; (c) a product's link back to its category?</p><p>(a) <code>Rc&lt;Catalogue&gt;</code>: shared, read-only, one thread. (b) <code>Arc&lt;Catalogue&gt;</code>: the thread-safe version. (c) <code>Weak&lt;Category&gt;</code> if categories own their products through <code>Rc</code>, so the two directions don't form a cycle.</p></li><li><p class="q">Design: compare <code>Rc&lt;RefCell&lt;Stock&gt;&gt;</code> shared by two tills with one <code>Shop</code> that owns the stock and has <code>fn sell(&amp;mut self, …)</code>.</p><p>The <code>Shop</code> version has one owner and compile-time checks: two sales can't overlap, and there's nothing to panic. It needs a single place that receives every sale, which suits a server or one program running both tills. <code>Rc&lt;RefCell&gt;</code> lets independent objects hold the stock themselves, at the cost of run-time checks and less obvious ownership. Prefer the owner unless the objects really must be independent.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 1 · Rust from the Ground Up</span><span>by Jefrey Romel Tagunicar</span></footer>

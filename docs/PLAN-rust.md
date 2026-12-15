@@ -226,9 +226,12 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   375 px, light and dark; nothing clipped in print.
 - **2026-12-15: Book 1 chapters 6–8** (Borrowing and references; Lifetimes without fear; Strings, slices and
   collections), crates `rust/book1/ch06`–`ch08`. **Parts I and II are complete: chapters 1–8.** Same checks as
-  above, all passing; 34 tests in the workspace. **Next: Part III, chapters 9–13** (errors, traits, generics,
-  closures and iterators, smart pointers). Chapter 9 will need the first external crates (thiserror, anyhow):
-  crates.io is reachable from the build session.
+  above, all passing; 34 tests in the workspace.
+- **2026-12-15: Book 1 Part III, chapters 9–13** (Error handling; Traits; Generics; Closures and iterators; Smart
+  pointers), crates `rust/book1/ch09`–`ch13`. **Book 1 now has chapters 1–13 (Parts I–III).** First external crates:
+  `thiserror` 2 and `anyhow` 1, declared once in `[workspace.dependencies]` of `rust/Cargo.toml`. Same checks, all
+  passing; 47 tests in the workspace. **Next: Part IV, chapters 14–17** (modules and workspaces, testing, the `pos`
+  command-line tool, threads). Chapter 15 will want `proptest`, chapter 16 `clap`, `serde` and `csv` or `serde_json`.
 - `scripts/rust_outputs.py` also replays `session/*.sh` terminal sessions (`! ` = expected to fail, `@ ` = hidden
   setup), and its `--check` ignores timings, thread ids and the order of parallel test lines.
   `{{output name lines=N}}` shows only the first N lines of a long error.
