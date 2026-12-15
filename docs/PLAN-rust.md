@@ -293,6 +293,10 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
 - Ch. 11 (choosing): `rust/book2/ch11/measure.sh` writes `out/ch11-measurements.txt` (not part of rust_outputs'
   --check: timings vary). Measured in the container with software rendering; the chapter says so. Decision: the
   till stays on Tauri (document-like screens in Part IV, web skills for Books 3–4, installed on PCs).
+- Ch. 12 (invoice): `pos-till-logic::clock` (Philippine time from Unix time, no date crate; `TILL_CLOCK` fixes the
+  clock for screenshots only), `BuyerInput` (business buyer's name/address/TIN; pos-core applies the ₱1,000 rule,
+  still "to verify"), and a bug fix: `checkout` issues from a copy of the cart, so a refusal keeps it. Listings can
+  now use `<!-- ANCHOR: x -->` in Svelte/HTML markup.
 
 ### How a Rust Workshop chapter is built
 

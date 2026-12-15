@@ -3,6 +3,7 @@
 // ANCHOR: api
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { BuyerInput } from "./bindings/BuyerInput";
 import type { CartView } from "./bindings/CartView";
 import type { CheckoutView } from "./bindings/CheckoutView";
 import type { CommandError } from "./bindings/CommandError";
@@ -11,7 +12,7 @@ import type { HardwareInfo } from "./bindings/HardwareInfo";
 import type { PrinterEvent } from "./bindings/PrinterEvent";
 import type { ProductView } from "./bindings/ProductView";
 
-export type { CartView, CheckoutView, CommandError, DaySummary, HardwareInfo, PrinterEvent, ProductView };
+export type { BuyerInput, CartView, CheckoutView, CommandError, DaySummary, HardwareInfo, PrinterEvent, ProductView };
 
 export const catalogue = () => invoke<ProductView[]>("catalogue");
 export const addToCart = (id: number) => invoke<CartView>("add_to_cart", { id });
@@ -20,7 +21,7 @@ export const setQuantity = (index: number, quantity: number) =>
   invoke<CartView>("set_quantity", { index, quantity });
 export const removeLine = (index: number) => invoke<CartView>("remove_line", { index });
 export const clearCart = () => invoke<CartView>("clear_cart");
-export const checkout = () => invoke<CheckoutView>("checkout");
+export const checkout = (buyer: BuyerInput) => invoke<CheckoutView>("checkout", { buyer });
 export const daySummary = () => invoke<DaySummary>("day_summary");
 export const hardwareInfo = () => invoke<HardwareInfo>("hardware_info");
 

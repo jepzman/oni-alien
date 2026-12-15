@@ -8,10 +8,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 pub mod hardware;
 pub mod store;
 use hardware::{Printer, Settings, escpos};
+use pos_core::invoice::DateTime;
 /// The till's logic, shared with the egui and Slint tills (chapter 9 moved it out of this crate).
 pub use pos_till_logic as till;
 use store::Store;
-use till::{CartView, CheckoutView, ProductView, Till, TillError};
+use till::{BuyerInput, CartView, CheckoutView, ProductView, Till, TillError};
 
 // ANCHOR: command_error
 /// What a failed command sends to the page: a kind the code can test, and a message for the cashier.
@@ -42,6 +43,8 @@ pub enum ErrorKind {
     BadQuantity,
     EmptySale,
     InvoiceRefused,
+    IncompleteBuyer,
+    BadTin,
     Storage,
 }
 
@@ -65,6 +68,8 @@ impl From<TillError> for CommandError {
             TillError::BadQuantity(_) => ErrorKind::BadQuantity,
             TillError::EmptySale => ErrorKind::EmptySale,
             TillError::InvoiceRefused(_) => ErrorKind::InvoiceRefused,
+            TillError::IncompleteBuyer => ErrorKind::IncompleteBuyer,
+            TillError::BadTin(_) => ErrorKind::BadTin,
         };
         CommandError {
             kind,
@@ -141,6 +146,17 @@ pub enum PrinterEvent {
 }
 // ANCHOR_END: events
 
+// ANCHOR: now
+/// Now, in Philippine time. Setting TILL_CLOCK="2026-12-15 09:42" stops the clock at that minute: for screenshots
+/// and demonstrations only, never on a till that issues real invoices.
+fn now() -> DateTime {
+    std::env::var("TILL_CLOCK")
+        .ok()
+        .and_then(|text| till::clock::parse(&text))
+        .unwrap_or_else(|| till::clock::philippine_time(std::time::SystemTime::now()))
+}
+// ANCHOR_END: now
+
 // ANCHOR: checkout
 /// Issues the invoice, answers the page at once, and prints in the background.
 #[tauri::command]
@@ -149,10 +165,11 @@ async fn checkout(
     till: State<'_, Mutex<Till>>,
     store: State<'_, Store>,
     settings: State<'_, Settings>,
+    buyer: BuyerInput,
 ) -> Result<CheckoutView, CommandError> {
     let (invoice, view) = {
         let mut till = till.lock().expect("till state poisoned");
-        till.checkout(9, 42, settings.receipt_width)? // the till uses Book 1's sample date until chapter 12 gives it a clock
+        till.checkout(now(), &buyer, settings.receipt_width)?
     }; // the lock is released here, before anything slow happens
     store
         .save_sale(&invoice, &view.receipt)
@@ -210,7 +227,7 @@ pub struct DaySummary {
 #[tauri::command]
 async fn day_summary(store: State<'_, Store>) -> Result<DaySummary, CommandError> {
     let (sales, total) = store
-        .day_summary("2026-12-15")
+        .day_summary(&now().date.to_string())
         .await
         .map_err(CommandError::storage)?;
     Ok(DaySummary {
@@ -309,7 +326,8 @@ mod tests {
 
         let mut till = Till::from_parts(store.catalogue().await.unwrap(), 1_024);
         till.add(0).unwrap();
-        let (invoice, view) = till.checkout(9, 42, 32).unwrap();
+        let at = pos_core::sample::at(9, 42);
+        let (invoice, view) = till.checkout(at, &Default::default(), 32).unwrap();
         store.save_sale(&invoice, &view.receipt).await.unwrap();
 
         assert_eq!(store.next_invoice_number(1_024).await.unwrap(), 1_025);

@@ -1,7 +1,8 @@
 //! The till's screen in egui (Book 2, chapter 9): the same pos-till-logic as the Tauri till, drawn again every frame.
 //! There's no page, no IPC and no generated types: the screen calls the till directly.
 use eframe::egui;
-use pos_till_logic::{CartView, CheckoutView, ProductView, Till, TillError};
+use pos_till_logic::clock::philippine_time;
+use pos_till_logic::{BuyerInput, CartView, CheckoutView, ProductView, Till, TillError};
 
 // ANCHOR: state
 /// Everything the screen shows. egui keeps no widget tree: each frame is drawn from this.
@@ -178,7 +179,8 @@ impl TillApp {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button("Pay").clicked() {
-                match self.till.checkout(9, 42, 32) {
+                let now = philippine_time(std::time::SystemTime::now());
+                match self.till.checkout(now, &BuyerInput::default(), 32) {
                     Ok((_invoice, view)) => {
                         self.receipt = Some(view);
                         self.cart = self.till.cart_view();

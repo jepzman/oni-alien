@@ -136,6 +136,25 @@ case "$scenario" in
       xdotool mousemove 0 0; sleep 0.5
       shot '$out/ch10-slint-about.png'"
     ;;
+  ch12)
+    # Three bags of ground coffee (₱1,185) for a business buyer: refused without details, then issued with them.
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    export XDG_DATA_HOME="$(mktemp -d)" TILL_CLOCK="2026-12-15 10:05"
+    with_till "$ws/target/debug/pos-till" "
+      tap 440 290; tap 440 290; tap 440 290
+      xdotool mousemove 0 0; sleep 0.5
+      tap 568 493
+      tap 776 547
+      xdotool mousemove 0 0; sleep 0.5
+      shot '$out/ch12-refused.png'
+      tap 720 410; xdotool type --delay 15 'Cafe Uno Inc.'
+      tap 720 448; xdotool type --delay 15 '88 Ayala Ave., Makati City'
+      tap 720 486; xdotool type --delay 15 '987-654-321-00000'
+      tap 776 547
+      xdotool mousemove 0 0; sleep 0.8
+      shot '$out/ch12-business-invoice.png'"
+    sleep 1; rm -rf "$XDG_DATA_HOME"
+    ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac
 echo "wrote $out/$scenario-*.png"

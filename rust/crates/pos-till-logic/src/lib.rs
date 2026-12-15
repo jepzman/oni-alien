@@ -1,10 +1,13 @@
 //! The till's state and logic, without any user interface: what the screen shows is computed here, from pos-core,
 //! so it can be tested like any other Rust code, and shared by the Tauri, egui and Slint tills (Book 2, Part III).
 //! (Chapters 3–8 kept this file as src/till.rs inside pos-till; chapter 9 moved it into a crate of its own.)
+pub mod clock;
+
+use pos_core::invoice::{BuyerDetails, DateTime, Tin};
 use pos_core::render::render;
 use pos_core::sample::{SampleShop, at, line, shop};
 use pos_core::{Buyer, Invoice, InvoiceDraft, InvoiceSeries, Line, TaxTreatment, VatStatus};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 // ANCHOR: views
@@ -70,6 +73,46 @@ pub struct CheckoutView {
 }
 // ANCHOR_END: checkout_view
 
+// ANCHOR: buyer
+/// Who the sale is for, as the cashier entered it. Comes from the page as JSON.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../../pos-till/ui/src/lib/bindings/")
+)]
+#[serde(rename_all = "camelCase")]
+pub struct BuyerInput {
+    /// A business buying for its business (it may claim the VAT), not a consumer.
+    pub business: bool,
+    pub name: String,
+    pub address: String,
+    pub tin: String,
+}
+
+impl BuyerInput {
+    /// The buyer for pos-core: a consumer, a business without details yet, or a business with all three.
+    fn to_buyer(&self) -> Result<Buyer, TillError> {
+        if !self.business {
+            return Ok(Buyer::Consumer);
+        }
+        let (name, address, tin) = (self.name.trim(), self.address.trim(), self.tin.trim());
+        if name.is_empty() && address.is_empty() && tin.is_empty() {
+            return Ok(Buyer::Business(None)); // pos-core decides whether that's enough
+        }
+        if name.is_empty() || address.is_empty() {
+            return Err(TillError::IncompleteBuyer);
+        }
+        let tin = Tin::parse(tin).map_err(|_| TillError::BadTin(tin.to_string()))?;
+        Ok(Buyer::Business(Some(BuyerDetails {
+            name: name.to_string(),
+            address: address.to_string(),
+            tin,
+        })))
+    }
+}
+// ANCHOR_END: buyer
+
 // ANCHOR: errors
 /// Everything a cashier can get wrong at the till, each with a message for the screen.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -90,6 +133,10 @@ pub enum TillError {
     EmptySale,
     #[error("the invoice was refused: {0}")]
     InvoiceRefused(String),
+    #[error("a business buyer needs a name and an address as well as a TIN")]
+    IncompleteBuyer,
+    #[error("{0:?} is not a TIN: 9 digits and a branch code of 3 to 5 digits")]
+    BadTin(String),
 }
 // ANCHOR_END: errors
 
@@ -228,27 +275,29 @@ impl Till {
     }
 
     // ANCHOR: checkout
-    /// Turns the cart into a numbered invoice and empties the cart, ready for the next customer.
+    /// Turns the cart into a numbered invoice dated `at` and empties the cart, ready for the next customer.
+    /// If pos-core refuses the invoice, the cart stays as it was, so the cashier can fix the problem and pay again.
     /// Printing is not done here: it's slow, and happens in the background (lib.rs).
     pub fn checkout(
         &mut self,
-        hour: u8,
-        minute: u8,
+        at: DateTime,
+        buyer: &BuyerInput,
         width: usize,
     ) -> Result<(Invoice, CheckoutView), TillError> {
         if self.cart.is_empty() {
             return Err(TillError::EmptySale);
         }
         let draft = InvoiceDraft {
-            at: at(hour, minute),
-            lines: std::mem::take(&mut self.cart),
-            buyer: Buyer::Consumer,
+            at,
+            lines: self.cart.clone(), // a copy: the cart is only emptied once the invoice is issued
+            buyer: buyer.to_buyer()?,
             discount: None,
         };
         let s = &self.shop;
         let invoice = draft
             .issue(&mut self.series, &s.rules, &s.seller, &s.pos, &s.provider)
             .map_err(|e| TillError::InvoiceRefused(e.to_string()))?;
+        self.cart.clear();
         let view = CheckoutView {
             invoice_number: invoice.number_text(),
             total: invoice.amounts.amount_due.to_string(),
@@ -265,7 +314,7 @@ impl Till {
 
     pub fn cart_view(&self) -> CartView {
         let draft = InvoiceDraft {
-            at: at(9, 0),
+            at: at(9, 0), // any time will do: the breakdown doesn't depend on it
             lines: self.cart.clone(),
             buyer: Buyer::Consumer,
             discount: None,
@@ -345,9 +394,13 @@ mod tests {
     #[test]
     fn checkout_numbers_the_invoice_and_empties_the_cart() {
         let mut till = Till::new();
-        assert_eq!(till.checkout(9, 42, 32).unwrap_err(), TillError::EmptySale);
+        let consumer = BuyerInput::default();
+        assert_eq!(
+            till.checkout(at(9, 42), &consumer, 32).unwrap_err(),
+            TillError::EmptySale
+        );
         till.add(0).unwrap();
-        let (_, first) = till.checkout(9, 42, 32).unwrap();
+        let (_, first) = till.checkout(at(9, 42), &consumer, 32).unwrap();
         assert_eq!(
             (first.invoice_number.as_str(), first.total.as_str()),
             ("0000001024", "150.00")
@@ -356,9 +409,46 @@ mod tests {
         assert!(till.cart_view().lines.is_empty());
         till.add(1).unwrap();
         assert_eq!(
-            till.checkout(9, 50, 32).unwrap().1.invoice_number,
+            till.checkout(at(9, 50), &consumer, 32)
+                .unwrap()
+                .1
+                .invoice_number,
             "0000001025"
         );
     }
     // ANCHOR_END: tests
+
+    // ANCHOR: buyer_test
+    #[test]
+    fn a_business_sale_from_1000_pesos_needs_the_buyers_details() {
+        let mut till = Till::new();
+        for _ in 0..3 {
+            till.add(5).unwrap(); // ground coffee, ₱395: ₱1,185 in all
+        }
+        let mut buyer = BuyerInput {
+            business: true,
+            ..BuyerInput::default()
+        };
+        let refused = till.checkout(at(10, 5), &buyer, 32).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("needs the buyer's name, address and TIN")
+        );
+        assert_eq!(till.cart_view().total, "1,185.00"); // refused: the cart is still there
+
+        buyer.name = "Cafe Uno Inc.".into();
+        buyer.address = "88 Ayala Ave., Makati City".into();
+        buyer.tin = "987-654-321".into();
+        assert_eq!(
+            till.checkout(at(10, 5), &buyer, 32).unwrap_err(),
+            TillError::BadTin("987-654-321".into())
+        );
+        buyer.tin = "987-654-321-00000".into();
+        let (invoice, view) = till.checkout(at(10, 6), &buyer, 32).unwrap();
+        assert_eq!(invoice.number_text(), "0000001024"); // the refusals used no number
+        assert!(view.receipt.contains("Cafe Uno Inc."));
+        assert!(till.cart_view().lines.is_empty());
+    }
+    // ANCHOR_END: buyer_test
 }

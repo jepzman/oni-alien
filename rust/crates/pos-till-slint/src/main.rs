@@ -3,7 +3,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use pos_till_logic::{CartView, Till, TillError};
+use pos_till_logic::clock::philippine_time;
+use pos_till_logic::{BuyerInput, CartView, Till, TillError};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 slint::include_modules!(); // TillWindow, TillData, TillActions, Product, CartLine, from ui/till.slint
@@ -86,7 +87,8 @@ fn till_window() -> Result<TillWindow, slint::PlatformError> {
     actions.on_pay(move || {
         let window = weak.unwrap();
         let mut till = t.borrow_mut();
-        match till.checkout(9, 42, 32) {
+        let now = philippine_time(std::time::SystemTime::now());
+        match till.checkout(now, &BuyerInput::default(), 32) {
             Ok((_invoice, view)) => {
                 let data = window.global::<TillData>();
                 data.set_invoice(

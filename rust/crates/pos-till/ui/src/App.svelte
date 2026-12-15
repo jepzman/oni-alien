@@ -2,7 +2,7 @@
   import { onDestroy, onMount, tick } from "svelte";
   import {
     addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity,
-    type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type PrinterEvent, type ProductView,
+    type BuyerInput, type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type PrinterEvent, type ProductView,
   } from "./lib/api";
 
   let products = $state<ProductView[]>([]);
@@ -13,6 +13,8 @@
   let printer = $state<PrinterEvent | null>(null);
   let today = $state<DaySummary | null>(null);
   let hardware = $state<HardwareInfo | null>(null);
+  const noBuyer = (): BuyerInput => ({ business: false, name: "", address: "", tin: "" });
+  let buyer = $state<BuyerInput>(noBuyer());
   let scanBox: HTMLInputElement;
   let stopListening: (() => void) | undefined;
 
@@ -31,7 +33,8 @@
   // ANCHOR: pay
   async function pay() {
     try {
-      receipt = await checkout(); // returns once the sale is saved; printing carries on in the background
+      receipt = await checkout(buyer); // returns once the sale is saved; printing carries on in the background
+      buyer = noBuyer();
       cart = await clearCart();
       today = await daySummary();
       problem = null;
@@ -124,6 +127,16 @@
         <dt>VAT-exempt sales</dt><dd>{cart.vatExemptSales}</dd>
       </dl>
       <p class="total"><span>Total</span><span>₱{cart.total}</span></p>
+      <!-- ANCHOR: buyer -->
+      <fieldset class="buyer">
+        <label><input type="checkbox" bind:checked={buyer.business} /> Business buyer (claims the VAT)</label>
+        {#if buyer.business}
+          <input placeholder="Registered name" aria-label="Buyer's registered name" bind:value={buyer.name} />
+          <input placeholder="Address" aria-label="Buyer's address" bind:value={buyer.address} />
+          <input placeholder="TIN, e.g. 987-654-321-00000" aria-label="Buyer's TIN" bind:value={buyer.tin} />
+        {/if}
+      </fieldset>
+      <!-- ANCHOR_END: buyer -->
       <div class="actions">
         <button class="secondary" onclick={() => run(clearCart)}>Cancel sale</button>
         <button class="clear" onclick={pay}>Pay ₱{cart.total}</button>
@@ -170,6 +183,9 @@
   .actions { display: grid; grid-template-columns: 1fr 2fr; gap: 10px; margin-top: 12px; }
   .actions .clear { margin-top: 0; }
   .secondary { padding: 12px; font: inherit; border: 1px solid #5c544c; border-radius: 8px; background: none; color: inherit; }
+  .buyer { border: 0; padding: 0; margin: 10px 0 0; display: grid; gap: 6px; font-size: 13px; }
+  .buyer input:not([type]) { font: inherit; padding: 7px 9px; border: 1px solid #5c544c; border-radius: 6px;
+    background: #3a332e; color: inherit; }
   .receipt { flex: 1; overflow: auto; margin: 0; padding: 12px; background: #fbf8f3; color: #1e1b18; border-radius: 6px;
     font: 12px/1.35 ui-monospace, monospace; }
 </style>
