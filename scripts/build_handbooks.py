@@ -250,18 +250,24 @@ def highlight_rust(code):
     return "".join(out)
 
 
-def output(book, name, title="Output"):
-    """{{output ch05-name}} → a saved run (scripts/rust_outputs.py): program output or a compiler error."""
+def output(book, name, lines=None):
+    """{{output ch05-name}} → a saved run (scripts/rust_outputs.py): program output or a compiler error.
+    {{output ch05-name lines=8}} shows only the first 8 lines, then a marker that the rest is cut."""
     f = book_dir(book) / "out" / f"{name}.txt"
     if not f.exists():
         raise SystemExit(f"output {name}: {f} is missing; run scripts/rust_outputs.py")
     text = f.read_text(encoding="utf-8").rstrip("\n")
+    if lines:
+        kept = text.splitlines()
+        if len(kept) > lines:
+            text = "\n".join(kept[:lines]) + f"\n[… {len(kept) - lines} more lines …]"
     return f'<pre class="output"><code>{esc(text)}</code></pre>'
 
 
 def expand(body, book):
     body = re.sub(r"^\s*\{\{listing ([^}]+)\}\}\s*$", lambda m: listing(m.group(1).strip()), body, flags=re.M)
-    return re.sub(r"^\s*\{\{output ([\w-]+)\}\}\s*$", lambda m: output(book, m.group(1)), body, flags=re.M)
+    return re.sub(r"^\s*\{\{output ([\w-]+)(?: lines=(\d+))?\}\}\s*$",
+                  lambda m: output(book, m.group(1), int(m.group(2)) if m.group(2) else None), body, flags=re.M)
 
 
 def chapter_body(book, num):

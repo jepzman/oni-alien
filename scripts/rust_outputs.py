@@ -7,14 +7,15 @@ For each chapter crate in rust/book<N>/ch<NN>/:
   - `cargo test` is run on the crate; its output is saved as ch<NN>-cargo-test.txt
   - every session/<name>.sh is replayed line by line in a fresh empty folder, as a terminal transcript
     ("$ command" then its output, stdout and stderr together). `cd` lines move the session; a line starting with
-    "! " is expected to fail (a compiler error shown on purpose). The folder appears as ~/workshop.
+    "! " is expected to fail (a compiler error shown on purpose); a line starting with "@ " is run but left out of the
+    transcript (setup, such as writing a file). The folder appears as ~/workshop.
 Saved to content/rust/<book key>/out/ch<NN>-<name>.txt. The chapters include them with {{output ch05-<name>}}.
 
     python3 scripts/rust_outputs.py           # run everything and save
     python3 scripts/rust_outputs.py --check   # run everything; fail if any saved output is out of date
 
 Needs cargo and rustc (the toolchain the outputs were made with is written to out/TOOLCHAIN). Timings in cargo's
-output ("finished in 0.41s") differ on every run; --check ignores them.
+output ("finished in 0.41s") and thread ids in panics differ on every run; --check ignores them.
 """
 import argparse
 import os
@@ -29,7 +30,12 @@ RUST = ROOT / "rust"
 BOOKS = {"book1": "ground-up"}  # rust/<folder> → content/rust/<key>
 
 
-TIMING = re.compile(r"in [0-9]+(\.[0-9]+)?m?s\b")
+# Parts of cargo's and the runtime's output that change on every run: timings and the thread id in a panic.
+NOISE = re.compile(r"in [0-9]+(\.[0-9]+)?m?s\b|thread '(\w+)' \(\d+\)")
+
+
+def quiet(text):
+    return NOISE.sub("", text)
 
 
 def run(cmd, cwd):
@@ -44,9 +50,11 @@ def session(script):
         for raw in script.read_text(encoding="utf-8").splitlines():
             if not raw.strip() or raw.lstrip().startswith("#"):
                 continue
+            hidden = raw.startswith("@ ")
             expect_fail = raw.startswith("! ")
-            cmd = raw[2:] if expect_fail else raw
-            lines.append(f"$ {cmd}")
+            cmd = raw[2:] if expect_fail or hidden else raw
+            if not hidden:
+                lines.append(f"$ {cmd}")
             if cmd.startswith("cd "):
                 cwd = (cwd / cmd[3:].strip()).resolve()
                 continue
@@ -55,7 +63,7 @@ def session(script):
             if (r.returncode != 0) != expect_fail:
                 sys.exit(f"{script}: `{cmd}` exited with {r.returncode}:\n{r.stdout}")
             out = r.stdout.replace(str(Path(tmp).resolve()), "~/workshop").replace(tmp, "~/workshop").rstrip("\n")
-            if out:
+            if out and not hidden:
                 lines.append(out)
     return "\n".join(lines) + "\n"
 
@@ -94,11 +102,11 @@ def main():
     args = ap.parse_args()
     stale = []
     for path, text in outputs():
-        if not args.check and path.exists() and TIMING.sub("", path.read_text(encoding="utf-8")) == TIMING.sub("", text):
+        if not args.check and path.exists() and quiet(path.read_text(encoding="utf-8")) == quiet(text):
             continue  # unchanged apart from timings: keep the saved run
 
         if args.check:
-            if not path.exists() or TIMING.sub("", path.read_text(encoding="utf-8")) != TIMING.sub("", text):
+            if not path.exists() or quiet(path.read_text(encoding="utf-8")) != quiet(text):
                 stale.append(path)
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
