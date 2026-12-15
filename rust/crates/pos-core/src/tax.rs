@@ -5,8 +5,9 @@
 //! source and verification status in `docs/pos-reference.md`.
 
 use crate::Money;
-use crate::invoice::Date;
+use crate::invoice::{Date, DiscountKind};
 
+// ANCHOR: treatment
 /// How a product is treated for VAT. Set per product in the catalogue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaxTreatment {
@@ -28,6 +29,7 @@ impl TaxTreatment {
         }
     }
 }
+// ANCHOR_END: treatment
 
 /// Whether the seller is registered for VAT. Decides the TIN label, the VAT breakdown and the footer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,14 +40,17 @@ pub enum VatStatus {
     NonVat,
 }
 
+// ANCHOR: rules
 /// The rule set in force from `effective_from`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaxRules {
     pub effective_from: Date,
     /// VAT rate in percent (NIRC §106, §108).
     pub vat_percent: i64,
-    /// Senior citizen and PWD discount in percent (RA 9994, RA 10754).
-    pub sc_pwd_discount_percent: i64,
+    /// Senior citizen discount in percent (RA 9994). The item is also VAT-exempt.
+    pub senior_citizen_percent: i64,
+    /// Person-with-disability discount in percent (RA 10754). The item is also VAT-exempt.
+    pub pwd_percent: i64,
     /// From this amount due, a sale to a business buyer must show the buyer's name, address and TIN (RR 7-2024).
     pub buyer_details_threshold: Money,
     /// From this amount, every sale needs its own invoice; smaller ones may go on a daily summary (NIRC §237, EOPT).
@@ -58,9 +63,18 @@ impl TaxRules {
         TaxRules {
             effective_from: Date::new(2024, 4, 27).expect("valid date"),
             vat_percent: 12,
-            sc_pwd_discount_percent: 20,
+            senior_citizen_percent: 20,
+            pwd_percent: 20,
             buyer_details_threshold: Money::pesos(1_000),
             invoice_each_sale_threshold: Money::pesos(500),
+        }
+    }
+
+    /// The discount rate for a kind of statutory discount.
+    pub fn discount_percent(&self, kind: DiscountKind) -> i64 {
+        match kind {
+            DiscountKind::SeniorCitizen => self.senior_citizen_percent,
+            DiscountKind::Pwd => self.pwd_percent,
         }
     }
 
@@ -74,6 +88,31 @@ impl TaxRules {
         gross - self.vat_in(gross)
     }
 }
+// ANCHOR_END: rules
+
+// ANCHOR: rulebook
+/// Every rule set the shop has used, so that a sale is always priced under the rules of its own date,
+/// and an old invoice can be reprinted exactly as it was.
+#[derive(Debug, Clone)]
+pub struct RuleBook {
+    sets: Vec<TaxRules>, // sorted by effective_from, oldest first
+}
+
+impl RuleBook {
+    pub fn new(mut sets: Vec<TaxRules>) -> RuleBook {
+        sets.sort_by_key(|rules| rules.effective_from);
+        RuleBook { sets }
+    }
+
+    /// The rules in force on `day`: the latest set that took effect on or before it.
+    pub fn in_force(&self, day: Date) -> Option<&TaxRules> {
+        self.sets
+            .iter()
+            .rev()
+            .find(|rules| rules.effective_from <= day)
+    }
+}
+// ANCHOR_END: rulebook
 
 #[cfg(test)]
 mod tests {

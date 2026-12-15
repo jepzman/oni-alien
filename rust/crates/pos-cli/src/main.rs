@@ -1,6 +1,6 @@
 //! `pos`: the workshop POS on the command line.
 //!
-//!     pos invoice [--width 32|42|48] [--senior] [--business] [--non-vat]
+//!     pos invoice [--width 32|42|48] [--senior] [--business] [--non-vat] [--journal]
 //!
 //! Prints a sample invoice from the café-and-shop example data. Every business, TIN and registration number here
 //! is made up, and the software is not BIR-accredited: this is a teaching system.
@@ -8,12 +8,14 @@
 use std::process::ExitCode;
 
 use pos_core::render::{MIN_WIDTH, render};
+use pos_core::{Account, Side, sale_entry};
 use pos_core::{
     Buyer, BuyerDetails, Date, DateTime, Discount, DiscountKind, InvoiceDraft, InvoiceSeries, Line,
     Money, PosRegistration, Seller, SoftwareProvider, TaxRules, TaxTreatment, Tin, VatStatus,
 };
 
-const USAGE: &str = "usage: pos invoice [--width N] [--senior] [--business] [--non-vat]";
+const USAGE: &str =
+    "usage: pos invoice [--width N] [--senior] [--business] [--non-vat] [--journal]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,7 +37,7 @@ fn run(args: &[String]) -> Result<String, String> {
         return Err(USAGE.into());
     }
     let mut width = 42;
-    let (mut senior, mut business, mut non_vat) = (false, false, false);
+    let (mut senior, mut business, mut non_vat, mut journal) = (false, false, false, false);
     let mut i = 0;
     while i < flags.len() {
         match flags[i].as_str() {
@@ -52,6 +54,7 @@ fn run(args: &[String]) -> Result<String, String> {
             "--senior" => senior = true,
             "--business" => business = true,
             "--non-vat" => non_vat = true,
+            "--journal" => journal = true,
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
         i += 1;
@@ -143,5 +146,23 @@ fn run(args: &[String]) -> Result<String, String> {
     let invoice = draft
         .issue(&mut series, &rules, &seller, &pos, &provider)
         .map_err(e)?;
-    Ok(render(&invoice, width))
+    let mut text = render(&invoice, width);
+    if journal {
+        let entry = sale_entry(&invoice, Account::Cash);
+        text.push_str(&format!(
+            "\nJournal entry, {}: {}\n",
+            entry.at(),
+            entry.memo()
+        ));
+        for line in entry.lines() {
+            let (debit, credit) = match line.side {
+                Side::Debit => (line.amount.to_string(), String::new()),
+                Side::Credit => (String::new(), line.amount.to_string()),
+            };
+            let row = format!("  {:<30} {debit:>10} {credit:>10}", line.account);
+            text.push_str(row.trim_end());
+            text.push('\n');
+        }
+    }
+    Ok(text)
 }

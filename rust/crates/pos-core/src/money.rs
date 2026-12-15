@@ -7,9 +7,10 @@ use std::fmt;
 use std::iter::Sum;
 use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
 
+// ANCHOR: type
 /// An amount of money in centavos (₱1.00 = 100). Negative amounts are allowed (refunds, discounts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct Money(i64);
+pub struct Money(i64); // private: the only ways in are the constructors below
 
 impl Money {
     pub const ZERO: Money = Money(0);
@@ -28,12 +29,29 @@ impl Money {
     pub const fn as_centavos(self) -> i64 {
         self.0
     }
+}
+// ANCHOR_END: type
 
-    /// `self × quantity`, for a line of several identical items.
+// ANCHOR: times
+impl Money {
+    /// `self × quantity`, for a line of several identical items. Panics rather than wrap on overflow.
     pub fn times(self, quantity: u32) -> Money {
-        Money(self.0 * i64::from(quantity))
+        Money(
+            self.0
+                .checked_mul(i64::from(quantity))
+                .expect("amount out of range"),
+        )
     }
 
+    /// Addition that reports overflow instead of panicking, for totals built from outside data.
+    pub fn checked_add(self, other: Money) -> Option<Money> {
+        self.0.checked_add(other.0).map(Money)
+    }
+}
+// ANCHOR_END: times
+
+// ANCHOR: mul_ratio
+impl Money {
     /// `self × numerator ÷ denominator`, rounded to the nearest centavo, halves away from zero.
     ///
     /// ```
@@ -55,18 +73,75 @@ impl Money {
         };
         Money(i64::try_from(rounded).expect("amount out of range"))
     }
+}
+// ANCHOR_END: mul_ratio
 
+// ANCHOR: parse
+impl Money {
+    /// Reads an amount as people type it: `150`, `150.5`, `1,234.50`, `-3.05`. Never goes through a float.
+    pub fn parse(text: &str) -> Result<Money, MoneyParseError> {
+        let text = text.trim();
+        let (negative, digits) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let digits = digits.replace(',', "");
+        let (pesos, cents) = digits.split_once('.').unwrap_or((&digits, ""));
+        let all_digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+        if !all_digits(pesos) || (!cents.is_empty() && !all_digits(cents)) {
+            return Err(MoneyParseError::NotANumber(text.to_string()));
+        }
+        if cents.len() > 2 {
+            return Err(MoneyParseError::TooManyDecimals(text.to_string()));
+        }
+        let pesos: i64 = pesos
+            .parse()
+            .map_err(|_| MoneyParseError::TooLarge(text.to_string()))?;
+        let cents: i64 = format!("{cents:0<2}").parse().expect("two digits");
+        let total = pesos
+            .checked_mul(100)
+            .and_then(|c| c.checked_add(cents))
+            .ok_or_else(|| MoneyParseError::TooLarge(text.to_string()))?;
+        Ok(Money(if negative { -total } else { total }))
+    }
+}
+// ANCHOR_END: parse
+
+impl Money {
     pub fn is_zero(self) -> bool {
         self.0 == 0
     }
 }
 
+/// Why some text isn't an amount of money.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoneyParseError {
+    NotANumber(String),
+    TooManyDecimals(String),
+    TooLarge(String),
+}
+
+impl fmt::Display for MoneyParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MoneyParseError::NotANumber(t) => write!(f, "{t:?} is not an amount"),
+            MoneyParseError::TooManyDecimals(t) => write!(f, "{t:?} has more than two decimals"),
+            MoneyParseError::TooLarge(t) => write!(f, "{t:?} is too large"),
+        }
+    }
+}
+
+impl std::error::Error for MoneyParseError {}
+
+// ANCHOR: ops
 impl Add for Money {
     type Output = Money;
     fn add(self, rhs: Money) -> Money {
         Money(self.0.checked_add(rhs.0).expect("amount out of range"))
     }
 }
+
+// ANCHOR_END: ops
 
 impl Sub for Money {
     type Output = Money;
@@ -100,6 +175,7 @@ impl Sum for Money {
     }
 }
 
+// ANCHOR: display
 /// Shows the amount without a currency sign, with thousands separators: `1,234.50`, `-0.05`.
 impl fmt::Display for Money {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -117,6 +193,7 @@ impl fmt::Display for Money {
         f.pad(&text)
     }
 }
+// ANCHOR_END: display
 
 #[cfg(test)]
 mod tests {
@@ -128,6 +205,25 @@ mod tests {
         assert_eq!(Money::centavos(5).to_string(), "0.05");
         assert_eq!(Money::centavos(-150).to_string(), "-1.50");
         assert_eq!(format!("{:>8}", Money::pesos(12)), "   12.00");
+    }
+
+    #[test]
+    fn parses_what_people_type() {
+        assert_eq!(Money::parse("150"), Ok(Money::pesos(150)));
+        assert_eq!(Money::parse(" 1,234.5 "), Ok(Money::centavos(123_450)));
+        assert_eq!(Money::parse("-3.05"), Ok(Money::centavos(-305)));
+        assert!(matches!(
+            Money::parse("1.234"),
+            Err(MoneyParseError::TooManyDecimals(_))
+        ));
+        assert!(matches!(
+            Money::parse("12a"),
+            Err(MoneyParseError::NotANumber(_))
+        ));
+        assert!(matches!(
+            Money::parse("."),
+            Err(MoneyParseError::NotANumber(_))
+        ));
     }
 
     #[test]

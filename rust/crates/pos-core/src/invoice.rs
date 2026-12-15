@@ -182,7 +182,8 @@ pub enum Buyer {
     Business(Option<BuyerDetails>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// ANCHOR: discount
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiscountKind {
     SeniorCitizen,
     Pwd,
@@ -197,6 +198,7 @@ pub struct Discount {
     pub id_no: String,
     pub holder_tin: Option<Tin>,
 }
+// ANCHOR_END: discount
 
 /// A sale as rung up, before it is checked and numbered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,6 +242,7 @@ impl InvoiceSeries {
 // The issued invoice
 // ---------------------------------------------------------------------------------------------------------------
 
+// ANCHOR: amounts
 /// The amounts printed on the invoice. All derived from the lines in one place, so the invoice, the Z reading and
 /// the ledger can never disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -260,6 +263,7 @@ pub struct Breakdown {
     /// What the customer pays.
     pub amount_due: Money,
 }
+// ANCHOR_END: amounts
 
 /// An issued invoice. Only [`InvoiceDraft::issue`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,6 +342,7 @@ impl fmt::Display for InvoiceError {
 impl std::error::Error for InvoiceError {}
 
 impl InvoiceDraft {
+    // ANCHOR: breakdown
     /// Works out the amounts for this sale under `rules`, for a seller with `vat_status`.
     pub fn breakdown(&self, rules: &TaxRules, vat_status: VatStatus) -> Breakdown {
         let mut b = Breakdown::default();
@@ -382,10 +387,15 @@ impl InvoiceDraft {
         // VAT is worked out once on the VATable total, not per line, so the rounding happens once.
         b.vat_amount = rules.vat_in(vatable_gross);
         b.vatable_sales = vatable_gross - b.vat_amount;
-        b.less_discount = discount_base.mul_ratio(rules.sc_pwd_discount_percent, 100);
+        let percent = self
+            .discount
+            .as_ref()
+            .map_or(0, |d| rules.discount_percent(d.kind));
+        b.less_discount = discount_base.mul_ratio(percent, 100);
         b.amount_due = b.gross - b.less_vat - b.less_discount;
         b
     }
+    // ANCHOR_END: breakdown
 
     /// Checks the draft, numbers it and returns the invoice. On any error no number is used.
     pub fn issue(
@@ -426,6 +436,10 @@ impl InvoiceDraft {
             });
         }
 
+        let discount_percent = self
+            .discount
+            .as_ref()
+            .map_or(0, |d| rules.discount_percent(d.kind));
         Ok(Invoice {
             number: series.take(),
             draft: self,
@@ -433,7 +447,7 @@ impl InvoiceDraft {
             pos: pos.clone(),
             provider: provider.clone(),
             vat_percent: rules.vat_percent,
-            discount_percent: rules.sc_pwd_discount_percent,
+            discount_percent,
             amounts,
         })
     }
