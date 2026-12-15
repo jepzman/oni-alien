@@ -8,7 +8,8 @@ For each chapter crate in rust/book<N>/ch<NN>/:
   - every session/<name>.sh is replayed line by line in a fresh empty folder, as a terminal transcript
     ("$ command" then its output, stdout and stderr together). `cd` lines move the session; a line starting with
     "! " is expected to fail (a compiler error shown on purpose); a line starting with "@ " is run but left out of the
-    transcript (setup, such as writing a file). The folder appears as ~/workshop.
+    transcript (setup, such as writing a file). The folder appears as ~/workshop. Its bin/ folder is on PATH, and
+    $WORKSHOP_RUST is the rust/ workspace, so a hidden setup line can build a workshop binary and link it there.
 Saved to content/rust/<book key>/out/ch<NN>-<name>.txt. The chapters include them with {{output ch05-<name>}}.
 
     python3 scripts/rust_outputs.py           # run everything and save
@@ -31,7 +32,7 @@ BOOKS = {"book1": "ground-up"}  # rust/<folder> → content/rust/<key>
 
 
 # Parts of cargo's and the runtime's output that change on every run: timings and the thread id in a panic.
-NOISE = re.compile(r"in [0-9]+(\.[0-9]+)?m?s\b|thread '(\w+)' \(\d+\)")
+NOISE = re.compile(r"(in|took) [0-9]+(\.[0-9]+)?m?s\b|thread '[^']+' \(\d+\)")
 
 
 def quiet(text):
@@ -68,8 +69,10 @@ def session(script):
             if cmd.startswith("cd "):
                 cwd = (cwd / cmd[3:].strip()).resolve()
                 continue
+            env = {**os.environ, "CARGO_TERM_COLOR": "never", "WORKSHOP_RUST": str(RUST),
+                   "PATH": f"{Path(tmp) / 'bin'}:{os.environ['PATH']}"}
             r = subprocess.run(["bash", "-c", cmd], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                               env={**os.environ, "CARGO_TERM_COLOR": "never"})
+                               env=env)
             if (r.returncode != 0) != expect_fail:
                 sys.exit(f"{script}: `{cmd}` exited with {r.returncode}:\n{r.stdout}")
             out = r.stdout.replace(str(Path(tmp).resolve()), "~/workshop").replace(tmp, "~/workshop").rstrip("\n")
