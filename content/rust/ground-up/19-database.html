@@ -1,0 +1,172 @@
+<!-- The Rust Workshop · Book 1 · Rust from the Ground Up · Chapter 19. Body only.
+     Code: rust/book1/ch19 · outputs: scripts/rust_outputs.py → content/rust/ground-up/out/ -->
+<header class="opener">
+  <p class="eyebrow">Part V · Async and beyond</p>
+  <p class="chno">19</p>
+  <h1>Talking to a database</h1>
+  <p class="promise">Until now everything the till knew vanished when the program stopped. A shop needs its catalogue, stock and sales to survive a power cut, and a sale must be saved completely or not at all. This chapter keeps them in SQLite through <code>sqlx</code>: a pool of connections, tables created by migrations, queries with bound parameters, rows read into structs, and a transaction that refuses to sell the last bar of tablea twice. It's the same <code>sqlx</code> Book 3 uses with PostgreSQL.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Connect to SQLite with a <code>sqlx</code> pool, and create tables with migrations.</li><li>Run queries with bound parameters, and read rows into structs with <code>FromRow</code>.</li><li>Choose between <code>fetch_one</code>, <code>fetch_optional</code>, <code>fetch_all</code> and <code>execute</code>.</li><li>Make a multi-step change atomic with a transaction, and know when it rolls back.</li><li>Explain runtime-checked versus compile-time-checked queries.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch18">Chapter 18</a> (async and Tokio) and <a href="#ch9">Chapter 9</a> (error types). Some SQL helps; the queries here are simple.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>30 minutes: sales saved in SQLite</dd>
+      <dt>Code</dt><dd><code>rust/book1/ch19</code>, using <code>sqlx</code> with SQLite and <code>tokio</code>; every output below was pasted from a real run</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">A sale touches three things: a new sale record, one line per item, and the stock count of each item. If the till saves the sale and then crashes before updating the stock, the shelf count is wrong for ever. If two tills sell the last unit at once, one customer gets a receipt for something that isn't there. Databases solved both problems decades ago with transactions; this chapter uses them from Rust.</p>
+
+<h2 class="sec" id="s19-1"><span class="n">19.1</span>SQLite and sqlx</h2>
+<p><span class="term">SQLite</span> is a database in a single file, with no server to install or run: the database engine is a library inside your program. That makes it ideal for a till, which must work offline on the shop's laptop. (Book 3's back office uses PostgreSQL, a server shared by every shop; the Rust code barely changes.)</p>
+<p><span class="term">sqlx</span> is an async database library for SQLite, PostgreSQL and MySQL. You write SQL yourself; sqlx sends it, binds your values into it safely, and turns result rows into Rust structs. It has no query builder and no object mapper: the database's own language is the interface. Add it with the database and runtime you use:</p>
+<pre><code>sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate"] }</code></pre>
+<p>The <code>sqlite</code> feature compiles SQLite itself into your program from C source, so the first build takes a while and needs a C compiler (the one Chapter 1 installed with the linker).</p>
+
+<h2 class="sec" id="s19-2"><span class="n">19.2</span>Opening the database, and migrations</h2>
+<p>The shop's tables are created by a <span class="term">migration</span>: an SQL file, numbered, applied once and recorded in the database, so that every copy of the database can be brought to the same version, in order. Later changes are new files (<code>0002_…sql</code>), never edits to old ones.</p>
+{{listing rust/book1/ch19/migrations/0001_shop.sql}}
+<p>The <code>CHECK</code> constraints are a second line of defence behind the Rust code: even a bug can't store a negative price or stock count. Opening the shop connects and applies any migrations not yet applied:</p>
+{{listing rust/book1/ch19/src/lib.rs#open}}
+<p>A <span class="term">connection pool</span> keeps database connections open and lends them out, since opening one per query is slow. <code>sqlx::migrate!</code> reads the <code>migrations/</code> folder at compile time and embeds the SQL in the program, so the till carries its own schema. The URL <code>sqlite::memory:</code> is a database that lives only in memory, ideal for tests and this chapter's examples; a real till uses a file, <code>sqlite://shop.db?mode=rwc</code> (<code>rwc</code>: read, write, create if missing).</p>
+
+<h2 class="sec" id="s19-3"><span class="n">19.3</span>Queries</h2>
+<p>Rows come back as structs. <code>#[derive(FromRow)]</code> matches columns to fields by name, and the error type wraps sqlx's own errors with <code>#[from]</code>, so <code>?</code> converts them (<a href="#ch9">Chapter 9</a>):</p>
+{{listing rust/book1/ch19/src/lib.rs#types}}
+{{listing rust/book1/ch19/src/lib.rs#queries}}
+<ul>
+  <li>Every value goes in through <code>.bind(…)</code>, in place of a <code>?</code> in the SQL. Never build SQL with <code>format!</code>: a product name containing a quote would break the query, and a malicious one could change it (<span class="term">SQL injection</span>). Bound values are sent separately from the SQL and can't be mistaken for it.</li>
+  <li><code>query</code> for statements that return no rows (<code>execute</code>); <code>query_as</code> to read rows into a <code>FromRow</code> struct; <code>query_scalar</code> for a single value.</li>
+  <li><code>fetch_one</code> expects exactly one row, <code>fetch_optional</code> zero or one (an <code>Option</code>), <code>fetch_all</code> a <code>Vec</code>. Every one is <code>async</code> and returns a <code>Result</code>: hence <code>.await?</code> on each.</li>
+</ul>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: SQLite's integers are <code>i64</code></p>
+<p>SQLite stores integers as 64-bit signed numbers, so the struct uses <code>i64</code> for barcodes and counts, not <code>u64</code> or <code>u32</code>. A 13-digit barcode fits easily. Money stays in centavos (<a href="#ch2">Chapter 2</a>): never store it in a <code>REAL</code> column, which is a float.</p>
+</div>
+
+<h2 class="sec" id="s19-4"><span class="n">19.4</span>When SQL mistakes are found</h2>
+<p>The queries above are plain strings, so the compiler can't check them. A misspelt column is found when the query runs:</p>
+{{listing rust/book1/ch19/examples/sql_mistake.rs#main}}
+{{output ch19-sql_mistake}}
+<p>sqlx also offers macros, <code>query!</code> and <code>query_as!</code>, that check each query against a real database <em>at compile time</em>: column names, parameter counts and the Rust types of every column. The price is setup: the build needs a database to check against (a <code>DATABASE_URL</code>), or saved query metadata produced by the <code>sqlx-cli</code> tool (<code>cargo sqlx prepare</code>) and committed with the code. This chapter uses the plain functions so that the examples build anywhere; Book 3 switches the back office to the checked macros. Either way, the tests in the build step run every query, which is what catches mistakes in practice.</p>
+
+<h2 class="sec" id="s19-5"><span class="n">19.5</span>Transactions</h2>
+<p>A <span class="term">transaction</span> groups several statements so that they happen all together or not at all, and so that other connections don't see a half-finished state. Recording a sale is exactly that: the sale, its lines and the stock updates must agree.</p>
+{{listing rust/book1/ch19/src/lib.rs#sale}}
+<p><code>self.pool.begin()</code> starts the transaction; every statement inside runs on it (<code>&amp;mut *tx</code>), not on the pool. <code>tx.commit()</code> makes everything permanent. And if the function returns before committing, through the <code>return Err</code> for missing stock or any <code>?</code>, the transaction value is dropped, and dropping it rolls everything back. That's <span class="term">RAII</span> again (<a href="#ch5">Chapter 5</a>): forgetting to roll back is impossible, because it's what happens unless you commit.</p>
+{{listing rust/book1/ch19/examples/shop.rs#main}}
+{{output ch19-shop}}
+<p>The second sale asked for tablea that had already sold out. The transaction had already inserted a sale row and taken one coffee off the shelf, and all of it was rolled back: the coffee count is 3 (5 minus the 2 sold in the first sale), and the day's total is only the first sale, ₱910.00.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Anything that must happen completely or not at all goes in one transaction. In sqlx, an uncommitted transaction rolls back when it's dropped, so every early return and every <code>?</code> is already safe.</p>
+</div>
+<div class="box box-from">
+<p class="label">Coming from Entity Framework, Hibernate, Django or Prisma</p>
+<p>Those are ORMs: you work with objects and the library writes the SQL. sqlx is SQL-first: you write the queries, and it handles connections, parameters, types and transactions. There are Rust ORMs (Diesel, SeaORM), but for a point-of-sale system whose queries you want to see and tune, plain SQL is a good fit.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 19 · Sales saved in SQLite</p>
+<p><strong>You'll</strong> write the migration, the <code>Shop</code> type with its queries, and a sale recorded in a transaction, and test that a failed sale changes nothing. <strong>Time:</strong> about 30 minutes, plus the first build of SQLite. The finished code is <code>rust/book1/ch19</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add the crates</strong>: <code>sqlx</code> with the features in Section 19.1, <code>tokio</code> and <code>thiserror</code>.</li>
+  <li><strong>Write the migration</strong> in <code>migrations/0001_shop.sql</code>, then <code>Shop::open</code>, the queries and <code>record_sale</code>.</li>
+  <li><strong>Test against an in-memory database.</strong> Each test opens its own, so tests can't interfere with each other. <code>#[tokio::test]</code> runs an async test.
+{{listing rust/book1/ch19/src/lib.rs#tests}}
+{{output ch19-cargo-test}}
+  </li>
+  <li><strong>Break it on purpose.</strong> Delete <code>tx.commit().await?;</code>. It compiles. Which test fails, and why does the first sale now vanish too?</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Switch the example to a file database, run it twice, and see <code>add_product</code> fail the second time because the products already exist (a <code>UNIQUE</code> error from the primary key): make <code>add_product</code> an upsert (<code>INSERT … ON CONFLICT (barcode) DO UPDATE</code>). (2) Add a second migration with a <code>payments</code> table, and record the payment in the same transaction. (3) Add <code>best_sellers(day, n)</code> with <code>GROUP BY</code> and <code>ORDER BY</code>, returning a <code>Vec</code> of a new <code>FromRow</code> struct.</p>
+
+<h2 class="sec" id="s19-6"><span class="n">19.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 19.1 · Common mistakes with databases</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Building SQL with <code>format!</code></td><td>broken queries on quotes; SQL injection</td><td><code>?</code> placeholders and <code>.bind</code></td></tr>
+<tr><td>Several related writes without a transaction</td><td>a crash or error leaves the database half-updated</td><td><code>pool.begin()</code>, then <code>commit()</code></td></tr>
+<tr><td>Running statements on the pool inside a transaction</td><td>they're outside the transaction and aren't rolled back</td><td>run them on <code>&amp;mut *tx</code></td></tr>
+<tr><td>Editing a migration that has already been applied</td><td>databases that ran the old version never get the change</td><td>a new, numbered migration</td></tr>
+<tr><td>Money in <code>REAL</code> columns</td><td>the floating-point errors of <a href="#ch2">Chapter 2</a>, now stored for ever</td><td><code>INTEGER</code> centavos</td></tr>
+<tr><td>Checking stock in Rust only</td><td>a bug or another program can still make it negative</td><td>a <code>CHECK</code> constraint as well</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum19">
+  <h2 id="sum19">Summary</h2>
+  <ul>
+    <li><strong>SQLite</strong> is a file database embedded in the program: right for an offline till. <strong>sqlx</strong> runs your SQL asynchronously and maps rows to structs.</li>
+    <li><strong>Migrations</strong> create and change tables in numbered steps; <code>sqlx::migrate!</code> embeds them in the program.</li>
+    <li>Bind every value with <code>.bind</code>; read rows with <code>query_as</code> and <code>#[derive(FromRow)]</code>; pick <code>fetch_one</code>, <code>fetch_optional</code>, <code>fetch_all</code> or <code>execute</code>.</li>
+    <li>Plain queries are checked when they run; <code>query!</code> macros check them at compile time against a database.</li>
+    <li>A <strong>transaction</strong> makes several statements all-or-nothing; in sqlx, dropping it without <code>commit</code> rolls back.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>SQLite</dt><dd>A database engine that runs inside the program and stores everything in one file.</dd>
+    <dt>sqlx</dt><dd>An async Rust library for running SQL against SQLite, PostgreSQL and MySQL.</dd>
+    <dt>Migration</dt><dd>A numbered SQL script that changes the schema, applied once per database, in order.</dd>
+    <dt>Connection pool</dt><dd>A set of open database connections lent out to queries and returned after.</dd>
+    <dt>Bound parameter</dt><dd>A value sent separately from the SQL text, filling a placeholder such as <code>?</code>.</dd>
+    <dt>SQL injection</dt><dd>Changing a query's meaning by smuggling SQL into a value that was pasted into the query text.</dd>
+    <dt>Transaction</dt><dd>A group of statements applied all together or not at all.</dd>
+    <dt>Rollback</dt><dd>Undoing everything a transaction did; in sqlx, what happens when an uncommitted transaction is dropped.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is SQLite a good fit for the till, and PostgreSQL for Book 3's back office? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>The till must work offline on one machine: SQLite is a file inside the program, with no server. The back office is shared by every shop and many users at once over the network: a database server like PostgreSQL is built for that.</p></details>
+    </li>
+    <li>
+      <p>What's wrong with <code>query(&amp;format!("SELECT * FROM products WHERE name = '{name}'"))</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The name is pasted into the SQL. A name with a quote (<code>Kape't</code>) breaks the query, and a crafted one can change what it does (SQL injection). Use <code>WHERE name = ?</code> and <code>.bind(name)</code>.</p></details>
+    </li>
+    <li>
+      <p>When should you use <code>fetch_optional</code> rather than <code>fetch_one</code>? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>When no row is a normal answer, such as looking up a scanned barcode that may not be in the catalogue. <code>fetch_one</code> treats "no row" as an error.</p></details>
+    </li>
+    <li>
+      <p>In <code>record_sale</code>, the stock check fails on the second line. What happens to the sale row and the first line's stock update, and why? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Both are undone. The function returns an error before <code>commit</code>, the transaction value <code>tx</code> is dropped, and dropping an uncommitted sqlx transaction rolls it back.</p></details>
+    </li>
+    <li>
+      <p>What does a <code>query!</code> macro check that <code>query</code> doesn't, and what does it need? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>It checks at compile time that the SQL is valid, that the tables and columns exist, the number of parameters, and the Rust types of the result columns. It needs a database to check against while compiling (<code>DATABASE_URL</code>), or saved metadata from <code>cargo sqlx prepare</code>.</p></details>
+    </li>
+    <li>
+      <p>Design: the shop wants to sell gift cards. Buying one must create the card and record the sale; using one must reduce its balance and record the payment. What goes in transactions, and what constraints would you add? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Each operation is one transaction: card creation plus sale; balance update plus payment. Add <code>CHECK (balance_centavos &gt;= 0)</code> so a card can never be overdrawn even under concurrent use, and do the balance change as <code>UPDATE … SET balance = balance - ? WHERE id = ? AND balance &gt;= ?</code>, checking how many rows changed.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The <a href="https://docs.rs/sqlx">sqlx documentation</a>, including the <code>query!</code> macros and offline mode.</li>
+    <li>SQLite: <a href="https://www.sqlite.org/whentouse.html">appropriate uses for SQLite</a> and <a href="https://www.sqlite.org/lang_transaction.html">transactions</a>.</li>
+    <li>The <a href="https://github.com/launchbadge/sqlx/tree/main/sqlx-cli">sqlx-cli</a> tool, for creating migrations and preparing offline query data.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch18">18 · Async Rust and Tokio</a></div>
+  <div><span>Next</span><a href="#ch20">20 · Performance, unsafe and the FFI, honestly</a></div>
+</nav>

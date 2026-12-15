@@ -231,6 +231,9 @@ def listing(spec):
     indent = min((len(l) - len(l.lstrip()) for l in lines if l.strip()), default=0)
     code = "\n".join(l[indent:] for l in lines).strip("\n")
     shown = path.removeprefix("rust/")
+    if not path.endswith(".rs"):  # SQL migrations, TOML and so on: shown as they are
+        return (f'<p class="code-title"><span>{esc(shown)}</span><span>from the repository</span></p>\n'
+                f'<pre><code>{esc(code)}</code></pre>')
     status = "does not compile (on purpose)" if "/broken/" in path else "compiles"
     return (f'<p class="code-title"><span>{esc(shown)}</span><span>{status}</span></p>\n'
             f'<pre><code class="lang-rust">{highlight_rust(code)}</code></pre>')
