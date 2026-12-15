@@ -36,8 +36,9 @@ RUST = ROOT / "rust"
 BOOKS = {"book1": "ground-up", "book2": "desktop"}  # rust/<folder> → content/rust/<key>
 
 
-# Parts of cargo's and the runtime's output that change on every run: timings and the thread id in a panic.
-NOISE = re.compile(r"(in|took) [0-9]+(\.[0-9]+)?m?s\b|thread '[^']+' \(\d+\)")
+# Parts of cargo's and the runtime's output that change on every run: timings, the thread id in a panic, and the
+# hashed name of a build script's folder in target/.
+NOISE = re.compile(r"(in|took) [0-9]+(\.[0-9]+)?m?s\b|thread '[^']+' \(\d+\)|(?<=/build/)[\w-]+-[0-9a-f]{16}(?=/)")
 
 
 def quiet(text):
@@ -79,13 +80,16 @@ def snapshot_workspace(snapshot):
             if crate.name == "pos-till":
                 continue
             if (others / crate.name).is_dir():
-                shutil.copytree(others / crate.name, ws / "crates" / crate.name)
+                shutil.copytree(others / crate.name, ws / "crates" / crate.name, copy_function=shutil.copy)
                 if (crate / "fonts").is_dir():
                     (ws / "crates" / crate.name / "fonts").symlink_to(crate / "fonts")
             else:
                 (ws / "crates" / crate.name).symlink_to(crate)
         till, live = ws / "crates" / "pos-till", RUST / "crates" / "pos-till"
-        shutil.copytree(snapshot, till)
+        # Copies get the current time as their modification time (shutil.copy, not copy2): cargo decides what to
+        # rebuild by comparing times, and builds of every chapter share target/, so an old time could make it reuse
+        # another chapter's build.
+        shutil.copytree(snapshot, till, copy_function=shutil.copy)
         (till / "icons").symlink_to(live / "icons")
         (till / "ui" / "node_modules").symlink_to(live / "ui" / "node_modules")
         yield ws

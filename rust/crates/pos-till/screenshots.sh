@@ -120,6 +120,22 @@ case "$scenario" in
       xdotool mousemove 0 0; sleep 0.5
       shot '$out/ch09-egui-receipt.png'"
     ;;
+  ch10)
+    # The Slint till: scan the ensaymada, tap the cappuccino, pay; then the About box its licence asks for.
+    (cd "$ws" && cargo build --quiet -p pos-till-slint)
+    with_till "$ws/target/debug/pos-till-slint" "
+      xdotool windowfocus \$(xdotool search --name Till | head -1)
+      key_in 4801000000030
+      tap 95 150
+      xdotool mousemove 0 0; sleep 0.5
+      shot '$out/ch10-slint-sale.png'
+      tap 633 237
+      xdotool mousemove 0 0; sleep 0.5
+      shot '$out/ch10-slint-receipt.png'
+      tap 720 65; tap 720 563
+      xdotool mousemove 0 0; sleep 0.5
+      shot '$out/ch10-slint-about.png'"
+    ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac
 echo "wrote $out/$scenario-*.png"

@@ -284,6 +284,12 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   bindings unchanged). `crates/pos-till-egui` (eframe 0.38, Inter bundled under OFL, egui_kittest test). From ch. 9
   `rust_snapshot.py` also copies the other till crates to `rust/book2/chNN/crates/<name>/`, and listings/outputs use
   them. Correction made while writing: eframe 0.38 falls back to system fonts, so ₱ showed even without Inter.
+- Ch. 10 (Slint 1.19): `crates/pos-till-slint`, markup in `ui/till.slint`, Inter + JetBrains Mono bundled (licences
+  in `fonts/`), test via `i-slint-backend-testing = "=1.19.1"` (needs `with_debug_info` in debug builds). Uses the
+  royalty-free licence (AboutSlint in an About popup); the chapter flags that a till *appliance* may be an embedded
+  system needing Slint's commercial licence. Fixes found on the way: snapshot copies must get fresh mtimes (cargo
+  reused another chapter's build script), session restores use `cp` not `mv`, and eframe's `system_fonts` feature
+  is off (its fontique enables fontconfig's dlopen API, breaking Slint's fontique when both build together).
 
 ### How a Rust Workshop chapter is built
 
