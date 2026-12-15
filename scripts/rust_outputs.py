@@ -35,7 +35,17 @@ NOISE = re.compile(r"in [0-9]+(\.[0-9]+)?m?s\b|thread '(\w+)' \(\d+\)")
 
 
 def quiet(text):
-    return NOISE.sub("", text)
+    """The text without what changes between runs: timings, thread ids, and the order of `test … ok` lines
+    (tests run in parallel, so they finish in a different order each time)."""
+    lines, block, out = NOISE.sub("", text).splitlines(), [], []
+    for line in lines + [""]:
+        if line.startswith("test ") and " ... " in line:
+            block.append(line)
+            continue
+        out.extend(sorted(block))
+        block = []
+        out.append(line)
+    return "\n".join(out)
 
 
 def run(cmd, cwd):
