@@ -230,8 +230,14 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
 - **2026-12-15: Book 1 Part III, chapters 9–13** (Error handling; Traits; Generics; Closures and iterators; Smart
   pointers), crates `rust/book1/ch09`–`ch13`. **Book 1 now has chapters 1–13 (Parts I–III).** First external crates:
   `thiserror` 2 and `anyhow` 1, declared once in `[workspace.dependencies]` of `rust/Cargo.toml`. Same checks, all
-  passing; 47 tests in the workspace. **Next: Part IV, chapters 14–17** (modules and workspaces, testing, the `pos`
-  command-line tool, threads). Chapter 15 will want `proptest`, chapter 16 `clap`, `serde` and `csv` or `serde_json`.
+  passing; 47 tests in the workspace.
+- **2026-12-15: Book 1 Part IV, chapters 14–17** (Modules, crates and workspaces; Testing; A command-line tool;
+  Concurrency with threads and channels), crates `rust/book1/ch14`–`ch17`. **Book 1 now has chapters 1–17
+  (Parts I–IV).** New workspace dependencies: `proptest` (dev), `clap` (derive), `serde` (derive), `serde_json`, `csv`.
+  Chapter 16's teaching tool is called `till` (the binary name `pos` belongs to `crates/pos-cli`); its sessions build
+  it and put it on the session's PATH (`$WORKSHOP_RUST`, `bin/`). Exit codes: 0 success, 1 failure, 2 wrong usage.
+  61 tests in the workspace. **Next: Part V, chapters 18–20** (async and Tokio, SQLite with sqlx, performance and
+  unsafe), then Part VI (21–24) and appendices A–C.
 - `scripts/rust_outputs.py` also replays `session/*.sh` terminal sessions (`! ` = expected to fail, `@ ` = hidden
   setup), and its `--check` ignores timings, thread ids and the order of parallel test lines.
   `{{output name lines=N}}` shows only the first N lines of a long error.

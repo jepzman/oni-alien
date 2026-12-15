@@ -1,0 +1,192 @@
+<!-- The Rust Workshop · Book 1 · Rust from the Ground Up · Chapter 17. Body only.
+     Code: rust/book1/ch17 · outputs: scripts/rust_outputs.py → content/rust/ground-up/out/ -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Real projects</p>
+  <p class="chno">17</p>
+  <h1>Concurrency with threads and channels</h1>
+  <p class="promise">A shop with three tills is a concurrent system: three cashiers selling from one shelf at the same moment. In most languages, code like that is where the worst bugs live, the ones that happen once a week and never under a debugger. Rust's ownership and borrowing rules extend to threads, and turn most of those bugs into compile errors. This chapter spawns threads, passes data to them, collects their results, sends messages through channels, and shares one stock count safely with <code>Arc</code> and <code>Mutex</code>.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Spawn threads, move data into them, and collect their results with <code>join</code>.</li><li>Borrow data in threads safely with <code>thread::scope</code>.</li><li>Pass messages between threads with channels.</li><li>Share changeable data with <code>Arc&lt;Mutex&lt;T&gt;&gt;</code>.</li><li>Explain <code>Send</code> and <code>Sync</code>, and read <code>E0373</code> and the "cannot be sent between threads" error.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch6">Chapter 6</a> (the borrowing rule), <a href="#ch12">Chapter 12</a> (closures and <code>move</code>) and <a href="#ch13">Chapter 13</a> (<code>Rc</code> and <code>RefCell</code>).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Build step</dt><dd>25 minutes: four tills, one shelf</dd>
+      <dt>Code</dt><dd><code>rust/book1/ch17</code>; every output below was pasted from a real run</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">The classic concurrency bug, in shop terms: one unit of tablea left on the shelf. Two tills each read "1 left", each sell it, each write "0 left". Two customers have paid for one bar of chocolate. The reads and writes interleaved, and nothing stopped them. That's a <span class="term">data race</span>: two threads touching the same data at the same time, at least one of them writing, with nothing to order them. Safe Rust can't have one.</p>
+
+<h2 class="sec" id="s17-1"><span class="n">17.1</span>Spawning threads</h2>
+<p>A <span class="term">thread</span> runs code alongside the rest of the program; on a machine with several cores, truly at the same time. <code>thread::spawn</code> starts one with a closure and returns a <span class="term">join handle</span>; <code>join</code> waits for the thread to finish and gives back the closure's return value:</p>
+{{listing rust/book1/ch17/examples/spawn.rs#spawn}}
+{{output ch17-spawn}}
+<p>The three threads run in whatever order the operating system chooses, but the results come out in a fixed order because the main thread joins them in order. That's the habit to form: don't print from threads and hope; collect results and report them from one place.</p>
+<p>Notice the <code>move</code>. A spawned thread can outlive the function that started it, so it can't borrow that function's local variables, which might be gone by the time it reads them. Forget the <code>move</code> and the compiler explains:</p>
+{{listing rust/book1/ch17/broken/borrow_into_thread.rs}}
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+{{output ch17-borrow_into_thread}}
+<p><code>E0373</code> is <a href="#ch7">Chapter 7</a>'s lifetime rule across threads: <code>thread::spawn</code> requires the closure to be <code>'static</code>, owning everything it uses, because the thread may run longer than <code>main</code>'s locals. <code>move</code> gives the closure ownership of <code>prices</code>.</p>
+</div>
+
+<h2 class="sec" id="s17-2"><span class="n">17.2</span>Scoped threads: borrowing safely</h2>
+<p>Moving data into every thread is awkward when several threads only need to read parts of one big list. <code>thread::scope</code> solves it: every thread spawned inside the scope is joined before the scope ends, so the compiler knows they can't outlive the data, and they may borrow it. Adding up a day's sales on four threads, each borrowing a quarter of the list:</p>
+{{listing rust/book1/ch17/src/lib.rs#parallel}}
+<p><code>chunks(n)</code> splits the slice into pieces of <code>n</code> elements without copying; each thread gets a borrowed piece, and the results are summed after joining. The borrowing rule still applies inside a scope. Two threads may both read; two threads may not both write:</p>
+{{listing rust/book1/ch17/broken/two_writers.rs}}
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+{{output ch17-two_writers}}
+<p>This is <code>E0499</code> from <a href="#ch6">Chapter 6</a>, two mutable borrows at once, now between two threads. In C or Java this program compiles, and the cash drawer total is sometimes wrong. In Rust it's a data race the compiler found.</p>
+</div>
+
+<h2 class="sec" id="s17-3"><span class="n">17.3</span>Channels: passing messages</h2>
+<p>One way to avoid sharing data at all is to send it. A <span class="term">channel</span> has a sending end and a receiving end; a value sent into one comes out of the other, and sending moves it, so only one thread owns it at a time. <code>mpsc</code> stands for <em>multiple producer, single consumer</em>: the sender can be cloned, one per till, and one reporting thread receives from all of them:</p>
+{{listing rust/book1/ch17/examples/channel.rs#channel}}
+{{output ch17-channel}}
+<p>The receiving loop <code>for (till, amount) in receiver</code> ends when every sender has been dropped: each till's copy is dropped when its thread ends, and <code>drop(sender)</code> gets rid of the original. Forget that <code>drop</code> and the report thread waits for ever. The <code>BTreeMap</code> keeps the report in a fixed order whichever till's messages arrive first.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Prefer passing ownership to sharing. A value sent through a channel has exactly one owner at a time, so there's nothing to lock and nothing to race.</p>
+</div>
+
+<h2 class="sec" id="s17-4"><span class="n">17.4</span>Shared state: <code>Arc</code> and <code>Mutex</code></h2>
+<p>Sometimes the data really is shared: one shelf, four tills. Two pieces from <a href="#ch13">Chapter 13</a>'s table make it safe. <code>Arc</code> is <code>Rc</code> for threads: shared ownership with an atomic count. <code>Mutex</code> (mutual exclusion) is <code>RefCell</code> for threads: <code>lock()</code> waits until no other thread holds the lock, then gives a guard through which you can change the value, and the lock is released when the guard is dropped.</p>
+{{listing rust/book1/ch17/src/lib.rs#stock}}
+{{listing rust/book1/ch17/examples/stock.rs#main}}
+{{output ch17-stock}}
+<p>Four tills each try to sell 300 units, 1,200 attempts in all, from a shelf of 1,000. Exactly 1,000 are sold and 200 refused, on every run: the check (<code>*on_shelf &gt; 0</code>) and the change (<code>-= 1</code>) happen while holding the lock, so no other till can slip in between them. That's the tablea bug from the start of the chapter, fixed. The test runs it twenty times to make sure.</p>
+<p>Why not just use <code>Rc</code> and <code>RefCell</code> again? The compiler won't let you:</p>
+{{listing rust/book1/ch17/broken/rc_across_threads.rs}}
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+{{output ch17-rc_across_threads lines=12}}
+<p><code>Rc</code> updates its count without the atomic instructions threads need, so two threads cloning it at once could corrupt the count. Its type says so: it doesn't implement <code>Send</code>.</p>
+</div>
+
+<h2 class="sec" id="s17-5"><span class="n">17.5</span><code>Send</code> and <code>Sync</code></h2>
+<p>Two marker traits, which the compiler implements automatically for every type whose parts allow it, carry all of this:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 17.1 · Send and Sync</caption>
+<thead><tr><th>Trait</th><th>Means</th><th>Not implemented by</th></tr></thead>
+<tbody>
+<tr><td><code>Send</code></td><td>a value of this type can be moved to another thread</td><td><code>Rc</code> (its count isn't atomic)</td></tr>
+<tr><td><code>Sync</code></td><td>a value of this type can be shared (<code>&amp;T</code>) between threads</td><td><code>RefCell</code>, <code>Cell</code> (their checks aren't thread-safe)</td></tr>
+</tbody>
+</table>
+</div>
+<p><code>thread::spawn</code> requires its closure to be <code>Send</code>, which requires everything it captures to be <code>Send</code>. That's how a single line in the standard library's signature turns "don't share an <code>Rc</code> between threads" from advice into a compile error. You almost never implement these traits yourself; you rely on them.</p>
+<div class="box box-from">
+<p class="label">Coming from Java, C#, Python or JavaScript</p>
+<p>Java and C# let any thread touch any object; a forgotten <code>synchronized</code> or <code>lock</code> is a bug that shows up under load. Python's global interpreter lock hides some races and serialises the rest. JavaScript avoids the question by running your code on one thread. Rust is the only one of these where forgetting the lock doesn't compile: the data is <em>inside</em> the <code>Mutex</code>, so there's no way to reach it without locking.</p>
+</div>
+<aside class="side"><b>Deadlock</b>Rust prevents data races, not every concurrency bug. Two threads each holding one lock and waiting for the other's will wait for ever. Take locks in a fixed order, and hold them briefly.</aside>
+
+<div class="box box-build">
+<p class="label">Build step 17 · Four tills, one shelf</p>
+<p><strong>You'll</strong> add up sales on several threads with scoped borrows, sell from one shared shelf with <code>Arc&lt;Mutex&gt;</code>, and report sales per till through a channel. <strong>Time:</strong> about 25 minutes. The finished code is <code>rust/book1/ch17</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>total_in_parallel</code></strong> (Section 17.2) and <strong><code>sell_from_tills</code></strong> (17.4).</li>
+  <li><strong>Test them.</strong> The stock test runs twenty times, because a race that hides in one run shows up in many:
+{{listing rust/book1/ch17/src/lib.rs#tests}}
+{{output ch17-cargo-test}}
+  </li>
+  <li><strong>Run the examples:</strong> <code>spawn</code>, <code>channel</code> and <code>stock</code>.</li>
+  <li><strong>Break it on purpose.</strong> In <code>sell_from_tills</code>, lock once to read the count, release, then lock again to subtract. It still compiles. Run the test many times (<code>cargo test -- --test-threads=1</code> in a loop): sometimes two tills both see the last unit, both subtract, and the count goes below zero, which a debug build reports as an overflow panic. The compiler stops data races, not logic that checks and acts in two separate steps.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Make each till send its sales down a channel instead of returning them, and total them in the main thread. (2) Replace <code>Mutex&lt;u32&gt;</code> with <code>std::sync::atomic::AtomicU32</code> and <code>fetch_update</code>; is it simpler? (3) Measure <code>total_in_parallel</code> against a plain <code>iter().sum()</code> on a million sales in a release build. Which is faster, and why?</p>
+
+<h2 class="sec" id="s17-6"><span class="n">17.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 17.2 · Common mistakes with threads</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Borrowing locals in <code>thread::spawn</code></td><td><code>E0373</code></td><td><code>move</code>, or <code>thread::scope</code> to borrow</td></tr>
+<tr><td><code>Rc</code> or <code>RefCell</code> shared between threads</td><td>doesn't compile: not <code>Send</code> or <code>Sync</code></td><td><code>Arc</code> and <code>Mutex</code></td></tr>
+<tr><td>Checking and changing under two separate locks</td><td>compiles, but another thread can act in between</td><td>check and change while holding one lock</td></tr>
+<tr><td>Holding a lock during slow work (printing, the network)</td><td>every other till waits</td><td>copy what you need, release, then do the slow part</td></tr>
+<tr><td>Forgetting to drop the last sender</td><td>the receiving loop never ends</td><td><code>drop(sender)</code> after cloning it for the threads</td></tr>
+<tr><td>Threads for a tiny job</td><td>slower than one thread: starting threads costs more than the work</td><td>measure; parallelise only work worth more than the overhead</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum17">
+  <h2 id="sum17">Summary</h2>
+  <ul>
+    <li><code>thread::spawn</code> runs a <code>move</code> closure on a new thread; <code>join</code> waits and returns its result.</li>
+    <li><code>thread::scope</code> lets threads borrow local data, because they're all joined before the scope ends.</li>
+    <li><strong>Channels</strong> move values between threads, so each has one owner at a time.</li>
+    <li><code>Arc&lt;Mutex&lt;T&gt;&gt;</code> shares changeable data: <code>Arc</code> for shared ownership, <code>Mutex</code> for one writer at a time.</li>
+    <li><code>Send</code> and <code>Sync</code> mark what can cross threads; the borrowing rule plus these traits make data races compile errors.</li>
+    <li>Rust prevents data races, not deadlocks or check-then-act mistakes: keep related checks and changes under one lock.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Thread</dt><dd>A path of execution that runs alongside the rest of the program.</dd>
+    <dt>Data race</dt><dd>Two threads accessing the same data at the same time, at least one writing, without synchronisation.</dd>
+    <dt>Join handle</dt><dd>The value returned by <code>thread::spawn</code>, used to wait for the thread and get its result.</dd>
+    <dt>Scoped thread</dt><dd>A thread spawned in <code>thread::scope</code>, guaranteed to finish before the scope ends, and so allowed to borrow.</dd>
+    <dt>Channel</dt><dd>A queue between threads: values sent at one end come out of the other, moving ownership.</dd>
+    <dt>Arc</dt><dd>An atomically reference-counted pointer: shared ownership across threads.</dd>
+    <dt>Mutex</dt><dd>A lock around data that lets one thread at a time access it.</dd>
+    <dt>Send, Sync</dt><dd>Marker traits for types that can be moved to, or shared between, threads.</dd>
+    <dt>Deadlock</dt><dd>Threads each waiting for a lock another holds, so none can proceed.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does <code>thread::spawn(|| prices.iter().sum())</code> fail to compile, and what are two fixes? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The closure borrows <code>prices</code>, but the thread may outlive the function that owns it (<code>E0373</code>). Fix it with <code>move</code>, giving the thread ownership, or spawn inside <code>thread::scope</code>, where threads are joined before the scope ends and may borrow.</p></details>
+    </li>
+    <li>
+      <p>The program in Section 17.2 with two threads each adding to <code>drawer</code> compiles in Java. What goes wrong there, and what does Rust do? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>In Java both threads can read the same old value and each write its own sum, losing one sale: a data race that shows up only sometimes. Rust rejects it with <code>E0499</code>, two mutable borrows at once.</p></details>
+    </li>
+    <li>
+      <p>When does the <code>for … in receiver</code> loop in the channel example end? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>When the channel is empty and every sender has been dropped: each till thread's clone when its thread ends, and the original by <code>drop(sender)</code>.</p></details>
+    </li>
+    <li>
+      <p>Why does <code>sell_from_tills</code> always sell exactly 1,000 units, never 1,001? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Each till checks the count and decrements it while holding the same lock guard, so no other till can read the count between the check and the change. The shelf can't go below zero, and every unit is sold once.</p></details>
+    </li>
+    <li>
+      <p>What do <code>Send</code> and <code>Sync</code> mean, and why isn't <code>Rc</code> <code>Send</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p><code>Send</code>: a value can be moved to another thread. <code>Sync</code>: a reference to it can be shared between threads. <code>Rc</code> changes its reference count with ordinary instructions, so two threads cloning or dropping clones at once could corrupt the count and free the data too early.</p></details>
+    </li>
+    <li>
+      <p>Design: three tills record sales and a fourth thread writes them to disk. Channel or <code>Arc&lt;Mutex&lt;Vec&lt;Sale&gt;&gt;&gt;</code>? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A channel: each sale is produced by one till and consumed by the writer, so passing ownership fits exactly. Tills never wait for each other or for the disk, and there's no lock to hold too long. A shared vector would make tills contend for the lock while the writer copies it out.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The Rust Programming Language, chapter 16: <a href="https://doc.rust-lang.org/book/ch16-00-concurrency.html">Fearless concurrency</a>.</li>
+    <li>The standard library on <a href="https://doc.rust-lang.org/std/thread/fn.scope.html"><code>thread::scope</code></a>, <a href="https://doc.rust-lang.org/std/sync/mpsc/index.html"><code>mpsc</code></a> and <a href="https://doc.rust-lang.org/std/sync/struct.Mutex.html"><code>Mutex</code></a>.</li>
+    <li>Mara Bos, <em>Rust Atomics and Locks</em> (O'Reilly, free online): how <code>Mutex</code>, <code>Arc</code> and channels work inside.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch16">16 · A command-line tool</a></div>
+  <div><span>Next</span><a href="#ch18">18 · Async Rust and Tokio</a></div>
+</nav>
