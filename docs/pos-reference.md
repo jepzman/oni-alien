@@ -1,0 +1,60 @@
+# POS reference: the rules the workshop POS follows
+
+The facts the Rust Workshop chapters and the `rust/` code rely on, with sources and how sure we are. Plan:
+`docs/PLAN-rust.md` §4a. **This app is a teaching system, not BIR-accredited, and this file is not tax advice.**
+
+Status key: **confirmed** = read in two or more independent summaries · **to verify** = one source or from memory;
+check against the BIR's own text (bir.gov.ph) before a chapter states it as fact.
+
+## 1. The invoice (built 2026-12-15: `rust/crates/pos-core/src/invoice.rs`, `render.rs`)
+
+| # | Field / rule | Code | Status | Source |
+| --- | --- | --- | --- | --- |
+| 1 | The document is titled **"Invoice"**; POS documents titled "Official Receipt" are not valid for input tax since RR 7-2024 | `render`: `INVOICE` | confirmed | RR 7-2024; Grant Thornton, Forvis Mazars, KPMG |
+| 2 | Seller's registered name, and business name / trade style if any | `Seller::registered_name`, `business_name` | confirmed | RR 7-2024 §6 (secondary summaries) |
+| 3 | Seller's registered address of the place of business | `Seller::address` | confirmed | same |
+| 4 | "VAT REG TIN" or "NON-VAT REG TIN" with the TIN **and branch code** | `Tin`, `VatStatus` | confirmed (exact label wording: to verify) | same |
+| 5 | Date of the transaction | `InvoiceDraft::at` | confirmed | same |
+| 6 | Serial number, consecutive, never skipped or reused | `InvoiceSeries` | confirmed | same |
+| 7 | Quantity, unit cost and description of each item | `Line` | confirmed | same |
+| 8 | VAT shown separately; VATable, VAT-exempt and zero-rated sales shown separately | `Breakdown` | confirmed | same |
+| 9 | Buyer's registered name, address and TIN **for sales of ₱1,000 or more to a VAT-registered / business buyer**; not needed for end consumers; space for them on every invoice | `Buyer`, `TaxRules::buyer_details_threshold` | **to verify** (one clear source; another garbled) | JustGo Creatives; IGD |
+| 10 | An invoice for every sale of **₱500 or more**; smaller sales may go on one summary invoice at day end | `TaxRules::invoice_each_sale_threshold` (stored, not yet enforced: needs the till's day-end) | **to verify** | NIRC §237 as amended by EOPT (from memory) |
+| 11 | POS-printed: machine identification number (MIN) and machine serial number | `PosRegistration::min`, `serial_no` | to verify (vendor guides only) | vendor guides |
+| 12 | POS-printed: acknowledgement certificate (formerly PTU) number and date | `PosRegistration::certificate_*` | to verify | RMO 24-2023; vendor guides |
+| 13 | POS-printed: software provider's name, address, TIN, accreditation number and date | `SoftwareProvider` | **to verify** (from memory of RR 11-2004 era practice) | — |
+| 14 | Non-VAT seller: "THIS DOCUMENT IS NOT VALID FOR CLAIM OF INPUT TAX" | `render` footer | **to verify** (older rule; not confirmed under RR 7-2024) | — |
+| 15 | RR 9-2025: some registered business enterprises print "VAT on Local Sales" in place of "VAT/VAT Amount" until 31 Dec 2025 | not built (expired; shows why labels are data) | confirmed | Reyes Tacandong |
+
+## 2. Amounts
+
+| Rule | Code | Status |
+| --- | --- | --- |
+| VAT 12%; shelf prices include VAT; VAT in a price = price × 12/112 | `TaxRules::vat_in` | confirmed (NIRC §106) |
+| VAT worked out once on the VATable total, not per line (one rounding) | `InvoiceDraft::breakdown` | design choice; to verify against BIR practice |
+| Rounding: to the centavo, halves away from zero | `Money::mul_ratio` | design choice |
+| Senior citizen / PWD: the item is VAT-exempt; take the VAT out, then 20% off the price net of VAT | `breakdown` | confirmed (RA 9994, RA 10754, RR 7-2010, RR 5-2017) |
+| The discount applies only to covered goods and services for the holder's own use | `Line::discountable` per product | confirmed in outline; the covered list is to verify |
+| Discount holder's name, OSCA / PWD ID number, TIN (if any) and signature on the invoice | `Discount`, `render` | to verify (from memory of RR 7-2010) |
+| Non-VAT seller: discount 20% of the price; no VAT shown | `breakdown` | to verify |
+| Solo parent (RA 11861) and national athlete (RA 10699) discounts | not built yet | to verify |
+
+## 3. Example data (made up)
+
+Kape't Tinapay Cafe & Pantry, operated by Bahay Kalakal Trading Corp., 12 Mabini St., Brgy. San Roque,
+Marikina City; VAT-registered, TIN 123-456-789-00000; till MIN `SAMPLE000001`, serial `WS-TILL-01`. Prices: cappuccino
+₱150, ube ensaymada ₱85, lakatan bananas ₱120/kg (VAT-exempt), Benguet ground coffee 250 g ₱395, Sagada beans 1 kg
+₱1,150. Business buyer: Cafe Uno Inc., Makati. Every name, TIN and number is fictional.
+
+## 4. Sources read (2026-12-15)
+
+The BIR's own pages and the PwC and tax-centre summaries could not be opened from the build session (network
+policy); re-check against them.
+[RR 11-2025 (BIR)](https://bir-cdn.bir.gov.ph/BIR/pdf/RR%2011-2025.pdf) ·
+[Grant Thornton on RR 7-2024](https://www.grantthornton.com.ph/insights/articles-and-updates1/lets-talk-tax/clarification-for-compliance-with-invoicing-requirements-bir-rr-no-7-2024/) ·
+[KPMG](https://kpmg.com/ph/en/home/insights/2024/07/compliance-an-update-to-registration-procedures-and-invoicing-requirements.html) ·
+[Forvis Mazars](https://www.forvismazars.com/ph/en/insights/tax-alerts/ease-of-paying-taxes-act/vat-invoicing-requirements-eopt-act) ·
+[IGD & Associates](https://igd-associates.com/2024/04/30/eopt-rr-7-2024-amendments-on-registration-procedures-and-invoicing-requirements/) ·
+[JustGo Creatives](https://justgocreatives.com/blog/the-invoice-is-now-your-proof-of-sale) ·
+[PwC (not opened)](https://www.pwc.com/ph/en/tax/tax-publications/taxwise-or-otherwise/2024/eopt-invoicing-clarified.html) ·
+[Reyes Tacandong on RR 9-2025](https://www.reyestacandong.com/bir-issuances-rr-no-9-2025/).

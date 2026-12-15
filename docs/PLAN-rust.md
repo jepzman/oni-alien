@@ -3,7 +3,7 @@
 Status **2026-12-15**: **approved, nothing written yet.** The owner asked for a new series for learning Rust and building
 with it for the desktop and the web. Owner decisions (2026-12-15): four books, handbook chapters, Tauri + Leptos, and
 **no story: the running example is a fully working point-of-sale (POS) system** (§4), **with real double-entry
-accounting and the Philippine (BIR) tax and invoicing rules** (§4a, added the same day). Still open: §8, decisions 6–11. Each book gets its own `docs/HANDOFF-rust-<n>-<key>.md` when writing starts.
+accounting and the Philippine (BIR) tax and invoicing rules** (§4a, added the same day). Decisions 6–10 accepted; still open: §8, decision 11 (review). Each book gets its own `docs/HANDOFF-rust-<n>-<key>.md` when writing starts.
 
 ## 1. What the series is
 
@@ -195,15 +195,29 @@ Made by the owner on 2026-12-15:
 4. **Web front end**: Leptos, with Axum on the server.
 5. **Running example**: no story; a fully working POS system (§4).
 
-Still open (proposed defaults in brackets):
+Accepted by the owner on 2026-12-15 (the proposed defaults):
 
-6. **Code layout**: [`rust/` workspace with a git tag per build step] or a folder per step.
-7. **Order**: [Book 1 first, with a sample chapter for a look and voice check: ch. 5 Ownership and moves, using the cart].
-8. **Name**: [Tillpoint] for the POS system.
-9. **Where accounting goes**: [Parts inside Books 1–3 as above] or a fifth book, *The Books of Accounts in Rust*.
-10. **Jurisdiction**: [Philippines only, with tax rules as data so another country could be added] or a pluggable
-    second country from the start.
-11. **A CPA review** of the tax and accounting chapters before they are published: the owner's call on who.
+6. **Code layout**: `rust/` workspace, a git tag per build step.
+7. **Order**: Book 1 first; sample chapter ch. 5 Ownership and moves, using the cart.
+8. **Name**: Tillpoint.
+9. **Accounting**: parts inside Books 1–3, no fifth book.
+10. **Jurisdiction**: Philippines only, tax rules as data.
+
+Still open:
+
+11. **Review of the tax and accounting content.** The owner is unsure. Options: (a) a Philippine CPA reviews the tax
+    and accounting chapters once, before they are published (the safest; a few hours of paid work); (b) no review: every
+    rule cites its source and carries "to verify" until checked against the BIR's own text, and the books say plainly
+    they are not tax advice; (c) start with (b) and ask a CPA only about the items still marked "to verify" in
+    `docs/pos-reference.md`. Until decided, (b) applies.
+
+## 8a. Built so far
+
+- **2026-12-15: the mandatory invoice** (`rust/crates/pos-core`, `pos-cli`): money in centavos, tax rules as data,
+  TIN with branch code, gap-free serial numbers (a rejected sale never uses a number), the VAT breakdown, senior
+  citizen and PWD discounts, the ₱1,000 business-buyer check, and the printed layout for 32-, 42- and 48-column receipt
+  printers. 17 tests (unit, integration, doc). Run `cargo run -p pos-cli -- invoice --senior`. Field-by-field status:
+  `docs/pos-reference.md` §1. Not yet: the ₱500 daily summary invoice, X/Z readings and the e-journal (Book 2).
 
 ## 9. Next steps
 
