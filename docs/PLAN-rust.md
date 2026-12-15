@@ -219,7 +219,15 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
 - **2026-12-15: sample chapter, Book 1 ch. 5 Ownership and moves** (`content/rust/ground-up/05-ownership.html`, live at
   `/rust/ground-up/05-ownership.html`; on the landing page as the **Rust Workshop** tile, `#rust`). Code in
   `rust/book1/ch05` (crate `b1-ch05`: examples, a `compile_fail` doc test, and `broken/*.rs` files that must not compile).
-  Waiting for the owner's look and voice check before more chapters are written.
+  Approved by the owner on 2026-12-15 ("approve and continue").
+- **2026-12-15: Book 1 Part I, chapters 1–4** (Why Rust and installing it; Values, types and functions; Control flow
+  and pattern matching; Structs, enums and methods), crates `rust/book1/ch01`–`ch04`. Book 1 now has chapters 1–5.
+  Checked: unique ids across `all.html`, internal links, anchors and SVG markers; no page overflow at 1280 px and
+  375 px, light and dark; nothing clipped in print. **Next: chapters 6–8** (rest of Part II: borrowing, lifetimes,
+  strings and collections).
+- `scripts/rust_outputs.py` also replays `session/*.sh` terminal sessions (`! ` = expected to fail, `@ ` = hidden
+  setup), and its `--check` ignores timings, thread ids and the order of parallel test lines.
+  `{{output name lines=N}}` shows only the first N lines of a long error.
 
 ### How a Rust Workshop chapter is built
 
