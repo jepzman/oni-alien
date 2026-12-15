@@ -7,7 +7,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 pub mod hardware;
 pub mod store;
-pub mod till;
+/// The till's logic, shared with the egui and Slint tills (chapter 9 moved it out of this crate).
+pub use pos_till_logic as till;
 use hardware::{Printer, Settings, escpos};
 use store::Store;
 use till::{CartView, CheckoutView, ProductView, Till, TillError};

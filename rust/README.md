@@ -11,6 +11,10 @@ several invoice rules are still marked "to verify" in the reference.
 | `pos-core` | money in centavos (with exact parsing), tax rules as dated data, the invoice (checks, serial numbers, VAT breakdown, senior citizen / PWD discount) and its printed layout, and a double-entry ledger. No I/O, no dependencies |
 | `pos-cli` | the `pos` command |
 | `book1/chNN` | Book 1's chapter crates: examples, tests, and `broken/` files that must not compile (Part VI's test the real `pos-core`) |
+| `pos-till-logic` | the till's state and logic (catalogue, cart, checkout, the views), shared by every till screen (Book 2) |
+| `pos-till` | the till as a Tauri desktop app: Svelte page in `ui/`, SQLite, ESC/POS printer (Book 2, Part II). Not a default member: `npm ci && npm run build` in `ui/` first, then `-p pos-till` |
+| `pos-till-egui` | the same till screen in egui (Book 2, ch. 9). Not a default member |
+| `book2/chNN` | Book 2's per-chapter copies of the till (`snapshot/`, `crates/`) and terminal sessions |
 
 ```bash
 cargo test

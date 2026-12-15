@@ -60,8 +60,9 @@ def run(cmd, cwd):
 
 @contextmanager
 def snapshot_workspace(snapshot):
-    """A temporary rust/ workspace whose crates/pos-till is `snapshot` (Book 2's till as one chapter left it).
-    Everything else is linked to the real workspace, and builds share its target/ folder."""
+    """A temporary rust/ workspace whose crates/pos-till is `snapshot` (Book 2's till as one chapter left it), and
+    whose other till crates are the chapter's copies in crates/ next to it, when it has them. Everything else is
+    linked to the real workspace, and builds share its target/ folder."""
     with tempfile.TemporaryDirectory() as tmp:
         ws = Path(tmp) / "rust"
         ws.mkdir()
@@ -73,8 +74,15 @@ def snapshot_workspace(snapshot):
             else:
                 (ws / entry.name).symlink_to(entry)
         (ws / "crates").mkdir()
+        others = snapshot.parent / "crates"  # the chapter's copies of the till's other crates, from chapter 9
         for crate in (RUST / "crates").iterdir():
-            if crate.name != "pos-till":
+            if crate.name == "pos-till":
+                continue
+            if (others / crate.name).is_dir():
+                shutil.copytree(others / crate.name, ws / "crates" / crate.name)
+                if (crate / "fonts").is_dir():
+                    (ws / "crates" / crate.name / "fonts").symlink_to(crate / "fonts")
+            else:
                 (ws / "crates" / crate.name).symlink_to(crate)
         till, live = ws / "crates" / "pos-till", RUST / "crates" / "pos-till"
         shutil.copytree(snapshot, till)

@@ -1,5 +1,6 @@
-//! The till's state and logic, without Tauri: what the screen shows is computed here, from pos-core,
-//! so it can be tested like any other Rust code.
+//! The till's state and logic, without any user interface: what the screen shows is computed here, from pos-core,
+//! so it can be tested like any other Rust code, and shared by the Tauri, egui and Slint tills (Book 2, Part III).
+//! (Chapters 3–8 kept this file as src/till.rs inside pos-till; chapter 9 moved it into a crate of its own.)
 use pos_core::render::render;
 use pos_core::sample::{SampleShop, at, line, shop};
 use pos_core::{Buyer, Invoice, InvoiceDraft, InvoiceSeries, Line, TaxTreatment, VatStatus};
@@ -12,7 +13,7 @@ use thiserror::Error;
 #[cfg_attr(
     test,
     derive(ts_rs::TS),
-    ts(export, export_to = "../ui/src/lib/bindings/")
+    ts(export, export_to = "../../pos-till/ui/src/lib/bindings/")
 )]
 #[serde(rename_all = "camelCase")]
 pub struct ProductView {
@@ -28,7 +29,7 @@ pub struct ProductView {
 #[cfg_attr(
     test,
     derive(ts_rs::TS),
-    ts(export, export_to = "../ui/src/lib/bindings/")
+    ts(export, export_to = "../../pos-till/ui/src/lib/bindings/")
 )]
 #[serde(rename_all = "camelCase")]
 pub struct CartView {
@@ -43,7 +44,7 @@ pub struct CartView {
 #[cfg_attr(
     test,
     derive(ts_rs::TS),
-    ts(export, export_to = "../ui/src/lib/bindings/")
+    ts(export, export_to = "../../pos-till/ui/src/lib/bindings/")
 )]
 #[serde(rename_all = "camelCase")]
 pub struct CartLineView {
@@ -59,7 +60,7 @@ pub struct CartLineView {
 #[cfg_attr(
     test,
     derive(ts_rs::TS),
-    ts(export, export_to = "../ui/src/lib/bindings/")
+    ts(export, export_to = "../../pos-till/ui/src/lib/bindings/")
 )]
 #[serde(rename_all = "camelCase")]
 pub struct CheckoutView {

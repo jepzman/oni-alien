@@ -107,6 +107,19 @@ case "$scenario" in
       shot '$out/ch08-escaped.png'"
     rm -rf "$XDG_DATA_HOME"
     ;;
+  ch09)
+    # The egui till: same logic crate, no web view. Scan the ensaymada, tap the cappuccino, then pay.
+    (cd "$ws" && cargo build --quiet -p pos-till-egui)
+    with_till "$ws/target/debug/pos-till-egui" "
+      xdotool windowfocus \$(xdotool search --name Till | head -1)
+      key_in 4801000000030
+      tap 80 120
+      xdotool mousemove 0 0; sleep 0.5
+      shot '$out/ch09-egui-sale.png'
+      tap 573 210
+      xdotool mousemove 0 0; sleep 0.5
+      shot '$out/ch09-egui-receipt.png'"
+    ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac
 echo "wrote $out/$scenario-*.png"

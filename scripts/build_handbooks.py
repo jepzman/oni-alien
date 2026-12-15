@@ -225,8 +225,11 @@ def listing(spec):
     path, _, anchor = spec.partition("#")
     if ref:  # a committed snapshot of the till: rust/book2/chNN/snapshot/ (scripts/rust_snapshot.py)
         book_no, chapter = ref.split("-")
-        rel = Path(path).relative_to("rust/crates/pos-till")
-        snap = ROOT / "rust" / book_no / chapter / "snapshot" / rel
+        crate, rel = Path(path).relative_to("rust/crates").parts[0], Path(*Path(path).parts[3:])
+        if crate == "pos-till":
+            snap = ROOT / "rust" / book_no / chapter / "snapshot" / rel
+        else:  # the till's other crates, from chapter 9: rust/book2/chNN/crates/<name>/
+            snap = ROOT / "rust" / book_no / chapter / "crates" / crate / rel
         if not snap.exists():
             raise SystemExit(f"listing {spec}@{ref}: {snap} is missing; run scripts/rust_snapshot.py {ref}")
         lines = snap.read_text(encoding="utf-8").splitlines()

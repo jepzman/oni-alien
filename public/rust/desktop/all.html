@@ -2701,12 +2701,442 @@ assertion `left == right` failed
 
 
 </article>
+<article class="sheet chapter" id="chapter-09-egui">
+<header class="opener">
+  <p class="eyebrow">Part III · Native Rust UI</p>
+  <p class="chno">9</p>
+  <h1>egui: the till in immediate mode</h1>
+  <p class="promise">Part II built the till with a web page for a screen. This part builds the same screen twice more, without a web view, so that <a href="index.html#ch11">Chapter 11</a> can compare the three honestly. First egui: a Rust library that redraws the whole screen every frame from your data, with no HTML, no IPC and no generated TypeScript. The till's logic moves into a crate of its own so all three screens can share it, and the egui till gets a UI test that finds buttons the way a screen reader does.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Move logic shared by several programs into a library crate of its own.</li><li>Write an eframe app: one struct, and a method that draws it.</li><li>Handle taps and typing in immediate mode, and keep the borrow checker happy while doing it.</li><li>Bring your own font when the built-in ones lack a character.</li><li>Test an egui screen by role and label with egui_kittest.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-01-how-guis-work">Chapter 1</a>'s section on retained and immediate mode. <a href="#chapter-04-commands-and-types">Chapter 4</a>'s till screen, which this one copies.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>45 minutes: the till in egui</dd>
+      <dt>Code</dt><dd><code>rust/book2/ch09/crates/</code>: the logic and egui crates at the end of this chapter</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">In <a href="#chapter-03-first-tauri-app">Chapter 3</a> the till's logic went into <code>till.rs</code>, a file that didn't know Tauri existed. It was tested without a window, and the page only ever saw what it produced. That decision pays off now: a second screen for the same till is mostly a matter of drawing.</p>
+
+<h2 class="sec" id="s9-1"><span class="n">9.1</span>One logic crate, three screens</h2>
+<p>A file inside the Tauri crate can't be shared: depending on <code>pos-till</code> would pull in Tauri, the web view and the database. So <code>till.rs</code> moves, unchanged, into a library crate of its own, <code>crates/pos-till-logic</code>, which depends only on <code>pos-core</code>, serde and thiserror. The Tauri till keeps its old paths with one line in <code>lib.rs</code>:</p>
+<pre><code>pub use pos_till_logic as till;</code></pre>
+<p>Everything that said <code>till::Till</code> still compiles. One detail moves with the file: the ts-rs exports are written relative to the crate that runs the tests, so their <code>export_to</code> paths now point back at the Tauri till's page, <code>../../pos-till/ui/src/lib/bindings/</code>. The generated TypeScript came out byte for byte the same, which <code>git status</code> confirmed.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 9.1 · The till's crates from this chapter on</caption>
+<thead><tr><th>Crate</th><th>What it is</th><th>Depends on</th></tr></thead>
+<tbody>
+<tr><td><code>pos-core</code></td><td>money, VAT, invoices, the ledger (Book 1)</td><td>serde, thiserror</td></tr>
+<tr><td><code>pos-till-logic</code></td><td>the catalogue, the cart, checkout, the views</td><td><code>pos-core</code></td></tr>
+<tr><td><code>pos-till</code></td><td>the Tauri till: page, commands, database, printer</td><td><code>pos-till-logic</code>, Tauri, sqlx</td></tr>
+<tr><td><code>pos-till-egui</code></td><td>this chapter's screen</td><td><code>pos-till-logic</code>, eframe</td></tr>
+<tr><td><code>pos-till-slint</code></td><td><a href="index.html#ch10">Chapter 10</a>'s screen</td><td><code>pos-till-logic</code>, Slint</td></tr>
+</tbody>
+</table>
+</div>
+<p>The database and the printer stay in <code>pos-till</code> for now. The egui and Slint tills in this part are screens only, which is what's being compared; <a href="index.html#ch11">Chapter 11</a> discusses what it would take to give them the rest.</p>
+
+<h2 class="sec" id="s9-2"><span class="n">9.2</span>An eframe app</h2>
+<p><span class="term">egui</span> is the immediate-mode library; <span class="term">eframe</span> is its framework for running it in a native window (or a browser). An app is a struct holding everything the screen shows:</p>
+<p class="code-title"><span>crates/pos-till-egui/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Everything the screen shows. egui keeps no widget tree: each frame is drawn from this.</span>
+<span class="k">struct</span> TillApp {
+    till: Till,
+    products: Vec&lt;ProductView&gt;,
+    cart: CartView,
+    typed: String,
+    problem: Option&lt;String&gt;,
+    receipt: Option&lt;CheckoutView&gt;,
+}
+
+<span class="k">impl</span> TillApp {
+    <span class="k">fn</span> new(cc: &amp;eframe::CreationContext&lt;&#x27;_&gt;) -&gt; TillApp {
+        install_fonts(&amp;cc.egui_ctx);
+        cc.egui_ctx.set_theme(egui::Theme::Light);
+        cc.egui_ctx.all_styles_mut(|style| {
+            <span class="c">// egui&#x27;s defaults suit a mouse; a till is used with fingers.</span>
+            <span class="k">for</span> font <span class="k">in</span> style.text_styles.values_mut() {
+                font.size *= 1.25;
+            }
+            style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        });
+        <span class="k">let</span> <span class="k">mut</span> till = Till::new();
+        TillApp {
+            products: till.catalogue(),
+            cart: till.clear(),
+            till,
+            typed: String::new(),
+            problem: <span class="k">None</span>,
+            receipt: <span class="k">None</span>,
+        }
+    }
+
+    <span class="c">/// Runs one action on the till, keeping the new cart or the error to show: chapter 4&#x27;s `run`, without IPC.</span>
+    <span class="k">fn</span> run(&amp;<span class="k">mut</span> <span class="k">self</span>, action: <span class="k">impl</span> FnOnce(&amp;<span class="k">mut</span> Till) -&gt; Result&lt;CartView, TillError&gt;) {
+        <span class="k">match</span> action(&amp;<span class="k">mut</span> <span class="k">self</span>.till) {
+            <span class="k">Ok</span>(cart) =&gt; {
+                <span class="k">self</span>.cart = cart;
+                <span class="k">self</span>.problem = <span class="k">None</span>;
+            }
+            <span class="k">Err</span>(error) =&gt; <span class="k">self</span>.problem = <span class="k">Some</span>(error.to_string()),
+        }
+    }
+}</code></pre>
+<p>There's no <code>Mutex</code>, no managed state and no <code>CommandError</code>: the screen and the till run on the same thread, in the same program, so the screen calls the till's methods directly and shows its errors' own messages. <code>run</code> is <a href="#chapter-04-commands-and-types">Chapter 4</a>'s helper of the same name, minus the IPC.</p>
+<p>eframe calls the app's <code>ui</code> method to draw a frame. The till's screen is a fixed-width panel on the right for the sale, and the rest for the shop:</p>
+<p class="code-title"><span>crates/pos-till-egui/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">impl</span> eframe::App <span class="k">for</span> TillApp {
+    <span class="c">/// Called for every frame: on each input event, and whenever something asks for a repaint.</span>
+    <span class="k">fn</span> ui(&amp;<span class="k">mut</span> <span class="k">self</span>, ui: &amp;<span class="k">mut</span> egui::Ui, _frame: &amp;<span class="k">mut</span> eframe::Frame) {
+        egui::Panel::right(<span class="s">&quot;sale&quot;</span>)
+            .exact_size(360.0)
+            .resizable(<span class="k">false</span>)
+            .show(ui, |ui| <span class="k">self</span>.sale(ui));
+        egui::CentralPanel::default().show(ui, |ui| <span class="k">self</span>.shop(ui));
+    }
+}</code></pre>
+<p class="code-title"><span>crates/pos-till-egui/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">fn</span> main() -&gt; eframe::Result {
+    <span class="k">let</span> options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 600.0])
+            .with_title(<span class="s">&quot;Kape&#x27;t Tinapay Till (egui)&quot;</span>),
+        ..Default::default()
+    };
+    eframe::run_native(
+        <span class="s">&quot;till-egui&quot;</span>,
+        options,
+        Box::new(|cc| <span class="k">Ok</span>(Box::new(TillApp::new(cc)))),
+    )
+}</code></pre>
+<p>"Every frame" sounds expensive, and for a game it is. eframe is reactive by default: it draws a frame when something happens (a tap, a key, a resize, an animation) and otherwise sleeps. A till that nobody touches uses no CPU.</p>
+
+<h2 class="sec" id="s9-3"><span class="n">9.3</span>Drawing is handling</h2>
+<p>In immediate mode, the code that draws a button is also the code that reacts to it: <code>ui.button("Pay").clicked()</code> draws the button and returns whether it was clicked since the last frame. Here's the shop side:</p>
+<p class="code-title"><span>crates/pos-till-egui/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The left side: the scan box and the product grid.</span>
+<span class="k">fn</span> shop(&amp;<span class="k">mut</span> <span class="k">self</span>, ui: &amp;<span class="k">mut</span> egui::Ui) {
+    ui.heading(<span class="s">&quot;Kape&#x27;t Tinapay&quot;</span>);
+    ui.horizontal(|ui| {
+        <span class="k">let</span> label = ui.label(<span class="s">&quot;Scan or type a barcode&quot;</span>);
+        <span class="k">let</span> scan_box = ui
+            .add(egui::TextEdit::singleline(&amp;<span class="k">mut</span> <span class="k">self</span>.typed).desired_width(f32::INFINITY))
+            .labelled_by(label.id); <span class="c">// so a screen reader (and the test) knows what the box is for</span>
+        <span class="k">if</span> scan_box.lost_focus() &amp;&amp; ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            <span class="k">let</span> code = std::mem::take(&amp;<span class="k">mut</span> <span class="k">self</span>.typed);
+            <span class="k">self</span>.run(|till| till.scan(&amp;code));
+        }
+        <span class="c">// A keyboard-wedge scanner types into whatever has focus: give it back every frame.</span>
+        <span class="k">if</span> ui.memory(|m| m.focused().is_none()) {
+            scan_box.request_focus();
+        }
+    });
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(problem) = &amp;<span class="k">self</span>.problem {
+        ui.colored_label(egui::Color32::from_rgb(0x8A, 0x32, 0x08), problem);
+    }
+    ui.add_space(8.0);
+
+    <span class="k">let</span> <span class="k">mut</span> tapped = <span class="k">None</span>;
+    egui::Grid::new(<span class="s">&quot;products&quot;</span>)
+        .spacing([10.0, 10.0])
+        .show(ui, |ui| {
+            <span class="k">for</span> (n, product) <span class="k">in</span> <span class="k">self</span>.products.iter().enumerate() {
+                <span class="k">let</span> text = <span class="m">format!</span>(
+                    <span class="s">&quot;{}\n₱{} {}&quot;</span>,
+                    product.name, product.price, product.vat_marker
+                );
+                <span class="k">let</span> tile = egui::Button::new(text)
+                    .wrap()
+                    .min_size(egui::vec2(150.0, 80.0));
+                <span class="k">if</span> ui.add_sized([150.0, 80.0], tile).clicked() {
+                    tapped = <span class="k">Some</span>(product.id);
+                }
+                <span class="k">if</span> n % 3 == 2 {
+                    ui.end_row();
+                }
+            }
+        });
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(id) = tapped {
+        <span class="k">self</span>.run(|till| till.add(id)); <span class="c">// after the loop: the loop borrowed self.products</span>
+    }
+}</code></pre>
+<p>Three things to notice. The scan box submits when it loses focus because Enter was pressed, the usual egui idiom for a single-line field. The focus goes back to the scan box whenever nothing else has it, so a keyboard-wedge scanner (<a href="#chapter-07-till-hardware">Chapter 7</a>) always types in the right place; and the box is <code>labelled_by</code> its label, which matters in <a href="#s9-6">Section 9.6</a>. Finally, the tile that was tapped is remembered in <code>tapped</code> and acted on after the loop, because the loop is still borrowing <code>self.products</code>.</p>
+<p>The sale side works the same way, with the −/+ buttons recording a change for after the loop:</p>
+<p class="code-title"><span>crates/pos-till-egui/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The right side: the cart and its totals, or the receipt after a sale.</span>
+<span class="k">fn</span> sale(&amp;<span class="k">mut</span> <span class="k">self</span>, ui: &amp;<span class="k">mut</span> egui::Ui) {
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(receipt) = &amp;<span class="k">self</span>.receipt {
+        ui.heading(<span class="m">format!</span>(
+            <span class="s">&quot;Invoice {} · ₱{}&quot;</span>,
+            receipt.invoice_number, receipt.total
+        ));
+        <span class="k">let</span> next_customer = ui.button(<span class="s">&quot;Next customer&quot;</span>).clicked();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(egui::RichText::new(&amp;receipt.receipt).monospace());
+        });
+        <span class="k">if</span> next_customer {
+            <span class="k">self</span>.receipt = <span class="k">None</span>; <span class="c">// after the last use of `receipt`, which borrows self.receipt</span>
+        }
+        <span class="k">return</span>;
+    }
+    ui.heading(<span class="s">&quot;Sale&quot;</span>);
+    <span class="k">if</span> <span class="k">self</span>.cart.lines.is_empty() {
+        ui.label(<span class="s">&quot;Scan or tap a product to start a sale.&quot;</span>);
+        <span class="k">return</span>;
+    }
+    <span class="k">let</span> <span class="k">mut</span> change = <span class="k">None</span>;
+    egui::Grid::new(<span class="s">&quot;cart&quot;</span>)
+        .num_columns(3)
+        .striped(<span class="k">true</span>)
+        .show(ui, |ui| {
+            <span class="k">for</span> (index, line) <span class="k">in</span> <span class="k">self</span>.cart.lines.iter().enumerate() {
+                ui.label(&amp;line.name);
+                ui.horizontal(|ui| {
+                    <span class="k">if</span> ui.small_button(<span class="s">&quot;−&quot;</span>).clicked() {
+                        change = <span class="k">Some</span>((index, line.quantity - 1));
+                    }
+                    ui.label(line.quantity.to_string());
+                    <span class="k">if</span> ui.small_button(<span class="s">&quot;+&quot;</span>).clicked() {
+                        change = <span class="k">Some</span>((index, line.quantity + 1));
+                    }
+                });
+                ui.label(<span class="m">format!</span>(<span class="s">&quot;₱{}&quot;</span>, line.amount));
+                ui.end_row();
+            }
+        });
+    <span class="k">match</span> change {
+        <span class="k">Some</span>((index, 0)) =&gt; <span class="k">self</span>.run(|till| till.remove_line(index)),
+        <span class="k">Some</span>((index, quantity)) =&gt; <span class="k">self</span>.run(|till| till.set_quantity(index, quantity)),
+        <span class="k">None</span> =&gt; {}
+    }
+    ui.separator();
+    <span class="k">let</span> cart = &amp;<span class="k">self</span>.cart;
+    egui::Grid::new(<span class="s">&quot;totals&quot;</span>).num_columns(2).show(ui, |ui| {
+        <span class="k">for</span> (label, amount) <span class="k">in</span> [
+            (<span class="s">&quot;VATable sales&quot;</span>, &amp;cart.vatable_sales),
+            (<span class="s">&quot;VAT (12%)&quot;</span>, &amp;cart.vat_amount),
+            (<span class="s">&quot;VAT-exempt sales&quot;</span>, &amp;cart.vat_exempt_sales),
+        ] {
+            ui.label(label);
+            ui.label(<span class="m">format!</span>(<span class="s">&quot;₱{amount}&quot;</span>));
+            ui.end_row();
+        }
+        ui.strong(<span class="s">&quot;Total&quot;</span>);
+        ui.strong(<span class="m">format!</span>(<span class="s">&quot;₱{}&quot;</span>, cart.total));
+        ui.end_row();
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        <span class="k">if</span> ui.button(<span class="s">&quot;Pay&quot;</span>).clicked() {
+            <span class="k">match</span> <span class="k">self</span>.till.checkout(9, 42, 32) {
+                <span class="k">Ok</span>((_invoice, view)) =&gt; {
+                    <span class="k">self</span>.receipt = <span class="k">Some</span>(view);
+                    <span class="k">self</span>.cart = <span class="k">self</span>.till.cart_view();
+                }
+                <span class="k">Err</span>(error) =&gt; <span class="k">self</span>.problem = <span class="k">Some</span>(error.to_string()),
+            }
+        }
+        <span class="k">if</span> ui.button(<span class="s">&quot;Cancel&quot;</span>).clicked() {
+            <span class="k">self</span>.cart = <span class="k">self</span>.till.clear();
+        }
+    });
+}</code></pre>
+<figure class="wide" id="fig9-1">
+  <div class="fig-frame"><img src="img/ch09-egui-sale.png" width="900" height="600" alt="The egui till. On the left: the heading Kape't Tinapay, a focused scan box, and six grey product tiles in a three-column grid. On the right: the sale, with Ensaymada, ube and Cappuccino 12 oz, each with minus and plus buttons, then VATable sales ₱209.82, VAT ₱25.18, VAT-exempt ₱0.00, Total ₱235.00, and Pay and Cancel buttons." loading="lazy"></div>
+  <figcaption>Figure 9.1 · The egui till after scanning an ensaymada and tapping a cappuccino. The amounts are the same as the Tauri till's, from the same crate; the look is egui's own.</figcaption>
+</figure>
+<figure class="wide" id="fig9-2">
+  <div class="fig-frame"><img src="img/ch09-egui-receipt.png" width="900" height="600" alt="The egui till after Pay. The right panel is headed Invoice 0000001024 · ₱235.00 with a Next customer button, then the 32-column receipt in a monospace font." loading="lazy"></div>
+  <figcaption>Figure 9.2 · After Pay: invoice 0000001024 and its receipt, rendered by <code>pos-core</code> exactly as in the Tauri till.</figcaption>
+</figure>
+
+<h2 class="sec" id="s9-4"><span class="n">9.4</span>The borrow checker in immediate mode</h2>
+<p>The first version of the receipt view cleared the receipt inside the button's <code>if</code>, which is how you'd write it in most languages:</p>
+<pre><code>if let Some(receipt) = &amp;self.receipt {
+    ui.heading(format!("Invoice {} · ₱{}", receipt.invoice_number, receipt.total));
+    if ui.button("Next customer").clicked() { self.receipt = None; }
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.label(egui::RichText::new(&amp;receipt.receipt).monospace());
+    });
+}</code></pre>
+<pre class="output"><code>$ cargo build --quiet -p pos-till-egui
+error[E0506]: cannot assign to `self.receipt` because it is borrowed
+   --&gt; crates/pos-till-egui/src/main.rs:123:55
+    |
+118 |         if let Some(receipt) = &amp;self.receipt {
+    |                                ------------- `self.receipt` is borrowed here
+...
+123 |             if ui.button(&quot;Next customer&quot;).clicked() { self.receipt = None; }
+    |                                                       ^^^^^^^^^^^^ `self.receipt` is assigned to here but it was already borrowed
+124 |             egui::ScrollArea::vertical().show(ui, |ui| {
+125 |                 ui.label(egui::RichText::new(&amp;receipt.receipt).monospace());
+    |                                               --------------- borrow later captured here by closure
+
+For more information about this error, try `rustc --explain E0506`.
+error: could not compile `pos-till-egui` (bin &quot;pos-till-egui&quot;) due to 1 previous error</code></pre>
+<p>The compiler is right. <code>receipt</code> borrows <code>self.receipt</code>, and it's still used after the button, to show the text. Setting <code>self.receipt = None</code> in between would free the very string the next line reads. In a garbage-collected language this would quietly work (the old receipt stays alive until the frame ends); in C++ it would be a use-after-free. The fix is the pattern from <a href="#s9-3">Section 9.3</a>: note what happened, finish drawing, then change the state.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">In immediate mode, draw first and change state after. Record the tap in a local variable while the data is borrowed for drawing, and act on it once the borrow ends.</p>
+</div>
+
+<h2 class="sec" id="s9-5"><span class="n">9.5</span>A font with a peso sign</h2>
+<p>egui draws its own text, with fonts compiled into the program. The built-in proportional font, Ubuntu Light, has the euro and the rupee but not the peso sign, U+20B1. eframe 0.38 then asks the operating system's fonts for the missing character (its <code>system_fonts</code> feature, on by default), and on the machine these screenshots were taken on, one of the installed fonts had it, so ₱ appeared anyway. Whether the shop's till has such a font, and what it looks like next to Ubuntu Light, is up to that machine. The till doesn't leave its currency sign to chance; it brings its own font:</p>
+<p class="code-title"><span>crates/pos-till-egui/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// egui&#x27;s built-in proportional font has no peso sign (₱, U+20B1). eframe would look for one among the system&#x27;s fonts,</span>
+<span class="c">/// but a till shouldn&#x27;t depend on what&#x27;s installed, so it brings its own: Inter, under the SIL Open Font License</span>
+<span class="c">/// (fonts/OFL.txt). It goes first in the list; the built-in fonts stay as fallbacks.</span>
+<span class="k">fn</span> install_fonts(ctx: &amp;egui::Context) {
+    <span class="k">let</span> <span class="k">mut</span> fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        <span class="s">&quot;Inter&quot;</span>.into(),
+        std::sync::Arc::new(egui::FontData::from_static(<span class="m">include_bytes!</span>(
+            <span class="s">&quot;../fonts/Inter-Regular.otf&quot;</span>
+        ))),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, <span class="s">&quot;Inter&quot;</span>.into());
+    ctx.set_fonts(fonts);
+}</code></pre>
+<p>Inter is under the SIL Open Font License, which allows bundling it in a program as long as the licence goes with it (<code>fonts/OFL.txt</code>). It adds about 600 KB to the binary, which <a href="index.html#ch11">Chapter 11</a> counts. The receipt keeps egui's monospace font, Hack, which does have ₱, though <code>pos-core</code>'s receipts are ASCII on purpose (<a href="#chapter-07-till-hardware">Chapter 7</a>). The Tauri till has the same dependence on the system's fonts as eframe's fallback, through the web view, and the same fix: a bundled web font.</p>
+<aside class="side"><b>Check every script you sell in</b>The same applies to ñ in "Parañaque" (Inter has it), and to any language your shop's customers write in. Test the real names in your catalogue, not just the sample's.</aside>
+
+<h2 class="sec" id="s9-6"><span class="n">9.6</span>Testing the screen by its labels</h2>
+<p>egui builds an accessibility tree for every frame with AccessKit, the same tree a screen reader would use. <code>egui_kittest</code> runs the app without a window and lets a test find widgets in that tree by role and name, click them, and type into them:</p>
+<p class="code-title"><span>crates/pos-till-egui/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> scan_tap_and_pay_through_the_screen() {
+    <span class="k">let</span> <span class="k">mut</span> harness = Harness::builder()
+        .with_size(egui::vec2(900.0, 600.0))
+        .build_eframe(|cc| TillApp::new(cc));
+
+    <span class="c">// Found the way a screen reader finds them: by role and accessible name, not by position.</span>
+    harness
+        .get_by_role_and_label(Role::TextInput, <span class="s">&quot;Scan or type a barcode&quot;</span>)
+        .type_text(<span class="s">&quot;4801000000030&quot;</span>);
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness.get_by_label_contains(<span class="s">&quot;Cappuccino&quot;</span>).click();
+    harness.run();
+    <span class="m">assert_eq!</span>(harness.state().cart.total, <span class="s">&quot;235.00&quot;</span>);
+
+    harness.get_by_label(<span class="s">&quot;Pay&quot;</span>).click();
+    harness.run();
+    harness.get_by_label_contains(<span class="s">&quot;Invoice 0000001024&quot;</span>); <span class="c">// the receipt is on screen</span>
+    <span class="m">assert!</span>(harness.state().cart.lines.is_empty());
+}</code></pre>
+<pre class="output"><code>$ cargo test --quiet -p pos-till-egui
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s</code></pre>
+<p>The test only found the scan box because the box is <code>labelled_by</code> its label. Without that, the text field has no accessible name, and a blind cashier's screen reader would announce it as just "edit text". Writing tests this way checks the accessibility for free: a widget a test can't find by name is one a screen reader can't describe.</p>
+
+<div class="box box-build">
+<p class="label">Build step 9 · The till in egui</p>
+<p><strong>You'll</strong> move the logic into its own crate, then write the egui till and its test. <strong>Time:</strong> about 45 minutes. The finished code is <code>rust/book2/ch09/crates/</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Move the logic</strong>: <code>git mv crates/pos-till/src/till.rs crates/pos-till-logic/src/lib.rs</code>, give the new crate its <code>Cargo.toml</code>, fix the <code>export_to</code> paths, and replace <code>pub mod till;</code> with <code>pub use pos_till_logic as till;</code>. Run both crates' tests and check <code>git status</code> shows no changed bindings.</li>
+  <li><strong>Create <code>pos-till-egui</code></strong> with <code>eframe = "0.38"</code>, and the state struct and <code>main</code> (Section 9.2).</li>
+  <li><strong>Draw the shop and the sale</strong> (Section 9.3). Run it: <code>cargo run -p pos-till-egui</code>. On Linux, eframe needs <code>libxkbcommon-x11</code> at run time.</li>
+  <li><strong>Add Inter</strong>, and compare the ₱ before and after.</li>
+  <li><strong>Add the test</strong> with <code>egui_kittest</code> (feature <code>eframe</code>) as a dev-dependency.</li>
+  <li><strong>Break it on purpose</strong>: clear the receipt inside the button's <code>if</code> and read the error.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Style the sale panel dark like the Tauri till's, with <code>egui::Frame</code> and <code>Visuals</code>. (2) Make the product tiles wrap to fewer columns when the window is narrow, using <code>ui.available_width()</code>. (3) Add a snapshot test with egui_kittest's <code>snapshot</code> feature, which compares a rendered image with a saved one.</p>
+
+<h2 class="sec" id="s9-7"><span class="n">9.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 9.2 · Common mistakes with egui</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Changing state while it's borrowed for drawing</td><td>E0502 or E0506</td><td>record the action; apply it after drawing</td></tr>
+<tr><td>Slow work inside <code>ui</code></td><td>the whole window freezes, as in Chapter 1</td><td>a thread or task, and <code>ctx.request_repaint()</code> when it's done</td></tr>
+<tr><td>Relying on whatever fonts the machine has</td><td>₱ or ñ missing, or in a mismatched typeface, on some tills</td><td>bundle a font that covers your text</td></tr>
+<tr><td>Widgets without accessible names</td><td>screen readers say "button" or "edit text"; tests can't find them</td><td>visible labels, and <code>labelled_by</code> for fields</td></tr>
+<tr><td>Expecting IDs to be stable across loops</td><td>two grids or text fields share state</td><td>give each a distinct id (<code>Grid::new("cart")</code>)</td></tr>
+<tr><td>Logic in the drawing code</td><td>can't test it, can't share it with another screen</td><td>keep it in the logic crate</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum9">
+  <h2 id="sum9">Summary</h2>
+  <ul>
+    <li>Logic that doesn't know its screen can be moved into a crate and shared; the Tauri till kept its paths with one <code>pub use</code>.</li>
+    <li>An eframe app is a struct and a <code>ui</code> method; eframe redraws when something happens.</li>
+    <li>Drawing a widget and handling it are the same call; change state after the borrows for drawing end.</li>
+    <li>egui brings its own fonts and falls back to the system's; bundle one that covers your text (₱ here) so every till looks the same.</li>
+    <li>egui_kittest tests the screen through its accessibility tree, which checks the accessible names too.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>egui</dt><dd>An immediate-mode GUI library for Rust.</dd>
+    <dt>eframe</dt><dd>egui's framework for running an app in a native window or a browser.</dd>
+    <dt>Reactive repaint</dt><dd>Drawing a new frame only when input or a request needs one, instead of continuously.</dd>
+    <dt>AccessKit</dt><dd>A Rust library that exposes a UI's accessibility tree to the platform's screen readers.</dd>
+    <dt>egui_kittest</dt><dd>A test harness for egui that finds and drives widgets through their accessibility tree.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why couldn't the egui till depend on <code>pos-till</code> to get the logic? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p><code>pos-till</code> depends on Tauri, the web view libraries and sqlx; the egui till would compile and link all of them for nothing. A separate logic crate depends only on <code>pos-core</code>.</p></details>
+    </li>
+    <li>
+      <p>In <code>shop</code>, why is the tapped product stored in <code>tapped</code> instead of added in the loop? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The loop iterates over <code>self.products</code>, borrowing it. <code>self.run</code> needs <code>&amp;mut self</code>, which can't coexist with that borrow, so the action waits until the loop ends.</p></details>
+    </li>
+    <li>
+      <p>The till sits idle for an hour. How many frames does eframe draw? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Essentially none: eframe draws when there's input or a repaint request. (The blinking text cursor in the focused scan box does request repaints, a few per second.)</p></details>
+    </li>
+    <li>
+      <p>The egui till showed ₱ even before Inter was added. Why add it, then? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The peso sign came from a font installed on the build machine, found through eframe's system-font fallback. A till's machine may not have such a font, and if it does, the sign is drawn in a different typeface from the rest of the price. A bundled font makes the result the same everywhere.</p></details>
+    </li>
+    <li>
+      <p>A colleague says accessibility can wait until after launch. What does this chapter's test suggest? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Testing through the accessibility tree from the start means every widget the tests use already has a role and a name. Adding names later means finding every unnamed widget by hand; doing it as you go costs one <code>labelled_by</code> at a time.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://www.egui.rs/">egui.rs</a>: the web demo shows every widget, with its source.</li>
+    <li><a href="https://docs.rs/egui_kittest">egui_kittest</a> and <a href="https://accesskit.dev/">AccessKit</a>.</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 44 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 47 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
 <p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-D">D</a> · <a href="#gloss-E">E</a> · <a href="#gloss-G">G</a> · <a href="#gloss-I">I</a> · <a href="#gloss-K">K</a> · <a href="#gloss-M">M</a> · <a href="#gloss-N">N</a> · <a href="#gloss-P">P</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-T">T</a> · <a href="#gloss-W">W</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
@@ -2718,7 +3148,7 @@ assertion `left == right` failed
 <h2 class="sec" id="gloss-D"><span class="n"></span>D</h2>
 <dl class="terms"><dt>Declarative UI</dt><dd>Describing the screen as a function of state, and letting the framework apply the changes. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd><dt>Dev server</dt><dd>Vite's development server, which serves the page and reloads it when files change. <a class="ref" href="#chapter-03-first-tauri-app">Ch. 3</a></dd><dt>Drawer kick</dt><dd>The pulse a receipt printer sends on its DK port to open a cash drawer. <a class="ref" href="#chapter-07-till-hardware">Ch. 7</a></dd></dl>
 <h2 class="sec" id="gloss-E"><span class="n"></span>E</h2>
-<dl class="terms"><dt>egui</dt><dd>An immediate-mode GUI library for Rust, drawn with its own renderer. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd><dt>Elm architecture</dt><dd>A UI structure in which messages update state and a view function describes the UI from state. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd><dt>ESC/POS</dt><dd>Epson's command set for receipt printers, followed by most of them: control sequences starting with ESC or GS. <a class="ref" href="#chapter-07-till-hardware">Ch. 7</a></dd><dt>Event</dt><dd>Something the app must react to: input, a redraw request, a timer, a message from another thread. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd><dt>Event loop</dt><dd>The loop on the UI thread that waits for events, dispatches them and redraws. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd></dl>
+<dl class="terms"><dt>eframe</dt><dd>egui's framework for running an app in a native window or a browser. <a class="ref" href="#chapter-09-egui">Ch. 9</a></dd><dt>egui</dt><dd>An immediate-mode GUI library for Rust, drawn with its own renderer. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd><dt>egui_kittest</dt><dd>A test harness for egui that finds and drives widgets through their accessibility tree. <a class="ref" href="#chapter-09-egui">Ch. 9</a></dd><dt>Elm architecture</dt><dd>A UI structure in which messages update state and a view function describes the UI from state. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd><dt>ESC/POS</dt><dd>Epson's command set for receipt printers, followed by most of them: control sequences starting with ESC or GS. <a class="ref" href="#chapter-07-till-hardware">Ch. 7</a></dd><dt>Event</dt><dd>Something the app must react to: input, a redraw request, a timer, a message from another thread. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd><dt>Event loop</dt><dd>The loop on the UI thread that waits for events, dispatches them and redraws. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-G"><span class="n"></span>G</h2>
 <dl class="terms"><dt>gtk-rs</dt><dd>Rust bindings to GTK, the native toolkit of the GNOME desktop. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd></dl>
 <h2 class="sec" id="gloss-I"><span class="n"></span>I</h2>
@@ -2732,7 +3162,7 @@ assertion `left == right` failed
 <h2 class="sec" id="gloss-P"><span class="n"></span>P</h2>
 <dl class="terms"><dt>Permission</dt><dd>A named right to call one command (or a group of commands), such as <code>allow-checkout</code>. <a class="ref" href="#chapter-08-security">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-R"><span class="n"></span>R</h2>
-<dl class="terms"><dt>Retained mode</dt><dd>A UI built as a persistent tree of widget objects that the toolkit keeps and updates. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd></dl>
+<dl class="terms"><dt>Reactive repaint</dt><dd>Drawing a new frame only when input or a request needs one, instead of continuously. <a class="ref" href="#chapter-09-egui">Ch. 9</a></dd><dt>Retained mode</dt><dd>A UI built as a persistent tree of widget objects that the toolkit keeps and updates. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
 <dl class="terms"><dt>Script injection (XSS)</dt><dd>Getting a page to run attacker-supplied script, usually by having data treated as HTML. <a class="ref" href="#chapter-08-security">Ch. 8</a></dd><dt>Seeding</dt><dd>Filling a new database with starting data, such as a catalogue. <a class="ref" href="#chapter-06-local-data">Ch. 6</a></dd><dt>Serial device</dt><dd>A device read and written as a byte stream on a port, such as <code>/dev/ttyUSB0</code> or <code>COM3</code>. <a class="ref" href="#chapter-07-till-hardware">Ch. 7</a></dd><dt>setup hook</dt><dd>A function Tauri runs once at start-up, before the window is shown, to build state. <a class="ref" href="#chapter-06-local-data">Ch. 6</a></dd><dt>Slint</dt><dd>A GUI toolkit with its own declarative language, for desktop, embedded and mobile. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd><dt>spawn_blocking</dt><dd>Runs a closure on a thread pool meant for slow, blocking work, without holding up the caller. <a class="ref" href="#chapter-05-state-and-events">Ch. 5</a></dd><dt>Structured error</dt><dd>An error sent as data with fields (here a kind and a message), rather than as text alone. <a class="ref" href="#chapter-04-commands-and-types">Ch. 4</a></dd><dt>Svelte</dt><dd>A web UI framework that compiles components to small JavaScript; <code>$state</code> marks values that redraw the page when changed. <a class="ref" href="#chapter-03-first-tauri-app">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-T"><span class="n"></span>T</h2>
@@ -2763,6 +3193,8 @@ assertion `left == right` failed
 <ol class="answers"><li><p class="q">Why did the till need no new code to work with a keyboard-wedge scanner?</p><p>The scanner types the digits and Enter into whatever has the focus. Chapter 4's scan box is a focused text field that submits on Enter, so a scan is the same as typing a barcode.</p></li><li><p class="q">In the <code>od</code> output, which bytes open the cash drawer, and why do they come last?</p><p><code>1b 70 00 19 fa</code>: ESC p, pin 2, 50 ms on, 500 ms off. The drawer is wired to the printer, which handles commands in order, so the drawer opens once the receipt is printed and cut.</p></li><li><p class="q">Why must <code>Printer</code> require <code>Send</code>?</p><p>It's stored as <code>Mutex&lt;Box&lt;dyn Printer&gt;&gt;</code> in Tauri's managed state and used from a background thread. Managed state must be <code>Send + Sync</code>, and a <code>Mutex&lt;T&gt;</code> is only that if <code>T</code> is <code>Send</code>.</p></li><li><p class="q">The printer fails. What has and hasn't happened to the sale?</p><p>The invoice was issued and saved, with its receipt text, before printing started, and the page has shown it. Only the paper is missing; the cashier sees why.</p></li><li><p class="q">The shop buys a network printer. What changes in the till?</p><p>One new <code>impl Printer</code> that writes the bytes to port 9100 over TCP, and a way for the settings to name it (for example <code>"tcp://192.168.1.50:9100"</code>). The receipt, the events and the page are unchanged.</p></li></ol>
 <h2 class="sec" id="ans8"><span class="n">8</span><a href="#chapter-08-security">Security: capabilities and the IPC boundary</a></h2>
 <ol class="answers"><li><p class="q">Before this chapter, which windows could call <code>checkout</code>, and why?</p><p>Every window. Tauri allows an app's own commands everywhere unless the app declares them in its build script, which generates permissions that must then be granted.</p></li><li><p class="q">Why is it a mistake to think "our JavaScript is trusted, only other people's isn't"?</p><p>Once injected or third-party script runs in the page, it has the same access as the page's own code, including <code>invoke</code>. Rust can't tell them apart, so it must treat every message as possibly hostile.</p></li><li><p class="q">A hostile script may call <code>add_to_cart</code> and <code>checkout</code>. What's the worst it can do to the sale's amounts?</p><p>Add real products at their real prices and complete a sale. It can't change a price, the VAT or the invoice number, because the page never sends those.</p></li><li><p class="q">A misspelt permission and a missing permission: when is each discovered?</p><p>The misspelt one at build time: <code>tauri-build</code> refuses unknown permission names. The missing one only when the command is called, which is why the refusal test exists.</p></li><li><p class="q">Book 4 sends sales to a server at <code>https://api.example.ph</code>. What do you change in the CSP?</p><p>Add that origin to <code>connect-src</code> only, leaving <code>default-src 'self'</code> alone. Better still, send the sales from Rust, so the page needs no network access at all.</p></li></ol>
+<h2 class="sec" id="ans9"><span class="n">9</span><a href="#chapter-09-egui">egui: the till in immediate mode</a></h2>
+<ol class="answers"><li><p class="q">Why couldn't the egui till depend on <code>pos-till</code> to get the logic?</p><p><code>pos-till</code> depends on Tauri, the web view libraries and sqlx; the egui till would compile and link all of them for nothing. A separate logic crate depends only on <code>pos-core</code>.</p></li><li><p class="q">In <code>shop</code>, why is the tapped product stored in <code>tapped</code> instead of added in the loop?</p><p>The loop iterates over <code>self.products</code>, borrowing it. <code>self.run</code> needs <code>&amp;mut self</code>, which can't coexist with that borrow, so the action waits until the loop ends.</p></li><li><p class="q">The till sits idle for an hour. How many frames does eframe draw?</p><p>Essentially none: eframe draws when there's input or a repaint request. (The blinking text cursor in the focused scan box does request repaints, a few per second.)</p></li><li><p class="q">The egui till showed ₱ even before Inter was added. Why add it, then?</p><p>The peso sign came from a font installed on the build machine, found through eframe's system-font fallback. A till's machine may not have such a font, and if it does, the sign is drawn in a different typeface from the rest of the price. A bundled font makes the result the same everywhere.</p></li><li><p class="q">A colleague says accessibility can wait until after launch. What does this chapter's test suggest?</p><p>Testing through the accessibility tree from the start means every widget the tests use already has a role and a name. Adding names later means finding every unnamed widget by hand; doing it as you go costs one <code>labelled_by</code> at a time.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 2 · Rust on the Desktop</span><span>by Jefrey Romel Tagunicar</span></footer>
