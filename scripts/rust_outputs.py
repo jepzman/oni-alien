@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Runs the Rust Workshop's chapter examples and saves what they print, so the books only show real output.
+
+For each chapter crate in rust/book<N>/ch<NN>/:
+  - every examples/<name>.rs is run with `cargo run --example <name>`; stdout is saved
+  - every broken/<name>.rs is compiled with rustc (it must fail); the error message is saved
+  - `cargo test` is run on the crate; its output is saved as ch<NN>-cargo-test.txt (timings written as 0.00s)
+Saved to content/rust/<book key>/out/ch<NN>-<name>.txt. The chapters include them with {{output ch05-<name>}}.
+
+    python3 scripts/rust_outputs.py           # run everything and save
+    python3 scripts/rust_outputs.py --check   # run everything; fail if any saved output is out of date
+
+Needs cargo and rustc (the toolchain the outputs were made with is written to out/TOOLCHAIN).
+"""
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RUST = ROOT / "rust"
+BOOKS = {"book1": "ground-up"}  # rust/<folder> → content/rust/<key>
+
+
+def run(cmd, cwd):
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+
+
+def outputs():
+    """Yield (path of the saved file, text) for every example and broken file."""
+    for folder, key in BOOKS.items():
+        out_dir = ROOT / "content" / "rust" / key / "out"
+        version = run(["rustc", "--version"], RUST).stdout.strip()
+        yield out_dir / "TOOLCHAIN", version + "\n"
+        for ch in sorted((RUST / folder).glob("ch[0-9][0-9]")):
+            package = run(["cargo", "pkgid"], ch).stdout.strip().split("#")[1].split("@")[0]
+            for ex in sorted((ch / "examples").glob("*.rs")):
+                r = run(["cargo", "run", "--quiet", "--package", package, "--example", ex.stem], RUST)
+                if r.returncode != 0:
+                    sys.exit(f"example {ex} failed:\n{r.stderr}")
+                yield out_dir / f"{ch.name}-{ex.stem}.txt", r.stdout
+            r = run(["cargo", "test", "--package", package], RUST)
+            if r.returncode != 0:
+                sys.exit(f"tests of {package} failed:\n{r.stdout}{r.stderr}")
+            # timings vary from run to run, so they are written as 0.00s
+            tests = re.sub(r"finished in [0-9.]+s", "finished in 0.00s", r.stdout)
+            yield out_dir / f"{ch.name}-cargo-test.txt", tests
+            for bad in sorted((ch / "broken").glob("*.rs")):
+                with tempfile.TemporaryDirectory() as tmp:
+                    r = run(["rustc", "--edition", "2024", "--color", "never", "--emit", "metadata",
+                             "--out-dir", tmp, f"broken/{bad.name}"], ch)
+                if r.returncode == 0:
+                    sys.exit(f"{bad} was meant not to compile, but it did")
+                yield out_dir / f"{ch.name}-{bad.stem}.txt", r.stderr
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true", help="fail if a saved output differs from a fresh run")
+    args = ap.parse_args()
+    stale = []
+    for path, text in outputs():
+        if args.check:
+            if not path.exists() or path.read_text(encoding="utf-8") != text:
+                stale.append(path)
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        print(f"wrote {path.relative_to(ROOT)}")
+    if stale:
+        print("out of date (run scripts/rust_outputs.py):", *[str(p.relative_to(ROOT)) for p in stale], sep="\n  ")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

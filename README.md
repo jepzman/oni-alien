@@ -68,6 +68,15 @@ Book 3 is *The Project Manager's Notebook* (Sanne, binder skin `theme-project`):
 
 The landing page (`/`) is a **bookcase**: one tile per series (a row of the series' own spines on each), and tapping a tile shows that series' panel with every volume in it. The seven series are pattern notes (`series=1`), deep dives, handbooks, the Larder notebooks (`series=2`), cheat sheets, the Darkside grimoire and On the Client's Floor (`series=5`). Planned volumes (`PLANNED`, `PLANNED_2`, …) show as dashed covers and a “future log” lists upcoming work. The panel is chosen by the address (`#deep-dives`, `#vendor-side` …) and remembered in `localStorage`; without JavaScript every panel shows. **To add a series:** add a `dict(id=…, name=…, tile=…, time=…, count=…, spines=…, panel=…)` to `series` in `render_landing()` (`scripts/build_notes.py`); the tile and panel are built from it. Book spines inside a panel use `spine_shelf()`; covers use `compact_shelf()`. Styles: the “bookcase” block at the end of `public/assets/bujo.css`, script: `wireBookcase()` in `notebook.js`.
 
+## The Rust Workshop (Series 7)
+
+Learn Rust by building a working point-of-sale system for a Philippine shop (12% VAT, senior citizen and PWD discounts,
+BIR-format invoices, double-entry books): four handbook-style books, Rust from the Ground Up, Rust on the Desktop (Tauri),
+Rust on the Web (Axum and Leptos) and One Core, Every Screen. So far: the plan, the POS core's invoice and the sample
+chapter, Book 1 ch. 5 Ownership and moves (`/rust/ground-up/`). Every listing comes from code that compiles (`rust/`),
+and every output and compiler error from a real run (`scripts/rust_outputs.py`). A teaching system, not BIR-accredited.
+Plan and how a chapter is built: `docs/PLAN-rust.md`; tax rules and sources: `docs/pos-reference.md`.
+
 ## AWS Cert Prep (Series 6)
 
 Four AWS exam field manuals in one shell (`/aws/`): SAA-C03, DVA-C03, SCS-C03 and DOP-C02. Each has collapsible topic cards with diagrams, topic quizzes and drills, a question bank of original exam-style questions, quick quizzes, timed mock exams, a progress dashboard, search and a contents sidebar; progress stays in the browser. Content `content/aws/<key>/` (imported from the artifacts, kept verbatim), renderer `scripts/build_aws.py`, styles and script `public/assets/aws.css` / `aws.js`. Independent study notes, not affiliated with AWS. Plan and details: `docs/HANDOFF-aws-cert-prep.md`.

@@ -2771,6 +2771,40 @@ def handbook_items(books):
     return "\n".join(items)
 
 
+RUST_PLANNED = [  # Series 7 books still to be written (docs/PLAN-rust.md §2)
+    (2, "Rust on the Desktop", "The till as a Tauri desktop app: barcode scanning, BIR-format invoices, X and Z readings, an electronic journal and offline sales, packaged for Windows, macOS and Linux."),
+    (3, "Rust on the Web", "The back office with Axum and Leptos: products, stores and staff, the general ledger, tax-return figures and reports, deployed."),
+    (4, "One Core, Every Screen", "The capstone: tills sync with the server, one workspace, one test suite, one CI pipeline."),
+]
+
+
+def rust_items(books):
+    """Series 7 on the landing page: a cover per written Rust Workshop book, then the planned ones."""
+    items = []
+    for b in books:
+        k = b["key"]
+        n, total = len(b["written"]), b["n_chapters"]
+        count = f"{n} of {total} chapters" if n < total else f"{total} chapters"
+        pdf = f'<a class="btn btn--ghost" href="rust/{k}/pdf/{b.get('pdf_name', k + '.pdf')}">{DL}PDF</a>' if n else ""
+        sample = " A sample chapter is written; the rest are outlined." if n == 1 else ""
+        items.append(f'''    <li class="book book--rust book--rust{b['no']}">
+      <a class="book-cover" href="rust/{k}/index.html" aria-label="Open book {b['no']}: {esc(b['title'])}">
+        <span class="book-band" aria-hidden="true"></span>
+        <span class="book-label"><small>book {b['no']}</small><b>{esc(b['title'])}</b><i>{count}</i></span>
+      </a>
+      <div class="book-meta">
+        <p>{esc(b['subtitle'])}. {esc(b['shelf_blurb'])}{sample}</p>
+        <p class="book-actions"><a class="btn" href="rust/{k}/index.html">Open book</a>{pdf}</p>
+      </div>
+    </li>''')
+    for no, title, blurb in RUST_PLANNED:
+        items.append(f'''    <li class="book book--planned">
+      <div class="book-cover" aria-hidden="true"><span class="book-label"><small>book {no}</small><b>{title}</b><i>planned</i></span></div>
+      <div class="book-meta"><p><b>Book {no} · {title}.</b> {blurb}</p></div>
+    </li>''')
+    return "\n".join(items)
+
+
 def mini_spines(classes, planned=0):
     """The little row of spines on a series tile: one per volume, in each volume's own cover colours."""
     out = "".join(f'<span class="mini-spine {c}"></span>' for c in classes)
@@ -2809,7 +2843,7 @@ def compact_shelf(items_html, extra=""):
     return f'  <ul class="shelf shelf--compact{extra}">\n{items_html}\n  </ul>'
 
 
-def render_landing(sheets=(), dives=(), darkside=None, books=(), aws=None):
+def render_landing(sheets=(), dives=(), darkside=None, books=(), aws=None, rust=()):
     series1 = [j for j in shelf() if j.get("series", 1) == 1]
     series2 = [j for j in shelf() if j.get("series", 1) == 2]
     months = []
@@ -2896,6 +2930,17 @@ def render_landing(sheets=(), dives=(), darkside=None, books=(), aws=None):
                             "The same MetroVolt as the grimoire, seen through the glass by the people it hires. Visitor pass, fixed price, one rival who never leaves.",
                             "A practitioner's notebook told by <b>Ines</b>, lead architect at <b>Wrenfield Digital</b>, an 80-person consultancy that wins MetroVolt's <b>Lodestar</b> programme: tenders, contracts, legacy systems, other vendors, office politics you can see but not touch, and the stress of a fixed price. Every note shows <b>both sides of the table</b>, the clause that applies, a template to copy and a <b>try it</b>. Complete in six volumes, from the tender in February 2027 to a closed door on floor 27 in June 2029."),
                  compact_shelf(pv)])))
+    if rust:
+        pr = rust_items(rust)
+        n_rust = sum(len(b["written"]) for b in rust)
+        series.append(dict(id="rust", name="The Rust Workshop", tile="Rust Workshop", time="learn by building a till",
+             count=f"{len(rust) + len(RUST_PLANNED)} books · {n_rust} chapter{'s' if n_rust != 1 else ''} so far",
+             spines=mini_spines([c for c in item_classes(pr) if "planned" not in c], planned=len(RUST_PLANNED)),
+             panel="\n".join([
+                 panel_head("⚙", "The Rust Workshop", "learn by building a till",
+                            "Learn Rust by building a real point-of-sale system for a Philippine shop: the language first, then a desktop till and a web back office that share one core.",
+                            "Handbook-style chapters for programmers who know another language. Every listing comes from code that compiles, every output and compiler error is pasted from a real run, and each chapter ends with a build step on the app: money in centavos, 12% VAT, senior citizen and PWD discounts, BIR-format invoices and double-entry books. A teaching system, not BIR-accredited."),
+                 compact_shelf(pr)])))
     if aws:
         series.append(dict(id="aws", name="AWS Cert Prep", time="a study desk per exam",
              count=f"{aws['manuals']} manuals · {aws['topics']} topic cards · {aws['questions']} questions",
@@ -3451,8 +3496,10 @@ def main():
     darkside = grimoire.build(asset)
     books, hb_listing = build_handbooks.build()
     listing.extend(hb_listing)
+    rust, rust_listing = build_handbooks.build_rust()
+    listing.extend(rust_listing)
     aws = build_aws.build()
-    (PUBLIC / "index.html").write_text(render_landing(sheets, dives, darkside, books, aws), encoding="utf-8")
+    (PUBLIC / "index.html").write_text(render_landing(sheets, dives, darkside, books, aws, rust), encoding="utf-8")
     (PUBLIC / "journals.json").write_text(json.dumps(listing, indent=1), encoding="utf-8")
     # old links from before the shelf existed (everything was the distributed journal)
     old = PUBLIC / "notes"

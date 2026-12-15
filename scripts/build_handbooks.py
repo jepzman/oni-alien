@@ -10,6 +10,12 @@ and one page per written chapter.
 Cross-references inside a chapter are written as href="#chN"; they become links to chapter N's page when it is
 written, or to its entry on the contents page when it isn't yet.
 
+Series 7, The Rust Workshop (docs/PLAN-rust.md), uses the same machinery: its books live in content/rust/<key>/ and
+are written to public/rust/<key>/ (RUST_BOOKS, build_rust()). A book's optional fields: label ("Book" instead of
+"Handbook"), body_class (a theme class on <body>), pdf_name. Rust chapters can also include, on a line of their own:
+  {{listing rust/<path>.rs#anchor}}  the lines between `// ANCHOR: anchor` and `// ANCHOR_END: anchor` (no #: whole file)
+  {{output ch05-name}}               content/rust/<key>/out/ch05-name.txt, made by scripts/rust_outputs.py
+
 Run by scripts/build_notes.py (which also puts the books on the landing page and in journals.json for the PDFs),
 or alone: python3 scripts/build_handbooks.py [--css-href PATH] [--out DIR]
   (the two options build a copy with another stylesheet path, e.g. for a standalone preview)
@@ -26,16 +32,26 @@ ROOT = Path(__file__).resolve().parent.parent
 PUBLIC = ROOT / "public"
 CONTENT = ROOT / "content" / "handbooks"
 AUTHOR = "Jefrey Romel Tagunicar"
+RUST_CONTENT = ROOT / "content" / "rust"
+RUST_BOOKS = ["ground-up"]
 BOOKS = ["cloud-networking", "cloud-identity", "linux", "kubernetes", "terraform", "cloudflare", "postgres", "observability"]
 FONTS = ("https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&"
          "family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap")
 
 
-def load_book(key):
-    spec = importlib.util.spec_from_file_location(f"book_{key.replace('-', '_')}", CONTENT / key / "book.py")
+def load_book(key, root=CONTENT):
+    spec = importlib.util.spec_from_file_location(f"book_{root.name}_{key.replace('-', '_')}", root / key / "book.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.BOOK
+    return dict(mod.BOOK, _dir=root / key)
+
+
+def book_dir(book):
+    return book.get("_dir") or CONTENT / book["key"]
+
+
+def label(book):
+    return book.get("label", "Handbook")
 
 
 def chapters(book):
@@ -54,7 +70,7 @@ def default_css_href(depth):
     return "../" * depth + f"assets/book.css?v={digest}"
 
 
-def head(title, desc, css_href, depth):
+def head(title, desc, css_href, depth, body_class="handbook"):
     icon = "../" * depth + "assets/favicon.svg"
     return f'''<!doctype html>
 <html lang="en">
@@ -70,7 +86,7 @@ def head(title, desc, css_href, depth):
 <link rel="stylesheet" href="{css_href}">
 <link rel="icon" href="{icon}" type="image/svg+xml">
 </head>
-<body class="handbook">'''
+<body class="{body_class}">'''
 
 
 def runhead(book, right, home):
@@ -80,14 +96,14 @@ def runhead(book, right, home):
 
 
 def colophon(book):
-    return (f'<footer class="colophon"><span>{esc(book["series"])} · Handbook {book["no"]} · {esc(book["title"])}</span>'
+    return (f'<footer class="colophon"><span>{esc(book["series"])} · {label(book)} {book["no"]} · {esc(book["title"])}</span>'
             f'<span>by {AUTHOR}</span></footer>')
 
 
 def written(book):
     """Chapter number → file, for every <nn>-<slug>.html in the book's content folder."""
     out = {}
-    for f in sorted((CONTENT / book["key"]).glob("[0-9][0-9]-*.html")):
+    for f in sorted(book_dir(book).glob("[0-9][0-9]-*.html")):
         out[int(f.name[:2])] = f.name
     return out
 
@@ -113,7 +129,7 @@ def appendices(book):
     out = []
     for letter, slug, title, desc in book["appendices"]:
         page = f"appendix-{letter.lower()}-{slug}.html"
-        hand = CONTENT / book["key"] / page
+        hand = book_dir(book) / page
         gen = GENERATED.get(slug)
         out.append(dict(letter=letter, slug=slug, title=title, desc=desc, page=page,
                         available=hand.exists() or (gen is not None and bool(written(book))),
@@ -134,7 +150,7 @@ def glossary_body(book):
     """Appendix D: every key term from every written chapter, alphabetically, with the chapter it's defined in."""
     seen, rows = set(), []
     for num, f in written(book).items():
-        text = (CONTENT / book["key"] / f).read_text(encoding="utf-8")
+        text = (book_dir(book) / f).read_text(encoding="utf-8")
         for dl in re.findall(r'<dl class="terms">(.*?)</dl>', text, flags=re.S):
             for dt, dd in re.findall(r"<dt>(.*?)</dt><dd>(.*?)</dd>", dl, flags=re.S):
                 key = _strip_tags(dt).strip().lower()
@@ -161,7 +177,7 @@ def answers_body(book):
     titles = {c[0]: c[2] for _, c in chapters(book)}
     parts = [appendix_opener("E", "Answers to the exercises", "Every “check your understanding” question in the book, with its worked answer. Try each question in its chapter first; come here to check.")]
     for num, f in written(book).items():
-        text = (CONTENT / book["key"] / f).read_text(encoding="utf-8")
+        text = (book_dir(book) / f).read_text(encoding="utf-8")
         quiz = re.search(r'<ol class="quiz">(.*?)</ol>', text, flags=re.S)
         if not quiz:
             continue
@@ -190,7 +206,7 @@ def appendix_body(book, a):
 
 def render_appendix(book, a, css_href, home):
     return "\n".join([
-        head(f"Appendix {a['letter']}: {a['title']} · {book['title']}", a["desc"], css_href, 2),
+        head(f"Appendix {a['letter']}: {a['title']} · {book['title']}", a["desc"], css_href, 2, book.get('body_class', 'handbook')),
         runhead(book, f"Appendix {a['letter']}", home),
         '<main class="page">',
         appendix_body(book, a),
@@ -200,16 +216,64 @@ def render_appendix(book, a, css_href, home):
         '</body>', '</html>', ''])
 
 
+def listing(spec):
+    """{{listing rust/<path>#anchor}} → the code between the ANCHOR markers, with its file path as the title."""
+    path, _, anchor = spec.partition("#")
+    lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+    if anchor:
+        try:
+            start = next(i for i, l in enumerate(lines) if l.strip() == f"// ANCHOR: {anchor}")
+            end = next(i for i, l in enumerate(lines) if l.strip() == f"// ANCHOR_END: {anchor}")
+        except StopIteration:
+            raise SystemExit(f"listing {spec}: anchor not found")
+        lines = lines[start + 1:end]
+    lines = [l for l in lines if not re.match(r"\s*// ANCHOR(_END)?: ", l)]
+    indent = min((len(l) - len(l.lstrip()) for l in lines if l.strip()), default=0)
+    code = "\n".join(l[indent:] for l in lines).strip("\n")
+    shown = path.removeprefix("rust/")
+    status = "does not compile (on purpose)" if "/broken/" in path else "compiles"
+    return (f'<p class="code-title"><span>{esc(shown)}</span><span>{status}</span></p>\n'
+            f'<pre><code class="lang-rust">{highlight_rust(code)}</code></pre>')
+
+
+RUST_TOKENS = re.compile(r'(?P<c>//[^\n]*)|(?P<s>"(?:\\.|[^"\\])*")|(?P<m>#\[[^\]]*\]|\b\w+!)|(?P<k>\b(?:fn|let|mut|pub|struct|impl|enum|use|for|in|if|else|match|return|self|Self|mod|const|static|where|trait|loop|while|move|ref|as|crate|super|type|true|false|Some|None|Ok|Err)\b)')
+
+
+def highlight_rust(code):
+    """Light highlighting with book.css's classes: comments .c, strings .s, macros and attributes .m, keywords .k."""
+    out, pos = [], 0
+    for m in RUST_TOKENS.finditer(code):
+        out.append(esc(code[pos:m.start()]))
+        out.append(f'<span class="{m.lastgroup}">{esc(m.group())}</span>')
+        pos = m.end()
+    out.append(esc(code[pos:]))
+    return "".join(out)
+
+
+def output(book, name, title="Output"):
+    """{{output ch05-name}} → a saved run (scripts/rust_outputs.py): program output or a compiler error."""
+    f = book_dir(book) / "out" / f"{name}.txt"
+    if not f.exists():
+        raise SystemExit(f"output {name}: {f} is missing; run scripts/rust_outputs.py")
+    text = f.read_text(encoding="utf-8").rstrip("\n")
+    return f'<pre class="output"><code>{esc(text)}</code></pre>'
+
+
+def expand(body, book):
+    body = re.sub(r"^\s*\{\{listing ([^}]+)\}\}\s*$", lambda m: listing(m.group(1).strip()), body, flags=re.M)
+    return re.sub(r"^\s*\{\{output ([\w-]+)\}\}\s*$", lambda m: output(book, m.group(1)), body, flags=re.M)
+
+
 def chapter_body(book, num):
-    body = (CONTENT / book["key"] / written(book)[num]).read_text(encoding="utf-8")
+    body = (book_dir(book) / written(book)[num]).read_text(encoding="utf-8")
     body = re.sub(r"^<!--.*?-->\s*", "", body, flags=re.S)
-    return link_chapters(body, book)
+    return link_chapters(expand(body, book), book)
 
 
 def render_chapter(book, num, css_href, home):
     part, ch = next((p, c) for p, c in chapters(book) if c[0] == num)
     return "\n".join([
-        head(f"{ch[2]} · {book['title']}", ch[3], css_href, 2),
+        head(f"{ch[2]} · {book['title']}", ch[3], css_href, 2, book.get('body_class', 'handbook')),
         runhead(book, f"Part {part['no']} · Chapter {num}", home),
         '<main class="page">',
         chapter_body(book, num),
@@ -234,10 +298,10 @@ def render_all(book, css_href, home):
             body = re.sub(r'href="(appendix-[a-z]-[a-z0-9-]+)\.html"', r'href="#\1"', body)
             arts.append(f'<article class="sheet chapter" id="{a["page"][:-5]}">\n{body}\n</article>')
     return "\n".join([
-        head(f"{book['title']} · the whole book", book["promise"], css_href, 2),
+        head(f"{book['title']} · the whole book", book["promise"], css_href, 2, book.get('body_class', 'handbook')),
         runhead(book, "the whole book", home),
         '<main class="page">',
-        f'<header class="opener"><p class="eyebrow">{esc(book["series"])} · Handbook {book["no"]}</p>'
+        f'<header class="opener"><p class="eyebrow">{esc(book["series"])} · {label(book)} {book["no"]}</p>'
         f'<h1>{esc(book["title"])}</h1><p class="promise">{esc(book["subtitle"])}</p></header>',
         "\n".join(arts),
         '</main>',
@@ -287,13 +351,13 @@ def render_index(book, css_href, home):
         for a in appendices(book))
     n_apps = sum(1 for a in appendices(book) if a["available"])
     complete = len(done) == n_ch and n_apps == len(book["appendices"])
-    pdf = f'pdf/{book["key"]}-handbook.pdf'
+    pdf = f'pdf/{pdf_name(book)}'
     return "\n".join([
-        head(f"{book['title']} · {book['series']}", book["promise"], css_href, 2),
+        head(f"{book['title']} · {book['series']}", book["promise"], css_href, 2, book.get('body_class', 'handbook')),
         runhead(book, f"{n_ch} chapters · {n_apps} appendices" if complete else f"{len(done)} of {n_ch} chapters written", home),
         '<main class="page">',
         f'''<header class="opener">
-  <p class="eyebrow">{esc(book['series'])} · Handbook {book['no']}</p>
+  <p class="eyebrow">{esc(book['series'])} · {label(book)} {book['no']}</p>
   <h1>{esc(book['title'])}</h1>
   <p class="promise">{esc(book['subtitle'])}</p>
 </header>
@@ -316,13 +380,26 @@ def render_index(book, css_href, home):
         '</body>', '</html>', ''])
 
 
+def pdf_name(book):
+    return book.get("pdf_name") or f'{book["key"]}-handbook.pdf'
+
+
 def build(out_root=None, css_href=None, home="../../index.html"):
     """Render every handbook; return (books, journals.json entries) for scripts/build_notes.py."""
+    return build_books(BOOKS, CONTENT, "handbooks", out_root, css_href, home)
+
+
+def build_rust(out_root=None, css_href=None, home="../../index.html#rust"):
+    """Render Series 7, The Rust Workshop, into public/rust/<key>/."""
+    return build_books(RUST_BOOKS, RUST_CONTENT, "rust", out_root, css_href, home)
+
+
+def build_books(keys, root, url_base, out_root=None, css_href=None, home="../../index.html"):
     books, listing = [], []
-    for key in BOOKS:
-        book = load_book(key)
+    for key in keys:
+        book = load_book(key, root)
         done = written(book)
-        out = Path(out_root) / key if out_root else PUBLIC / "handbooks" / key
+        out = Path(out_root) / key if out_root else PUBLIC / url_base / key
         out.mkdir(parents=True, exist_ok=True)
         css = css_href or default_css_href(2)
         (out / "index.html").write_text(render_index(book, css, home), encoding="utf-8")
@@ -333,19 +410,19 @@ def build(out_root=None, css_href=None, home="../../index.html"):
         apps = [a for a in appendices(book) if a["available"]]
         for a in apps:
             (out / a["page"]).write_text(render_appendix(book, a, css, home), encoding="utf-8")
-        lab = CONTENT / key / "lab"  # lab files readers download (Handbook 4's appendix C prints the same files)
+        lab = book_dir(book) / "lab"  # lab files readers download (Handbook 4's appendix C prints the same files)
         if lab.is_dir():
             for f in sorted(lab.rglob("*")):
                 if f.is_file() and "__pycache__" not in f.parts:
                     target = out / "lab" / f.relative_to(lab)
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(f.read_bytes())
-        print(f"[handbooks/{key}] index + {len(done)} chapter(s) + {len(apps)} appendices")
+        print(f"[{url_base}/{key}] index + {len(done)} chapter(s) + {len(apps)} appendices")
         books.append(dict(book, written=done, n_chapters=sum(1 for _ in chapters(book))))
         if not done:
             continue
-        base = f"handbooks/{key}"
-        listing.append(dict(key=base, title=book["title"], all=f"{base}/all.html", pdf=f"{base}/pdf/{key}-handbook.pdf",
+        base = f"{url_base}/{key}"
+        listing.append(dict(key=base, title=book["title"], all=f"{base}/all.html", pdf=f"{base}/pdf/{pdf_name(book)}",
                             notes=[dict(num=n, slug=page_name(book, n)[3:-5], title=next(c[2] for _, c in chapters(book) if c[0] == n),
                                         page=f"{base}/{page_name(book, n)}", pdf=f"{base}/pdf/{page_name(book, n)[:-5]}.pdf")
                                    for n in done]
@@ -362,6 +439,7 @@ def main():
     ap.add_argument("--out", help="output root instead of public/handbooks/")
     args = ap.parse_args()
     build(args.out, args.css_href, args.home)
+    build_rust(args.out, args.css_href)
 
 
 if __name__ == "__main__":

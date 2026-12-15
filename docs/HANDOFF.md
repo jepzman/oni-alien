@@ -6,7 +6,7 @@ Status as of **2026-11-17**. Books 1 and 2 are complete (six volumes each). **Bo
 
 Read in this order:
 1. This file: state, next steps, how to build/verify/deploy, gotchas.
-   - **New (2026-12-15): Series 7 · The Rust Workshop** (learning Rust, desktop and web), approved plan (POS system as the running example): `docs/PLAN-rust.md`
+   - **New (2026-12-15): Series 7 · The Rust Workshop** (learning Rust, desktop and web), approved plan (POS system as the running example), the invoice in `rust/`, and the sample chapter Book 1 ch. 5 (awaiting the owner's review): `docs/PLAN-rust.md` §8a
 2. `docs/larder-casebook.md`: the story's facts (source of truth for every Series 2 note).
 3. The plan for the book you're writing (Series 3, the handbooks: `docs/HANDOFF-handbooks.md`):
    - Handbook 2 (Identity and Access in the Cloud; complete: 25 chapters + appendices A–E): `docs/HANDOFF-handbook-2-identity.md`

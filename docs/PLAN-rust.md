@@ -216,6 +216,28 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   citizen and PWD discounts, the ₱1,000 business-buyer check, and the printed layout for 32-, 42- and 48-column receipt
   printers. 17 tests (unit, integration, doc). Run `cargo run -p pos-cli -- invoice --senior`. Field-by-field status:
   `docs/pos-reference.md` §1. Not yet: the ₱500 daily summary invoice, X/Z readings and the e-journal (Book 2).
+- **2026-12-15: sample chapter, Book 1 ch. 5 Ownership and moves** (`content/rust/ground-up/05-ownership.html`, live at
+  `/rust/ground-up/05-ownership.html`; on the landing page as the **Rust Workshop** tile, `#rust`). Code in
+  `rust/book1/ch05` (crate `b1-ch05`: examples, a `compile_fail` doc test, and `broken/*.rs` files that must not compile).
+  Waiting for the owner's look and voice check before more chapters are written.
+
+### How a Rust Workshop chapter is built
+
+- Outline: `content/rust/<key>/book.py` (handbook format plus `label="Book"`, `body_class="handbook theme-rust"`,
+  `pdf_name`); registered in `RUST_BOOKS` in `scripts/build_handbooks.py`; rendered by `build_rust()` into
+  `public/rust/<key>/` (run by `scripts/build_notes.py`). Covers: `.book--rust<no>` in `bujo.css`; Books 2–4 show as
+  planned covers from `RUST_PLANNED` in `build_notes.py`.
+- Code: one crate per chapter, `rust/book<N>/ch<NN>/`, a member of the `rust/` workspace. Listings are included with
+  `{{listing rust/<path>#anchor}}` (between `// ANCHOR: x` and `// ANCHOR_END: x`) and lightly highlighted;
+  `broken/` files are labelled "does not compile (on purpose)".
+- Outputs: `python3 scripts/rust_outputs.py` runs every example, `cargo test` and every broken file, and saves the
+  results to `content/rust/<key>/out/`; chapters include them with `{{output chNN-name}}`. `--check` fails if any is
+  out of date. Rebuild the site after.
+- New boxes in `book.css` (theme block at the end): `.box-compiler` (a real rustc error + how to read it),
+  `.box-from` (coming from other languages), `.box-build` (the build step) and `pre.output` (terminal strip).
+- Checks per chapter: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`,
+  `rust_outputs.py --check`; page at 1280 px and 375 px, light and dark, no page overflow (figures scroll inside their
+  frame on phones, as in the handbooks).
 
 ## 9. Next steps
 
