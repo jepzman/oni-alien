@@ -236,8 +236,17 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   (Parts I–IV).** New workspace dependencies: `proptest` (dev), `clap` (derive), `serde` (derive), `serde_json`, `csv`.
   Chapter 16's teaching tool is called `till` (the binary name `pos` belongs to `crates/pos-cli`); its sessions build
   it and put it on the session's PATH (`$WORKSHOP_RUST`, `bin/`). Exit codes: 0 success, 1 failure, 2 wrong usage.
-  61 tests in the workspace. **Next: Part V, chapters 18–20** (async and Tokio, SQLite with sqlx, performance and
-  unsafe), then Part VI (21–24) and appendices A–C.
+  61 tests in the workspace.
+- **2026-12-15: Book 1 Part V, chapters 18–20** (Async Rust and Tokio; Talking to a database; Performance, unsafe
+  and the FFI), crates `rust/book1/ch18`–`ch20`. **Book 1 now has chapters 1–20 (Parts I–V).** New workspace
+  dependencies: `tokio` (rt-multi-thread, macros, time, sync; `test-util` in dev), `sqlx` 0.9 (sqlite,
+  runtime-tokio, macros, migrate: it compiles SQLite from C, so the first build is slow). Chapter 19 uses runtime
+  queries, not `query!` macros (those need a database or `cargo sqlx prepare` at build time); Book 3 switches.
+  Chapter 20's speed example runs with `--release` (a `// run: --release` line); its timings vary per run and the
+  check ignores them. **`scripts/rust_outputs.py` now needs the nightly toolchain with Miri** for chapter 20's
+  session: `rustup toolchain install nightly --profile minimal --component miri,rust-src`. 68 tests in the
+  workspace. **Next: Part VI, chapters 21–24** (money, Philippine VAT, statutory discounts, double entry; these
+  build on `pos-core` and the open "to verify" items in `docs/pos-reference.md`), then appendices A–C.
 - `scripts/rust_outputs.py` also replays `session/*.sh` terminal sessions (`! ` = expected to fail, `@ ` = hidden
   setup), and its `--check` ignores timings, thread ids and the order of parallel test lines.
   `{{output name lines=N}}` shows only the first N lines of a long error.

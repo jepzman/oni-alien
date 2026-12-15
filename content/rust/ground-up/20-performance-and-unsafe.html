@@ -1,0 +1,199 @@
+<!-- The Rust Workshop · Book 1 · Rust from the Ground Up · Chapter 20. Body only.
+     Code: rust/book1/ch20 · outputs: scripts/rust_outputs.py → content/rust/ground-up/out/ -->
+<header class="opener">
+  <p class="eyebrow">Part V · Async and beyond</p>
+  <p class="chno">20</p>
+  <h1>Performance, unsafe and the FFI, honestly</h1>
+  <p class="promise">Rust has a reputation for speed and for <code>unsafe</code>, and both are often misunderstood. This chapter measures before it optimises, and finds that the big wins come from data layout, algorithms and allocations, not clever tricks. Then it says exactly what <code>unsafe</code> allows (five things, not "anything"), how to wrap it in a safe API, how Miri finds the bugs it can hide, and how to call C, which is the one place an ordinary application is likely to need it.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Measure code properly: release builds, <code>black_box</code>, benchmarks, profilers.</li><li>Name the three changes that usually matter most: layout, algorithm, allocation.</li><li>List what <code>unsafe</code> permits, and read <code>E0133</code>.</li><li>Wrap unsafe code in a safe function, with a <code>SAFETY</code> comment that proves it sound.</li><li>Find undefined behaviour with Miri, and call a C function through the FFI.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch8">Chapter 8</a> (collections), <a href="#ch12">Chapter 12</a> (iterators) and <a href="#ch15">Chapter 15</a> (tests).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>20 minutes: a safe wrapper and a call into C</dd>
+      <dt>Code</dt><dd><code>rust/book1/ch20</code>; outputs from real runs (the Miri session needs the nightly toolchain)</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">The till isn't slow. Most programs aren't, most of the time: they wait on people, disks and networks (<a href="#ch18">Chapter 18</a>). But the end-of-month report over a year of sales, or a back office answering a thousand tills, can be. When that happens, the question isn't "how do I make Rust faster?" but "where is the time going?", and only a measurement answers it.</p>
+
+<h2 class="sec" id="s20-1"><span class="n">20.1</span>Measure first</h2>
+<p>Three rules make measurements worth something. Measure a <strong>release build</strong>: a debug build keeps overflow checks and skips optimisations, and can be ten or a hundred times slower (<a href="#ch1">Chapter 1</a>). Stop the compiler from <strong>optimising the work away</strong>: if a result is never used, the optimiser may delete the computation, and <code>std::hint::black_box</code> hides values from it. And measure <strong>the same thing more than once</strong>, since timings vary from run to run. Here is a small harness, and three questions a till's code actually raises:</p>
+{{listing rust/book1/ch20/examples/speed.rs#layout}}
+{{listing rust/book1/ch20/examples/speed.rs#lookup}}
+{{listing rust/book1/ch20/examples/speed.rs#strings}}
+<p>The example file starts with a <code>// run: --release</code> line, which the book's tooling uses to run it optimised; you'd run <code>cargo run --release --example speed</code>. On the machine this book was built on:</p>
+{{output ch20-speed}}
+<p>Your numbers will differ; the ratios are what matter, and each is a lesson:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 20.1 · What the measurements say</caption>
+<thead><tr><th>Change</th><th>Effect here</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><strong>Layout</strong>: values side by side instead of each in its own <code>Box</code></td><td>about 4–5 times faster</td><td>the processor reads memory in blocks; contiguous data arrives together, scattered boxes one cache miss at a time</td></tr>
+<tr><td><strong>Algorithm</strong>: a <code>HashMap</code> instead of scanning a <code>Vec</code></td><td>over 100 times faster</td><td>each lookup is constant time instead of a walk through up to 10,000 items</td></tr>
+<tr><td><strong>Allocation</strong>: writing into one <code>String</code> instead of a <code>format!</code> per line</td><td>about twice as fast</td><td>200,000 small heap allocations and copies avoided</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">The algorithm beats everything, then data layout, then allocations. None of the three needed <code>unsafe</code>.</p>
+</div>
+<p>For real work, use proper tools. The <code>criterion</code> crate runs benchmarks many times, reports confidence intervals and compares runs (<code>cargo bench</code>). A sampling profiler (<code>samply</code>, <code>perf</code>, <code>cargo flamegraph</code>) shows which functions the time is spent in, which is often not the one you suspected.</p>
+
+<h2 class="sec" id="s20-2"><span class="n">20.2</span>What <code>unsafe</code> means</h2>
+<p>Safe Rust guarantees no undefined behaviour: no reading freed memory, no data races, no out-of-bounds access. Some correct programs can't be proved safe by the compiler, though, such as the implementation of <code>Vec</code> itself, which manages raw memory. <code>unsafe</code> is how you tell the compiler "I have checked this myself". It permits exactly five things the compiler otherwise forbids:</p>
+<ol class="steps">
+  <li>Dereference a raw pointer (<code>*const T</code>, <code>*mut T</code>).</li>
+  <li>Call an <code>unsafe</code> function, including functions from C.</li>
+  <li>Access or change a mutable <code>static</code> variable.</li>
+  <li>Implement an <code>unsafe</code> trait, such as <code>Send</code> by hand.</li>
+  <li>Access the fields of a <code>union</code>.</li>
+</ol>
+<p>That's all. Inside <code>unsafe</code>, the borrow checker, type checks and everything else still apply. What changes is who is responsible for the rules around those five operations: you, not the compiler. <code>get_unchecked</code>, which reads a slice element without checking the index, is an unsafe function, so calling it needs an <code>unsafe</code> block:</p>
+{{listing rust/book1/ch20/broken/unsafe_call.rs}}
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+{{output ch20-unsafe_call}}
+<p>The note is the point of <code>E0133</code>: an unsafe function's documentation lists its preconditions, and an <code>unsafe</code> block is your promise to have met them. For <code>get_unchecked</code>, the index must be in range. Break the promise and the result is <span class="term">undefined behaviour</span>: anything at all may happen, including appearing to work.</p>
+</div>
+
+<h2 class="sec" id="s20-3"><span class="n">20.3</span>Safe abstractions over unsafe code</h2>
+<p>The rule that makes Rust work: put <code>unsafe</code> inside a function whose safe signature can't be misused, so that no caller can cause undefined behaviour whatever they pass. Here the function checks every index once, then reads without bounds checks:</p>
+{{listing rust/book1/ch20/src/lib.rs#safe_wrapper}}
+<p>The <code>// SAFETY:</code> comment says why the unsafe block is sound, pointing at the check that makes it so. It's a convention clippy can enforce, and the first thing a reviewer reads. The standard library is built exactly like this: <code>Vec</code>, <code>String</code> and <code>HashMap</code> contain unsafe code, carefully reviewed, behind APIs that can't be misused. Your application should have very little or none; reach for it only when a measurement shows the safe version is too slow and there's no safe alternative.</p>
+<aside class="side"><b>Bounds checks are cheap</b>The optimiser removes most bounds checks itself, especially in iterator chains (<a href="#ch12">Chapter 12</a>). <code>get_unchecked</code> rarely makes a measurable difference; measure before you reach for it.</aside>
+
+<h2 class="sec" id="s20-4"><span class="n">20.4</span>Finding undefined behaviour with Miri</h2>
+<p>A bug inside <code>unsafe</code> doesn't announce itself. This program reads one element past the end of an array through a raw pointer, and runs as if nothing were wrong. <span class="term">Miri</span> is an interpreter for Rust's intermediate code that checks every memory access as it goes; it needs the nightly toolchain (<code>rustup +nightly component add miri</code>):</p>
+{{output ch20-miri}}
+<p>The normal run printed a total, made from whatever bytes happened to sit after the array, and exited successfully. Miri stopped at the bad read, said exactly what was wrong (8 bytes read at offset 24 of a 24-byte allocation: one <code>i64</code> past the end), and showed where the memory came from. Run your tests under Miri (<code>cargo +nightly miri test</code>) for any crate that contains <code>unsafe</code>.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: "it works" proves nothing in unsafe code</p>
+<p>Undefined behaviour can pass every test for months and then change a total when the compiler is upgraded or the data grows. Debug builds catch some cases (an out-of-range <code>get_unchecked</code> stops with "unsafe precondition(s) violated"), but not raw pointer reads like the one above. Miri catches far more; neither catches everything. That's why the amount of unsafe code should be as small as possible.</p>
+</div>
+
+<h2 class="sec" id="s20-5"><span class="n">20.5</span>Calling C: the FFI</h2>
+<p>The place an application is most likely to meet <code>unsafe</code> is the <span class="term">foreign function interface</span>: calling code written in C, such as a receipt printer's driver library or a payment terminal's SDK. You declare the C functions in an <code>unsafe extern "C"</code> block, using C-compatible types:</p>
+{{listing rust/book1/ch20/src/lib.rs#ffi}}
+<p>The compiler can't check anything about C code, so declaring it is itself an unsafe promise (that the signatures match the real functions), and the 2024 edition makes that explicit:</p>
+{{listing rust/book1/ch20/broken/extern_block.rs}}
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+{{output ch20-extern_block}}
+</div>
+<p>Each foreign function is unsafe to call unless it's declared <code>safe</code>, which is right only when no possible arguments could misuse memory, as for <code>abs</code>. <code>strlen</code> takes a raw pointer and reads until it finds a zero byte, so it stays unsafe, and <code>c_length</code> wraps it: a <code>&amp;CStr</code> (written <code>c"…"</code> as a literal) is always a valid, zero-terminated string, which is exactly <code>strlen</code>'s precondition.</p>
+{{listing rust/book1/ch20/examples/ffi.rs#main}}
+{{output ch20-ffi}}
+<p>For a real C library, don't write the declarations by hand: <code>bindgen</code> generates them from the C header files, and <code>cxx</code> does the same, more safely, for C++.</p>
+<div class="box box-from">
+<p class="label">Coming from C, C++ or C#</p>
+<p>From C or C++: the whole of your program is what Rust calls unsafe; Rust makes the risky parts small and visible. From C#: <code>unsafe</code> and P/Invoke play the same roles as Rust's <code>unsafe</code> and <code>extern "C"</code>, and the same advice applies: keep it at the edges, behind safe wrappers.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 20 · A safe wrapper and a call into C</p>
+<p><strong>You'll</strong> write <code>sum_at</code> with a sound unsafe block, call C's <code>strlen</code> and <code>abs</code> through safe functions, and measure the three comparisons yourself. <strong>Time:</strong> about 20 minutes. The finished code is <code>rust/book1/ch20</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write</strong> <code>sum_at</code> (Section 20.3) and the FFI functions (20.5).</li>
+  <li><strong>Test them:</strong>
+{{listing rust/book1/ch20/src/lib.rs#tests}}
+{{output ch20-cargo-test}}
+  </li>
+  <li><strong>Measure</strong>: <code>cargo run --release --example speed</code>, then once without <code>--release</code>. How much slower is the debug build?</li>
+  <li><strong>Break it on purpose.</strong> Remove the range check at the top of <code>sum_at</code> and add a test that passes position 7. Run the test, then run it under Miri: what does each say?</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Turn the three comparisons into <code>criterion</code> benchmarks. (2) Rewrite <code>sum_at</code> without <code>unsafe</code> (<code>positions.iter().map(|&amp;p| amounts.get(p)).sum::&lt;Option&lt;i64&gt;&gt;()</code>) and measure both in release: is the unsafe version worth it? (3) Call C's <code>qsort</code> on a slice of <code>i64</code>, with a comparison function written in Rust as <code>extern "C" fn</code>.</p>
+
+<h2 class="sec" id="s20-6"><span class="n">20.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 20.2 · Common mistakes with performance and unsafe</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Timing a debug build</td><td>conclusions about code that will never ship</td><td><code>--release</code>, and <code>black_box</code></td></tr>
+<tr><td>Optimising before profiling</td><td>effort spent where the time isn't</td><td>a profiler first, then the biggest cost</td></tr>
+<tr><td><code>unsafe</code> to avoid bounds checks, unmeasured</td><td>risk with no measurable gain</td><td>iterators; measure before and after</td></tr>
+<tr><td>An unsafe block without a <code>SAFETY</code> comment</td><td>nobody can check it's sound, including you later</td><td>state the precondition and where it's guaranteed</td></tr>
+<tr><td>A safe function that callers can make unsound</td><td>undefined behaviour from safe code: the worst kind of bug</td><td>check every precondition inside, or mark the function <code>unsafe</code></td></tr>
+<tr><td>Hand-written FFI declarations that don't match the header</td><td>silent memory corruption</td><td><code>bindgen</code>, and tests under Miri where possible</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum20">
+  <h2 id="sum20">Summary</h2>
+  <ul>
+    <li>Measure release builds, hide results with <code>black_box</code>, and profile before optimising. Use <code>criterion</code> and a sampling profiler for real work.</li>
+    <li>The big wins are the algorithm, the data layout and the number of allocations.</li>
+    <li><code>unsafe</code> permits five operations and moves responsibility for their rules to you; it doesn't switch off the borrow checker.</li>
+    <li>Wrap unsafe code in safe functions that can't be misused, each block with a <code>SAFETY</code> comment.</li>
+    <li>Miri finds undefined behaviour that tests and normal runs miss.</li>
+    <li>The FFI calls C through <code>unsafe extern "C"</code> blocks; wrap each call safely, and generate declarations with <code>bindgen</code>.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>black_box</dt><dd>A standard-library function that hides a value from the optimiser, so measured work isn't removed.</dd>
+    <dt>Profiler</dt><dd>A tool that samples a running program to show which functions use the time.</dd>
+    <dt>unsafe</dt><dd>A block or function in which five operations the compiler can't check are allowed, on the programmer's responsibility.</dd>
+    <dt>Raw pointer</dt><dd>A pointer without borrow-checking, written <code>*const T</code> or <code>*mut T</code>; dereferencing one is unsafe.</dd>
+    <dt>Undefined behaviour</dt><dd>What a program does after breaking a rule the compiler relies on: anything, including appearing to work.</dd>
+    <dt>Safe abstraction</dt><dd>A function or type with a safe API that uses unsafe code inside, and can't be made unsound by any caller.</dd>
+    <dt>Miri</dt><dd>An interpreter that runs Rust programs while checking for undefined behaviour.</dd>
+    <dt>FFI</dt><dd>Foreign function interface: calling functions written in another language, usually C.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is timing a debug build misleading, and what does <code>black_box</code> prevent? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Debug builds skip optimisations and keep extra checks, so they can be many times slower than what ships. <code>black_box</code> stops the optimiser from seeing that a result is unused, or that an input is constant, and deleting or precomputing the work being measured.</p></details>
+    </li>
+    <li>
+      <p>The lookup test was over 100 times faster with a <code>HashMap</code>. Was that a Rust optimisation? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>No, an algorithmic one: each lookup became constant time instead of a scan through up to 10,000 entries. The same change would help as much in any language, which is why algorithms come first.</p></details>
+    </li>
+    <li>
+      <p>Does an <code>unsafe</code> block turn off the borrow checker? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>No. It only allows five specific operations (dereferencing raw pointers, calling unsafe functions, mutable statics, implementing unsafe traits, union fields). Every other check still applies.</p></details>
+    </li>
+    <li>
+      <p>What makes <code>sum_at</code> a safe abstraction, and what would make it unsound? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>It checks every position against the slice's length before any unchecked read, so no input from a caller can cause an out-of-bounds read. Removing or weakening that check (for example, checking only the first position) would let safe callers trigger undefined behaviour, making the function unsound.</p></details>
+    </li>
+    <li>
+      <p>A program with an off-by-one raw pointer read passes all its tests. What can you do to find the bug? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Run the tests under Miri (<code>cargo +nightly miri test</code>), which checks every memory access and reports the out-of-bounds read and where the memory was allocated. Debug-build precondition checks catch some cases, such as <code>get_unchecked</code>, but not plain raw pointer reads.</p></details>
+    </li>
+    <li>
+      <p>Design: the shop's receipt printer comes with a C library, <code>escpos.h</code>. How would you use it from the till? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Generate declarations from the header with <code>bindgen</code> in a small crate of its own (often named <code>escpos-sys</code>). On top, write a safe crate with a <code>Printer</code> type: it opens the device in its constructor, closes it in <code>Drop</code>, takes <code>&amp;str</code> and converts to C strings, and turns C error codes into a <code>Result</code>. The till only uses the safe crate; all the unsafe code and its <code>SAFETY</code> comments live in one reviewed place.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://nnethercote.github.io/perf-book/">The Rust Performance Book</a>, by Nicholas Nethercote.</li>
+    <li>The Rust Programming Language, chapter 20.1: <a href="https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html">Unsafe Rust</a>; and <a href="https://doc.rust-lang.org/nomicon/">the Rustonomicon</a>, for the full rules.</li>
+    <li><a href="https://github.com/rust-lang/miri">Miri</a>, and the <a href="https://rust-lang.github.io/rust-bindgen/">bindgen user guide</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch19">19 · Talking to a database</a></div>
+  <div><span>Next</span><a href="#ch21">21 · Money: centavos, rounding and why floats lose pesos</a></div>
+</nav>
