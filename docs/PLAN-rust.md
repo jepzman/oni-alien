@@ -3,7 +3,7 @@
 Status **2026-12-15**: **approved, nothing written yet.** The owner asked for a new series for learning Rust and building
 with it for the desktop and the web. Owner decisions (2026-12-15): four books, handbook chapters, Tauri + Leptos, and
 **no story: the running example is a fully working point-of-sale (POS) system** (§4), **with real double-entry
-accounting and the Philippine (BIR) tax and invoicing rules** (§4a, added the same day). Decisions 6–10 accepted; still open: §8, decision 11 (review). Each book gets its own `docs/HANDOFF-rust-<n>-<key>.md` when writing starts.
+accounting and the Philippine (BIR) tax and invoicing rules** (§4a, added the same day). All decisions in §8 made (11: CPA consult on the "to verify" items only). Each book gets its own `docs/HANDOFF-rust-<n>-<key>.md` when writing starts.
 
 ## 1. What the series is
 
@@ -203,13 +203,11 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
 9. **Accounting**: parts inside Books 1–3, no fifth book.
 10. **Jurisdiction**: Philippines only, tax rules as data.
 
-Still open:
-
-11. **Review of the tax and accounting content.** The owner is unsure. Options: (a) a Philippine CPA reviews the tax
-    and accounting chapters once, before they are published (the safest; a few hours of paid work); (b) no review: every
-    rule cites its source and carries "to verify" until checked against the BIR's own text, and the books say plainly
-    they are not tax advice; (c) start with (b) and ask a CPA only about the items still marked "to verify" in
-    `docs/pos-reference.md`. Until decided, (b) applies.
+11. **Review of the tax and accounting content** (owner, 2026-12-15: option c). Every rule cites its source and is
+    marked "to verify" until checked against the BIR's own text; the books say plainly they are not tax advice. A
+    Philippine CPA is consulted **only on the items still marked "to verify"** in `docs/pos-reference.md`, as one
+    short consult with that list, before the tax chapters are published. The questions for the CPA are kept in
+    `docs/pos-reference.md` §4.
 
 ## 8a. Built so far
 

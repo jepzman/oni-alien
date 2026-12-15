@@ -3,7 +3,7 @@
 The facts the Rust Workshop chapters and the `rust/` code rely on, with sources and how sure we are. Plan:
 `docs/PLAN-rust.md` §4a. **This app is a teaching system, not BIR-accredited, and this file is not tax advice.**
 
-Status key: **confirmed** = read in two or more independent summaries · **to verify** = one source or from memory;
+Status key: **confirmed** = read in two or more independent summaries (or answered by the CPA, §4) · **to verify** = one source or from memory;
 check against the BIR's own text (bir.gov.ph) before a chapter states it as fact.
 
 ## 1. The invoice (built 2026-12-15: `rust/crates/pos-core/src/invoice.rs`, `render.rs`)
@@ -46,7 +46,26 @@ Marikina City; VAT-registered, TIN 123-456-789-00000; till MIN `SAMPLE000001`, s
 ₱150, ube ensaymada ₱85, lakatan bananas ₱120/kg (VAT-exempt), Benguet ground coffee 250 g ₱395, Sagada beans 1 kg
 ₱1,150. Business buyer: Cafe Uno Inc., Makati. Every name, TIN and number is fictional.
 
-## 4. Sources read (2026-12-15)
+## 4. Questions for the CPA (owner's decision: option c)
+
+One short consult before the tax chapters are published, only on what is still marked "to verify". Ask, and record
+the answer and the date here; then set the row's status to **confirmed (CPA, date)**.
+
+1. Is ₱1,000 the threshold for the buyer's name, address and TIN, and does it apply to every business buyer or only
+   VAT-registered ones? (§1, row 9)
+2. Is ₱500 the per-sale invoice threshold, and how must the day-end summary invoice for smaller sales look? (§1, row 10)
+3. Which POS details must be printed on each invoice today: MIN, machine serial number, acknowledgement certificate
+   number and date, the software provider's name, address, TIN and accreditation number? (§1, rows 11–13)
+4. Must a non-VAT seller's invoice still say "This document is not valid for claim of input tax"? (§1, row 14)
+5. Is VAT worked out on the VATable total of the invoice, or per line, in practice and in the BIR's sample invoices?
+   (§2)
+6. What must the invoice show for a senior citizen or PWD sale (name, ID number, TIN, signature), and is VAT-exempt
+   sales shown before or after the discount? (§2)
+7. How should a non-VAT seller apply the senior citizen / PWD discount? (§2)
+8. Is the electronic invoicing deadline for POS users 31 Dec 2026, or does it wait for separate regulations?
+   (`docs/PLAN-rust.md` §4a)
+
+## 5. Sources read (2026-12-15)
 
 The BIR's own pages and the PwC and tax-centre summaries could not be opened from the build session (network
 policy); re-check against them.
