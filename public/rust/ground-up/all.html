@@ -8700,12 +8700,517 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 
 </article>
+<article class="sheet chapter" id="chapter-22-vat">
+<header class="opener">
+  <p class="eyebrow">Part VI · Real rules in types</p>
+  <p class="chno">22</p>
+  <h1>Philippine VAT in the type system</h1>
+  <p class="promise">Value-added tax is where a till stops being a calculator and starts having legal duties. This chapter models Philippine VAT in the core: prices that include the tax, the three VAT treatments as an enum the compiler checks, the four-part breakdown every VAT-registered invoice prints, a rounding decision that changes totals by real centavos, and tax rules kept as data with the date they took effect, so that a rule change is a new row, not a rewrite.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Take the 12% VAT out of a VAT-inclusive price, exactly.</li><li>Model VATable, VAT-exempt and zero-rated sales, and VAT-registered and non-VAT sellers.</li><li>Compute and explain an invoice's VAT breakdown.</li><li>Show why VAT is computed once per invoice, not per line.</li><li>Keep tax rules as dated data and pick the set in force on any day.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-21-money">Chapter 21</a> (the <code>Money</code> type) and <a href="#chapter-04-structs-and-enums">Chapter 4</a> (enums and exhaustive matching).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>20 minutes: a property for every possible cart</dd>
+      <dt>Code</dt><dd><code>rust/crates/pos-core/src/tax.rs</code> and <code>invoice.rs</code>; examples and tests in <code>rust/book1/ch22</code></dd>
+    </dl>
+  </div>
+</section>
+
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>About the tax rules in Part VI</p>
+<p>These chapters follow Philippine rules as understood in December 2026, from the Tax Code and BIR regulations as summarised by law firms; several details are still marked <em>to verify</em> in <code>docs/pos-reference.md</code> and are on the list for an accountant. This is a teaching system, not BIR-accredited software, and nothing here is tax advice. What the chapters teach that doesn't change: how to make rules like these into types and data, so that when a rule is confirmed or changes, the code changes in one place.</p>
+</div>
+
+<p class="lead">A customer buys a cappuccino for ₱150.00. The shelf price already includes VAT, so the shop didn't earn ₱150.00: it earned ₱133.93 and collected ₱16.07 of tax on the government's behalf, which it must report and pay. Every sale has to be split like that, to the centavo, on the invoice, in the end-of-day report and in the books, and the three must agree.</p>
+
+<h2 class="sec" id="s22-1"><span class="n">22.1</span>VAT in one page</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 22.1 · The VAT facts the core uses</caption>
+<thead><tr><th>Fact</th><th>In the core</th><th>Status</th></tr></thead>
+<tbody>
+<tr><td>VAT is 12% of the price before tax</td><td><code>TaxRules::vat_percent</code></td><td>confirmed (NIRC §106)</td></tr>
+<tr><td>Shop prices include the VAT, so the VAT inside a price is 12/112 of it</td><td><code>TaxRules::vat_in</code></td><td>confirmed</td></tr>
+<tr><td>Some goods are VAT-exempt (for example, fresh produce in its original state); some sales are zero-rated (VAT at 0%, such as exports)</td><td><code>TaxTreatment</code></td><td>confirmed in outline; which products are which is the shop's catalogue data</td></tr>
+<tr><td>A business under the VAT registration threshold is non-VAT, pays percentage tax instead, and shows no VAT on its invoices</td><td><code>VatStatus</code></td><td>confirmed in outline; the threshold (₱3 million a year) and rate (3%) to verify</td></tr>
+<tr><td>A VAT-registered invoice shows VATable sales, VAT, VAT-exempt sales and zero-rated sales separately</td><td><code>Breakdown</code></td><td>confirmed (RR 7-2024)</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s22-2"><span class="n">22.2</span>Taking the VAT out of a price</h2>
+<p>If the price before tax is <em>net</em>, the shelf price is <em>net</em> × 1.12. So the VAT inside a shelf price is <em>gross</em> × 12/112, and the net is the rest. The core's tax rules do exactly that, with <a href="#chapter-21-money">Chapter 21</a>'s single rounding function, and compute the net by subtraction, so that net and VAT always add back to the price:</p>
+<p class="code-title"><span>crates/pos-core/src/tax.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The rule set in force from `effective_from`.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> TaxRules {
+    <span class="k">pub</span> effective_from: Date,
+    <span class="c">/// VAT rate in percent (NIRC §106, §108).</span>
+    <span class="k">pub</span> vat_percent: i64,
+    <span class="c">/// Senior citizen discount in percent (RA 9994). The item is also VAT-exempt.</span>
+    <span class="k">pub</span> senior_citizen_percent: i64,
+    <span class="c">/// Person-with-disability discount in percent (RA 10754). The item is also VAT-exempt.</span>
+    <span class="k">pub</span> pwd_percent: i64,
+    <span class="c">/// From this amount due, a sale to a business buyer must show the buyer&#x27;s name, address and TIN (RR 7-2024).</span>
+    <span class="k">pub</span> buyer_details_threshold: Money,
+    <span class="c">/// From this amount, every sale needs its own invoice; smaller ones may go on a daily summary (NIRC §237, EOPT).</span>
+    <span class="k">pub</span> invoice_each_sale_threshold: Money,
+}
+
+<span class="k">impl</span> TaxRules {
+    <span class="c">/// The rules this workshop uses, as understood on 15 December 2026. See `docs/pos-reference.md`.</span>
+    <span class="k">pub</span> <span class="k">fn</span> philippines_2026() -&gt; TaxRules {
+        TaxRules {
+            effective_from: Date::new(2024, 4, 27).expect(<span class="s">&quot;valid date&quot;</span>),
+            vat_percent: 12,
+            senior_citizen_percent: 20,
+            pwd_percent: 20,
+            buyer_details_threshold: Money::pesos(1_000),
+            invoice_each_sale_threshold: Money::pesos(500),
+        }
+    }
+
+    <span class="c">/// The discount rate for a kind of statutory discount.</span>
+    <span class="k">pub</span> <span class="k">fn</span> discount_percent(&amp;<span class="k">self</span>, kind: DiscountKind) -&gt; i64 {
+        <span class="k">match</span> kind {
+            DiscountKind::SeniorCitizen =&gt; <span class="k">self</span>.senior_citizen_percent,
+            DiscountKind::Pwd =&gt; <span class="k">self</span>.pwd_percent,
+        }
+    }
+
+    <span class="c">/// The VAT contained in a VAT-inclusive amount: `gross × 12 / 112`.</span>
+    <span class="k">pub</span> <span class="k">fn</span> vat_in(&amp;<span class="k">self</span>, gross: Money) -&gt; Money {
+        gross.mul_ratio(<span class="k">self</span>.vat_percent, 100 + <span class="k">self</span>.vat_percent)
+    }
+
+    <span class="c">/// A VAT-inclusive amount with the VAT taken out: `gross × 100 / 112`.</span>
+    <span class="k">pub</span> <span class="k">fn</span> net_of_vat(&amp;<span class="k">self</span>, gross: Money) -&gt; Money {
+        gross - <span class="k">self</span>.vat_in(gross)
+    }
+}</code></pre>
+<p class="code-title"><span>book1/ch22/examples/vat.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">for</span> price <span class="k">in</span> [<span class="s">&quot;112&quot;</span>, <span class="s">&quot;150&quot;</span>, <span class="s">&quot;85&quot;</span>, <span class="s">&quot;1&quot;</span>] {
+    <span class="k">let</span> gross = Money::parse(price).unwrap();
+    <span class="m">println!</span>(
+        <span class="s">&quot;₱{gross:&gt;7} = ₱{:&gt;7} net + ₱{:&gt;5} VAT&quot;</span>,
+        rules.net_of_vat(gross),
+        rules.vat_in(gross)
+    );
+}</code></pre>
+<p>The rates are fields, not constants in the arithmetic, and the statutory discounts live next to them (<a href="index.html#ch23">Chapter 23</a>). The output is in Section 22.6.</p>
+
+<h2 class="sec" id="s22-3"><span class="n">22.3</span>Treatments as an enum</h2>
+<p>Every product in the catalogue carries its VAT treatment, an enum (<a href="#chapter-04-structs-and-enums">Chapter 4</a>) with one letter for the receipt:</p>
+<p class="code-title"><span>crates/pos-core/src/tax.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// How a product is treated for VAT. Set per product in the catalogue.</span>
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]</span>
+<span class="k">pub</span> <span class="k">enum</span> TaxTreatment {
+    <span class="c">/// Subject to 12% VAT; the shelf price includes the VAT.</span>
+    Vatable,
+    <span class="c">/// Exempt from VAT (for example, fresh produce sold in its original state).</span>
+    Exempt,
+    <span class="c">/// VAT at 0% (for example, export sales). Rare at a shop counter.</span>
+    ZeroRated,
+}
+
+<span class="k">impl</span> TaxTreatment {
+    <span class="c">/// The one-letter marker printed after each line amount.</span>
+    <span class="k">pub</span> <span class="k">fn</span> marker(<span class="k">self</span>) -&gt; char {
+        <span class="k">match</span> <span class="k">self</span> {
+            TaxTreatment::Vatable =&gt; &#x27;V&#x27;,
+            TaxTreatment::Exempt =&gt; &#x27;E&#x27;,
+            TaxTreatment::ZeroRated =&gt; &#x27;Z&#x27;,
+        }
+    }
+}</code></pre>
+<p>Because it's an enum with no catch-all, every <code>match</code> on it must handle all three, and the compiler finds the place that forgot one:</p>
+<p class="code-title"><span>book1/ch22/broken/forgot_zero_rated.rs</span><span>does not compile (on purpose)</span></p>
+<pre><code class="lang-rust"><span class="m">#[derive(Clone, Copy)]</span>
+<span class="k">enum</span> TaxTreatment {
+    Vatable,
+    Exempt,
+    ZeroRated,
+}
+
+<span class="k">fn</span> receipt_marker(treatment: TaxTreatment) -&gt; char {
+    <span class="k">match</span> treatment {
+        TaxTreatment::Vatable =&gt; &#x27;V&#x27;,
+        TaxTreatment::Exempt =&gt; &#x27;E&#x27;,
+    }
+}
+
+<span class="k">fn</span> main() {
+    <span class="m">println!</span>(<span class="s">&quot;{}&quot;</span>, receipt_marker(TaxTreatment::ZeroRated));
+}</code></pre>
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+<pre class="output"><code>error[E0004]: non-exhaustive patterns: `TaxTreatment::ZeroRated` not covered
+  --&gt; broken/forgot_zero_rated.rs:9:11
+   |
+ 9 |     match treatment {
+   |           ^^^^^^^^^ pattern `TaxTreatment::ZeroRated` not covered
+   |
+note: `TaxTreatment` defined here
+  --&gt; broken/forgot_zero_rated.rs:2:6
+   |
+ 2 | enum TaxTreatment {
+   |      ^^^^^^^^^^^^
+...
+ 5 |     ZeroRated,
+   |     --------- not covered
+   = note: the matched value is of type `TaxTreatment`
+help: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+   |
+11 ~         TaxTreatment::Exempt =&gt; &#x27;E&#x27;,
+12 ~         TaxTreatment::ZeroRated =&gt; todo!(),
+   |
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0004`.</code></pre>
+<p>Zero-rated sales are rare at a café counter, which is exactly why a hand-written check would miss them. If the law ever adds a fourth treatment, adding the variant makes every <code>match</code> that must handle it fail to compile.</p>
+</div>
+
+<h2 class="sec" id="s22-4"><span class="n">22.4</span>The invoice breakdown</h2>
+<p>The amounts an invoice prints are one struct, computed in one function from the lines, so the invoice, the end-of-day report and the books (<a href="index.html#ch24">Chapter 24</a>) can never disagree:</p>
+<p class="code-title"><span>crates/pos-core/src/invoice.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The amounts printed on the invoice. All derived from the lines in one place, so the invoice, the Z reading and</span>
+<span class="c">/// the ledger can never disagree.</span>
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Breakdown {
+    <span class="c">/// Sum of all line amounts as rung up (VAT included where it applies).</span>
+    <span class="k">pub</span> gross: Money,
+    <span class="c">/// VATable sales, net of VAT.</span>
+    <span class="k">pub</span> vatable_sales: Money,
+    <span class="c">/// The VAT on the VATable sales.</span>
+    <span class="k">pub</span> vat_amount: Money,
+    <span class="c">/// VAT-exempt sales, including discounted senior citizen / PWD items at their price net of VAT.</span>
+    <span class="k">pub</span> vat_exempt_sales: Money,
+    <span class="k">pub</span> zero_rated_sales: Money,
+    <span class="c">/// The VAT taken off discounted senior citizen / PWD items (they are VAT-exempt).</span>
+    <span class="k">pub</span> less_vat: Money,
+    <span class="c">/// The senior citizen / PWD discount.</span>
+    <span class="k">pub</span> less_discount: Money,
+    <span class="c">/// What the customer pays.</span>
+    <span class="k">pub</span> amount_due: Money,
+}</code></pre>
+<p class="code-title"><span>crates/pos-core/src/invoice.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Works out the amounts for this sale under `rules`, for a seller with `vat_status`.</span>
+<span class="k">pub</span> <span class="k">fn</span> breakdown(&amp;<span class="k">self</span>, rules: &amp;TaxRules, vat_status: VatStatus) -&gt; Breakdown {
+    <span class="k">let</span> <span class="k">mut</span> b = Breakdown::default();
+    <span class="k">let</span> <span class="k">mut</span> vatable_gross = Money::ZERO;
+    <span class="k">let</span> <span class="k">mut</span> discount_base = Money::ZERO;
+    <span class="k">let</span> discounted = <span class="k">self</span>.discount.is_some();
+
+    <span class="k">for</span> line <span class="k">in</span> &amp;<span class="k">self</span>.lines {
+        <span class="k">let</span> amount = line.amount();
+        b.gross += amount;
+        <span class="k">let</span> takes_discount = discounted &amp;&amp; line.discountable;
+        <span class="k">match</span> (vat_status, line.treatment, takes_discount) {
+            <span class="c">// A non-VAT seller shows no VAT; the discount is on the price as charged.</span>
+            (VatStatus::NonVat, _, d) =&gt; {
+                <span class="k">if</span> d {
+                    discount_base += amount;
+                }
+            }
+            <span class="c">// Senior citizen / PWD items are VAT-exempt: take the VAT out, then the discount off what is left.</span>
+            (VatStatus::VatRegistered, TaxTreatment::Vatable, <span class="k">true</span>) =&gt; {
+                <span class="k">let</span> net = rules.net_of_vat(amount);
+                b.less_vat += amount - net;
+                b.vat_exempt_sales += net;
+                discount_base += net;
+            }
+            (VatStatus::VatRegistered, TaxTreatment::Vatable, <span class="k">false</span>) =&gt; vatable_gross += amount,
+            (VatStatus::VatRegistered, TaxTreatment::Exempt, d) =&gt; {
+                b.vat_exempt_sales += amount;
+                <span class="k">if</span> d {
+                    discount_base += amount;
+                }
+            }
+            (VatStatus::VatRegistered, TaxTreatment::ZeroRated, d) =&gt; {
+                b.zero_rated_sales += amount;
+                <span class="k">if</span> d {
+                    discount_base += amount;
+                }
+            }
+        }
+    }
+
+    <span class="c">// VAT is worked out once on the VATable total, not per line, so the rounding happens once.</span>
+    b.vat_amount = rules.vat_in(vatable_gross);
+    b.vatable_sales = vatable_gross - b.vat_amount;
+    <span class="k">let</span> percent = <span class="k">self</span>
+        .discount
+        .as_ref()
+        .map_or(0, |d| rules.discount_percent(d.kind));
+    b.less_discount = discount_base.mul_ratio(percent, 100);
+    b.amount_due = b.gross - b.less_vat - b.less_discount;
+    b
+}</code></pre>
+<p>The <code>match</code> on a tuple of three values (<a href="#chapter-03-control-flow">Chapter 3</a>) is the whole rule set: the seller's status, the line's treatment, and whether a statutory discount applies to it. A non-VAT seller's lines show no VAT at all. A VAT-registered seller's VATable lines are added up as gross amounts, and the VAT is taken out of the total once at the end. Here is a cart with all three treatments:</p>
+<p class="code-title"><span>book1/ch22/examples/vat.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">let</span> cart = InvoiceDraft {
+    at: at(9, 42),
+    lines: <span class="m">vec!</span>[
+        line(<span class="s">&quot;Cappuccino 12 oz&quot;</span>, 2, <span class="s">&quot;150&quot;</span>, TaxTreatment::Vatable, <span class="k">true</span>),
+        line(<span class="s">&quot;Lakatan bananas, kg&quot;</span>, 1, <span class="s">&quot;120&quot;</span>, TaxTreatment::Exempt, <span class="k">true</span>),
+        line(
+            <span class="s">&quot;Coffee beans for export&quot;</span>,
+            1,
+            <span class="s">&quot;1150&quot;</span>,
+            TaxTreatment::ZeroRated,
+            <span class="k">false</span>,
+        ),
+    ],
+    buyer: pos_core::Buyer::Consumer,
+    discount: <span class="k">None</span>,
+};
+<span class="k">let</span> s = shop(VatStatus::VatRegistered);
+<span class="k">let</span> b = cart.breakdown(&amp;s.rules, VatStatus::VatRegistered);
+<span class="m">println!</span>(
+    <span class="s">&quot;VAT-registered shop: VATable {} + VAT {} + exempt {} + zero-rated {}&quot;</span>,
+    b.vatable_sales, b.vat_amount, b.vat_exempt_sales, b.zero_rated_sales
+);
+<span class="m">println!</span>(<span class="s">&quot;                     = amount due {}&quot;</span>, b.amount_due);
+<span class="k">let</span> n = cart.breakdown(&amp;shop(VatStatus::NonVat).rules, VatStatus::NonVat);
+<span class="m">println!</span>(
+    <span class="s">&quot;non-VAT shop: no VAT lines at all; amount due {}&quot;</span>,
+    n.amount_due
+);</code></pre>
+<h2 class="sec" id="s22-5"><span class="n">22.5</span>Per line or per invoice?</h2>
+<p>Why add up the gross first and take the VAT out once, instead of computing each line's VAT and adding those? Because each computation rounds, and roundings add up. Ten items at ₱1.00:</p>
+<p class="code-title"><span>book1/ch22/examples/vat.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">let</span> one_peso = Money::pesos(1);
+<span class="k">let</span> per_line: Money = (0..10).map(|_| rules.vat_in(one_peso)).sum();
+<span class="k">let</span> per_invoice = rules.vat_in(one_peso.times(10));
+<span class="m">println!</span>(
+    <span class="s">&quot;ten ₱1.00 items: VAT per line adds up to {per_line}, VAT on the total is {per_invoice}&quot;</span>
+);</code></pre>
+<p>Each ₱1.00 contains 10.71 centavos of VAT, which rounds to 11; ten of those make ₱1.10. The VAT in ₱10.00 is 107.14 centavos, which rounds to ₱1.07. Three centavos' difference on one small sale: across a day's sales, the per-line method reports VAT that was never collected (or the reverse), and the books won't reconcile with the invoices' totals.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Round as late as possible, and once. The core sums each category's gross amounts and splits out the VAT on the total, so the invoice's parts always add up to what the customer paid.</p>
+</div>
+<p>Per-invoice VAT is common practice and what this book does; whether the BIR expects it is question 5 on the list for the accountant. The choice is one line in <code>breakdown</code>.</p>
+
+<h2 class="sec" id="s22-6"><span class="n">22.6</span>Rules as data, by date</h2>
+<p>Tax rules change: the EOPT Act rewrote invoicing in 2024, and a 2025 regulation changed one VAT label for a year. A till must price today's sale under today's rules, and reprint last year's invoice exactly as it was. So the core keeps every rule set with the date it took effect, and asks the <code>RuleBook</code> which applies:</p>
+<p class="code-title"><span>crates/pos-core/src/tax.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Every rule set the shop has used, so that a sale is always priced under the rules of its own date,</span>
+<span class="c">/// and an old invoice can be reprinted exactly as it was.</span>
+<span class="m">#[derive(Debug, Clone)]</span>
+<span class="k">pub</span> <span class="k">struct</span> RuleBook {
+    sets: Vec&lt;TaxRules&gt;, <span class="c">// sorted by effective_from, oldest first</span>
+}
+
+<span class="k">impl</span> RuleBook {
+    <span class="k">pub</span> <span class="k">fn</span> new(<span class="k">mut</span> sets: Vec&lt;TaxRules&gt;) -&gt; RuleBook {
+        sets.sort_by_key(|rules| rules.effective_from);
+        RuleBook { sets }
+    }
+
+    <span class="c">/// The rules in force on `day`: the latest set that took effect on or before it.</span>
+    <span class="k">pub</span> <span class="k">fn</span> in_force(&amp;<span class="k">self</span>, day: Date) -&gt; Option&lt;&amp;TaxRules&gt; {
+        <span class="k">self</span>.sets
+            .iter()
+            .rev()
+            .find(|rules| rules.effective_from &lt;= day)
+    }
+}</code></pre>
+<p class="code-title"><span>book1/ch22/examples/vat.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">let</span> hypothetical = TaxRules {
+    effective_from: Date::new(2030, 1, 1).unwrap(),
+    vat_percent: 10,
+    ..rules.clone()
+};
+<span class="k">let</span> book = RuleBook::new(<span class="m">vec!</span>[hypothetical, rules]);
+<span class="k">for</span> day <span class="k">in</span> [
+    Date::new(2024, 1, 1).unwrap(),
+    Date::new(2026, 12, 15).unwrap(),
+    Date::new(2030, 6, 1).unwrap(),
+] {
+    <span class="k">match</span> book.in_force(day) {
+        <span class="k">Some</span>(r) =&gt; <span class="m">println!</span>(
+            <span class="s">&quot;{day}: VAT {}% (rules from {})&quot;</span>,
+            r.vat_percent, r.effective_from
+        ),
+        <span class="k">None</span> =&gt; <span class="m">println!</span>(<span class="s">&quot;{day}: no rules in force&quot;</span>),
+    }
+}</code></pre>
+<p>The 2030 rule set is invented for the example (<code>vat_percent: 10</code>, with <code>..rules.clone()</code> copying everything else, <a href="#chapter-04-structs-and-enums">Chapter 4</a>); there is no such change. Run the whole example with <code>cargo run -p b1-ch22 --example vat</code>:</p>
+<pre class="output"><code>₱ 112.00 = ₱ 100.00 net + ₱12.00 VAT
+₱ 150.00 = ₱ 133.93 net + ₱16.07 VAT
+₱  85.00 = ₱  75.89 net + ₱ 9.11 VAT
+₱   1.00 = ₱   0.89 net + ₱ 0.11 VAT
+ten ₱1.00 items: VAT per line adds up to 1.10, VAT on the total is 1.07
+VAT-registered shop: VATable 267.86 + VAT 32.14 + exempt 120.00 + zero-rated 1,150.00
+                     = amount due 1,570.00
+non-VAT shop: no VAT lines at all; amount due 1,570.00
+2024-01-01: no rules in force
+2026-12-15: VAT 12% (rules from 2024-04-27)
+2030-06-01: VAT 10% (rules from 2030-01-01)</code></pre>
+<p>Every price splits exactly; ten ₱1.00 items show the three-centavo rounding difference; the mixed cart's four parts add up to ₱1,570.00; and each date gets its own rules, with none before the earliest set (a sale dated 2024-01-01 would be refused rather than priced under the wrong rules).</p>
+<div class="box box-from">
+<p class="label">Coming from configuration files and feature flags</p>
+<p>The same idea, with types: a rule set is a struct the compiler checks, not a dictionary of strings, and choosing one is a function you can test. In Book 3 the back office stores rule sets in the database, so a confirmed rule change needs no new release of the till.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 22 · A property for every possible cart</p>
+<p><strong>You'll</strong> generate random carts of VATable, exempt and zero-rated lines and check that the breakdown's four parts always add up to the total, and that the VAT is never more than 12/112 of the VATable gross. <strong>Time:</strong> about 20 minutes. The test is <code>rust/book1/ch22/tests/properties.rs</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write strategies</strong> for a treatment (<code>prop_oneof!</code> picks one of several) and for a cart of 1 to 11 lines, then the property:
+<p class="code-title"><span>book1/ch22/tests/properties.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">use</span> pos_core::sample::{at, shop};
+<span class="k">use</span> pos_core::{Buyer, InvoiceDraft, Line, Money, TaxTreatment, VatStatus};
+<span class="k">use</span> proptest::prelude::*;
+
+<span class="k">fn</span> treatment() -&gt; <span class="k">impl</span> Strategy&lt;Value = TaxTreatment&gt; {
+    <span class="m">prop_oneof!</span>[
+        Just(TaxTreatment::Vatable),
+        Just(TaxTreatment::Exempt),
+        Just(TaxTreatment::ZeroRated)
+    ]
+}
+
+<span class="k">fn</span> cart() -&gt; <span class="k">impl</span> Strategy&lt;Value = Vec&lt;Line&gt;&gt; {
+    prop::collection::vec((1u32..20, 1i64..500_000, treatment()), 1..12).prop_map(|items| {
+        items
+            .into_iter()
+            .map(|(quantity, centavos, treatment)| Line {
+                description: <span class="s">&quot;item&quot;</span>.into(),
+                quantity,
+                unit_price: Money::centavos(centavos),
+                treatment,
+                discountable: <span class="k">false</span>,
+            })
+            .collect()
+    })
+}
+
+<span class="m">proptest!</span> {
+    <span class="m">#[test]</span>
+    <span class="k">fn</span> the_four_parts_add_up_to_the_total(lines <span class="k">in</span> cart()) {
+        <span class="k">let</span> draft = InvoiceDraft { at: at(9, 0), lines, buyer: Buyer::Consumer, discount: <span class="k">None</span> };
+        <span class="k">let</span> b = draft.breakdown(&amp;shop(VatStatus::VatRegistered).rules, VatStatus::VatRegistered);
+        <span class="m">prop_assert_eq!</span>(b.vatable_sales + b.vat_amount + b.vat_exempt_sales + b.zero_rated_sales, b.amount_due);
+        <span class="m">prop_assert_eq!</span>(b.amount_due, b.gross);
+        <span class="m">prop_assert!</span>(b.vat_amount.as_centavos() * 112 &lt;= (b.vatable_sales + b.vat_amount).as_centavos() * 12 + 56);
+    }
+}</code></pre>
+<pre class="output"><code>
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+test the_four_parts_add_up_to_the_total ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s</code></pre>
+  </li>
+  <li><strong>Break it on purpose.</strong> Change <code>breakdown</code> to compute VAT per line (add <code>rules.vat_in(amount)</code> to <code>b.vat_amount</code> inside the loop). Does the property still pass? Which part of the invoice is now wrong, and would a customer notice?</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add a property for non-VAT sellers: every category is zero and the amount due is the gross. (2) Add <code>effective_until</code> handling to <code>RuleBook</code> and a test that two rule sets never overlap. (3) Print the example's mixed cart as a full invoice with <code>pos_core::render::render</code>.</p>
+
+<h2 class="sec" id="s22-7"><span class="n">22.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 22.2 · Common mistakes with VAT</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>VAT as 12% of the shelf price</td><td>₱18.00 on ₱150.00 instead of ₱16.07: overstated by a ninth</td><td>12/112 of a VAT-inclusive price</td></tr>
+<tr><td>VAT computed per line and summed</td><td>totals off by centavos that pile up</td><td>sum the gross, split once</td></tr>
+<tr><td>Net and VAT each rounded separately</td><td>they don't add back to the price</td><td>round the VAT; net is the price minus the VAT</td></tr>
+<tr><td>The VAT rate as a constant in the code</td><td>a rule change means a new release, and old invoices can't be reprinted</td><td>dated rule sets, chosen by the sale's date</td></tr>
+<tr><td>Booleans for VAT treatment</td><td>impossible combinations; a missed case compiles</td><td>an enum, matched without <code>_</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum22">
+  <h2 id="sum22">Summary</h2>
+  <ul>
+    <li>Philippine shelf prices include 12% VAT, so the VAT in a price is 12/112 of it; the net is the rest.</li>
+    <li>VAT treatments (VATable, exempt, zero-rated) and seller status (VAT-registered, non-VAT) are enums, matched exhaustively.</li>
+    <li>One <code>breakdown</code> function computes every amount the invoice, the report and the books use.</li>
+    <li>VAT is split out once per invoice; per-line VAT drifts by centavos.</li>
+    <li>Tax rules are dated data in a <code>RuleBook</code>: each sale uses the rules of its own date.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>VAT</dt><dd>Value-added tax: 12% in the Philippines, collected by VAT-registered sellers on the government's behalf.</dd>
+    <dt>VAT-inclusive price</dt><dd>A price that already contains the VAT, as shelf prices do.</dd>
+    <dt>VATable sales</dt><dd>Sales subject to VAT, shown on the invoice net of VAT.</dd>
+    <dt>VAT-exempt sale</dt><dd>A sale on which no VAT is charged, such as fresh produce, or an item sold with a senior citizen or PWD discount.</dd>
+    <dt>Zero-rated sale</dt><dd>A sale subject to VAT at 0%, such as an export.</dd>
+    <dt>Non-VAT seller</dt><dd>A business below the VAT registration threshold, which shows no VAT on its invoices and pays percentage tax instead.</dd>
+    <dt>Rule book</dt><dd>The core's dated list of tax rule sets, from which the set in force on a given day is chosen.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>How much VAT is inside a ₱85.00 ensaymada, and how much did the shop earn? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>VAT = 85.00 × 12/112 = 9.107…, which rounds to ₱9.11; the shop earned ₱85.00 − ₱9.11 = ₱75.89.</p></details>
+    </li>
+    <li>
+      <p>Why is the VAT in ₱150.00 not ₱18.00? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>₱18.00 is 12% of ₱150.00, but ₱150.00 already includes the VAT. The VAT is 12% of the price before tax, which is 150/1.12 = ₱133.93, so the VAT is ₱16.07.</p></details>
+    </li>
+    <li>
+      <p>Ten ₱1.00 items: why does per-line VAT come to ₱1.10 and per-invoice VAT to ₱1.07? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Each ₱1.00 contains 10.71 centavos of VAT, rounded up to 11 ten times: 110. The total, ₱10.00, contains 107.14 centavos, rounded once: 107. Rounding many small amounts separately accumulates error; rounding once doesn't.</p></details>
+    </li>
+    <li>
+      <p>What does a non-VAT seller's invoice show, and how does the core make sure? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>No VAT lines: no VATable sales, no VAT amount, no exempt or zero-rated split, and the TIN is labelled NON-VAT. In <code>breakdown</code>, the first <code>match</code> arm catches every line of a <code>NonVat</code> seller and puts nothing in the VAT categories; the renderer prints the breakdown only for VAT-registered sellers.</p></details>
+    </li>
+    <li>
+      <p>Why keep old rule sets in the <code>RuleBook</code> instead of just updating the current one? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>So that each sale is priced under the rules of its own date, a reprinted invoice matches the original, and a report over a period that spans a change applies each rule to its own sales. Updating in place would rewrite history.</p></details>
+    </li>
+    <li>
+      <p>Design: the BIR changes a label on invoices for one year only, as RR 9-2025 did. How would you model it? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Add the label text to the rule set (for example a <code>vat_label</code> field), make a rule set effective on the start date with the new label and another effective on the end date with the old one, and have the renderer read the label from the rules in force on the invoice's date. No code path changes for the dates in between.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The National Internal Revenue Code, Title IV (value-added tax), on the BIR's website.</li>
+    <li><code>docs/pos-reference.md</code> in the repository: every rule the core follows, its source and its verification status.</li>
+    <li>The deep dive "One Number Everywhere" in this series, on keeping a figure identical across reports.</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 164 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 171 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
 <p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-#">#</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-D">D</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-G">G</a> · <a href="#gloss-H">H</a> · <a href="#gloss-I">I</a> · <a href="#gloss-J">J</a> · <a href="#gloss-L">L</a> · <a href="#gloss-M">M</a> · <a href="#gloss-N">N</a> · <a href="#gloss-O">O</a> · <a href="#gloss-P">P</a> · <a href="#gloss-Q">Q</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-T">T</a> · <a href="#gloss-U">U</a> · <a href="#gloss-V">V</a> · <a href="#gloss-W">W</a> · <a href="#gloss-Z">Z</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
@@ -8735,7 +9240,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 <h2 class="sec" id="gloss-M"><span class="n"></span>M</h2>
 <dl class="terms"><dt>Macro</dt><dd>Code that generates code at compile time, called with a <code>!</code>, such as <code>println!</code>. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>Manifest</dt><dd>The <code>Cargo.toml</code> file that describes a package and its dependencies. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>Method</dt><dd>A function in an <code>impl</code> block whose first parameter is <code>self</code>, called with a dot. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Migration</dt><dd>A numbered SQL script that changes the schema, applied once per database, in order. <a class="ref" href="#chapter-19-database">Ch. 19</a></dd><dt>Miri</dt><dd>An interpreter that runs Rust programs while checking for undefined behaviour. <a class="ref" href="#chapter-20-performance-and-unsafe">Ch. 20</a></dd><dt>Module</dt><dd>A named container for items inside a crate, declared with <code>mod</code>. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd><dt>Money type</dt><dd>A newtype for amounts of money, here whole centavos in an <code>i64</code>. <a class="ref" href="#chapter-21-money">Ch. 21</a></dd><dt>Monomorphisation</dt><dd>Generating a separate, specialised copy of generic code for each concrete type it is used with. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Move</dt><dd>Transferring ownership of a value to another variable or function; the old variable can no longer be used. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Mutable reference</dt><dd>An <code>&amp;mut T</code>: the only access to the value while it exists, and allowed to change it. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Mutex</dt><dd>A lock around data that lets one thread at a time access it. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd></dl>
 <h2 class="sec" id="gloss-N"><span class="n"></span>N</h2>
-<dl class="terms"><dt>Newtype</dt><dd>A tuple struct with one field, giving an existing type a distinct meaning. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Non-lexical lifetimes</dt><dd>The compiler's practice of ending a borrow at the reference's last use rather than at the end of its block. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd></dl>
+<dl class="terms"><dt>Newtype</dt><dd>A tuple struct with one field, giving an existing type a distinct meaning. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Non-lexical lifetimes</dt><dd>The compiler's practice of ending a borrow at the reference's last use rather than at the end of its block. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Non-VAT seller</dt><dd>A business below the VAT registration threshold, which shows no VAT on its invoices and pays percentage tax instead. <a class="ref" href="#chapter-22-vat">Ch. 22</a></dd></dl>
 <h2 class="sec" id="gloss-O"><span class="n"></span>O</h2>
 <dl class="terms"><dt>Option</dt><dd>The standard enum <code>Some(T)</code> or <code>None</code>, used instead of null. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Overflow</dt><dd>A calculation whose result doesn't fit in its integer type. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Overflow policy</dt><dd>The decision of what happens when arithmetic exceeds a type's range: panic, wrap, saturate or report. <a class="ref" href="#chapter-21-money">Ch. 21</a></dd><dt>Owner</dt><dd>The variable, field or collection slot responsible for a value; there is exactly one at a time. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd></dl>
 <h2 class="sec" id="gloss-P"><span class="n"></span>P</h2>
@@ -8743,7 +9248,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 <h2 class="sec" id="gloss-Q"><span class="n"></span>Q</h2>
 <dl class="terms"><dt>Question mark operator</dt><dd><code>?</code>: unwraps an <code>Ok</code>, or returns the <code>Err</code> from the current function, converted with <code>From</code>. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd></dl>
 <h2 class="sec" id="gloss-R"><span class="n"></span>R</h2>
-<dl class="terms"><dt>RAII</dt><dd>Resource acquisition is initialisation: tying a resource's release to the end of its owner's life. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Range</dt><dd>A sequence of values written <code>a..b</code> (excluding <code>b</code>) or <code>a..=b</code> (including it). <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Raw pointer</dt><dd>A pointer without borrow-checking, written <code>*const T</code> or <code>*mut T</code>; dereferencing one is unsafe. <a class="ref" href="#chapter-20-performance-and-unsafe">Ch. 20</a></dd><dt>Rc</dt><dd>A reference-counted pointer for shared, read-only ownership within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Re-export</dt><dd>Making an item available under another path with <code>pub use</code>. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd><dt>RefCell</dt><dd>A container that provides interior mutability within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Reference</dt><dd>A pointer to a value that doesn't own it, written <code>&amp;T</code> or <code>&amp;mut T</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Reference counting</dt><dd>Tracking how many owners share a value, and freeing it when the count reaches zero. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Required method</dt><dd>A trait method without a body, which every implementation must provide. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Result</dt><dd>The standard enum <code>Ok(T)</code> or <code>Err(E)</code>, returned by functions that can fail. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Rollback</dt><dd>Undoing everything a transaction did; in sqlx, what happens when an uncommitted transaction is dropped. <a class="ref" href="#chapter-19-database">Ch. 19</a></dd><dt>Round trip</dt><dd>Converting a value to another form and back, which must give back the original. <a class="ref" href="#chapter-21-money">Ch. 21</a></dd><dt>Runtime</dt><dd>The library that runs futures: polls them, and wakes them when what they wait for is ready. <a class="ref" href="#chapter-18-async">Ch. 18</a></dd><dt>Rust</dt><dd>A compiled, statically typed systems language that is memory-safe without a garbage collector. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rust-analyzer</dt><dd>The language server that gives editors Rust errors, types and completion as you type. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rustup</dt><dd>The official installer and manager for Rust toolchains, components and targets. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd></dl>
+<dl class="terms"><dt>RAII</dt><dd>Resource acquisition is initialisation: tying a resource's release to the end of its owner's life. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Range</dt><dd>A sequence of values written <code>a..b</code> (excluding <code>b</code>) or <code>a..=b</code> (including it). <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Raw pointer</dt><dd>A pointer without borrow-checking, written <code>*const T</code> or <code>*mut T</code>; dereferencing one is unsafe. <a class="ref" href="#chapter-20-performance-and-unsafe">Ch. 20</a></dd><dt>Rc</dt><dd>A reference-counted pointer for shared, read-only ownership within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Re-export</dt><dd>Making an item available under another path with <code>pub use</code>. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd><dt>RefCell</dt><dd>A container that provides interior mutability within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Reference</dt><dd>A pointer to a value that doesn't own it, written <code>&amp;T</code> or <code>&amp;mut T</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Reference counting</dt><dd>Tracking how many owners share a value, and freeing it when the count reaches zero. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Required method</dt><dd>A trait method without a body, which every implementation must provide. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Result</dt><dd>The standard enum <code>Ok(T)</code> or <code>Err(E)</code>, returned by functions that can fail. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Rollback</dt><dd>Undoing everything a transaction did; in sqlx, what happens when an uncommitted transaction is dropped. <a class="ref" href="#chapter-19-database">Ch. 19</a></dd><dt>Round trip</dt><dd>Converting a value to another form and back, which must give back the original. <a class="ref" href="#chapter-21-money">Ch. 21</a></dd><dt>Rule book</dt><dd>The core's dated list of tax rule sets, from which the set in force on a given day is chosen. <a class="ref" href="#chapter-22-vat">Ch. 22</a></dd><dt>Runtime</dt><dd>The library that runs futures: polls them, and wakes them when what they wait for is ready. <a class="ref" href="#chapter-18-async">Ch. 18</a></dd><dt>Rust</dt><dd>A compiled, statically typed systems language that is memory-safe without a garbage collector. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rust-analyzer</dt><dd>The language server that gives editors Rust errors, types and completion as you type. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rustup</dt><dd>The official installer and manager for Rust toolchains, components and targets. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
 <dl class="terms"><dt>Safe abstraction</dt><dd>A function or type with a safe API that uses unsafe code inside, and can't be made unsound by any caller. <a class="ref" href="#chapter-20-performance-and-unsafe">Ch. 20</a></dd><dt>Scope</dt><dd>The region of code, usually a block, in which a variable exists. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Scoped thread</dt><dd>A thread spawned in <code>thread::scope</code>, guaranteed to finish before the scope ends, and so allowed to borrow. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>Send, Sync</dt><dd>Marker traits for types that can be moved to, or shared between, threads. <a class="ref" href="#chapter-17-threads">Ch. 17</a></dd><dt>serde</dt><dd>The framework for serialising Rust values into data formats and deserialising them back. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Shadowing</dt><dd>Declaring a new variable with the same name as an earlier one, which it hides from then on. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Shared reference</dt><dd>An <code>&amp;T</code>: many may exist at once; none may change the value. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>should_panic</dt><dd>An attribute for a test that passes only if the code panics. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Shrinking</dt><dd>Reducing a failing generated input to the simplest one that still fails. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Slice</dt><dd>A reference to a run of elements in a collection, such as <code>&amp;[Line]</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Smart pointer</dt><dd>A type that points to data it owns and adds behaviour, such as <code>Box</code>, <code>Rc</code>, <code>String</code> and <code>Vec</code>. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>SQL injection</dt><dd>Changing a query's meaning by smuggling SQL into a value that was pasted into the query text. <a class="ref" href="#chapter-19-database">Ch. 19</a></dd><dt>SQLite</dt><dd>A database engine that runs inside the program and stores everything in one file. <a class="ref" href="#chapter-19-database">Ch. 19</a></dd><dt>sqlx</dt><dd>An async Rust library for running SQL against SQLite, PostgreSQL and MySQL. <a class="ref" href="#chapter-19-database">Ch. 19</a></dd><dt>Stack</dt><dd>Memory for each function's local, fixed-size values; freed all at once when the function returns. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Standard error</dt><dd>The output stream for error messages, separate from standard output so the two can be redirected separately. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Statement</dt><dd>Code that does something and produces no value; ends with a semicolon. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>String slice</dt><dd>An <code>&amp;str</code>: borrowed UTF-8 text, owned by a <code>String</code> or built into the program. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Struct</dt><dd>A type made of named fields. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Struct update syntax</dt><dd><code>..other</code> at the end of a struct expression: take the remaining fields from <code>other</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Subcommand</dt><dd>A command within a command, such as <code>till ring</code>, modelled as an enum variant. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd></dl>
 <h2 class="sec" id="gloss-T"><span class="n"></span>T</h2>
@@ -8751,11 +9256,11 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 <h2 class="sec" id="gloss-U"><span class="n"></span>U</h2>
 <dl class="terms"><dt>Undefined behaviour</dt><dd>What a program does after breaking a rule the compiler relies on: anything, including appearing to work. <a class="ref" href="#chapter-20-performance-and-unsafe">Ch. 20</a></dd><dt>Unit test</dt><dd>A <code>#[test]</code> function next to the code it tests, compiled only for testing. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Unit type</dt><dd><code>()</code>, the type of "no value", returned by functions that return nothing. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>unsafe</dt><dd>A block or function in which five operations the compiler can't check are allowed, on the programmer's responsibility. <a class="ref" href="#chapter-20-performance-and-unsafe">Ch. 20</a></dd><dt>UTF-8</dt><dd>The text encoding Rust strings use, in which each character takes one to four bytes. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-V"><span class="n"></span>V</h2>
-<dl class="terms"><dt>Variant</dt><dd>One of the possibilities of an enum, which may carry its own data. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Vec</dt><dd>A growable, heap-allocated list of values of one type. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd></dl>
+<dl class="terms"><dt>Variant</dt><dd>One of the possibilities of an enum, which may carry its own data. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>VAT</dt><dd>Value-added tax: 12% in the Philippines, collected by VAT-registered sellers on the government's behalf. <a class="ref" href="#chapter-22-vat">Ch. 22</a></dd><dt>VATable sales</dt><dd>Sales subject to VAT, shown on the invoice net of VAT. <a class="ref" href="#chapter-22-vat">Ch. 22</a></dd><dt>VAT-exempt sale</dt><dd>A sale on which no VAT is charged, such as fresh produce, or an item sold with a senior citizen or PWD discount. <a class="ref" href="#chapter-22-vat">Ch. 22</a></dd><dt>VAT-inclusive price</dt><dd>A price that already contains the VAT, as shelf prices do. <a class="ref" href="#chapter-22-vat">Ch. 22</a></dd><dt>Vec</dt><dd>A growable, heap-allocated list of values of one type. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-W"><span class="n"></span>W</h2>
 <dl class="terms"><dt>Weak</dt><dd>A non-owning pointer to an <code>Rc</code> value, used to avoid reference cycles. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>where clause</dt><dd>A list of trait bounds written after a signature. <a class="ref" href="#chapter-11-generics">Ch. 11</a></dd><dt>Wildcard</dt><dd>The pattern <code>_</code>, which matches any value and ignores it. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Workspace</dt><dd>A set of packages built together with one lock file and one output folder. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd></dl>
 <h2 class="sec" id="gloss-Z"><span class="n"></span>Z</h2>
-<dl class="terms"><dt>Zero-cost abstraction</dt><dd>A high-level feature that compiles to the same code you would write by hand. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd></dl>
+<dl class="terms"><dt>Zero-cost abstraction</dt><dd>A high-level feature that compiles to the same code you would write by hand. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>Zero-rated sale</dt><dd>A sale subject to VAT at 0%, such as an export. <a class="ref" href="#chapter-22-vat">Ch. 22</a></dd></dl>
 </article>
 <article class="sheet chapter" id="appendix-e-answers">
 <header class="opener">
@@ -8806,6 +9311,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 <ol class="answers"><li><p class="q">Why is timing a debug build misleading, and what does <code>black_box</code> prevent?</p><p>Debug builds skip optimisations and keep extra checks, so they can be many times slower than what ships. <code>black_box</code> stops the optimiser from seeing that a result is unused, or that an input is constant, and deleting or precomputing the work being measured.</p></li><li><p class="q">The lookup test was over 100 times faster with a <code>HashMap</code>. Was that a Rust optimisation?</p><p>No, an algorithmic one: each lookup became constant time instead of a scan through up to 10,000 entries. The same change would help as much in any language, which is why algorithms come first.</p></li><li><p class="q">Does an <code>unsafe</code> block turn off the borrow checker?</p><p>No. It only allows five specific operations (dereferencing raw pointers, calling unsafe functions, mutable statics, implementing unsafe traits, union fields). Every other check still applies.</p></li><li><p class="q">What makes <code>sum_at</code> a safe abstraction, and what would make it unsound?</p><p>It checks every position against the slice's length before any unchecked read, so no input from a caller can cause an out-of-bounds read. Removing or weakening that check (for example, checking only the first position) would let safe callers trigger undefined behaviour, making the function unsound.</p></li><li><p class="q">A program with an off-by-one raw pointer read passes all its tests. What can you do to find the bug?</p><p>Run the tests under Miri (<code>cargo +nightly miri test</code>), which checks every memory access and reports the out-of-bounds read and where the memory was allocated. Debug-build precondition checks catch some cases, such as <code>get_unchecked</code>, but not plain raw pointer reads.</p></li><li><p class="q">Design: the shop's receipt printer comes with a C library, <code>escpos.h</code>. How would you use it from the till?</p><p>Generate declarations from the header with <code>bindgen</code> in a small crate of its own (often named <code>escpos-sys</code>). On top, write a safe crate with a <code>Printer</code> type: it opens the device in its constructor, closes it in <code>Drop</code>, takes <code>&amp;str</code> and converts to C strings, and turns C error codes into a <code>Result</code>. The till only uses the safe crate; all the unsafe code and its <code>SAFETY</code> comments live in one reviewed place.</p></li></ol>
 <h2 class="sec" id="ans21"><span class="n">21</span><a href="#chapter-21-money">Money: centavos, rounding and why floats lose pesos</a></h2>
 <ol class="answers"><li><p class="q">Why is <code>Money</code>'s field private, when the type is only an <code>i64</code> inside?</p><p>So that every amount is made through a constructor that says what the number means (<code>centavos</code> or <code>pesos</code>), and every change goes through <code>money.rs</code>, where rounding and overflow are handled once and tested. Outside code can't slip in a raw number or adjust a total by hand.</p></li><li><p class="q">Why doesn't <code>Money + 5_000</code> compile, and why is that good?</p><p>Only <code>Add&lt;Money&gt;</code> is implemented. A bare number has no unit: it could be centavos, pesos or a quantity. Requiring <code>Money::pesos(50)</code> or <code>Money::centavos(5_000)</code> forces the writer to say which.</p></li><li><p class="q">What does <code>Money::centavos(5).mul_ratio(1, 2)</code> return, and <code>Money::centavos(-5).mul_ratio(1, 2)</code>?</p><p>3 centavos and −3 centavos: the exact results are ±2.5, and halves round away from zero.</p></li><li><p class="q">Why does <code>mul_ratio</code> multiply in <code>i128</code>?</p><p>The product of an amount and a numerator can exceed <code>i64</code> even when the final result fits. Doing the intermediate step in <code>i128</code> means only the final result is checked for range.</p></li><li><p class="q">Why does <code>parse</code> refuse <code>19.999</code> instead of rounding it?</p><p>An amount with fractions of a centavo in a price list or a payment is almost certainly a data error. Rounding it silently would hide the error and change the amount; refusing it tells the person to fix the source.</p></li><li><p class="q">Design: the shop wants to show prices in US dollars for tourists. What would you change, and what would you keep?</p><p>Keep <code>Money</code> for pesos and don't add a currency field to it, which would let pesos and dollars be added together. Add a separate type for the other currency (or a generic <code>Money&lt;Currency&gt;</code>) and an explicit conversion with a stated exchange rate and rounding, used only for display. The books stay in pesos.</p></li></ol>
+<h2 class="sec" id="ans22"><span class="n">22</span><a href="#chapter-22-vat">Philippine VAT in the type system</a></h2>
+<ol class="answers"><li><p class="q">How much VAT is inside a ₱85.00 ensaymada, and how much did the shop earn?</p><p>VAT = 85.00 × 12/112 = 9.107…, which rounds to ₱9.11; the shop earned ₱85.00 − ₱9.11 = ₱75.89.</p></li><li><p class="q">Why is the VAT in ₱150.00 not ₱18.00?</p><p>₱18.00 is 12% of ₱150.00, but ₱150.00 already includes the VAT. The VAT is 12% of the price before tax, which is 150/1.12 = ₱133.93, so the VAT is ₱16.07.</p></li><li><p class="q">Ten ₱1.00 items: why does per-line VAT come to ₱1.10 and per-invoice VAT to ₱1.07?</p><p>Each ₱1.00 contains 10.71 centavos of VAT, rounded up to 11 ten times: 110. The total, ₱10.00, contains 107.14 centavos, rounded once: 107. Rounding many small amounts separately accumulates error; rounding once doesn't.</p></li><li><p class="q">What does a non-VAT seller's invoice show, and how does the core make sure?</p><p>No VAT lines: no VATable sales, no VAT amount, no exempt or zero-rated split, and the TIN is labelled NON-VAT. In <code>breakdown</code>, the first <code>match</code> arm catches every line of a <code>NonVat</code> seller and puts nothing in the VAT categories; the renderer prints the breakdown only for VAT-registered sellers.</p></li><li><p class="q">Why keep old rule sets in the <code>RuleBook</code> instead of just updating the current one?</p><p>So that each sale is priced under the rules of its own date, a reprinted invoice matches the original, and a report over a period that spans a change applies each rule to its own sales. Updating in place would rewrite history.</p></li><li><p class="q">Design: the BIR changes a label on invoices for one year only, as RR 9-2025 did. How would you model it?</p><p>Add the label text to the rule set (for example a <code>vat_label</code> field), make a rule set effective on the start date with the new label and another effective on the end date with the old one, and have the renderer read the label from the rules in force on the invoice's date. No code path changes for the dates in between.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 1 · Rust from the Ground Up</span><span>by Jefrey Romel Tagunicar</span></footer>
