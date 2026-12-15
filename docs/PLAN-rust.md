@@ -2,7 +2,8 @@
 
 Status **2026-12-15**: **approved, nothing written yet.** The owner asked for a new series for learning Rust and building
 with it for the desktop and the web. Owner decisions (2026-12-15): four books, handbook chapters, Tauri + Leptos, and
-**no story: the running example is a fully working point-of-sale (POS) system** (§4). Still open: §8, decisions 6–8. Each book gets its own `docs/HANDOFF-rust-<n>-<key>.md` when writing starts.
+**no story: the running example is a fully working point-of-sale (POS) system** (§4), **with real double-entry
+accounting and the Philippine (BIR) tax and invoicing rules** (§4a, added the same day). Still open: §8, decisions 6–11. Each book gets its own `docs/HANDOFF-rust-<n>-<key>.md` when writing starts.
 
 ## 1. What the series is
 
@@ -24,10 +25,10 @@ and answers), so the build cost is mostly configuration.
 
 | Book | Title (working) | Chapters | Ends with |
 | --- | --- | --- | --- |
-| 1 | **Rust from the Ground Up** | ~20 | the POS core library (catalogue, cart, tax, payments, stock) and a `pos` command-line tool, tested |
-| 2 | **Rust on the Desktop** | ~16 | the till: a Tauri desktop app with barcode scanning, receipts and offline sales, packaged for three systems |
-| 3 | **Rust on the Web** | ~18 | the back office: an Axum API and a Leptos web app for products, stores, staff and reports, deployed |
-| 4 | **One Core, Every Screen** | ~10 | the capstone: tills sync with the server, one workspace, one CI pipeline |
+| 1 | **Rust from the Ground Up** | ~24 | the POS core library (catalogue, cart, Philippine VAT and statutory discounts, payments, stock, a double-entry ledger) and a `pos` command-line tool, tested |
+| 2 | **Rust on the Desktop** | ~21 | the till: a Tauri desktop app with barcode scanning, BIR-format invoices, X and Z readings, an electronic journal and offline sales, packaged for three systems |
+| 3 | **Rust on the Web** | ~24 | the back office: an Axum API and a Leptos web app for products, stores, staff, the general ledger, tax returns data and reports, deployed |
+| 4 | **One Core, Every Screen** | ~11 | the capstone: tills sync with the server, one workspace, one CI pipeline |
 
 ### Book 1 · Rust from the Ground Up
 
@@ -38,6 +39,7 @@ and answers), so the build cost is mostly configuration.
 | III · Abstractions | 9 Error handling (`Result`, `?`, thiserror, anyhow) · 10 Traits · 11 Generics · 12 Closures and iterators · 13 Smart pointers (`Box`, `Rc`, `RefCell`, `Arc`) |
 | IV · Real projects | 14 Modules, crates and workspaces · 15 Testing (unit, integration, doc tests, property tests) · 16 A command-line tool (clap, serde, files) · 17 Concurrency with threads and channels |
 | V · Async and beyond | 18 Async Rust and Tokio · 19 Talking to a database (SQLite with sqlx) · 20 Performance, unsafe and the FFI, honestly |
+| VI · Real rules in types | 21 Money: centavos, rounding and why floats lose pesos · 22 Philippine VAT in the type system: VATable, VAT-exempt and zero-rated sales, VAT-inclusive prices · 23 Statutory discounts: senior citizen, PWD, solo parent and athlete, and how they interact with VAT · 24 Double-entry bookkeeping in types: accounts, journal entries that must balance, a ledger that can't be edited |
 | Appendices | A Rust for JS/TS, Python, Java and C# programmers · B Reading compiler errors · C Toolchain and editor setup · D Glossary (generated) · E Answers (generated) |
 
 ### Book 2 · Rust on the Desktop
@@ -47,7 +49,8 @@ and answers), so the build cost is mostly configuration.
 | I · Choosing | 1 How desktop GUIs work (event loop, retained vs immediate mode, web view) · 2 The landscape: Tauri, egui, iced, Slint, gtk-rs, compared on one screen |
 | II · Tauri (main path) | 3 A first Tauri 2 app · 4 Commands: calling Rust from the UI · 5 State, events and background work · 6 Files, dialogs, tray and menus · 7 Local data (SQLite) and settings · 8 Security: capabilities and the IPC boundary |
 | III · Native Rust UI | 9 egui: a tool window in 200 lines · 10 Slint or iced: a fully native screen · 11 When to choose which |
-| IV · Shipping | 12 Icons, signing and notarising · 13 Installers for Windows, macOS and Linux · 14 Auto-update · 15 Crash reports and logs · 16 CI builds for three systems |
+| IV · A BIR-ready till | 12 The invoice: what the BIR requires on it, VAT breakdown lines, buyer details at ₱1,000 and over · 13 Serial numbers that never skip or repeat; voids and returns · 14 X and Z readings, the accumulated grand total and resets · 15 The electronic journal and keeping five years of it · 16 Registering a POS: machine identification, the acknowledgement certificate, and what a software vendor needs (described, not done) |
+| V · Shipping | 17 Icons, signing and notarising · 18 Installers for Windows, macOS and Linux · 19 Auto-update · 20 Crash reports and logs · 21 CI builds for three systems |
 
 ### Book 3 · Rust on the Web
 
@@ -55,14 +58,16 @@ and answers), so the build cost is mostly configuration.
 | --- | --- |
 | I · The server | 1 HTTP in Rust: Tokio, hyper and Axum · 2 Routing, extractors and JSON · 3 A database layer (Postgres with sqlx, migrations) · 4 Errors, validation and API design · 5 Sign-in, sessions and tokens · 6 Testing a web service · 7 Tracing and metrics |
 | II · Rust in the browser | 8 WebAssembly: what it is and is not · 9 wasm-bindgen and calling JS · 10 Leptos: components and signals · 11 Server functions and full-stack Leptos · 12 Forms, routing and state · 13 When to keep a JS front end and only ship Wasm modules |
-| III · Shipping | 14 Containers for Rust (small images, musl, cargo-chef) · 15 Deploying: a VM, a container platform, an edge Worker · 16 Configuration and secrets · 17 Load, profiling and tuning · 18 CI/CD for a Rust web app |
+| III · The books | 14 Chart of accounts and the general ledger · 15 Posting the till: sales, refunds, discounts, cash over and short, card settlements · 16 Inventory and cost of goods sold (weighted average) · 17 Closing a period: trial balance, income statement, balance sheet · 18 Tax returns data: quarterly VAT (2550Q) or percentage tax (2551Q), the summary list of sales, withholding certificates received · 19 Books of accounts, exports for the accountant, and the audit trail |
+| IV · Shipping | 20 Containers for Rust (small images, musl, cargo-chef) · 21 Deploying: a VM, a container platform, an edge Worker · 22 Configuration and secrets · 23 Load, profiling and tuning · 24 CI/CD for a Rust web app |
 
 ### Book 4 · One Core, Every Screen
 
 1 A workspace with a shared core crate · 2 Keeping the core free of I/O (ports and adapters, as in Series 1 Vol. 8) ·
 3 Sync: offline first on the desktop, online on the web · 4 One test suite for three front ends · 5 Versioning and
 releases · 6 Sharing types with TypeScript (ts-rs / specta) · 7 Mobile, briefly (Tauri mobile) · 8 Performance budget
-across targets · 9 One CI pipeline · 10 Capstone review: what you built, what to do next.
+across targets · 9 One CI pipeline · 10 Electronic invoicing: sending invoice data to the BIR when it is required · 11 Capstone
+review: what you built, what to do next.
 
 ## 3. Shape of a chapter
 
@@ -99,11 +104,57 @@ Working name **Tillpoint** (crates `pos-core`, `pos-cli`, `pos-till`, `pos-serve
 | Back office | products, prices, stores, staff and roles, sales and stock reports, CSV import/export | 3 |
 | Audit | every sale, refund, void and price change is an append-only event | 1, 3 |
 | Sync | tills push sales and pull catalogue changes; conflict rules; idempotent upload | 4 |
+| Philippine tax | VAT 12% with VATable, exempt and zero-rated lines; non-VAT shops on percentage tax; statutory discounts; tax rules as data with an effective date | 1, 2 |
+| BIR invoicing | invoice layout and wording, gap-free serials per machine, X and Z readings, accumulated grand total, electronic journal | 2 |
+| Accounting | double-entry general ledger, chart of accounts, automatic postings from the till, inventory at weighted average cost, period close, trial balance, income statement, balance sheet | 1, 3 |
+| Tax reports | the figures for quarterly VAT or percentage tax returns, summary list of sales, sales books; exports for the accountant | 3 |
 
 Card payments are simulated (no real payment provider, no card data stored); Book 2 says so and shows where a real
 terminal SDK would plug in. Example data: a small café-and-shop with two stores, about 60 products and three VAT rates,
-in `rust/fixtures/`. Facts the chapters rely on (prices, rates, store names) live in `docs/pos-reference.md`, in place
-of a casebook.
+in `rust/fixtures/`, priced in pesos. Facts the chapters rely on (prices, rates, store names, tax rules and their
+sources) live in `docs/pos-reference.md`, in place of a casebook.
+
+## 4a. Accounting and Philippine tax (owner, 2026-12-15)
+
+The owner asked for **real accounting and the Philippine tax requirements**. The money is pesos and centavos, the
+jurisdiction is the Philippines (BIR), and the books are proper double entry.
+
+**How it is built.** Tax rules are **data with an effective date**, not constants in code (`TaxRule { from, to, … }`),
+because they change: VAT labels changed for a year under RR 9-2025, and invoicing deadlines moved twice in 2024–25.
+The core computes a sale once; the invoice, the Z reading, the ledger postings and the tax reports all read that same
+result, so they can't disagree. Every posting is an immutable journal entry whose debits equal its credits (checked by
+the type system and by property tests); corrections are reversing entries, never edits.
+
+**What the app covers** (each to be checked against the BIR's own text before its chapter is written):
+
+| Rule | What the app does | Source to check |
+| --- | --- | --- |
+| VAT at 12%; VAT-registered vs non-VAT (percentage tax, 3%) | a shop is set up as one or the other; the invoice and reports follow | Tax Code (NIRC) §106–109, §116; registration threshold ₱3,000,000 |
+| Invoices replace official receipts for sales of goods and services | prints "Invoice" (never "Official Receipt"), with the VAT breakdown: VATable sales, VAT amount, VAT-exempt, zero-rated, total | RA 11976 (Ease of Paying Taxes Act), RR 7-2024, RR 11-2024 |
+| An invoice for each sale of ₱500 or more; smaller sales may go on a daily summary invoice | the till enforces it | NIRC §237 as amended by EOPT |
+| Buyer's name, address and TIN on the invoice for B2B sales of ₱1,000 or more | the till asks for them | RR 7-2024 |
+| Senior citizen and PWD: 20% discount and VAT exemption on covered goods and services; solo parent and national athlete discounts | discount rules with ID capture, the VAT-exempt base, and the report the shop needs to claim the discount as a deduction | RA 9994, RA 10754, RA 11861, RA 10699, RR 7-2010, RR 5-2017 |
+| POS machines must be registered; each has a machine identification number; Z readings, an accumulated grand total and an electronic journal | X/Z readings, a non-resettable grand total, a reset counter, an append-only e-journal | RR 11-2004, RMO 24-2023, RMC 72-2025 |
+| POS invoices count as paper invoices unless the system can send sales data electronically; e-invoicing for POS users deferred | an export in the shape of the e-invoicing data, ready for when it applies | RR 11-2025, RR 26-2025 |
+| Books and records kept for five years | retention settings and exports | NIRC §235 as amended by EOPT |
+
+**Honest limits, stated in the books.** A POS used for real sales must be **registered with the BIR**, and software
+sold to others needs accreditation; this app is a teaching system that follows the rules but is **not accredited**.
+Book 2 shows what registration involves; the reader does not do it. Rules are checked as of the writing date and every
+tax chapter carries that date and its sources; a freshness check is due every six months. The books are not tax
+advice: a CPA should check the reader's own set-up. Withholding (EWT received on B2B sales, Form 2307) is recorded, not
+calculated; payroll is out of scope.
+
+Sources read while planning (law-firm and BIR summaries; re-check the BIR text when writing):
+[RR 11-2025 (BIR)](https://bir-cdn.bir.gov.ph/BIR/pdf/RR%2011-2025.pdf) ·
+[RMO 24-2023 digest (BIR)](https://bir-cdn.bir.gov.ph/local/pdf/RMO%20No.%2024-2023%20Digest%20FINAL.pdf) ·
+[Grant Thornton on RR 7-2024](https://www.grantthornton.com.ph/insights/articles-and-updates1/lets-talk-tax/clarification-for-compliance-with-invoicing-requirements-bir-rr-no-7-2024/) ·
+[KPMG on registration and invoicing](https://kpmg.com/ph/en/home/insights/2024/07/compliance-an-update-to-registration-procedures-and-invoicing-requirements.html) ·
+[Forvis Mazars on EOPT invoicing](https://www.forvismazars.com/ph/en/insights/tax-alerts/ease-of-paying-taxes-act/vat-invoicing-requirements-eopt-act) ·
+[Reyes Tacandong on RR 11-2025](https://www.reyestacandong.com/bir-issuances-rr-no-11-2025/) ·
+[Reyes Tacandong on RR 9-2025](https://www.reyestacandong.com/bir-issuances-rr-no-9-2025/).
+Not yet confirmed: whether the e-invoicing deadline for POS users really is 31 Dec 2026 (one vendor guide says so;
+another source says it waits for separate regulations); the exact Z-reading and e-journal fields in force today.
 
 ## 5. Code lives in the repository
 
@@ -149,6 +200,10 @@ Still open (proposed defaults in brackets):
 6. **Code layout**: [`rust/` workspace with a git tag per build step] or a folder per step.
 7. **Order**: [Book 1 first, with a sample chapter for a look and voice check: ch. 5 Ownership and moves, using the cart].
 8. **Name**: [Tillpoint] for the POS system.
+9. **Where accounting goes**: [Parts inside Books 1–3 as above] or a fifth book, *The Books of Accounts in Rust*.
+10. **Jurisdiction**: [Philippines only, with tax rules as data so another country could be added] or a pluggable
+    second country from the start.
+11. **A CPA review** of the tax and accounting chapters before they are published: the owner's call on who.
 
 ## 9. Next steps
 
