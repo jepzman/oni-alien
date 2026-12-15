@@ -5808,7 +5808,7 @@ target/debug/pos-cli</code></pre>
 <thead><tr><th>Crate</th><th>Kind</th><th>Depends on</th><th>Book</th></tr></thead>
 <tbody>
 <tr><td><code>pos-core</code></td><td>library: money, VAT, cart, invoice</td><td>nothing outside the standard library</td><td>1</td></tr>
-<tr><td><code>pos-cli</code></td><td>binary: the <code>pos</code> command</td><td><code>pos-core</code> (and <code>clap</code> and <code>anyhow</code> once it grows, as in <a href="index.html#ch16">Chapter 16</a>)</td><td>1</td></tr>
+<tr><td><code>pos-cli</code></td><td>binary: the <code>pos</code> command</td><td><code>pos-core</code> (and <code>clap</code> and <code>anyhow</code> once it grows, as in <a href="#chapter-16-cli">Chapter 16</a>)</td><td>1</td></tr>
 <tr><td><code>pos-till</code></td><td>desktop app (Tauri)</td><td><code>pos-core</code></td><td>2</td></tr>
 <tr><td><code>pos-server</code>, <code>pos-web</code></td><td>web server and browser app</td><td><code>pos-core</code></td><td>3</td></tr>
 </tbody>
@@ -6269,12 +6269,412 @@ all doctests ran in 0.19s; merged doctests compilation took 0.17s</code></pre>
 
 
 </article>
+<article class="sheet chapter" id="chapter-16-cli">
+<header class="opener">
+  <p class="eyebrow">Part IV · Real projects</p>
+  <p class="chno">16</p>
+  <h1>A command-line tool</h1>
+  <p class="promise">The first program a shop owner can actually use: <code>till</code>, a command that checks barcodes and rings up a sale from a price list exported as a spreadsheet. It brings together almost everything so far, plus the crates every Rust command-line tool uses: <code>clap</code> for arguments and help text, <code>serde</code> and <code>csv</code> for reading files into structs, <code>serde_json</code> for writing them out, and <code>anyhow</code> for errors a person can understand, with exit codes a script can.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Define a command's arguments and subcommands with <code>clap</code>'s derive, and get <code>--help</code> for free.</li><li>Read CSV into structs, and write JSON, with <code>serde</code>.</li><li>Open files with errors that say which file and what went wrong.</li><li>Return the right exit code for success, failure and wrong usage.</li><li>Keep the logic in a library so it can be tested without a terminal.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-09-errors">Chapter 9</a> (errors, <code>anyhow</code>), <a href="#chapter-14-modules-and-crates">Chapter 14</a> (crates and dependencies) and <a href="#chapter-15-testing">Chapter 15</a> (tests).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>30 minutes: the <code>till</code> command</dd>
+      <dt>Code</dt><dd><code>rust/book1/ch16</code>, using <code>clap</code>, <code>serde</code>, <code>csv</code>, <code>serde_json</code> and <code>anyhow</code>; every output below was pasted from a real run</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">The shop's price list lives in a spreadsheet the owner keeps up to date. Before there's a desktop till (Book 2), a command that reads that spreadsheet, exported as CSV, and rings up a sale is already useful: to check prices, to test the core against real data, and as something a script can run every night. Here it is in use:</p>
+<pre class="output"><code>$ till --help
+The workshop till on the command line
+
+Usage: till &lt;COMMAND&gt;
+
+Commands:
+  check  Check a barcode&#x27;s check digit
+  ring   Ring up a sale against a price list
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+$ till ring --help
+Ring up a sale against a price list
+
+Usage: till ring [OPTIONS] --prices &lt;PRICES&gt; &lt;SCANS&gt;...
+
+Arguments:
+  &lt;SCANS&gt;...  What was scanned: BARCODE or BARCODE:QUANTITY
+
+Options:
+      --prices &lt;PRICES&gt;  The price list: a CSV file with barcode,name,price_centavos
+      --json             Print the receipt as JSON instead of text
+  -h, --help             Print help
+$ cat prices.csv
+barcode,name,price_centavos
+4801234567897,Ground coffee 250 g,39500
+4800001112223,&quot;Tablea, 100 g&quot;,12000
+$ till check 4801234567897
+4801234567897: valid
+$ till ring --prices prices.csv 4801234567897 4800001112223:2
+ 1 x Ground coffee 250 g    395.00
+ 2 x Tablea, 100 g          240.00
+TOTAL                       635.00
+$ till ring --prices prices.csv --json 4800001112223:2
+{
+  &quot;lines&quot;: [
+    {
+      &quot;name&quot;: &quot;Tablea, 100 g&quot;,
+      &quot;quantity&quot;: 2,
+      &quot;amount_centavos&quot;: 24000
+    }
+  ],
+  &quot;total_centavos&quot;: 24000
+}</code></pre>
+<p>(The finished workshop's command-line tool, <code>pos</code>, lives in <code>rust/crates/pos-cli</code>; this chapter's teaching version is called <code>till</code>.)</p>
+
+<h2 class="sec" id="s16-1"><span class="n">16.1</span>Arguments with clap</h2>
+<p>Parsing arguments by hand (<code>std::env::args()</code>, as <code>pos-cli</code> does for now) is fine for one flag and painful for ten. <span class="term">clap</span> turns a struct into a parser: each field is an argument, its type says how to parse it, and its doc comment becomes the help text.</p>
+<p class="code-title"><span>book1/ch16/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The workshop till on the command line.</span>
+<span class="m">#[derive(Parser)]</span>
+<span class="m">#[command(name = &quot;till&quot;, version)]</span>
+<span class="k">struct</span> Cli {
+    <span class="m">#[command(subcommand)]</span>
+    command: Command,
+}
+
+<span class="m">#[derive(Subcommand)]</span>
+<span class="k">enum</span> Command {
+    <span class="c">/// Check a barcode&#x27;s check digit</span>
+    Check {
+        <span class="c">/// The 13 digits under the stripes</span>
+        barcode: u64,
+    },
+    <span class="c">/// Ring up a sale against a price list</span>
+    Ring {
+        <span class="c">/// The price list: a CSV file with barcode,name,price_centavos</span>
+        <span class="m">#[arg(long)]</span>
+        prices: PathBuf,
+        <span class="c">/// Print the receipt as JSON instead of text</span>
+        <span class="m">#[arg(long)]</span>
+        json: bool,
+        <span class="c">/// What was scanned: BARCODE or BARCODE:QUANTITY</span>
+        <span class="m">#[arg(required = true)]</span>
+        scans: Vec&lt;String&gt;,
+    },
+}</code></pre>
+<ul>
+  <li><code>#[derive(Parser)]</code> on the top-level struct; <code>#[command(subcommand)]</code> on a field whose type is an enum makes each variant a subcommand: <code>till check</code>, <code>till ring</code>.</li>
+  <li>A field without <code>#[arg(long)]</code> is a positional argument; with it, an option like <code>--prices</code>. A <code>bool</code> option is a flag; a <code>Vec</code> takes several values; <code>PathBuf</code> is a file path.</li>
+  <li>The types do the checking: <code>till check twelve</code> is rejected by clap, because <code>barcode</code> is a <code>u64</code>, before your code runs.</li>
+</ul>
+<p>The <code>--help</code> output at the top of the chapter came entirely from these doc comments. Wrong usage gets a clear message and the conventional exit code 2 (see Section 16.4).</p>
+
+<h2 class="sec" id="s16-2"><span class="n">16.2</span>Reading CSV into structs with serde</h2>
+<p><span class="term">serde</span> (serialise and deserialise) is the standard way to turn Rust values into data formats and back. Derive <code>Deserialize</code> on a struct, and any format crate built on serde (<code>csv</code>, <code>serde_json</code>, TOML, YAML and dozens more) can fill it in, matching fields by name:</p>
+<p class="code-title"><span>book1/ch16/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// One row of the price list CSV: `barcode,name,price_centavos`.</span>
+<span class="m">#[derive(Debug, Clone, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> PriceRow {
+    <span class="k">pub</span> barcode: u64,
+    <span class="k">pub</span> name: String,
+    <span class="k">pub</span> price_centavos: i64,
+}
+
+<span class="c">/// What `till ring` prints, or writes as JSON with `--json`.</span>
+<span class="m">#[derive(Debug, Serialize, PartialEq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Receipt {
+    <span class="k">pub</span> lines: Vec&lt;ReceiptLine&gt;,
+    <span class="k">pub</span> total_centavos: i64,
+}
+
+<span class="m">#[derive(Debug, Serialize, PartialEq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> ReceiptLine {
+    <span class="k">pub</span> name: String,
+    <span class="k">pub</span> quantity: u32,
+    <span class="k">pub</span> amount_centavos: i64,
+}</code></pre>
+<p class="code-title"><span>book1/ch16/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Reads a price list from any reader: a file, standard input, or a string in a test.</span>
+<span class="k">pub</span> <span class="k">fn</span> load_prices(reader: <span class="k">impl</span> Read) -&gt; Result&lt;HashMap&lt;u64, PriceRow&gt;&gt; {
+    <span class="k">let</span> <span class="k">mut</span> prices = HashMap::new();
+    <span class="k">for</span> (i, row) <span class="k">in</span> csv::Reader::from_reader(reader).deserialize().enumerate() {
+        <span class="k">let</span> row: PriceRow = row.with_context(|| <span class="m">format!</span>(<span class="s">&quot;price list row {}&quot;</span>, i + 1))?;
+        prices.insert(row.barcode, row);
+    }
+    <span class="k">Ok</span>(prices)
+}</code></pre>
+<p><code>csv::Reader</code> reads the header line, then each row into a <code>PriceRow</code>, checking that the barcode is a <code>u64</code> and the price an <code>i64</code>. <code>load_prices</code> takes any <code>impl Read</code>, not a file name, so the program passes it an open file and the tests pass it a string's bytes. Going the other way, <code>Serialize</code> on <code>Receipt</code> is all <code>serde_json::to_string_pretty</code> needs to produce the <code>--json</code> output.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Describe the data once, as a Rust type, and let serde convert it to and from every format. Validation comes free: a row that doesn't fit the type is an error with the row and field in it.</p>
+</div>
+
+<h2 class="sec" id="s16-3"><span class="n">16.3</span>Ringing up, in the library</h2>
+<p>The logic sits in <code>src/lib.rs</code>, and <code>src/main.rs</code> only connects it to the terminal. A crate can have both: the library is <code>b1_ch16</code>, the binary <code>till</code>. That split is what lets the logic be tested without running a program and capturing its output.</p>
+<p class="code-title"><span>book1/ch16/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A scan as typed: `BARCODE` or `BARCODE:QUANTITY`.</span>
+<span class="k">pub</span> <span class="k">fn</span> parse_scan(scan: &amp;str) -&gt; Result&lt;(u64, u32)&gt; {
+    <span class="k">let</span> (code, quantity) = scan.split_once(&#x27;:&#x27;).unwrap_or((scan, <span class="s">&quot;1&quot;</span>));
+    <span class="k">let</span> code = code
+        .parse()
+        .with_context(|| <span class="m">format!</span>(<span class="s">&quot;{scan:?} is not a barcode&quot;</span>))?;
+    <span class="k">let</span> quantity = quantity
+        .parse()
+        .with_context(|| <span class="m">format!</span>(<span class="s">&quot;{scan:?} has a bad quantity&quot;</span>))?;
+    <span class="k">Ok</span>((code, quantity))
+}
+
+<span class="k">pub</span> <span class="k">fn</span> ring(prices: &amp;HashMap&lt;u64, PriceRow&gt;, scans: &amp;[String]) -&gt; Result&lt;Receipt&gt; {
+    <span class="k">if</span> scans.is_empty() {
+        <span class="m">bail!</span>(<span class="s">&quot;nothing to ring up&quot;</span>);
+    }
+    <span class="k">let</span> <span class="k">mut</span> lines = Vec::new();
+    <span class="k">for</span> scan <span class="k">in</span> scans {
+        <span class="k">let</span> (code, quantity) = parse_scan(scan)?;
+        <span class="k">let</span> <span class="k">Some</span>(row) = prices.get(&amp;code) <span class="k">else</span> {
+            <span class="m">bail!</span>(<span class="s">&quot;barcode {code} is not in the price list&quot;</span>);
+        };
+        lines.push(ReceiptLine {
+            name: row.name.clone(),
+            quantity,
+            amount_centavos: row.price_centavos * i64::from(quantity),
+        });
+    }
+    <span class="k">let</span> total_centavos = lines.iter().map(|line| line.amount_centavos).sum();
+    <span class="k">Ok</span>(Receipt {
+        lines,
+        total_centavos,
+    })
+}</code></pre>
+<p><code>split_once(':')</code> splits <code>4800001112223:2</code> into a barcode and a quantity; <code>unwrap_or((scan, "1"))</code> makes the quantity optional. Every failure carries context saying what was being parsed, in the style of <a href="#chapter-09-errors">Chapter 9</a>.</p>
+
+<h2 class="sec" id="s16-4"><span class="n">16.4</span>Errors and exit codes</h2>
+<p>A command-line tool has two audiences for its errors: the person reading the terminal, and the script that ran it. The person needs a message on standard error that says what went wrong and with what. The script needs the <span class="term">exit code</span>: 0 for success, anything else for failure. By convention 1 means "it failed", and 2 means "you used it wrong", which clap already returns for bad arguments.</p>
+<p class="code-title"><span>book1/ch16/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">fn</span> main() -&gt; ExitCode {
+    <span class="k">match</span> run(Cli::parse()) {
+        <span class="k">Ok</span>(code) =&gt; code,
+        <span class="k">Err</span>(error) =&gt; {
+            <span class="m">eprintln!</span>(<span class="s">&quot;till: {error:#}&quot;</span>);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+<span class="k">fn</span> run(cli: Cli) -&gt; Result&lt;ExitCode&gt; {
+    <span class="k">match</span> cli.command {
+        Command::Check { barcode } =&gt; {
+            <span class="k">let</span> ok = barcode_is_valid(barcode);
+            <span class="m">println!</span>(
+                <span class="s">&quot;{barcode}: {}&quot;</span>,
+                <span class="k">if</span> ok { <span class="s">&quot;valid&quot;</span> } <span class="k">else</span> { <span class="s">&quot;check digit is wrong&quot;</span> }
+            );
+            <span class="k">Ok</span>(<span class="k">if</span> ok {
+                ExitCode::SUCCESS
+            } <span class="k">else</span> {
+                ExitCode::FAILURE
+            })
+        }
+        Command::Ring {
+            prices,
+            json,
+            scans,
+        } =&gt; {
+            <span class="k">let</span> file =
+                File::open(&amp;prices).with_context(|| <span class="m">format!</span>(<span class="s">&quot;cannot open {}&quot;</span>, prices.display()))?;
+            <span class="k">let</span> receipt = ring(&amp;load_prices(file)?, &amp;scans)?;
+            <span class="k">if</span> json {
+                <span class="m">println!</span>(<span class="s">&quot;{}&quot;</span>, serde_json::to_string_pretty(&amp;receipt)?);
+            } <span class="k">else</span> {
+                <span class="k">for</span> line <span class="k">in</span> &amp;receipt.lines {
+                    <span class="m">println!</span>(
+                        <span class="s">&quot;{:&gt;2} x {:&lt;20} {:&gt;8}&quot;</span>,
+                        line.quantity,
+                        line.name,
+                        pesos(line.amount_centavos)
+                    );
+                }
+                <span class="m">println!</span>(<span class="s">&quot;{:&lt;25} {:&gt;8}&quot;</span>, <span class="s">&quot;TOTAL&quot;</span>, pesos(receipt.total_centavos));
+            }
+            <span class="k">Ok</span>(ExitCode::SUCCESS)
+        }
+    }
+}</code></pre>
+<p><code>main</code> returns an <code>ExitCode</code>. All the work happens in <code>run</code>, which returns an <code>anyhow::Result</code>, so <code>?</code> works everywhere inside it; <code>main</code> prints any error once, prefixed with the program's name, and turns it into exit code 1. Here is every way it fails:</p>
+<pre class="output"><code>$ till check 4801234567898; echo &quot;exit code $?&quot;
+4801234567898: check digit is wrong
+exit code 1
+$ till ring --prices prices.csv 4809876543217; echo &quot;exit code $?&quot;
+till: barcode 4809876543217 is not in the price list
+exit code 1
+$ till ring --prices prices.csv two; echo &quot;exit code $?&quot;
+till: &quot;two&quot; is not a barcode: invalid digit found in string
+exit code 1
+$ till ring --prices missing.csv 4801234567897; echo &quot;exit code $?&quot;
+till: cannot open missing.csv: No such file or directory (os error 2)
+exit code 1
+$ till ring --prices typed-by-hand.csv 4801234567897; echo &quot;exit code $?&quot;
+till: price list row 2: CSV deserialize error: record 2 (line: 3, byte: 68): field 2: invalid digit found in string
+exit code 1
+$ till ring --prices prices.csv; echo &quot;exit code $?&quot;
+error: the following required arguments were not provided:
+  &lt;SCANS&gt;...
+
+Usage: till ring --prices &lt;PRICES&gt; &lt;SCANS&gt;...
+
+For more information, try &#x27;--help&#x27;.
+exit code 2</code></pre>
+<p>Each message names the problem and the thing it's about: the barcode, the scan, the file, and for a price list typed by hand, the row, line and field (<code>120.00</code> isn't a whole number of centavos). Wrong usage, the last case, is clap's message and exit code 2.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: output for people and output for programs</p>
+<p>Errors go to standard error (<code>eprintln!</code>), results to standard output (<code>println!</code>), so that <code>till ring … &gt; receipt.txt</code> captures the receipt and still shows errors on screen. And once scripts parse your text output, changing its layout breaks them: offer a stable format such as <code>--json</code> for programs, and keep the text for people.</p>
+</div>
+<div class="box box-from">
+<p class="label">Coming from Python or JavaScript</p>
+<p>clap with derive is Python's <code>argparse</code> or <code>click</code>, or Node's <code>commander</code>, checked at compile time. The result is one executable with no interpreter to install: copy <code>target/release/till</code> to the shop's laptop and it runs.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 16 · The till command</p>
+<p><strong>You'll</strong> build <code>till check</code> and <code>till ring</code>, with a library for the logic, tests, and a binary for the terminal. <strong>Time:</strong> about 30 minutes. The finished code is <code>rust/book1/ch16</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Create the package and add the crates:</strong> <code>cargo new till</code>, then <code>cargo add clap --features derive</code>, <code>cargo add serde --features derive</code>, <code>cargo add csv serde_json anyhow</code>.</li>
+  <li><strong>Write <code>src/lib.rs</code></strong> (Sections 16.2–16.3), and test it with a CSV string instead of a file:
+<p class="code-title"><span>book1/ch16/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">const</span> CSV: &amp;str = <span class="s">&quot;barcode,name,price_centavos\n4801234567897,Ground coffee 250 g,39500\n&quot;</span>;
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> rings_up_from_a_csv_string() {
+    <span class="k">let</span> prices = load_prices(CSV.as_bytes()).unwrap();
+    <span class="k">let</span> receipt = ring(&amp;prices, &amp;[<span class="s">&quot;4801234567897:2&quot;</span>.to_string()]).unwrap();
+    <span class="m">assert_eq!</span>(receipt.total_centavos, 79_000);
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> unknown_barcodes_and_bad_scans_are_errors() {
+    <span class="k">let</span> prices = load_prices(CSV.as_bytes()).unwrap();
+    <span class="m">assert!</span>(ring(&amp;prices, &amp;[<span class="s">&quot;4809876543217&quot;</span>.to_string()]).is_err());
+    <span class="m">assert!</span>(parse_scan(<span class="s">&quot;two&quot;</span>).is_err());
+    <span class="m">assert_eq!</span>(parse_scan(<span class="s">&quot;11:3&quot;</span>).unwrap(), (11, 3));
+}</code></pre>
+<pre class="output"><code>
+running 2 tests
+test tests::rings_up_from_a_csv_string ... ok
+test tests::unknown_barcodes_and_bad_scans_are_errors ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s</code></pre>
+  </li>
+  <li><strong>Write <code>src/main.rs</code></strong> (Sections 16.1 and 16.4), make a <code>prices.csv</code>, and try every command in this chapter with <code>cargo run -- ring --prices prices.csv …</code> (everything after <code>--</code> goes to your program, not to Cargo).</li>
+  <li><strong>Install it</strong> with <code>cargo install --path .</code>, which builds a release binary and puts it in <code>~/.cargo/bin</code>, on your <code>PATH</code>. Now <code>till --help</code> works from anywhere.</li>
+  <li><strong>Break it on purpose.</strong> Rename the CSV header <code>price_centavos</code> to <code>price</code>. Read the error: serde names the missing field.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add <code>till ring --prices -</code> to read the price list from standard input (<code>std::io::stdin()</code> is also an <code>impl Read</code>). (2) Add a <code>--width</code> option for 32- and 42-column receipts, and reject other values with clap's <code>value_parser</code>. (3) Use <code>pos_core::render</code> from the workspace's real core to print a full BIR-format invoice.</p>
+
+<h2 class="sec" id="s16-5"><span class="n">16.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 16.1 · Common mistakes in command-line tools</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>All the logic in <code>main.rs</code></td><td>testing means running the program and reading its output</td><td>a library crate, and a thin <code>main</code></td></tr>
+<tr><td><code>unwrap</code> on file opening and parsing</td><td>a panic and a backtrace hint instead of a message</td><td><code>anyhow</code> with context, printed once in <code>main</code></td></tr>
+<tr><td>Errors printed to standard output</td><td>they end up in the file the user redirected to</td><td><code>eprintln!</code> for errors</td></tr>
+<tr><td>Exit code 0 after a failure</td><td>scripts carry on as if it worked</td><td>return a failure code; 2 for wrong usage</td></tr>
+<tr><td>Parsing numbers from CSV by hand</td><td>quoted fields with commas (<code>"Tablea, 100 g"</code>) break the parser</td><td>the <code>csv</code> crate with serde</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum16">
+  <h2 id="sum16">Summary</h2>
+  <ul>
+    <li><strong>clap</strong>'s derive turns a struct and an enum into arguments and subcommands, with help text from doc comments and type-checked values.</li>
+    <li><strong>serde</strong> derives conversion between Rust types and data formats; <code>csv</code> and <code>serde_json</code> read and write them.</li>
+    <li>Take <code>impl Read</code> rather than a file name, so code works with files, standard input and test strings.</li>
+    <li>Put logic in a library, keep <code>main</code> thin, and test the library.</li>
+    <li>Errors with context go to standard error; the <strong>exit code</strong> is 0 for success, 1 for failure, 2 for wrong usage.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>clap</dt><dd>The most used crate for parsing command-line arguments, with a derive that turns a struct into a parser.</dd>
+    <dt>Subcommand</dt><dd>A command within a command, such as <code>till ring</code>, modelled as an enum variant.</dd>
+    <dt>serde</dt><dd>The framework for serialising Rust values into data formats and deserialising them back.</dd>
+    <dt>Deserialize</dt><dd>The serde trait for building a Rust value from data such as a CSV row or JSON.</dd>
+    <dt>Exit code</dt><dd>The number a program returns to whatever ran it: 0 for success, non-zero for failure.</dd>
+    <dt>Standard error</dt><dd>The output stream for error messages, separate from standard output so the two can be redirected separately.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>How does clap know that <code>barcode</code> must be a number, and what happens if the user types <code>till check twelve</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>From the field's type, <code>u64</code>. clap tries to parse the argument as one, fails, prints an error saying the value is invalid, and exits with code 2, before any of your code runs.</p></details>
+    </li>
+    <li>
+      <p>Why does <code>load_prices</code> take <code>impl Read</code> instead of a path? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>So that the same function reads from a file, from standard input, or from a string in a test, without touching the disk. The caller decides where the bytes come from.</p></details>
+    </li>
+    <li>
+      <p>A nightly script runs <code>till ring …</code>. Why does it matter that a missing price list gives exit code 1 rather than 0? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Scripts decide what to do next from the exit code, not from reading messages. With 0, the script would carry on as if the sale was priced; with 1, it can stop, retry or alert someone.</p></details>
+    </li>
+    <li>
+      <p>What did serde do with the row <code>4800001112223,"Tablea, 100 g",120.00</code>, and why is its error message good? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>It split the quoted name correctly (the comma inside quotes is part of the name), then failed to parse <code>120.00</code> as an <code>i64</code>. The message gives the record, line, byte and field number, and the cause, so the owner can find and fix the cell.</p></details>
+    </li>
+    <li>
+      <p>Why print errors with <code>eprintln!</code> and receipts with <code>println!</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>They go to different streams. A user who runs <code>till ring … &gt; receipt.txt</code> gets only the receipt in the file and still sees errors on screen; a script can capture one without the other.</p></details>
+    </li>
+    <li>
+      <p>Design: the owner wants <code>till report sales.csv</code> to print the day's totals by payment method. What would you add, and where? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A <code>Report { sales: PathBuf }</code> variant in the <code>Command</code> enum; a <code>SaleRow</code> struct with <code>#[derive(Deserialize)]</code>; a library function <code>totals_by_method(impl Read) -&gt; Result&lt;BTreeMap&lt;String, i64&gt;&gt;</code> with tests; and in <code>run</code>, a new <code>match</code> arm that opens the file and prints the map. The compiler points at the <code>match</code> as soon as the variant exists.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The <a href="https://docs.rs/clap/latest/clap/_derive/index.html">clap derive tutorial and reference</a>.</li>
+    <li><a href="https://serde.rs">serde.rs</a>: the data model, attributes such as <code>rename</code> and <code>default</code>, and the list of formats.</li>
+    <li><a href="https://rust-cli.github.io/book/">Command Line Applications in Rust</a>, the Rust CLI working group's book.</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 121 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 127 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
 <p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-D">D</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-G">G</a> · <a href="#gloss-H">H</a> · <a href="#gloss-I">I</a> · <a href="#gloss-L">L</a> · <a href="#gloss-M">M</a> · <a href="#gloss-N">N</a> · <a href="#gloss-O">O</a> · <a href="#gloss-P">P</a> · <a href="#gloss-Q">Q</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-#">#</a> · <a href="#gloss-T">T</a> · <a href="#gloss-U">U</a> · <a href="#gloss-V">V</a> · <a href="#gloss-W">W</a> · <a href="#gloss-Z">Z</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
@@ -6282,11 +6682,11 @@ all doctests ran in 0.19s; merged doctests compilation took 0.17s</code></pre>
 <h2 class="sec" id="gloss-B"><span class="n"></span>B</h2>
 <dl class="terms"><dt>Borrowing</dt><dd>Making a reference to a value; the owner lends it and keeps ownership. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Borrowing rule</dt><dd>Any number of shared references or exactly one mutable reference at a time, and none outliving the value. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Box</dt><dd>A pointer to a single owned value on the heap. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>BTreeMap</dt><dd>A map that keeps its keys sorted. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-C"><span class="n"></span>C</h2>
-<dl class="terms"><dt>Capture</dt><dd>A closure's use of a variable from where it was written, by reference, mutable reference or value. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>Cargo</dt><dd>Rust's build tool and package manager. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>Centavo</dt><dd>One hundredth of a Philippine peso; the unit the POS stores money in. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Character boundary</dt><dd>A byte position in a string where a character starts; string slices must begin and end on one. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Check digit</dt><dd>A digit computed from the others so that most misreadings are detected. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Clone</dt><dd>The trait, and method, for making an explicit independent copy of a value, often with a heap allocation. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Closure</dt><dd>An anonymous function that can capture variables from its surroundings, written <code>|args| body</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>compile_fail</dt><dd>A documentation test that passes only if its code fails to compile. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>const</dt><dd>A named value fixed at compile time, with its type written out. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Consumer</dt><dd>An iterator method that runs the iterator to produce a result, such as <code>sum</code> or <code>collect</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>Copy</dt><dd>A marker trait for types whose values are duplicated bit for bit on assignment, leaving both usable. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Crate</dt><dd>The unit the compiler builds: a binary (an executable) or a library. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>crates.io</dt><dd>The public registry of Rust crates. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd></dl>
+<dl class="terms"><dt>Capture</dt><dd>A closure's use of a variable from where it was written, by reference, mutable reference or value. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>Cargo</dt><dd>Rust's build tool and package manager. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>Centavo</dt><dd>One hundredth of a Philippine peso; the unit the POS stores money in. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Character boundary</dt><dd>A byte position in a string where a character starts; string slices must begin and end on one. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Check digit</dt><dd>A digit computed from the others so that most misreadings are detected. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>clap</dt><dd>The most used crate for parsing command-line arguments, with a derive that turns a struct into a parser. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Clone</dt><dd>The trait, and method, for making an explicit independent copy of a value, often with a heap allocation. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Closure</dt><dd>An anonymous function that can capture variables from its surroundings, written <code>|args| body</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>compile_fail</dt><dd>A documentation test that passes only if its code fails to compile. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>const</dt><dd>A named value fixed at compile time, with its type written out. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Consumer</dt><dd>An iterator method that runs the iterator to produce a result, such as <code>sum</code> or <code>collect</code>. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>Copy</dt><dd>A marker trait for types whose values are duplicated bit for bit on assignment, leaving both usable. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Crate</dt><dd>The unit the compiler builds: a binary (an executable) or a library. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>crates.io</dt><dd>The public registry of Rust crates. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd></dl>
 <h2 class="sec" id="gloss-D"><span class="n"></span>D</h2>
-<dl class="terms"><dt>Dangling reference</dt><dd>A reference to memory that has been freed; Rust's compiler rejects every program that could create one. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd><dt>Deep copy</dt><dd>A copy that duplicates the heap data too, not only the pointer to it. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Default method</dt><dd>A trait method with a body, which implementations get for free and may override. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Dereference</dt><dd>Following a reference to the value it points to, written <code>*r</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Display</dt><dd>The standard trait for formatting a value for people with <code>{}</code>. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Documentation test</dt><dd>A code example in a doc comment that <code>cargo test</code> compiles and runs. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Drop</dt><dd>Ending a value's life when its owner goes out of scope; also the trait whose method runs at that moment. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Dynamic dispatch</dt><dd>Choosing which method implementation to call at run time, through a table of function pointers. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd></dl>
+<dl class="terms"><dt>Dangling reference</dt><dd>A reference to memory that has been freed; Rust's compiler rejects every program that could create one. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd><dt>Deep copy</dt><dd>A copy that duplicates the heap data too, not only the pointer to it. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Default method</dt><dd>A trait method with a body, which implementations get for free and may override. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Dereference</dt><dd>Following a reference to the value it points to, written <code>*r</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Deserialize</dt><dd>The serde trait for building a Rust value from data such as a CSV row or JSON. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Display</dt><dd>The standard trait for formatting a value for people with <code>{}</code>. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Documentation test</dt><dd>A code example in a doc comment that <code>cargo test</code> compiles and runs. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Drop</dt><dd>Ending a value's life when its owner goes out of scope; also the trait whose method runs at that moment. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Dynamic dispatch</dt><dd>Choosing which method implementation to call at run time, through a table of function pointers. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd></dl>
 <h2 class="sec" id="gloss-E"><span class="n"></span>E</h2>
-<dl class="terms"><dt>EAN-13</dt><dd>The 13-digit retail barcode; the last digit is a check digit computed from the first twelve. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Edition</dt><dd>A set of language changes a project opts into (2015, 2018, 2021, 2024); crates of different editions work together. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>Elision rules</dt><dd>The three rules by which the compiler fills in lifetimes that aren't written. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd><dt>Entry API</dt><dd>The <code>entry(key)</code> method of maps, which gives access to a key's slot whether or not it's filled. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Enum</dt><dd>A type whose value is exactly one of a fixed list of variants. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Error source</dt><dd>The underlying error that caused another, linked so the whole chain can be reported. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Error type</dt><dd>A type describing what went wrong; it implements <code>std::error::Error</code> and <code>Display</code>. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Exhaustive</dt><dd>Covering every possible value; required of every <code>match</code>. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Expression</dt><dd>Code that produces a value, such as <code>a * b</code> or a block whose last line has no semicolon. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd></dl>
+<dl class="terms"><dt>EAN-13</dt><dd>The 13-digit retail barcode; the last digit is a check digit computed from the first twelve. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Edition</dt><dd>A set of language changes a project opts into (2015, 2018, 2021, 2024); crates of different editions work together. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>Elision rules</dt><dd>The three rules by which the compiler fills in lifetimes that aren't written. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd><dt>Entry API</dt><dd>The <code>entry(key)</code> method of maps, which gives access to a key's slot whether or not it's filled. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Enum</dt><dd>A type whose value is exactly one of a fixed list of variants. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Error source</dt><dd>The underlying error that caused another, linked so the whole chain can be reported. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Error type</dt><dd>A type describing what went wrong; it implements <code>std::error::Error</code> and <code>Display</code>. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Exhaustive</dt><dd>Covering every possible value; required of every <code>match</code>. <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Exit code</dt><dd>The number a program returns to whatever ran it: 0 for success, non-zero for failure. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Expression</dt><dd>Code that produces a value, such as <code>a * b</code> or a block whose last line has no semicolon. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd></dl>
 <h2 class="sec" id="gloss-F"><span class="n"></span>F</h2>
 <dl class="terms"><dt>Feature</dt><dd>An optional part of a crate, switched on in the dependency line. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd><dt>Fn, FnMut, FnOnce</dt><dd>The traits for closures that only read, that change, or that consume what they captured. <a class="ref" href="#chapter-12-closures-and-iterators">Ch. 12</a></dd><dt>From</dt><dd>The standard trait for converting one type into another; implementing it provides <code>Into</code>. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd></dl>
 <h2 class="sec" id="gloss-G"><span class="n"></span>G</h2>
@@ -6310,7 +6710,7 @@ all doctests ran in 0.19s; merged doctests compilation took 0.17s</code></pre>
 <h2 class="sec" id="gloss-R"><span class="n"></span>R</h2>
 <dl class="terms"><dt>RAII</dt><dd>Resource acquisition is initialisation: tying a resource's release to the end of its owner's life. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Range</dt><dd>A sequence of values written <code>a..b</code> (excluding <code>b</code>) or <code>a..=b</code> (including it). <a class="ref" href="#chapter-03-control-flow">Ch. 3</a></dd><dt>Rc</dt><dd>A reference-counted pointer for shared, read-only ownership within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Re-export</dt><dd>Making an item available under another path with <code>pub use</code>. <a class="ref" href="#chapter-14-modules-and-crates">Ch. 14</a></dd><dt>RefCell</dt><dd>A container that provides interior mutability within one thread. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Reference</dt><dd>A pointer to a value that doesn't own it, written <code>&amp;T</code> or <code>&amp;mut T</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Reference counting</dt><dd>Tracking how many owners share a value, and freeing it when the count reaches zero. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Required method</dt><dd>A trait method without a body, which every implementation must provide. <a class="ref" href="#chapter-10-traits">Ch. 10</a></dd><dt>Result</dt><dd>The standard enum <code>Ok(T)</code> or <code>Err(E)</code>, returned by functions that can fail. <a class="ref" href="#chapter-09-errors">Ch. 9</a></dd><dt>Rust</dt><dd>A compiled, statically typed systems language that is memory-safe without a garbage collector. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rust-analyzer</dt><dd>The language server that gives editors Rust errors, types and completion as you type. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd><dt>rustup</dt><dd>The official installer and manager for Rust toolchains, components and targets. <a class="ref" href="#chapter-01-why-rust">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
-<dl class="terms"><dt>Scope</dt><dd>The region of code, usually a block, in which a variable exists. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Shadowing</dt><dd>Declaring a new variable with the same name as an earlier one, which it hides from then on. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Shared reference</dt><dd>An <code>&amp;T</code>: many may exist at once; none may change the value. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>should_panic</dt><dd>An attribute for a test that passes only if the code panics. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Shrinking</dt><dd>Reducing a failing generated input to the simplest one that still fails. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Slice</dt><dd>A reference to a run of elements in a collection, such as <code>&amp;[Line]</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Smart pointer</dt><dd>A type that points to data it owns and adds behaviour, such as <code>Box</code>, <code>Rc</code>, <code>String</code> and <code>Vec</code>. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Stack</dt><dd>Memory for each function's local, fixed-size values; freed all at once when the function returns. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Statement</dt><dd>Code that does something and produces no value; ends with a semicolon. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>String slice</dt><dd>An <code>&amp;str</code>: borrowed UTF-8 text, owned by a <code>String</code> or built into the program. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Struct</dt><dd>A type made of named fields. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Struct update syntax</dt><dd><code>..other</code> at the end of a struct expression: take the remaining fields from <code>other</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd></dl>
+<dl class="terms"><dt>Scope</dt><dd>The region of code, usually a block, in which a variable exists. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>serde</dt><dd>The framework for serialising Rust values into data formats and deserialising them back. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Shadowing</dt><dd>Declaring a new variable with the same name as an earlier one, which it hides from then on. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>Shared reference</dt><dd>An <code>&amp;T</code>: many may exist at once; none may change the value. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>should_panic</dt><dd>An attribute for a test that passes only if the code panics. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Shrinking</dt><dd>Reducing a failing generated input to the simplest one that still fails. <a class="ref" href="#chapter-15-testing">Ch. 15</a></dd><dt>Slice</dt><dd>A reference to a run of elements in a collection, such as <code>&amp;[Line]</code>. <a class="ref" href="#chapter-06-borrowing">Ch. 6</a></dd><dt>Smart pointer</dt><dd>A type that points to data it owns and adds behaviour, such as <code>Box</code>, <code>Rc</code>, <code>String</code> and <code>Vec</code>. <a class="ref" href="#chapter-13-smart-pointers">Ch. 13</a></dd><dt>Stack</dt><dd>Memory for each function's local, fixed-size values; freed all at once when the function returns. <a class="ref" href="#chapter-05-ownership">Ch. 5</a></dd><dt>Standard error</dt><dd>The output stream for error messages, separate from standard output so the two can be redirected separately. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd><dt>Statement</dt><dd>Code that does something and produces no value; ends with a semicolon. <a class="ref" href="#chapter-02-values-and-types">Ch. 2</a></dd><dt>String slice</dt><dd>An <code>&amp;str</code>: borrowed UTF-8 text, owned by a <code>String</code> or built into the program. <a class="ref" href="#chapter-08-strings-and-collections">Ch. 8</a></dd><dt>Struct</dt><dd>A type made of named fields. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Struct update syntax</dt><dd><code>..other</code> at the end of a struct expression: take the remaining fields from <code>other</code>. <a class="ref" href="#chapter-04-structs-and-enums">Ch. 4</a></dd><dt>Subcommand</dt><dd>A command within a command, such as <code>till ring</code>, modelled as an enum variant. <a class="ref" href="#chapter-16-cli">Ch. 16</a></dd></dl>
 <h2 class="sec" id="gloss-#"><span class="n"></span>#</h2>
 <dl class="terms"><dt>'static</dt><dd>The lifetime of the whole program run; the lifetime of string literals. <a class="ref" href="#chapter-07-lifetimes">Ch. 7</a></dd></dl>
 <h2 class="sec" id="gloss-T"><span class="n"></span>T</h2>
@@ -6361,6 +6761,8 @@ all doctests ran in 0.19s; merged doctests compilation took 0.17s</code></pre>
 <ol class="answers"><li><p class="q">Where does the compiler look for the code of <code>mod barcode;</code> written in <code>src/catalogue.rs</code>?</p><p>In <code>src/catalogue/barcode.rs</code> (or the older layout, <code>src/catalogue/barcode/mod.rs</code>).</p></li><li><p class="q">Why does making <code>Catalogue::by_barcode</code> private matter, beyond tidiness?</p><p>It guarantees the catalogue's rule that every barcode in it is valid: the only way to insert is <code>add</code>, which checks the check digit. With a public field any code could insert a misread barcode, and every reader would have to re-check.</p></li><li><p class="q"><code>pub</code>, <code>pub(crate)</code> or private: (a) <code>Pesos</code>; (b) the rounding helper used by <code>money</code> and <code>vat</code>; (c) a cache field inside the catalogue?</p><p>(a) <code>pub</code>: users need it. (b) <code>pub(crate)</code>: shared inside the crate, not part of the API. (c) Private: only the catalogue's own methods should touch it.</p></li><li><p class="q">What does <code>pub use catalogue::Barcode;</code> in <code>lib.rs</code> change for users of the crate?</p><p>They can write <code>mycrate::Barcode</code> instead of the longer path, and the crate can later move <code>Barcode</code> to another module without breaking them, as long as the re-export stays.</p></li><li><p class="q"><code>Cargo.toml</code> says <code>serde = "1"</code>. Which version is used, and when does it change?</p><p>The one recorded in <code>Cargo.lock</code>, which Cargo chose as the newest 1.x when it first resolved. It changes only when you run <code>cargo update</code> (or change the requirement), never by itself between builds.</p></li><li><p class="q">Design: why put the till, the website and the command-line tool in one workspace with a shared <code>pos-core</code>, instead of three separate repositories that each copy the core?</p><p>One copy of the VAT and invoice rules, so they can't drift apart; a change to the core is compiled and tested against every user at once; one lock file means the three apps use the same dependency versions; and one <code>target/</code> means shared code is compiled once.</p></li></ol>
 <h2 class="sec" id="ans15"><span class="n">15</span><a href="#chapter-15-testing">Testing</a></h2>
 <ol class="answers"><li><p class="q">Where do unit tests and integration tests live, and what can each see?</p><p>Unit tests: in a <code>#[cfg(test)]</code> module inside the source file; they see everything in the module, private items included. Integration tests: in <code>tests/*.rs</code>; each is a separate crate and sees only the public API.</p></li><li><p class="q">Why is "the parts add up to the bill" a better test than "each of three people pays 33,333"?</p><p>The second encodes a wrong answer as correct: it passes while a centavo goes missing. The first states the rule the shop actually cares about, and fails for every split that loses or invents money.</p></li><li><p class="q">What does a <code>compile_fail</code> documentation test prove, and what is its weakness?</p><p>That some misuse of the API is rejected by the compiler, such as a negative number of people. Its weakness: it passes for any compile error, including a typo in the example, so it must be kept small and checked by hand once.</p></li><li><p class="q">Read this failure: "assertion `left == right` failed: parts were [33333, 33333, 33333] / left: 99999 / right: 100000". What's wrong, and where would you look?</p><p>The split loses one centavo: three equal shares of 33,333 add up to 99,999, not 100,000. Look at how the function handles the remainder of the division; it's being dropped instead of given to someone.</p></li><li><p class="q">Write the property, in words, that a VAT breakdown on an invoice must satisfy.</p><p>For every VAT-inclusive total, VATable sales (net) plus the VAT amount equals the total exactly, and the VAT is within one centavo of the total × 12/112. As a <code>proptest</code>: generate totals, compute both parts, assert the sum and the bound.</p></li><li><p class="q">What does shrinking add to a property test's report?</p><p>Instead of the random, often huge input that first failed, it reports the smallest, simplest input that still fails, which usually points straight at the edge case (zero, one, a remainder of one) that the code mishandles.</p></li></ol>
+<h2 class="sec" id="ans16"><span class="n">16</span><a href="#chapter-16-cli">A command-line tool</a></h2>
+<ol class="answers"><li><p class="q">How does clap know that <code>barcode</code> must be a number, and what happens if the user types <code>till check twelve</code>?</p><p>From the field's type, <code>u64</code>. clap tries to parse the argument as one, fails, prints an error saying the value is invalid, and exits with code 2, before any of your code runs.</p></li><li><p class="q">Why does <code>load_prices</code> take <code>impl Read</code> instead of a path?</p><p>So that the same function reads from a file, from standard input, or from a string in a test, without touching the disk. The caller decides where the bytes come from.</p></li><li><p class="q">A nightly script runs <code>till ring …</code>. Why does it matter that a missing price list gives exit code 1 rather than 0?</p><p>Scripts decide what to do next from the exit code, not from reading messages. With 0, the script would carry on as if the sale was priced; with 1, it can stop, retry or alert someone.</p></li><li><p class="q">What did serde do with the row <code>4800001112223,"Tablea, 100 g",120.00</code>, and why is its error message good?</p><p>It split the quoted name correctly (the comma inside quotes is part of the name), then failed to parse <code>120.00</code> as an <code>i64</code>. The message gives the record, line, byte and field number, and the cause, so the owner can find and fix the cell.</p></li><li><p class="q">Why print errors with <code>eprintln!</code> and receipts with <code>println!</code>?</p><p>They go to different streams. A user who runs <code>till ring … &gt; receipt.txt</code> gets only the receipt in the file and still sees errors on screen; a script can capture one without the other.</p></li><li><p class="q">Design: the owner wants <code>till report sales.csv</code> to print the day's totals by payment method. What would you add, and where?</p><p>A <code>Report { sales: PathBuf }</code> variant in the <code>Command</code> enum; a <code>SaleRow</code> struct with <code>#[derive(Deserialize)]</code>; a library function <code>totals_by_method(impl Read) -&gt; Result&lt;BTreeMap&lt;String, i64&gt;&gt;</code> with tests; and in <code>run</code>, a new <code>match</code> arm that opens the file and prints the map. The compiler points at the <code>match</code> as soon as the variant exists.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 1 · Rust from the Ground Up</span><span>by Jefrey Romel Tagunicar</span></footer>
