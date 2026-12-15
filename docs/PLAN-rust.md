@@ -290,6 +290,9 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   system needing Slint's commercial licence. Fixes found on the way: snapshot copies must get fresh mtimes (cargo
   reused another chapter's build script), session restores use `cp` not `mv`, and eframe's `system_fonts` feature
   is off (its fontique enables fontconfig's dlopen API, breaking Slint's fontique when both build together).
+- Ch. 11 (choosing): `rust/book2/ch11/measure.sh` writes `out/ch11-measurements.txt` (not part of rust_outputs'
+  --check: timings vary). Measured in the container with software rendering; the chapter says so. Decision: the
+  till stays on Tauri (document-like screens in Part IV, web skills for Books 3–4, installed on PCs).
 
 ### How a Rust Workshop chapter is built
 
