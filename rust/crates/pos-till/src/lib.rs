@@ -5,9 +5,11 @@ use std::time::Duration;
 
 use pos_core::Invoice;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
+pub mod store;
 pub mod till;
+use store::Store;
 use till::{CartView, CheckoutView, ProductView, Till, TillError};
 
 // ANCHOR: command_error
@@ -39,6 +41,16 @@ pub enum ErrorKind {
     BadQuantity,
     EmptySale,
     InvoiceRefused,
+    Storage,
+}
+
+impl CommandError {
+    fn storage(error: sqlx::Error) -> CommandError {
+        CommandError {
+            kind: ErrorKind::Storage,
+            message: format!("the till's database failed: {error}"),
+        }
+    }
 }
 
 impl From<TillError> for CommandError {
@@ -126,11 +138,16 @@ pub enum PrinterEvent {
 async fn checkout(
     app: AppHandle,
     till: State<'_, Mutex<Till>>,
+    store: State<'_, Store>,
 ) -> Result<CheckoutView, CommandError> {
     let (invoice, view) = {
         let mut till = till.lock().expect("till state poisoned");
         till.checkout(9, 42)? // the till uses Book 1's sample date until chapter 12 gives it a clock
     }; // the lock is released here, before anything slow happens
+    store
+        .save_sale(&invoice, &view.receipt)
+        .await
+        .map_err(CommandError::storage)?; // saved before we say "done"
     tauri::async_runtime::spawn_blocking(move || print_receipt(&app, &invoice));
     Ok(view)
 }
@@ -149,10 +166,51 @@ fn print_receipt(app: &AppHandle, invoice: &Invoice) {
 }
 // ANCHOR_END: checkout
 
+// ANCHOR: summary
+/// Today's sales so far, for the till's header.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
+pub struct DaySummary {
+    /// A count, so a u32: ts-rs would make an i64 a TypeScript `bigint`, but JSON delivers plain numbers.
+    pub sales: u32,
+    pub total: String,
+}
+
+#[tauri::command]
+async fn day_summary(store: State<'_, Store>) -> Result<DaySummary, CommandError> {
+    let (sales, total) = store
+        .day_summary("2026-12-15")
+        .await
+        .map_err(CommandError::storage)?;
+    Ok(DaySummary {
+        sales: u32::try_from(sales).unwrap_or(u32::MAX),
+        total: total.to_string(),
+    })
+}
+// ANCHOR_END: summary
+
 // ANCHOR: run
 pub fn run() {
     tauri::Builder::default()
-        .manage(Mutex::new(Till::new()))
+        .setup(|app| {
+            // The database lives in the app's own data folder, named after its identifier.
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let url = format!("sqlite://{}", dir.join("till.db").display());
+            let (store, catalogue, next) = tauri::async_runtime::block_on(async {
+                let store = Store::open(&url).await?;
+                let catalogue = store.catalogue().await?;
+                let next = store.next_invoice_number(1_024).await?;
+                Ok::<_, sqlx::Error>((store, catalogue, next))
+            })?;
+            app.manage(Mutex::new(Till::from_parts(catalogue, next)));
+            app.manage(store);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             catalogue,
             add_to_cart,
@@ -160,7 +218,8 @@ pub fn run() {
             set_quantity,
             remove_line,
             clear_cart,
-            checkout
+            checkout,
+            day_summary
         ])
         .run(tauri::generate_context!())
         .expect("error while running the till");
@@ -182,4 +241,22 @@ mod tests {
         );
     }
     // ANCHOR_END: error_test
+
+    // ANCHOR: store_test
+    #[tokio::test]
+    async fn sales_survive_in_the_store() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        assert_eq!(store.catalogue().await.unwrap().len(), 6); // seeded on first open
+        assert_eq!(store.next_invoice_number(1_024).await.unwrap(), 1_024);
+
+        let mut till = Till::from_parts(store.catalogue().await.unwrap(), 1_024);
+        till.add(0).unwrap();
+        let (invoice, view) = till.checkout(9, 42).unwrap();
+        store.save_sale(&invoice, &view.receipt).await.unwrap();
+
+        assert_eq!(store.next_invoice_number(1_024).await.unwrap(), 1_025);
+        let (sales, total) = store.day_summary("2026-12-15").await.unwrap();
+        assert_eq!((sales, total.to_string()), (1, "150.00".to_string()));
+    }
+    // ANCHOR_END: store_test
 }

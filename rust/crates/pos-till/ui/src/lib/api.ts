@@ -6,10 +6,11 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { CartView } from "./bindings/CartView";
 import type { CheckoutView } from "./bindings/CheckoutView";
 import type { CommandError } from "./bindings/CommandError";
+import type { DaySummary } from "./bindings/DaySummary";
 import type { PrinterEvent } from "./bindings/PrinterEvent";
 import type { ProductView } from "./bindings/ProductView";
 
-export type { CartView, CheckoutView, CommandError, PrinterEvent, ProductView };
+export type { CartView, CheckoutView, CommandError, DaySummary, PrinterEvent, ProductView };
 
 export const catalogue = () => invoke<ProductView[]>("catalogue");
 export const addToCart = (id: number) => invoke<CartView>("add_to_cart", { id });
@@ -19,6 +20,7 @@ export const setQuantity = (index: number, quantity: number) =>
 export const removeLine = (index: number) => invoke<CartView>("remove_line", { index });
 export const clearCart = () => invoke<CartView>("clear_cart");
 export const checkout = () => invoke<CheckoutView>("checkout");
+export const daySummary = () => invoke<DaySummary>("day_summary");
 
 /** Calls `handler` for every "printer" event from Rust; returns the function that stops listening. */
 export const onPrinter = (handler: (event: PrinterEvent) => void): Promise<UnlistenFn> =>

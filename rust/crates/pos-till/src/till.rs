@@ -93,7 +93,7 @@ pub enum TillError {
 // ANCHOR_END: errors
 
 struct Product {
-    barcode: &'static str,
+    barcode: String,
     line: Line,
 }
 
@@ -117,32 +117,45 @@ pub struct Till {
 }
 
 impl Till {
-    pub fn new() -> Till {
-        use TaxTreatment::*;
-        let product = |barcode, name, price, treatment, discountable| Product {
-            barcode,
-            line: line(name, 1, price, treatment, discountable),
-        };
-        let catalogue = vec![
-            product("4801000000016", "Cappuccino 12 oz", "150", Vatable, true),
-            product("4801000000023", "Iced coffee 16 oz", "165", Vatable, true),
-            product("4801000000030", "Ensaymada, ube", "85", Vatable, true),
-            product("4801000000047", "Pandesal, 10 pcs", "50", Vatable, true),
-            product("4802000000051", "Lakatan bananas, kg", "120", Exempt, true),
-            product(
-                "4801000000061",
-                "Ground coffee 250 g",
-                "395",
-                Vatable,
-                false,
-            ),
-        ];
+    /// A till with the given catalogue (barcode and a line of one, in button order), numbering invoices from `next_invoice`.
+    pub fn from_parts(catalogue: Vec<(String, Line)>, next_invoice: u64) -> Till {
         Till {
-            catalogue,
+            catalogue: catalogue
+                .into_iter()
+                .map(|(barcode, line)| Product { barcode, line })
+                .collect(),
             cart: Vec::new(),
             shop: shop(VatStatus::VatRegistered),
-            series: InvoiceSeries::starting_at(1_024),
+            series: InvoiceSeries::starting_at(next_invoice),
         }
+    }
+
+    /// The sample catalogue, for tests and for a till without a database.
+    pub fn new() -> Till {
+        use TaxTreatment::*;
+        let product = |barcode: &str, name, price, treatment, discountable| {
+            (
+                barcode.to_string(),
+                line(name, 1, price, treatment, discountable),
+            )
+        };
+        Till::from_parts(
+            vec![
+                product("4801000000016", "Cappuccino 12 oz", "150", Vatable, true),
+                product("4801000000023", "Iced coffee 16 oz", "165", Vatable, true),
+                product("4801000000030", "Ensaymada, ube", "85", Vatable, true),
+                product("4801000000047", "Pandesal, 10 pcs", "50", Vatable, true),
+                product("4802000000051", "Lakatan bananas, kg", "120", Exempt, true),
+                product(
+                    "4801000000061",
+                    "Ground coffee 250 g",
+                    "395",
+                    Vatable,
+                    false,
+                ),
+            ],
+            1_024,
+        )
     }
 
     pub fn catalogue(&self) -> Vec<ProductView> {
@@ -154,7 +167,7 @@ impl Till {
                 name: p.line.description.clone(),
                 price: p.line.unit_price.to_string(),
                 vat_marker: p.line.treatment.marker(),
-                barcode: p.barcode.to_string(),
+                barcode: p.barcode.clone(),
             })
             .collect()
     }

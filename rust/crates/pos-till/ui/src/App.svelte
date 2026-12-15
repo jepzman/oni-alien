@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import {
-    addToCart, asCommandError, catalogue, checkout, clearCart, onPrinter, removeLine, scan, setQuantity,
-    type CartView, type CheckoutView, type CommandError, type PrinterEvent, type ProductView,
+    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, onPrinter, removeLine, scan, setQuantity,
+    type CartView, type CheckoutView, type CommandError, type DaySummary, type PrinterEvent, type ProductView,
   } from "./lib/api";
 
   let products = $state<ProductView[]>([]);
@@ -11,6 +11,7 @@
   let typed = $state("");
   let receipt = $state<CheckoutView | null>(null);
   let printer = $state<PrinterEvent | null>(null);
+  let today = $state<DaySummary | null>(null);
   let scanBox: HTMLInputElement;
   let stopListening: (() => void) | undefined;
 
@@ -19,6 +20,7 @@
     stopListening = await onPrinter((event) => (printer = event)); // Rust pushes; the page just shows it
     products = await catalogue();
     cart = await clearCart();
+    today = await daySummary(); // from the database: survives a restart
     scanBox.focus();
   });
   onDestroy(() => stopListening?.());
@@ -27,8 +29,9 @@
   // ANCHOR: pay
   async function pay() {
     try {
-      receipt = await checkout(); // returns at once: printing carries on in the background
+      receipt = await checkout(); // returns once the sale is saved; printing carries on in the background
       cart = await clearCart();
+      today = await daySummary();
       problem = null;
     } catch (error) {
       problem = asCommandError(error);
@@ -60,6 +63,9 @@
 
 <main>
   <section class="products">
+    {#if today}
+      <p class="today">Today: {today.sales} {today.sales === 1 ? "sale" : "sales"} · ₱{today.total}</p>
+    {/if}
     <h1>Kape't Tinapay
       {#if printer}
         <span class="printer {printer.status}">
@@ -149,6 +155,7 @@
   dd { margin: 0; text-align: right; }
   .clear { margin-top: 12px; padding: 12px; font: inherit; border: 0; border-radius: 8px; background: #c2571a; color: #fff; }
   .empty { color: #b3a898; }
+  .today { margin: 0 0 4px; font-size: 13px; color: #5c544c; }
   .printer { margin-left: 12px; font-size: 13px; font-weight: 600; padding: 4px 10px; border-radius: 999px; vertical-align: middle; }
   .printer.printing { background: #fff4c2; color: #5a4a00; }
   .printer.printed { background: #e3f1e7; color: #2b6e45; }

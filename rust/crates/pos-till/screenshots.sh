@@ -2,7 +2,8 @@
 # Screenshots of the real till for Book 2, taken on a virtual display (Xvfb) with real clicks and keystrokes (xdotool).
 #   bash crates/pos-till/screenshots.sh OUT_DIR SCENARIO      e.g.  screenshots.sh content/rust/desktop/img ch04
 # Each scenario writes OUT_DIR/<scenario>-*.png. Needs: the Tauri Linux libraries, xvfb, xdotool, imagemagick.
-# Builds the web pages and the app (with the pages embedded) first.
+# Builds the web pages and the app (with the pages embedded) first. Each scenario clicks where the buttons are in the
+# till as at the end of that chapter; after later chapters move things, an old scenario needs its coordinates updated.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="$(realpath -m "${1:?usage: screenshots.sh OUT_DIR SCENARIO}")"
@@ -63,6 +64,21 @@ case "$scenario" in
       shot '$out/ch05-printing.png'
       sleep 2.2
       shot '$out/ch05-printed.png'"
+    ;;
+  ch06)
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    # A fresh data folder, one sale, quit; then start again: the sale is remembered and the numbers carry on.
+    export XDG_DATA_HOME="$(mktemp -d)"
+    with_till "$ws/target/debug/pos-till" "
+      tap 100 185; tap 440 185
+      xdotool mousemove 780 558 click 1; sleep 2.5"
+    with_till "$ws/target/debug/pos-till" "
+      tap 270 185
+      xdotool mousemove 780 558 click 1; sleep 2.5
+      xdotool mousemove 0 0
+      shot '$out/ch06-after-restart.png'"
+    ls -la "$XDG_DATA_HOME"/dev.rustworkshop.till >&2
+    rm -rf "$XDG_DATA_HOME"
     ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac
