@@ -4,15 +4,20 @@
 For each chapter crate in rust/book<N>/ch<NN>/:
   - every examples/<name>.rs is run with `cargo run --example <name>`; stdout is saved
   - every broken/<name>.rs is compiled with rustc (it must fail); the error message is saved
-  - `cargo test` is run on the crate; its output is saved as ch<NN>-cargo-test.txt (timings written as 0.00s)
+  - `cargo test` is run on the crate; its output is saved as ch<NN>-cargo-test.txt
+  - every session/<name>.sh is replayed line by line in a fresh empty folder, as a terminal transcript
+    ("$ command" then its output, stdout and stderr together). `cd` lines move the session; a line starting with
+    "! " is expected to fail (a compiler error shown on purpose). The folder appears as ~/workshop.
 Saved to content/rust/<book key>/out/ch<NN>-<name>.txt. The chapters include them with {{output ch05-<name>}}.
 
     python3 scripts/rust_outputs.py           # run everything and save
     python3 scripts/rust_outputs.py --check   # run everything; fail if any saved output is out of date
 
-Needs cargo and rustc (the toolchain the outputs were made with is written to out/TOOLCHAIN).
+Needs cargo and rustc (the toolchain the outputs were made with is written to out/TOOLCHAIN). Timings in cargo's
+output ("finished in 0.41s") differ on every run; --check ignores them.
 """
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -24,8 +29,35 @@ RUST = ROOT / "rust"
 BOOKS = {"book1": "ground-up"}  # rust/<folder> → content/rust/<key>
 
 
+TIMING = re.compile(r"in [0-9]+(\.[0-9]+)?m?s\b")
+
+
 def run(cmd, cwd):
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env={**os.environ, "CARGO_TERM_COLOR": "never"})
+
+
+def session(script):
+    """Replays a session/<name>.sh file in a fresh folder and returns the transcript."""
+    lines = []
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        for raw in script.read_text(encoding="utf-8").splitlines():
+            if not raw.strip() or raw.lstrip().startswith("#"):
+                continue
+            expect_fail = raw.startswith("! ")
+            cmd = raw[2:] if expect_fail else raw
+            lines.append(f"$ {cmd}")
+            if cmd.startswith("cd "):
+                cwd = (cwd / cmd[3:].strip()).resolve()
+                continue
+            r = subprocess.run(["bash", "-c", cmd], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               env={**os.environ, "CARGO_TERM_COLOR": "never"})
+            if (r.returncode != 0) != expect_fail:
+                sys.exit(f"{script}: `{cmd}` exited with {r.returncode}:\n{r.stdout}")
+            out = r.stdout.replace(str(Path(tmp).resolve()), "~/workshop").replace(tmp, "~/workshop").rstrip("\n")
+            if out:
+                lines.append(out)
+    return "\n".join(lines) + "\n"
 
 
 def outputs():
@@ -44,9 +76,7 @@ def outputs():
             r = run(["cargo", "test", "--package", package], RUST)
             if r.returncode != 0:
                 sys.exit(f"tests of {package} failed:\n{r.stdout}{r.stderr}")
-            # timings vary from run to run, so they are written as 0.00s
-            tests = re.sub(r"finished in [0-9.]+s", "finished in 0.00s", r.stdout)
-            yield out_dir / f"{ch.name}-cargo-test.txt", tests
+            yield out_dir / f"{ch.name}-cargo-test.txt", r.stdout
             for bad in sorted((ch / "broken").glob("*.rs")):
                 with tempfile.TemporaryDirectory() as tmp:
                     r = run(["rustc", "--edition", "2024", "--color", "never", "--emit", "metadata",
@@ -54,6 +84,8 @@ def outputs():
                 if r.returncode == 0:
                     sys.exit(f"{bad} was meant not to compile, but it did")
                 yield out_dir / f"{ch.name}-{bad.stem}.txt", r.stderr
+            for sh in sorted((ch / "session").glob("*.sh")):
+                yield out_dir / f"{ch.name}-{sh.stem}.txt", session(sh)
 
 
 def main():
@@ -62,8 +94,11 @@ def main():
     args = ap.parse_args()
     stale = []
     for path, text in outputs():
+        if not args.check and path.exists() and TIMING.sub("", path.read_text(encoding="utf-8")) == TIMING.sub("", text):
+            continue  # unchanged apart from timings: keep the saved run
+
         if args.check:
-            if not path.exists() or path.read_text(encoding="utf-8") != text:
+            if not path.exists() or TIMING.sub("", path.read_text(encoding="utf-8")) != TIMING.sub("", text):
                 stale.append(path)
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
