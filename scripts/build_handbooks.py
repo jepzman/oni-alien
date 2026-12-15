@@ -13,7 +13,8 @@ written, or to its entry on the contents page when it isn't yet.
 Series 7, The Rust Workshop (docs/PLAN-rust.md), uses the same machinery: its books live in content/rust/<key>/ and
 are written to public/rust/<key>/ (RUST_BOOKS, build_rust()). A book's optional fields: label ("Book" instead of
 "Handbook"), body_class (a theme class on <body>), pdf_name. Rust chapters can also include, on a line of their own:
-  {{listing rust/<path>.rs#anchor}}  the lines between `// ANCHOR: anchor` and `// ANCHOR_END: anchor` (no #: whole file)
+  {{listing rust/<path>.rs#anchor}}  the lines between `// ANCHOR: anchor` and `// ANCHOR_END: anchor` (no #: whole file);
+                                     add @tag to quote the file as it was at a git tag (Book 2: book2-chNN)
   {{output ch05-name}}               content/rust/<key>/out/ch05-name.txt, made by scripts/rust_outputs.py
 
 Run by scripts/build_notes.py (which also puts the books on the landing page and in journals.json for the PDFs),
@@ -33,7 +34,7 @@ PUBLIC = ROOT / "public"
 CONTENT = ROOT / "content" / "handbooks"
 AUTHOR = "Jefrey Romel Tagunicar"
 RUST_CONTENT = ROOT / "content" / "rust"
-RUST_BOOKS = ["ground-up"]
+RUST_BOOKS = ["ground-up", "desktop"]
 BOOKS = ["cloud-networking", "cloud-identity", "linux", "kubernetes", "terraform", "cloudflare", "postgres", "observability"]
 FONTS = ("https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&"
          "family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap")
@@ -219,8 +220,16 @@ def render_appendix(book, a, css_href, home):
 
 def listing(spec):
     """{{listing rust/<path>#anchor}} → the code between the ANCHOR markers, with its file path as the title."""
+    spec, _, ref = spec.partition("@")  # rust/…/file.rs#anchor@book2-ch03: the file as it was at that git tag
     path, _, anchor = spec.partition("#")
-    lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+    if ref:
+        import subprocess
+        shown = subprocess.run(["git", "show", f"{ref}:{path}"], cwd=ROOT, capture_output=True, text=True)
+        if shown.returncode != 0:
+            raise SystemExit(f"listing {spec}@{ref}: {shown.stderr.strip()}")
+        lines = shown.stdout.splitlines()
+    else:
+        lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
     if anchor:
         try:
             start = next(i for i, l in enumerate(lines) if l.strip() == f"// ANCHOR: {anchor}")
@@ -420,6 +429,11 @@ def build_books(keys, root, url_base, out_root=None, css_href=None, home="../../
         apps = [a for a in appendices(book) if a["available"]]
         for a in apps:
             (out / a["page"]).write_text(render_appendix(book, a, css, home), encoding="utf-8")
+        img = book_dir(book) / "img"  # screenshots (Book 2): copied as they are
+        if img.is_dir():
+            for f in sorted(img.glob("*.png")):
+                (out / "img").mkdir(exist_ok=True)
+                (out / "img" / f.name).write_bytes(f.read_bytes())
         lab = book_dir(book) / "lab"  # lab files readers download (Handbook 4's appendix C prints the same files)
         if lab.is_dir():
             for f in sorted(lab.rglob("*")):

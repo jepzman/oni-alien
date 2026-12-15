@@ -2772,7 +2772,6 @@ def handbook_items(books):
 
 
 RUST_PLANNED = [  # Series 7 books still to be written (docs/PLAN-rust.md §2)
-    (2, "Rust on the Desktop", "The till as a Tauri desktop app: barcode scanning, BIR-format invoices, X and Z readings, an electronic journal and offline sales, packaged for Windows, macOS and Linux."),
     (3, "Rust on the Web", "The back office with Axum and Leptos: products, stores and staff, the general ledger, tax-return figures and reports, deployed."),
     (4, "One Core, Every Screen", "The capstone: tills sync with the server, one workspace, one test suite, one CI pipeline."),
 ]

@@ -29,7 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST = ROOT / "rust"
-BOOKS = {"book1": "ground-up"}  # rust/<folder> → content/rust/<key>
+BOOKS = {"book1": "ground-up", "book2": "desktop"}  # rust/<folder> → content/rust/<key>
 
 
 # Parts of cargo's and the runtime's output that change on every run: timings and the thread id in a panic.
@@ -68,7 +68,8 @@ def session(script):
             if not hidden:
                 lines.append(f"$ {cmd}")
             if cmd.startswith("cd "):
-                cwd = (cwd / cmd[3:].strip()).resolve()
+                target = cmd[3:].strip().replace("$WORKSHOP_RUST", str(RUST))
+                cwd = (cwd / target).resolve()
                 continue
             env = {**os.environ, "CARGO_TERM_COLOR": "never", "WORKSHOP_RUST": str(RUST),
                    "PATH": f"{Path(tmp) / 'bin'}:{os.environ['PATH']}"}
@@ -76,7 +77,8 @@ def session(script):
                                env=env)
             if (r.returncode != 0) != expect_fail:
                 sys.exit(f"{script}: `{cmd}` exited with {r.returncode}:\n{r.stdout}")
-            out = r.stdout.replace(str(Path(tmp).resolve()), "~/workshop").replace(tmp, "~/workshop").rstrip("\n")
+            out = r.stdout.replace(str(Path(tmp).resolve()), "~/workshop").replace(tmp, "~/workshop")
+            out = out.replace(str(RUST), "~/oni-alien/rust").rstrip("\n")
             if out and not hidden:
                 lines.append(out)
     return "\n".join(lines) + "\n"
@@ -89,6 +91,10 @@ def outputs():
         version = run(["rustc", "--version"], RUST).stdout.strip()
         yield out_dir / "TOOLCHAIN", version + "\n"
         for ch in sorted((RUST / folder).glob("ch[0-9][0-9]")):
+            if not (ch / "Cargo.toml").exists():  # Book 2's chapters grow one app: sessions only
+                for sh in sorted((ch / "session").glob("*.sh")):
+                    yield out_dir / f"{ch.name}-{sh.stem}.txt", session(sh)
+                continue
             package = run(["cargo", "pkgid"], ch).stdout.strip().split("#")[1].split("@")[0]
             for ex in sorted((ch / "examples").glob("*.rs")):
                 # an example that measures speed says so with a `// run: --release` line, and runs optimised
