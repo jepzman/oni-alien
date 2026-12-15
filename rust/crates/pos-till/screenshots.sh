@@ -53,6 +53,17 @@ case "$scenario" in
       xdotool mousemove 0 0; sleep 0.5
       shot '$out/ch04-sale.png'"
     ;;
+  ch05)
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    # Four taps, then Pay (bottom right). The printer takes 1.5 s: one shot while printing, one after.
+    with_till "$ws/target/debug/pos-till" "
+      tap 100 160; tap 100 160; tap 440 160; tap 270 265
+      xdotool mousemove 780 558 click 1; sleep 0.4
+      xdotool mousemove 0 0
+      shot '$out/ch05-printing.png'
+      sleep 2.2
+      shot '$out/ch05-printed.png'"
+    ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac
 echo "wrote $out/$scenario-*.png"

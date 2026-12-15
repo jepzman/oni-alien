@@ -1,21 +1,40 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import {
-    addToCart, asCommandError, catalogue, clearCart, removeLine, scan, setQuantity,
-    type CartView, type CommandError, type ProductView,
+    addToCart, asCommandError, catalogue, checkout, clearCart, onPrinter, removeLine, scan, setQuantity,
+    type CartView, type CheckoutView, type CommandError, type PrinterEvent, type ProductView,
   } from "./lib/api";
 
   let products = $state<ProductView[]>([]);
   let cart = $state<CartView | null>(null);
   let problem = $state<CommandError | null>(null);
   let typed = $state("");
+  let receipt = $state<CheckoutView | null>(null);
+  let printer = $state<PrinterEvent | null>(null);
   let scanBox: HTMLInputElement;
+  let stopListening: (() => void) | undefined;
 
+  // ANCHOR: listen
   onMount(async () => {
+    stopListening = await onPrinter((event) => (printer = event)); // Rust pushes; the page just shows it
     products = await catalogue();
     cart = await clearCart();
     scanBox.focus();
   });
+  onDestroy(() => stopListening?.());
+  // ANCHOR_END: listen
+
+  // ANCHOR: pay
+  async function pay() {
+    try {
+      receipt = await checkout(); // returns at once: printing carries on in the background
+      cart = await clearCart();
+      problem = null;
+    } catch (error) {
+      problem = asCommandError(error);
+    }
+  }
+  // ANCHOR_END: pay
 
   // ANCHOR: run
   /** Runs one command; shows its error instead of the new cart if it fails, and gives focus back to the scan box. */
@@ -41,7 +60,13 @@
 
 <main>
   <section class="products">
-    <h1>Kape't Tinapay</h1>
+    <h1>Kape't Tinapay
+      {#if printer}
+        <span class="printer {printer.status}">
+          {printer.status === "printing" ? "Printing" : "Printed"} invoice {printer.invoiceNumber}
+        </span>
+      {/if}
+    </h1>
     <form class="scan" onsubmit={submitScan}>
       <label for="scan">Scan or type a barcode</label>
       <input id="scan" bind:this={scanBox} bind:value={typed} autocomplete="off" inputmode="numeric" />
@@ -60,6 +85,11 @@
   </section>
 
   <section class="cart">
+    {#if receipt}
+      <h2>Invoice {receipt.invoiceNumber} · ₱{receipt.total}</h2>
+      <pre class="receipt">{receipt.receipt}</pre>
+      <button class="clear" onclick={() => { receipt = null; scanBox.focus(); }}>Next customer</button>
+    {:else}
     <h2>Sale</h2>
     {#if cart && cart.lines.length > 0}
       <ul>
@@ -81,9 +111,13 @@
         <dt>VAT-exempt sales</dt><dd>{cart.vatExemptSales}</dd>
       </dl>
       <p class="total"><span>Total</span><span>₱{cart.total}</span></p>
-      <button class="clear" onclick={() => run(clearCart)}>New sale</button>
+      <div class="actions">
+        <button class="secondary" onclick={() => run(clearCart)}>Cancel sale</button>
+        <button class="clear" onclick={pay}>Pay ₱{cart.total}</button>
+      </div>
     {:else}
       <p class="empty">Scan or tap a product to start a sale.</p>
+    {/if}
     {/if}
   </section>
 </main>
@@ -115,4 +149,12 @@
   dd { margin: 0; text-align: right; }
   .clear { margin-top: 12px; padding: 12px; font: inherit; border: 0; border-radius: 8px; background: #c2571a; color: #fff; }
   .empty { color: #b3a898; }
+  .printer { margin-left: 12px; font-size: 13px; font-weight: 600; padding: 4px 10px; border-radius: 999px; vertical-align: middle; }
+  .printer.printing { background: #fff4c2; color: #5a4a00; }
+  .printer.printed { background: #e3f1e7; color: #2b6e45; }
+  .actions { display: grid; grid-template-columns: 1fr 2fr; gap: 10px; margin-top: 12px; }
+  .actions .clear { margin-top: 0; }
+  .secondary { padding: 12px; font: inherit; border: 1px solid #5c544c; border-radius: 8px; background: none; color: inherit; }
+  .receipt { flex: 1; overflow: auto; margin: 0; padding: 12px; background: #fbf8f3; color: #1e1b18; border-radius: 6px;
+    font: 12px/1.35 ui-monospace, monospace; }
 </style>

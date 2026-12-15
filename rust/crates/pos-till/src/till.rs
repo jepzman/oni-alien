@@ -1,7 +1,8 @@
 //! The till's state and logic, without Tauri: what the screen shows is computed here, from pos-core,
 //! so it can be tested like any other Rust code.
-use pos_core::sample::{at, line, shop};
-use pos_core::{Buyer, InvoiceDraft, Line, TaxTreatment, VatStatus};
+use pos_core::render::render;
+use pos_core::sample::{SampleShop, at, line, shop};
+use pos_core::{Buyer, Invoice, InvoiceDraft, InvoiceSeries, Line, TaxTreatment, VatStatus};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -52,6 +53,22 @@ pub struct CartLineView {
 }
 // ANCHOR_END: views
 
+// ANCHOR: checkout_view
+/// What the page gets back from a checkout: the invoice number, the total and the receipt to show.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutView {
+    pub invoice_number: String,
+    pub total: String,
+    pub receipt: String,
+}
+// ANCHOR_END: checkout_view
+
 // ANCHOR: errors
 /// Everything a cashier can get wrong at the till, each with a message for the screen.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -68,6 +85,10 @@ pub enum TillError {
     NoSuchLine(usize),
     #[error("a quantity must be from 1 to 99, not {0}")]
     BadQuantity(u32),
+    #[error("the sale is empty: scan or tap a product first")]
+    EmptySale,
+    #[error("the invoice was refused: {0}")]
+    InvoiceRefused(String),
 }
 // ANCHOR_END: errors
 
@@ -91,6 +112,8 @@ fn check_digit_ok(code: &str) -> bool {
 pub struct Till {
     catalogue: Vec<Product>,
     cart: Vec<Line>,
+    shop: SampleShop,
+    series: InvoiceSeries,
 }
 
 impl Till {
@@ -117,6 +140,8 @@ impl Till {
         Till {
             catalogue,
             cart: Vec::new(),
+            shop: shop(VatStatus::VatRegistered),
+            series: InvoiceSeries::starting_at(1_024),
         }
     }
 
@@ -188,6 +213,32 @@ impl Till {
         Ok(self.cart_view())
     }
 
+    // ANCHOR: checkout
+    /// Turns the cart into a numbered invoice and empties the cart, ready for the next customer.
+    /// Printing is not done here: it's slow, and happens in the background (lib.rs).
+    pub fn checkout(&mut self, hour: u8, minute: u8) -> Result<(Invoice, CheckoutView), TillError> {
+        if self.cart.is_empty() {
+            return Err(TillError::EmptySale);
+        }
+        let draft = InvoiceDraft {
+            at: at(hour, minute),
+            lines: std::mem::take(&mut self.cart),
+            buyer: Buyer::Consumer,
+            discount: None,
+        };
+        let s = &self.shop;
+        let invoice = draft
+            .issue(&mut self.series, &s.rules, &s.seller, &s.pos, &s.provider)
+            .map_err(|e| TillError::InvoiceRefused(e.to_string()))?;
+        let view = CheckoutView {
+            invoice_number: invoice.number_text(),
+            total: invoice.amounts.amount_due.to_string(),
+            receipt: render(&invoice, 32),
+        };
+        Ok((invoice, view))
+    }
+    // ANCHOR_END: checkout
+
     pub fn clear(&mut self) -> CartView {
         self.cart.clear();
         self.cart_view()
@@ -200,8 +251,7 @@ impl Till {
             buyer: Buyer::Consumer,
             discount: None,
         };
-        let rules = shop(VatStatus::VatRegistered).rules;
-        let b = draft.breakdown(&rules, VatStatus::VatRegistered);
+        let b = draft.breakdown(&self.shop.rules, VatStatus::VatRegistered);
         CartView {
             lines: self
                 .cart
@@ -271,6 +321,22 @@ mod tests {
         assert_eq!(till.remove_line(1).unwrap().total, "450.00");
         assert_eq!(till.remove_line(5), Err(TillError::NoSuchLine(5)));
         assert_eq!(till.clear().total, "0.00");
+    }
+
+    #[test]
+    fn checkout_numbers_the_invoice_and_empties_the_cart() {
+        let mut till = Till::new();
+        assert_eq!(till.checkout(9, 42).unwrap_err(), TillError::EmptySale);
+        till.add(0).unwrap();
+        let (_, first) = till.checkout(9, 42).unwrap();
+        assert_eq!(
+            (first.invoice_number.as_str(), first.total.as_str()),
+            ("0000001024", "150.00")
+        );
+        assert!(first.receipt.contains("INVOICE"));
+        assert!(till.cart_view().lines.is_empty());
+        till.add(1).unwrap();
+        assert_eq!(till.checkout(9, 50).unwrap().1.invoice_number, "0000001025");
     }
     // ANCHOR_END: tests
 }
