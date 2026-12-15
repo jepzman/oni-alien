@@ -8,8 +8,9 @@ several invoice rules are still marked "to verify" in the reference.
 
 | Crate | What |
 | --- | --- |
-| `pos-core` | money in centavos, tax rules as data, the invoice (checks, serial numbers, VAT breakdown, senior citizen / PWD discount) and its printed layout. No I/O, no dependencies |
+| `pos-core` | money in centavos (with exact parsing), tax rules as dated data, the invoice (checks, serial numbers, VAT breakdown, senior citizen / PWD discount) and its printed layout, and a double-entry ledger. No I/O, no dependencies |
 | `pos-cli` | the `pos` command |
+| `book1/chNN` | Book 1's chapter crates: examples, tests, and `broken/` files that must not compile (Part VI's test the real `pos-core`) |
 
 ```bash
 cargo test
@@ -24,6 +25,7 @@ cargo run -p pos-cli -- invoice --business --width 32
 ```
 
 Options: `--width 32|42|48` (58 mm or 80 mm paper), `--senior` (senior citizen discount), `--business` (a business
-buyer with a sale over ₱1,000), `--non-vat` (a non-VAT seller).
+buyer with a sale over ₱1,000), `--non-vat` (a non-VAT seller), `--journal` (the sale's double-entry journal entry).
 
-Checks before a commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+Checks before a commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and from the
+repository root `python3 scripts/rust_outputs.py --check` (the book's captured outputs; needs nightly with Miri).

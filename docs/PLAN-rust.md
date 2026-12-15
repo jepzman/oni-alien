@@ -245,8 +245,18 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   Chapter 20's speed example runs with `--release` (a `// run: --release` line); its timings vary per run and the
   check ignores them. **`scripts/rust_outputs.py` now needs the nightly toolchain with Miri** for chapter 20's
   session: `rustup toolchain install nightly --profile minimal --component miri,rust-src`. 68 tests in the
-  workspace. **Next: Part VI, chapters 21–24** (money, Philippine VAT, statutory discounts, double entry; these
-  build on `pos-core` and the open "to verify" items in `docs/pos-reference.md`), then appendices A–C.
+  workspace.
+- **2026-12-15: Book 1 Part VI, chapters 21–24** (Money; Philippine VAT in the type system; Statutory discounts;
+  Double-entry bookkeeping in types). **All 24 chapters of Book 1 are written; appendices A–C are not** (D and E
+  are generated). These chapters quote the real core (`rust/crates/pos-core`) rather than chapter copies; crates
+  `rust/book1/ch21`–`ch24` hold their examples and property tests against it. Core changes: `Money::parse` (no
+  floats), overflow-checked `times` and `checked_add`, `RuleBook` (tax rules chosen by date), per-kind discount rates
+  (`senior_citizen_percent`, `pwd_percent`, `discount_percent(kind)`), a new `ledger` module (accounts, balanced-by-
+  construction `JournalEntry`, append-only `Ledger` with reversals and a trial balance, `sale_entry` from an invoice),
+  a `sample` module (the made-up shop), and `pos invoice --journal`. Solo parent and athlete discounts are
+  deliberately not built until confirmed. `docs/pos-reference.md` gained §2a (the books) and CPA questions 9–10.
+  77 tests in the workspace. **Next: appendices A–C** (Rust for other-language programmers, reading compiler errors,
+  toolchain setup), then Book 2.
 - `scripts/rust_outputs.py` also replays `session/*.sh` terminal sessions (`! ` = expected to fail, `@ ` = hidden
   setup), and its `--check` ignores timings, thread ids and the order of parallel test lines.
   `{{output name lines=N}}` shows only the first N lines of a long error.

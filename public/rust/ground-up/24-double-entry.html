@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Double-entry bookkeeping in types · Rust from the Ground Up</title>
+<meta name="description" content="Accounts, journal entries whose debits must equal their credits, and a ledger that can&#x27;t be edited, only reversed.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=a44f5b230c">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 1</a> · <a href="index.html">Rust from the Ground Up</a></span><span>Part VI · Chapter 24</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part VI · Real rules in types</p>
+  <p class="chno">24</p>
+  <h1>Double-entry bookkeeping in types</h1>
+  <p class="promise">Every sale the till makes is also an entry in the shop's books. Double-entry bookkeeping, five centuries old, has one rule: every entry's debits equal its credits. This chapter makes that rule a property of a type, so an unbalanced entry can't exist; turns each invoice into its journal entry automatically; keeps a ledger that can only grow, where mistakes are reversed rather than edited; and proves with property tests that the books balance after any sequence of sales. It closes Book 1 with the core that Books 2 and 3 build on.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain debits, credits and the accounts a sale touches.</li><li>Make a type whose every value satisfies a rule ("balanced by construction").</li><li>Turn an invoice into its journal entry.</li><li>Keep an append-only ledger and correct it with reversing entries.</li><li>Produce a trial balance, and test that the books always balance.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="22-vat.html">Chapters 22</a>–<a href="23-statutory-discounts.html">23</a> (the invoice breakdown) and <a href="14-modules-and-crates.html">Chapter 14</a> (privacy). No accounting knowledge needed.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>25 minutes: books that always balance</dd>
+      <dt>Code</dt><dd><code>rust/crates/pos-core/src/ledger.rs</code>; examples and tests in <code>rust/book1/ch24</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">At the end of the month the shop's accountant needs more than a pile of receipts: how much cash came in, how much is still owed by the card company, how much VAT is owed to the BIR, how much was given away in senior citizen discounts. Double-entry books answer all of that, and they check themselves, because every peso is recorded twice: once where it came from, once where it went.</p>
+
+<h2 class="sec" id="s24-1"><span class="n">24.1</span>Double entry in five minutes</h2>
+<p>The books are a set of <span class="term">accounts</span>, each a running total of one thing. Every transaction is a <span class="term">journal entry</span> that moves amounts between accounts, written as <span class="term">debits</span> and <span class="term">credits</span>. Those words don't mean "good" and "bad"; they're the two columns, left and right. The one rule: <strong>in every entry, the debits add up to the credits.</strong> Since every entry balances, all of them together balance, and a book that doesn't is a book with a mistake in it.</p>
+<p>Which column makes an account go up depends on its kind:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 24.1 · The accounts a sale touches</caption>
+<thead><tr><th>Account</th><th>Kind</th><th>Goes up with a</th><th>In a sale</th></tr></thead>
+<tbody>
+<tr><td>Cash on hand</td><td>asset (what the shop has)</td><td>debit</td><td>the customer's cash</td></tr>
+<tr><td>Card and e-wallet receivable</td><td>asset</td><td>debit</td><td>card payments the bank will pay out later</td></tr>
+<tr><td>Sales, VATable / VAT-exempt / zero-rated</td><td>income</td><td>credit</td><td>what the shop earned, net of VAT</td></tr>
+<tr><td>Sales discounts (SC/PWD)</td><td>contra-income (reduces income)</td><td>debit</td><td>the statutory discount given</td></tr>
+<tr><td>Output VAT payable</td><td>liability (what the shop owes)</td><td>credit</td><td>VAT collected for the BIR</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>A simplified chart of accounts</p>
+<p>A real shop's chart of accounts has many more accounts (inventory, cost of goods sold, expenses, equity), and Book 3's back office adds them. The account names here, and booking the senior citizen and PWD discount as a contra-income account, are a reasonable common choice that the shop's accountant should confirm (question 9 in <code>docs/pos-reference.md</code>). The type-level ideas don't depend on that choice.</p>
+</div>
+
+<h2 class="sec" id="s24-2"><span class="n">24.2</span>Accounts and entries as types</h2>
+<p>The accounts are an enum (each with its proper name for reports), and a journal entry is a list of lines, each an amount on one side of one account:</p>
+<p class="code-title"><span>crates/pos-core/src/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The accounts a sale touches. Assets go up with a debit; income and liabilities go up with a credit.</span>
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]</span>
+<span class="k">pub</span> <span class="k">enum</span> Account {
+    <span class="c">/// Asset: money in the till&#x27;s drawer.</span>
+    Cash,
+    <span class="c">/// Asset: card and e-wallet payments the bank has yet to pay out.</span>
+    PaymentsReceivable,
+    <span class="c">/// Income: VATable sales, net of VAT.</span>
+    SalesVatable,
+    <span class="c">/// Income: VAT-exempt sales, including discounted senior citizen and PWD items.</span>
+    SalesVatExempt,
+    <span class="c">/// Income: zero-rated sales.</span>
+    SalesZeroRated,
+    <span class="c">/// Contra-income: senior citizen and PWD discounts given.</span>
+    SalesDiscounts,
+    <span class="c">/// Liability: VAT collected from customers, owed to the BIR.</span>
+    OutputVat,
+}
+
+<span class="k">impl</span> fmt::Display <span class="k">for</span> Account {
+    <span class="k">fn</span> fmt(&amp;<span class="k">self</span>, f: &amp;<span class="k">mut</span> fmt::Formatter&lt;&#x27;_&gt;) -&gt; fmt::Result {
+        <span class="k">let</span> name = <span class="k">match</span> <span class="k">self</span> {
+            Account::Cash =&gt; <span class="s">&quot;Cash on hand&quot;</span>,
+            Account::PaymentsReceivable =&gt; <span class="s">&quot;Card and e-wallet receivable&quot;</span>,
+            Account::SalesVatable =&gt; <span class="s">&quot;Sales, VATable&quot;</span>,
+            Account::SalesVatExempt =&gt; <span class="s">&quot;Sales, VAT-exempt&quot;</span>,
+            Account::SalesZeroRated =&gt; <span class="s">&quot;Sales, zero-rated&quot;</span>,
+            Account::SalesDiscounts =&gt; <span class="s">&quot;Sales discounts (SC/PWD)&quot;</span>,
+            Account::OutputVat =&gt; <span class="s">&quot;Output VAT payable&quot;</span>,
+        };
+        f.pad(name)
+    }
+}</code></pre>
+<p class="code-title"><span>crates/pos-core/src/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">enum</span> Side {
+    Debit,
+    Credit,
+}
+
+<span class="c">/// One line of a journal entry: an amount on one side of one account.</span>
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> EntryLine {
+    <span class="k">pub</span> account: Account,
+    <span class="k">pub</span> side: Side,
+    <span class="k">pub</span> amount: Money,
+}
+
+<span class="c">/// A journal entry. Its fields are private and `new` is the only way to make one, so every</span>
+<span class="c">/// `JournalEntry` that exists balances.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> JournalEntry {
+    at: DateTime,
+    memo: String,
+    lines: Vec&lt;EntryLine&gt;,
+}
+
+<span class="m">#[derive(Debug, Clone, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">enum</span> LedgerError {
+    <span class="c">/// Debits and credits differ by this much (debits minus credits).</span>
+    Unbalanced(Money),
+    <span class="c">/// An entry needs at least one debit and one credit.</span>
+    TooFewLines,
+    <span class="c">/// Amounts on entry lines must be positive; the side says which way they go.</span>
+    NotPositive(Account),
+    <span class="c">/// There is no entry with this number.</span>
+    NoSuchEntry(usize),
+}
+
+<span class="k">impl</span> JournalEntry {
+    <span class="k">pub</span> <span class="k">fn</span> new(
+        at: DateTime,
+        memo: &amp;str,
+        lines: Vec&lt;EntryLine&gt;,
+    ) -&gt; Result&lt;JournalEntry, LedgerError&gt; {
+        <span class="k">let</span> has = |side| lines.iter().any(|l: &amp;EntryLine| l.side == side);
+        <span class="k">if</span> !has(Side::Debit) || !has(Side::Credit) {
+            <span class="k">return</span> <span class="k">Err</span>(LedgerError::TooFewLines);
+        }
+        <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(bad) = lines.iter().find(|l| l.amount &lt;= Money::ZERO) {
+            <span class="k">return</span> <span class="k">Err</span>(LedgerError::NotPositive(bad.account));
+        }
+        <span class="k">let</span> total = |side| {
+            lines
+                .iter()
+                .filter(|l| l.side == side)
+                .map(|l| l.amount)
+                .sum::&lt;Money&gt;()
+        };
+        <span class="k">let</span> difference = total(Side::Debit) - total(Side::Credit);
+        <span class="k">if</span> !difference.is_zero() {
+            <span class="k">return</span> <span class="k">Err</span>(LedgerError::Unbalanced(difference));
+        }
+        <span class="k">Ok</span>(JournalEntry {
+            at,
+            memo: memo.to_string(),
+            lines,
+        })
+    }
+
+    <span class="k">pub</span> <span class="k">fn</span> at(&amp;<span class="k">self</span>) -&gt; DateTime {
+        <span class="k">self</span>.at
+    }
+
+    <span class="k">pub</span> <span class="k">fn</span> memo(&amp;<span class="k">self</span>) -&gt; &amp;str {
+        &amp;<span class="k">self</span>.memo
+    }
+
+    <span class="k">pub</span> <span class="k">fn</span> lines(&amp;<span class="k">self</span>) -&gt; &amp;[EntryLine] {
+        &amp;<span class="k">self</span>.lines
+    }
+}</code></pre>
+<p>This is the chapter's central move, the same one as <a href="14-modules-and-crates.html">Chapter 14</a>'s catalogue and <a href="21-money.html">Chapter 21</a>'s money: <code>JournalEntry</code>'s fields are private, and <code>new</code> is the only way to make one. <code>new</code> refuses an entry without both a debit and a credit, with a zero or negative amount (the side says which way money moves), or whose sides differ. So every <code>JournalEntry</code> anywhere in the program balances. That's called <span class="term">correct by construction</span>: no code that receives an entry needs to check it. Trying to build one by hand doesn't compile:</p>
+<p class="code-title"><span>book1/ch24/broken/write_an_entry_by_hand.rs</span><span>does not compile (on purpose)</span></p>
+<pre><code class="lang-rust">#![allow(dead_code)] <span class="c">// keep the output to the one error this file is about</span>
+
+<span class="k">mod</span> ledger {
+    <span class="k">pub</span> <span class="k">struct</span> EntryLine {
+        <span class="k">pub</span> account: &amp;&#x27;<span class="k">static</span> str,
+        <span class="k">pub</span> debit: i64,
+        <span class="k">pub</span> credit: i64,
+    }
+
+    <span class="k">pub</span> <span class="k">struct</span> JournalEntry {
+        lines: Vec&lt;EntryLine&gt;,
+    }
+
+    <span class="k">impl</span> JournalEntry {
+        <span class="k">pub</span> <span class="k">fn</span> new(lines: Vec&lt;EntryLine&gt;) -&gt; Option&lt;JournalEntry&gt; {
+            <span class="k">let</span> debits: i64 = lines.iter().map(|l| l.debit).sum();
+            <span class="k">let</span> credits: i64 = lines.iter().map(|l| l.credit).sum();
+            (debits == credits).then_some(JournalEntry { lines })
+        }
+
+        <span class="k">pub</span> <span class="k">fn</span> len(&amp;<span class="k">self</span>) -&gt; usize {
+            <span class="k">self</span>.lines.len()
+        }
+    }
+}
+
+<span class="k">fn</span> main() {
+    <span class="k">use</span> ledger::{EntryLine, JournalEntry};
+    <span class="k">let</span> lopsided = JournalEntry {
+        lines: <span class="m">vec!</span>[
+            EntryLine { account: <span class="s">&quot;Cash&quot;</span>, debit: 38_500, credit: 0 },
+            EntryLine { account: <span class="s">&quot;Sales&quot;</span>, debit: 0, credit: 30_000 },
+        ],
+    };
+    <span class="m">println!</span>(<span class="s">&quot;{}&quot;</span>, lopsided.len());
+}</code></pre>
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+<pre class="output"><code>error[E0451]: field `lines` of struct `JournalEntry` is private
+  --&gt; broken/write_an_entry_by_hand.rs:30:9
+   |
+29 |     let lopsided = JournalEntry {
+   |                    ------------ in this type
+30 |         lines: vec![
+   |         ^^^^^ private field
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0451`.</code></pre>
+<p>The struct literal would have made a lopsided entry (₱385.00 of cash against ₱300.00 of sales) that no check ever saw. With the field private, the compiler sends you to <code>new</code>, which checks.</p>
+</div>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">If a value must always satisfy a rule, make the rule part of how the value is created: private fields and one checking constructor. Then the rule holds everywhere, and you test it in one place.</p>
+</div>
+
+<h2 class="sec" id="s24-3"><span class="n">24.3</span>A sale as an entry</h2>
+<p>An issued invoice already contains everything its journal entry needs: what was received, the discount given, the sales in each VAT category, and the VAT owed. Turning one into the other is a few lines:</p>
+<p class="code-title"><span>crates/pos-core/src/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The journal entry for an issued invoice, paid into `paid_to` (Cash, or PaymentsReceivable for cards).</span>
+<span class="c">///</span>
+<span class="c">/// Debit what was received and the discount given; credit the sales (net of VAT) and the VAT owed.</span>
+<span class="c">/// The invoice&#x27;s own arithmetic guarantees the two sides are equal; `new` checks it anyway.</span>
+<span class="k">pub</span> <span class="k">fn</span> sale_entry(invoice: &amp;Invoice, paid_to: Account) -&gt; JournalEntry {
+    <span class="k">let</span> a = &amp;invoice.amounts;
+    <span class="k">let</span> candidates = [
+        (paid_to, Side::Debit, a.amount_due),
+        (Account::SalesDiscounts, Side::Debit, a.less_discount),
+        (Account::SalesVatable, Side::Credit, a.vatable_sales),
+        (Account::SalesVatExempt, Side::Credit, a.vat_exempt_sales),
+        (Account::SalesZeroRated, Side::Credit, a.zero_rated_sales),
+        (Account::OutputVat, Side::Credit, a.vat_amount),
+    ];
+    <span class="k">let</span> lines = candidates
+        .into_iter()
+        .filter(|(_, _, amount)| !amount.is_zero())
+        .map(|(account, side, amount)| EntryLine {
+            account,
+            side,
+            amount,
+        })
+        .collect();
+    <span class="k">let</span> memo = <span class="m">format!</span>(<span class="s">&quot;Invoice {}&quot;</span>, invoice.number_text());
+    JournalEntry::new(invoice.draft.at, &amp;memo, lines)
+        .expect(<span class="s">&quot;an invoice&#x27;s breakdown always balances&quot;</span>)
+}</code></pre>
+<p>Why must it balance? Because of the identity <a href="23-statutory-discounts.html">Chapter 23</a>'s property tests checked for every cart: VATable sales + VAT + VAT-exempt sales + zero-rated sales − discount = amount due. Move the discount to the other side and you have debits (amount received + discount) equal to credits (the four categories). The invoice's arithmetic and the books' arithmetic are the same equation, so <code>new</code>'s check is a second line of defence that should never fire, and <code>expect</code> says so. The <code>pos</code> command prints the entry for Lourdes's sale:</p>
+<pre class="output"><code>$ pos invoice --senior --journal | tail -7
+
+Journal entry, 2026-12-15 09:42: Invoice 0000001024
+  Cash on hand                       766.00
+  Sales discounts (SC/PWD)            92.75
+  Sales, VATable                                352.68
+  Sales, VAT-exempt                             463.75
+  Output VAT payable                             42.32</code></pre>
+<p>Debits: ₱766.00 cash and ₱92.75 of discount, ₱858.75. Credits: ₱352.68 + ₱463.75 + ₱42.32, also ₱858.75.</p>
+
+<h2 class="sec" id="s24-4"><span class="n">24.4</span>A ledger that only grows</h2>
+<p>The <span class="term">ledger</span> is every posted entry, in order. Accounting has a firm rule about mistakes: you never erase or edit a posted entry. You post a <span class="term">reversing entry</span>, its mirror image, so the books show both the mistake and its correction, with dates. The core's ledger makes that the only option: it has <code>post</code> and <code>reverse</code>, and no way to change or remove an entry.</p>
+<p class="code-title"><span>crates/pos-core/src/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The ledger: entries in the order they were posted. There is no way to change or remove one.</span>
+<span class="m">#[derive(Debug, Default)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Ledger {
+    entries: Vec&lt;JournalEntry&gt;,
+}
+
+<span class="k">impl</span> Ledger {
+    <span class="k">pub</span> <span class="k">fn</span> new() -&gt; Ledger {
+        Ledger::default()
+    }
+
+    <span class="c">/// Posts an entry and returns its number.</span>
+    <span class="k">pub</span> <span class="k">fn</span> post(&amp;<span class="k">mut</span> <span class="k">self</span>, entry: JournalEntry) -&gt; usize {
+        <span class="k">self</span>.entries.push(entry);
+        <span class="k">self</span>.entries.len() - 1
+    }
+
+    <span class="k">pub</span> <span class="k">fn</span> entries(&amp;<span class="k">self</span>) -&gt; &amp;[JournalEntry] {
+        &amp;<span class="k">self</span>.entries
+    }
+
+    <span class="c">/// Cancels entry `number` by posting its mirror image: every debit becomes a credit and the other way round.</span>
+    <span class="k">pub</span> <span class="k">fn</span> reverse(&amp;<span class="k">mut</span> <span class="k">self</span>, number: usize, at: DateTime) -&gt; Result&lt;usize, LedgerError&gt; {
+        <span class="k">let</span> original = <span class="k">self</span>
+            .entries
+            .get(number)
+            .ok_or(LedgerError::NoSuchEntry(number))?;
+        <span class="k">let</span> lines = original
+            .lines
+            .iter()
+            .map(|l| EntryLine {
+                side: <span class="k">if</span> l.side == Side::Debit {
+                    Side::Credit
+                } <span class="k">else</span> {
+                    Side::Debit
+                },
+                ..*l
+            })
+            .collect();
+        <span class="k">let</span> memo = <span class="m">format!</span>(<span class="s">&quot;Reversal of entry {number} ({})&quot;</span>, original.memo);
+        <span class="k">let</span> entry = JournalEntry::new(at, &amp;memo, lines)?;
+        <span class="k">Ok</span>(<span class="k">self</span>.post(entry))
+    }
+
+    <span class="c">/// Each account&#x27;s balance, debits minus credits (so income and liabilities come out negative).</span>
+    <span class="k">pub</span> <span class="k">fn</span> trial_balance(&amp;<span class="k">self</span>) -&gt; BTreeMap&lt;Account, Money&gt; {
+        <span class="k">let</span> <span class="k">mut</span> balances = BTreeMap::new();
+        <span class="k">for</span> line <span class="k">in</span> <span class="k">self</span>.entries.iter().flat_map(|e| &amp;e.lines) {
+            <span class="k">let</span> signed = <span class="k">if</span> line.side == Side::Debit {
+                line.amount
+            } <span class="k">else</span> {
+                -line.amount
+            };
+            *balances.entry(line.account).or_insert(Money::ZERO) += signed;
+        }
+        balances
+    }
+}</code></pre>
+<p>A <span class="term">trial balance</span> lists every account's balance, debits minus credits, so assets come out positive and income and liabilities negative; if the books balance, the whole list adds up to zero. Here is a morning: a cash sale, a senior citizen sale, a card sale, and the first sale voided because it was rung up by mistake:</p>
+<p class="code-title"><span>book1/ch24/examples/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">let</span> s = shop(VatStatus::VatRegistered);
+<span class="k">let</span> <span class="k">mut</span> series = InvoiceSeries::starting_at(1_024);
+<span class="k">let</span> <span class="k">mut</span> ledger = Ledger::new();
+<span class="k">let</span> senior = Discount {
+    kind: DiscountKind::SeniorCitizen,
+    holder_name: <span class="s">&quot;Lourdes M. Reyes&quot;</span>.into(),
+    id_no: <span class="s">&quot;MKN-2019-004512&quot;</span>.into(),
+    holder_tin: <span class="k">None</span>,
+};
+
+<span class="k">let</span> sales = [
+    (
+        at(9, 42),
+        <span class="m">vec!</span>[line(<span class="s">&quot;Cappuccino 12 oz&quot;</span>, 2, <span class="s">&quot;150&quot;</span>, Vatable, <span class="k">true</span>)],
+        <span class="k">None</span>,
+        Account::Cash,
+    ),
+    (
+        at(9, 55),
+        <span class="m">vec!</span>[
+            line(<span class="s">&quot;Ensaymada, ube&quot;</span>, 2, <span class="s">&quot;85&quot;</span>, Vatable, <span class="k">true</span>),
+            line(<span class="s">&quot;Lakatan bananas, kg&quot;</span>, 1, <span class="s">&quot;120&quot;</span>, Exempt, <span class="k">true</span>),
+        ],
+        <span class="k">Some</span>(senior),
+        Account::Cash,
+    ),
+    (
+        at(10, 5),
+        <span class="m">vec!</span>[line(<span class="s">&quot;Ground coffee 250 g&quot;</span>, 3, <span class="s">&quot;395&quot;</span>, Vatable, <span class="k">false</span>)],
+        <span class="k">None</span>,
+        Account::PaymentsReceivable,
+    ),
+];
+<span class="k">for</span> (when, lines, discount, paid_to) <span class="k">in</span> sales {
+    <span class="k">let</span> draft = InvoiceDraft {
+        at: when,
+        lines,
+        buyer: Buyer::Consumer,
+        discount,
+    };
+    <span class="k">let</span> invoice = draft
+        .issue(&amp;<span class="k">mut</span> series, &amp;s.rules, &amp;s.seller, &amp;s.pos, &amp;s.provider)
+        .expect(<span class="s">&quot;valid sale&quot;</span>);
+    ledger.post(sale_entry(&amp;invoice, paid_to));
+}
+<span class="k">let</span> voided = ledger.reverse(0, at(10, 15)).expect(<span class="s">&quot;entry 0 exists&quot;</span>); <span class="c">// the first sale was rung up by mistake</span></code></pre>
+<p class="code-title"><span>book1/ch24/examples/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">for</span> (number, entry) <span class="k">in</span> ledger.entries().iter().enumerate() {
+    <span class="m">println!</span>(<span class="s">&quot;#{number} {} {}&quot;</span>, entry.at(), entry.memo());
+    <span class="k">for</span> l <span class="k">in</span> entry.lines() {
+        <span class="k">let</span> (dr, cr) = <span class="k">match</span> l.side {
+            Side::Debit =&gt; (l.amount.to_string(), String::new()),
+            Side::Credit =&gt; (String::new(), l.amount.to_string()),
+        };
+        <span class="m">println!</span>(
+            <span class="s">&quot;{}&quot;</span>,
+            <span class="m">format!</span>(<span class="s">&quot;    {:&lt;30} {dr:&gt;9} {cr:&gt;9}&quot;</span>, l.account).trim_end()
+        );
+    }
+}
+<span class="m">println!</span>(<span class="s">&quot;\nTrial balance (debit +, credit −), after voiding #0 as #{voided}:&quot;</span>);
+<span class="k">let</span> balances = ledger.trial_balance();
+<span class="k">for</span> (account, balance) <span class="k">in</span> &amp;balances {
+    <span class="m">println!</span>(<span class="s">&quot;    {account:&lt;30} {balance:&gt;9}&quot;</span>);
+}
+<span class="m">println!</span>(
+    <span class="s">&quot;    {:&lt;30} {:&gt;9}&quot;</span>,
+    <span class="s">&quot;total&quot;</span>,
+    balances.values().copied().sum::&lt;Money&gt;()
+);</code></pre>
+<pre class="output"><code>#0 2026-12-15 09:42 Invoice 0000001024
+    Cash on hand                      300.00
+    Sales, VATable                              267.86
+    Output VAT payable                           32.14
+#1 2026-12-15 09:55 Invoice 0000001025
+    Cash on hand                      217.43
+    Sales discounts (SC/PWD)           54.36
+    Sales, VAT-exempt                           271.79
+#2 2026-12-15 10:05 Invoice 0000001026
+    Card and e-wallet receivable    1,185.00
+    Sales, VATable                            1,058.04
+    Output VAT payable                          126.96
+#3 2026-12-15 10:15 Reversal of entry 0 (Invoice 0000001024)
+    Cash on hand                                300.00
+    Sales, VATable                    267.86
+    Output VAT payable                 32.14
+
+Trial balance (debit +, credit −), after voiding #0 as #3:
+    Cash on hand                      217.43
+    Card and e-wallet receivable    1,185.00
+    Sales, VATable                 -1,058.04
+    Sales, VAT-exempt                -271.79
+    Sales discounts (SC/PWD)           54.36
+    Output VAT payable               -126.96
+    total                               0.00</code></pre>
+<p>Entry #3 reverses #0 line by line, so the first sale contributes nothing to the balances, but both entries stay in the ledger with their times. The trial balance reads like a summary of the morning: ₱217.43 in the drawer, ₱1,185.00 to come from the card company, ₱126.96 of VAT owed, ₱54.36 given in senior discounts. And the total is zero.</p>
+<div class="box box-from">
+<p class="label">Coming from event sourcing</p>
+<p>An append-only ledger with reversals is the oldest example of event sourcing (the subject of the deep dive <em>Event Sourcing &amp; CQRS</em> on this site): the entries are the facts, and every balance is computed from them. Accountants arrived at it five hundred years before databases did, for the same reason: you can always explain how a number came to be.</p>
+</div>
+
+<h2 class="sec" id="s24-5"><span class="n">24.5</span>Where the books go next</h2>
+<p>With the ledger, Book 1's core is complete: money, VAT, discounts, invoices and books, all checked by types and properties. What a real business adds on top is Book 3's back office: persisting the ledger in PostgreSQL, inventory and the cost of goods sold, closing a period, the income statement and balance sheet, and the figures for the quarterly VAT or percentage tax returns. Each of those is a query over the entries this chapter makes, which is the point of recording every sale twice.</p>
+
+<div class="box box-build">
+<p class="label">Build step 24 · Books that always balance</p>
+<p><strong>You'll</strong> generate random days of sales, some with senior citizen discounts, issue every invoice, post its entry, and check that the trial balance adds up to zero. <strong>Time:</strong> about 25 minutes. The test is <code>rust/book1/ch24/tests/properties.rs</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Read <code>ledger.rs</code></strong> in the core, including its unit tests: an unbalanced entry is refused; a reversal brings balances back to zero without deleting anything.</li>
+  <li><strong>Write the property</strong>: up to 19 random sales, each issued and posted, and the books balance. <code>sale_entry</code> panics if any entry couldn't be made, so the property also checks that every invoice produces a valid entry.
+<p class="code-title"><span>book1/ch24/tests/properties.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">use</span> pos_core::sample::{at, shop};
+<span class="k">use</span> pos_core::{
+    Account, Buyer, Discount, DiscountKind, InvoiceDraft, InvoiceSeries, Ledger, Line, Money,
+    TaxTreatment, VatStatus, sale_entry,
+};
+<span class="k">use</span> proptest::prelude::*;
+
+<span class="k">fn</span> sale() -&gt; <span class="k">impl</span> Strategy&lt;Value = (Vec&lt;Line&gt;, bool)&gt; {
+    <span class="k">let</span> treatment = <span class="m">prop_oneof!</span>[
+        Just(TaxTreatment::Vatable),
+        Just(TaxTreatment::Exempt),
+        Just(TaxTreatment::ZeroRated)
+    ];
+    <span class="k">let</span> lines = prop::collection::vec((1u32..10, 1i64..200_000, treatment, any::&lt;bool&gt;()), 1..8)
+        .prop_map(|items| {
+            items
+                .into_iter()
+                .map(|(quantity, centavos, treatment, discountable)| Line {
+                    description: <span class="s">&quot;item&quot;</span>.into(),
+                    quantity,
+                    unit_price: Money::centavos(centavos),
+                    treatment,
+                    discountable,
+                })
+                .collect::&lt;Vec&lt;_&gt;&gt;()
+        });
+    (lines, any::&lt;bool&gt;())
+}
+
+<span class="m">proptest!</span> {
+    <span class="m">#[test]</span>
+    <span class="k">fn</span> the_ledger_always_balances(sales <span class="k">in</span> prop::collection::vec(sale(), 1..20)) {
+        <span class="k">let</span> s = shop(VatStatus::VatRegistered);
+        <span class="k">let</span> <span class="k">mut</span> series = InvoiceSeries::starting_at(1);
+        <span class="k">let</span> <span class="k">mut</span> ledger = Ledger::new();
+        <span class="k">for</span> (lines, senior) <span class="k">in</span> sales {
+            <span class="k">let</span> senior = senior &amp;&amp; lines.iter().any(|l| l.discountable);
+            <span class="k">let</span> discount = senior.then(|| Discount { kind: DiscountKind::SeniorCitizen, holder_name: <span class="s">&quot;A&quot;</span>.into(), id_no: <span class="s">&quot;1&quot;</span>.into(), holder_tin: <span class="k">None</span> });
+            <span class="k">let</span> draft = InvoiceDraft { at: at(9, 0), lines, buyer: Buyer::Consumer, discount };
+            <span class="k">let</span> invoice = draft.issue(&amp;<span class="k">mut</span> series, &amp;s.rules, &amp;s.seller, &amp;s.pos, &amp;s.provider).unwrap();
+            ledger.post(sale_entry(&amp;invoice, Account::Cash)); <span class="c">// sale_entry panics if an entry wouldn&#x27;t balance</span>
+        }
+        <span class="k">let</span> total: Money = ledger.trial_balance().values().copied().sum();
+        <span class="m">prop_assert_eq!</span>(total, Money::ZERO);
+    }
+}</code></pre>
+<pre class="output"><code>
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+test the_ledger_always_balances ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s</code></pre>
+  </li>
+  <li><strong>Try the command</strong>: <code>cargo run -p pos-cli -- invoice --senior --journal</code>, then with <code>--business</code> and <code>--non-vat</code>. Check each entry's two columns by hand once.</li>
+  <li><strong>Break it on purpose.</strong> In <code>sale_entry</code>, leave out the <code>SalesDiscounts</code> line. Which sales now fail, and what does the panic message say?</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add a refund: an entry that reverses part of a sale, and a property that a full refund equals a reversal. (2) Add <code>Ledger::balance_on(account, date)</code> using the entries' times. (3) Write an end-of-day report that reconciles the drawer: the trial balance's cash should equal the counted cash, and any difference goes to a new <code>CashOverShort</code> account.</p>
+
+<h2 class="sec" id="s24-6"><span class="n">24.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 24.2 · Common mistakes with books in code</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Entries with public fields</td><td>unbalanced entries can be built anywhere and are found only at month end</td><td>private fields, one checking constructor</td></tr>
+<tr><td>Editing or deleting posted entries</td><td>the history of how a balance came to be is lost; auditors object</td><td>reversing entries</td></tr>
+<tr><td>Storing balances and updating them</td><td>balances drift from the entries, and nobody can say which is right</td><td>compute balances from the entries (cache if needed)</td></tr>
+<tr><td>Negative amounts on entry lines</td><td>two ways to write the same thing; signs get flipped twice</td><td>positive amounts with an explicit side</td></tr>
+<tr><td>Computing the entry separately from the invoice</td><td>the books and the invoices disagree by centavos</td><td>derive the entry from the invoice's own breakdown</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum24">
+  <h2 id="sum24">Summary</h2>
+  <ul>
+    <li>Double entry records every amount twice, as debits and credits; every entry balances, so the books do.</li>
+    <li><code>JournalEntry</code> is <strong>correct by construction</strong>: private fields, and <code>new</code> refuses anything that doesn't balance.</li>
+    <li>An invoice's breakdown <em>is</em> a balanced entry: received plus discount equals the sales categories plus VAT.</li>
+    <li>The ledger only grows; mistakes are corrected with <strong>reversing entries</strong>.</li>
+    <li>A <strong>trial balance</strong> sums each account; for balanced books it totals zero, which a property test checks for any day of sales.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Account</dt><dd>A running total of one kind of thing in the books, such as cash or output VAT.</dd>
+    <dt>Debit, credit</dt><dd>The two sides of an entry; assets grow with debits, income and liabilities with credits.</dd>
+    <dt>Journal entry</dt><dd>A record of one transaction as debits and credits that must be equal.</dd>
+    <dt>Ledger</dt><dd>The complete, ordered record of posted journal entries.</dd>
+    <dt>Reversing entry</dt><dd>An entry that mirrors an earlier one to cancel it, instead of editing it.</dd>
+    <dt>Trial balance</dt><dd>A list of every account's balance; it totals zero when the books balance.</dd>
+    <dt>Output VAT</dt><dd>VAT collected on sales, owed to the BIR: a liability.</dd>
+    <dt>Correct by construction</dt><dd>A design in which a type's values can only be created through code that checks its rules.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Write the journal entry for a ₱112.00 cash sale of one VATable item, no discount. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Debit Cash on hand ₱112.00; credit Sales, VATable ₱100.00; credit Output VAT payable ₱12.00. Debits ₱112.00 = credits ₱112.00.</p></details>
+    </li>
+    <li>
+      <p>Why is the senior citizen discount a debit? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It reduces the shop's income, and income accounts go up with credits, so something that reduces income is recorded as a debit in a contra-income account. It's also what makes the entry balance: the shop gave up that amount, so the cash received is less than the sales by exactly the discount.</p></details>
+    </li>
+    <li>
+      <p>Why can't code elsewhere in the program create an unbalanced <code>JournalEntry</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Its fields are private, so the only way to create one is <code>JournalEntry::new</code>, which returns an error unless the debits equal the credits (and there's at least one of each, all positive). A struct literal from outside the module is a compile error (<code>E0451</code>).</p></details>
+    </li>
+    <li>
+      <p>The cashier rang up a sale by mistake. Why reverse it instead of deleting the entry? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Deleting would lose the record that the sale was rung up and voided, and when; the invoice number would also have a gap with no explanation. A reversing entry keeps both, with times, so anyone can see what happened, and the balances are the same as if the sale never happened.</p></details>
+    </li>
+    <li>
+      <p>In the example's trial balance, what do the numbers for Card and e-wallet receivable and for Output VAT payable mean for the shop? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>₱1,185.00 is owed to the shop by the card company for the card sale, and will arrive when the bank settles. −₱126.96 (a credit balance) is VAT the shop collected and owes the BIR. The voided sale's VAT isn't in it, because its reversal cancelled it.</p></details>
+    </li>
+    <li>
+      <p>Design: Book 3 stores the ledger in PostgreSQL. What would you keep from this chapter's design, and what would the database add? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Keep entries as the only source of truth, balanced by construction in Rust before they're saved, appended and never updated, with reversals for corrections. The database adds durability, one transaction per entry (all lines or none), a <code>CHECK</code> or trigger that debits equal credits as a second defence, permissions that allow inserting entries but not updating or deleting them, and fast balance queries with indexes or summary tables computed from the entries.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Martin Kleppmann, "Accounting for Computer Scientists", a short essay on double entry as a graph.</li>
+    <li>The deep dive <em>Event Sourcing &amp; CQRS</em> on this site, and the Vol. 9 pattern notes on data pipelines, for where the ledger's entries go next.</li>
+    <li>Book 3 of this series: the back office's general ledger, period close and tax returns data.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="23-statutory-discounts.html">23 · Statutory discounts</a></div>
+  <div><span>Contents</span><a href="index.html">Rust from the Ground Up</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 1 · Rust from the Ground Up</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

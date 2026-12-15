@@ -37,7 +37,16 @@ check against the BIR's own text (bir.gov.ph) before a chapter states it as fact
 | The discount applies only to covered goods and services for the holder's own use | `Line::discountable` per product | confirmed in outline; the covered list is to verify |
 | Discount holder's name, OSCA / PWD ID number, TIN (if any) and signature on the invoice | `Discount`, `render` | to verify (from memory of RR 7-2010) |
 | Non-VAT seller: discount 20% of the price; no VAT shown | `breakdown` | to verify |
-| Solo parent (RA 11861) and national athlete (RA 10699) discounts | not built yet | to verify |
+| Solo parent (RA 11861) and national athlete (RA 10699) discounts | not built: rates, coverage and VAT treatment to verify before adding (Book 1 ch. 23) | to verify |
+| SC/PWD discount doesn't stack with other promotions; the holder gets the better of the two | not built | to verify |
+
+## 2a. The books (built 2026-12-15: `rust/crates/pos-core/src/ledger.rs`)
+
+| Rule | Code | Status |
+| --- | --- | --- |
+| Every journal entry's debits equal its credits | `JournalEntry::new` (private fields) | standard double entry |
+| A sale: Dr cash or receivable (amount due) and Dr sales discounts (SC/PWD); Cr sales by VAT category (net) and Cr output VAT | `sale_entry` | account names and discount booking to verify (question 9) |
+| Posted entries are never edited; corrections are reversing entries | `Ledger::reverse` | standard practice |
 
 ## 3. Example data (made up)
 
@@ -64,6 +73,12 @@ the answer and the date here; then set the row's status to **confirmed (CPA, dat
 7. How should a non-VAT seller apply the senior citizen / PWD discount? (§2)
 8. Is the electronic invoicing deadline for POS users 31 Dec 2026, or does it wait for separate regulations?
    (`docs/PLAN-rust.md` §4a)
+
+9. Is the chart of accounts in `pos-core/src/ledger.rs` right for a small shop's sales: cash, card/e-wallet
+   receivable, sales split VATable / VAT-exempt / zero-rated, **senior citizen and PWD discounts as a contra-income
+   account** (debit), and output VAT payable? Is that how the discount should be booked so it can be claimed as a
+   deduction (RR 7-2010)? (Book 1 ch. 24)
+10. Rounding: is half away from zero, to the centavo, acceptable on invoices and in the books? (Book 1 ch. 21)
 
 ## 5. Sources read (2026-12-15)
 
