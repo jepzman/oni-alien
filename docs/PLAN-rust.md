@@ -223,8 +223,12 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
 - **2026-12-15: Book 1 Part I, chapters 1–4** (Why Rust and installing it; Values, types and functions; Control flow
   and pattern matching; Structs, enums and methods), crates `rust/book1/ch01`–`ch04`. Book 1 now has chapters 1–5.
   Checked: unique ids across `all.html`, internal links, anchors and SVG markers; no page overflow at 1280 px and
-  375 px, light and dark; nothing clipped in print. **Next: chapters 6–8** (rest of Part II: borrowing, lifetimes,
-  strings and collections).
+  375 px, light and dark; nothing clipped in print.
+- **2026-12-15: Book 1 chapters 6–8** (Borrowing and references; Lifetimes without fear; Strings, slices and
+  collections), crates `rust/book1/ch06`–`ch08`. **Parts I and II are complete: chapters 1–8.** Same checks as
+  above, all passing; 34 tests in the workspace. **Next: Part III, chapters 9–13** (errors, traits, generics,
+  closures and iterators, smart pointers). Chapter 9 will need the first external crates (thiserror, anyhow):
+  crates.io is reachable from the build session.
 - `scripts/rust_outputs.py` also replays `session/*.sh` terminal sessions (`! ` = expected to fail, `@ ` = hidden
   setup), and its `--check` ignores timings, thread ids and the order of parallel test lines.
   `{{output name lines=N}}` shows only the first N lines of a long error.
