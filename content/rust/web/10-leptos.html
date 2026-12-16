@@ -1,0 +1,190 @@
+<!-- The Rust Workshop · Book 3 · Rust on the Web · Chapter 10. Body only.
+     Code: rust/book3/ch10/snapshot (back-office with ssr/csr features, src/web/, index.html, Trunk.toml) ·
+     outputs: rust/book3/ch10/session/web-app.sh (drive.cjs uses the page in headless Chromium; SHOTS=<folder> saves
+     the screenshots in img/) -->
+<header class="opener">
+  <p class="eyebrow">Part II · Rust in the browser</p>
+  <p class="chno">10</p>
+  <h1>Leptos: components and signals</h1>
+  <p class="promise">Chapter 9's price page needed forty lines of ceremony for one input. A framework takes that away. This chapter writes the back office's web app with Leptos: components that are ordinary Rust functions, signals that hold state, and views that update exactly the parts of the page that depend on what changed. The app signs a manager in, lists and searches the catalogue through the API of Part I, and shows the chosen product's VAT, computed by <code>pos-core</code> in the browser. The back office's crate now builds two ways: as the server, and as the web app.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Build one crate for the server and for the browser with cargo features.</li><li>Write Leptos components with props, and compose them.</li><li>Hold state in signals, derive values with closures and memos, and explain fine-grained reactivity.</li><li>Load data with resources, and show loading and errors with <code>Transition</code>.</li><li>Render lists with keys, and bind inputs to signals.</li><li>Serve the app and the API from one origin with trunk's proxy.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch9">Chapter 9</a>, and Part I's API: <a href="#ch2">chapter 2</a> (routes), <a href="#ch5">chapter 5</a> (sign-in). Postgres running, as in <a href="#ch3">chapter 3</a>.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>60 minutes: the catalogue screen</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch10/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">The owner's request for Part II was simple: "a screen where I can find a product and see its price and VAT, without asking someone to run curl." Chapters 8 and 9 showed that <code>pos-core</code> runs in the browser. Now it needs a real user interface around it: a sign-in form, a list that loads from the server, a search box, a selection. That's state, and state that changes, which is what a UI framework is for.</p>
+
+<h2 class="sec" id="s10-1"><span class="n">10.1</span>Why a framework, and why Leptos</h2>
+<p>Chapter 9's listener did three jobs by hand: find the elements, listen for an event, and update the page. A screen with a list, a search, a selection and a sign-in has dozens of such links, and the hard part is keeping the page in step with the data. Frameworks take different routes to that:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 10.1 · How UI frameworks keep the page up to date</caption>
+<thead><tr><th>Approach</th><th>On a change</th><th>Examples</th></tr></thead>
+<tbody>
+<tr><td>Virtual DOM</td><td>re-run the component, compare the new tree with the old, patch the differences</td><td>React; Yew and Dioxus in Rust</td></tr>
+<tr><td>Fine-grained reactivity</td><td>re-run only the small closures that read the changed value; components run once</td><td>SolidJS, Svelte 5; <strong>Leptos</strong> and Sycamore in Rust</td></tr>
+<tr><td>Immediate mode</td><td>redraw everything, every frame</td><td>egui (Book 2, <a href="../desktop/09-egui.html">chapter 9</a>)</td></tr>
+</tbody>
+</table>
+</div>
+<p>The back office uses <span class="term">Leptos</span> (version 0.8): fine-grained, so there's no diffing to pay for; one of the most used Rust web frameworks; and, for <a href="#ch11">chapter 11</a>, built for the server and the browser together. Book 2's till page was Svelte 5, which works the same way, so the ideas will look familiar if you read it.</p>
+
+<h2 class="sec" id="s10-2"><span class="n">10.2</span>One crate, two builds</h2>
+<p>The web app lives in the back office's crate, so it can use the same <code>Product</code> type the API sends. But the browser can't run Axum or sqlx: Tokio's networking and Postgres's sockets don't exist in Wasm (<a href="#ch8">chapter 8</a>). So the crate gets two <span class="term">features</span>. <code>ssr</code>, on by default, brings in everything the server needs; <code>csr</code> ("client-side rendering") turns on Leptos's browser renderer:</p>
+{{listing rust/crates/back-office/Cargo.toml#features@book3-ch10}}
+<p>Every server dependency is now <code>optional = true</code>, switched on by <code>ssr</code>'s <code>dep:</code> entries. The library compiles the server's modules only with <code>ssr</code>. Part I's <code>lib.rs</code> moved, unchanged, to <code>server.rs</code>, and <code>catalogue</code>, with the types and rules both sides share, is compiled in both builds:</p>
+{{listing rust/crates/back-office/src/lib.rs#modules@book3-ch10}}
+<p>Nothing changes for the server: <code>cargo build</code>, <code>cargo test</code>, the CI workflow and <code>cargo sqlx prepare</code> all use the default features. The browser build is <code>--no-default-features --features csr</code>, and its <code>main</code> mounts the app:</p>
+{{listing rust/crates/back-office/src/main.rs#browser_main@book3-ch10}}
+<p>One thing had to move: <code>FieldError</code> was defined in <code>errors.rs</code>, which is server-only, but <code>catalogue</code> uses it. It now lives in <code>catalogue.rs</code>, and <code>errors</code> re-exports it. Sorting out which code belongs to which side is most of the work of a full-stack Rust app, and <a href="#ch11">chapter 11</a> returns to it.</p>
+<div class="box box-warn">
+<p class="label">Pin what the resolver chooses</p>
+<p>Leptos 0.8 needs Rust 1.88, newer than the workspace's declared 1.85. Cargo's resolver picks versions that suit the workspace's Rust version, and settled on an old Leptos 0.8 whose macros don't compile with today's <code>syn</code>. The fix was to ask for <code>leptos = "0.8.23"</code> and declare <code>rust-version = "1.92"</code> for the back office, as Book 2 did for the till (<a href="../desktop/18-installers.html">chapter 18</a>).</p>
+</div>
+
+<h2 class="sec" id="s10-3"><span class="n">10.3</span>Components and signals</h2>
+<p>A <span class="term">component</span> is a function marked <code>#[component]</code> that returns a view; its arguments are its props. It runs <em>once</em>, to build its part of the page. A <span class="term">signal</span> holds a value that changes. Reading a signal inside a closure in the view subscribes that closure, and setting the signal re-runs every closure that read it, and nothing else. Here is the whole app:</p>
+{{listing rust/crates/back-office/src/web/mod.rs#app@book3-ch10}}
+<p><code>signal(None::&lt;Me&gt;)</code> makes a signal and returns its reading and writing halves. The <code>match</code> is inside <code>move || …</code>, so when <code>set_me</code> runs, Leptos re-runs that closure and swaps the sign-in form for the catalogue; the header around it is never touched. The two branches are different views, of different types, so each ends with <code>.into_any()</code>, which erases the type, like a <code>Box&lt;dyn …&gt;</code>.</p>
+<p>Signals are <code>Copy</code>. They're handles to values stored by Leptos's reactive system, not the values themselves, so closures can capture them freely: no <code>Rc&lt;RefCell&lt;…&gt;&gt;</code>, and none of chapter 9's clones. The <code>view!</code> macro is HTML-like Rust: text is quoted, braces hold Rust expressions, <code>on:submit</code> attaches a listener, and a capitalised tag is a component.</p>
+<p>The sign-in form shows three more pieces. <code>RwSignal</code> is a signal with both halves in one handle. <code>bind:value</code> ties an input to a signal both ways: typing sets the signal, setting the signal changes the input. And a component's prop can be a <code>Callback</code>, so the form tells its parent who signed in without knowing what the parent does with it:</p>
+{{listing rust/crates/back-office/src/web/mod.rs#sign_in@book3-ch10}}
+<p><code>get_untracked</code> reads a signal without subscribing: the submit handler wants the values once, not to re-run when they change. <code>spawn_local</code> runs the sign-in request as a task on the browser's event loop; the page stays responsive while it waits.</p>
+<div class="box box-from">
+<p class="label">Coming from React</p>
+<p>There are no hooks rules, no dependency arrays and no re-renders: the component function doesn't run again. What re-runs are the closures in the view, each when the signals it actually read change. A <code>console.log</code> at the top of a Leptos component prints once.</p>
+</div>
+
+<h2 class="sec" id="s10-4"><span class="n">10.4</span>Talking to the API</h2>
+<p>The web app reads the same JSON API that the tills use, with <code>gloo-net</code>, a thin Rust wrapper over the browser's <code>fetch</code>. The <code>Product</code> type is the one the server serializes, now deriving <code>Deserialize</code> as well, so if the API's shape changes, the web app stops compiling instead of breaking at run time. Errors become the problem details' <code>detail</code> sentence from <a href="#ch4">chapter 4</a>:</p>
+{{listing rust/crates/back-office/src/web/api.rs#calls@book3-ch10}}
+<p>No code here handles the session cookie. The page and the API share an <span class="term">origin</span> (scheme, host and port), so the browser sends the cookie with every request by itself, and the cookie's <code>HttpOnly</code> flag from <a href="#ch5">chapter 5</a> keeps the app's own code from ever reading it. During development the page comes from trunk on port 8080 and the API from the back office on port 3000, which are different origins. Trunk's <span class="term">proxy</span> joins them: it passes every request for <code>/v1</code> to the back office, so the browser sees one origin.</p>
+{{listing rust/crates/back-office/Trunk.toml#proxy@book3-ch10}}
+
+<h2 class="sec" id="s10-5"><span class="n">10.5</span>Resources, lists and memos</h2>
+<p>The catalogue loads products, again whenever the search changes:</p>
+{{listing rust/crates/back-office/src/web/mod.rs#catalogue@book3-ch10}}
+<p>A <span class="term">resource</span> turns async loading into something reactive. <code>LocalResource::new</code> takes a closure that starts the request, and because the closure reads <code>search</code>, typing in the search box starts a new request. ("Local" because a browser future isn't <code>Send</code>; <a href="#ch11">chapter 11</a>'s resources, which also run on the server, are.) Inside <code>&lt;Transition&gt;</code>, <code>Suspend</code> awaits it: the fallback shows on the first load, and afterwards the old list stays on screen until the new one arrives, so the table doesn't flicker on every key. (<code>&lt;Suspense&gt;</code> would show the fallback every time.)</p>
+<p><code>&lt;For&gt;</code> renders a list by <span class="term">key</span>. When the search narrows six products to two, Leptos keeps the two rows whose barcodes are still there and removes the rest, rather than rebuilding the table. Within a row, <code>class:chosen</code> takes a closure, so selecting a product changes one class on two rows and nothing else.</p>
+<p>The price check derives its figures from the selection with a <span class="term">memo</span>, which computes once per change and lets any number of readers share the result. It's <code>pos-core</code>'s VAT rule, the same function the till prints receipts with:</p>
+{{listing rust/crates/back-office/src/web/mod.rs#price_check@book3-ch10}}
+
+<h2 class="sec" id="s10-6"><span class="n">10.6</span>Trying it</h2>
+<p>trunk builds the app from <code>index.html</code>, which names the binary and the features:</p>
+{{listing rust/crates/back-office/index.html#trunk@book3-ch10}}
+<p>The session starts the back office with one manager, builds the app for release, serves it with <code>trunk serve</code> (which builds, serves and proxies), and then uses it in headless Chromium: a wrong password, the right one, the list, a search, a selection, and a reload:</p>
+{{output ch10-web-app}}
+<figure class="wide" id="fig10-1">
+  <div class="fig-frame"><img src="img/ch10-sign-in.png" width="900" height="440" alt="The back office's web app: a green header reading Kape't Tinapay · back office, a sign-in form with Username ana and a masked password, a Sign in button, and below it in red: wrong username or password." loading="lazy"></div>
+  <figcaption>Figure 10.1 · The sign-in form after a wrong password. The reason is the API's own <code>detail</code>.</figcaption>
+</figure>
+<figure class="wide" id="fig10-2">
+  <div class="fig-frame"><img src="img/ch10-catalogue.png" width="900" height="440" alt="Signed in as ana (manager). The search box holds coffee; the table lists Iced coffee 16 oz at 165.00 and Ground coffee 250 g at 395.00, both V, with the second highlighted. Below: Ground coffee 250 g, ₱395.00 = ₱352.68 + VAT ₱42.32." loading="lazy"></div>
+  <figcaption>Figure 10.2 · Search, selection, and the VAT split by <code>pos-core</code> in the browser.</figcaption>
+</figure>
+<p>After the reload the app asks <code>/v1/me</code> and the cookie is still valid, so the catalogue appears without a sign-in. What the session also shows is the price of all this: 462 KB of Wasm, 173 KB compressed, ten times chapter 9's page. Leptos, its renderer, serde's JSON and <code>fetch</code> make up most of it. That's a one-time download, cached afterwards, and fine for a back office used on the shop's computers; it would matter for a public page read once on a phone, which is part of <a href="#ch13">chapter 13</a>'s question. <a href="#ch11">Chapter 11</a> also changes the first load: the server will send finished HTML, so the page shows before the Wasm arrives.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">In Leptos, components run once and signals do the updating: each closure in a view re-runs when, and only when, the signals it read change.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 10 · The catalogue screen</p>
+<p><strong>You'll</strong> give the back office a web app. <strong>Time:</strong> about 60 minutes. The finished code is <code>rust/book3/ch10/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Split the crate</strong>: add the <code>ssr</code> and <code>csr</code> features, make the server's dependencies optional, move <code>lib.rs</code> to <code>server.rs</code>, and move <code>FieldError</code> into <code>catalogue.rs</code>. Check that <code>cargo test</code> still passes.</li>
+  <li><strong>Add Leptos and gloo-net</strong>, and a browser <code>main</code> behind <code>#[cfg(not(feature = "ssr"))]</code>.</li>
+  <li><strong>Write <code>web/api.rs</code></strong>: <code>me</code>, <code>products</code> and <code>sign_in</code>, with errors as sentences.</li>
+  <li><strong>Write the components</strong>: <code>App</code>, <code>SignIn</code>, <code>Catalogue</code>, <code>ProductRow</code> and <code>PriceCheck</code>.</li>
+  <li><strong>Add <code>index.html</code> and <code>Trunk.toml</code></strong> with the proxy; start the back office, then <code>trunk serve</code>, and open <code>http://127.0.0.1:8080</code>.</li>
+  <li><strong>Check both builds</strong> with clippy: the default, and <code>--no-default-features --features csr --target wasm32-unknown-unknown</code>.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add a sign-out button that calls <code>/v1/sign-out</code> and clears the signal. (2) Wait 300 ms after the last key before searching (a debounce), and count the requests saved. (3) Show "page 2" with the API's <code>page</code> parameter.</p>
+
+<h2 class="sec" id="s10-7"><span class="n">10.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 10.2 · Common mistakes with Leptos</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Reading a signal outside a closure in the view: <code>{me.get()}</code></td><td>the value is read once and never updates</td><td><code>{move || me.get()}</code></td></tr>
+<tr><td>Expecting the component to run again</td><td>code at its top runs once</td><td>put what should change in closures, memos or effects</td></tr>
+<tr><td>Branches of different view types</td><td>a type error from <code>view!</code></td><td><code>.into_any()</code> on each branch, or <code>&lt;Show&gt;</code></td></tr>
+<tr><td><code>&lt;For&gt;</code> with a key that isn't unique or stable</td><td>wrong rows kept, inputs that jump</td><td>a real id: here the barcode</td></tr>
+<tr><td>A server crate in the browser build</td><td>pages of compile errors from Tokio or sqlx for <code>wasm32</code></td><td>make it optional under <code>ssr</code></td></tr>
+<tr><td>Page and API on different origins, no proxy</td><td>CORS errors, and the session cookie isn't sent</td><td>one origin: trunk's proxy now, the server itself in chapter 11</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum10">
+  <h2 id="sum10">Summary</h2>
+  <ul>
+    <li>The back office builds as the server (<code>ssr</code>, the default) or as the web app (<code>csr</code>); shared types and rules compile in both.</li>
+    <li>Leptos components run once; signals hold state; closures in a view re-run when the signals they read change.</li>
+    <li><code>bind:value</code> ties inputs to signals; <code>Callback</code> props let a child report to its parent.</li>
+    <li>Resources load data reactively, <code>Transition</code> shows it, <code>&lt;For&gt;</code> renders lists by key, and memos share derived values.</li>
+    <li>The app reuses the API, its types and <code>pos-core</code>; trunk's proxy gives the page and the API one origin, so the session cookie just works.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Leptos</dt><dd>A Rust web framework built on fine-grained reactivity, for the browser, the server, or both.</dd>
+    <dt>Component</dt><dd>A function that builds part of the page from its props; in Leptos it runs once.</dd>
+    <dt>Signal</dt><dd>A reactive value: reading it in a reactive context subscribes, setting it notifies the subscribers.</dd>
+    <dt>Fine-grained reactivity</dt><dd>Updating only the parts of a page that read a changed value, with no virtual DOM to compare.</dd>
+    <dt>Memo</dt><dd>A derived value computed once per change of its inputs and shared by its readers.</dd>
+    <dt>Resource</dt><dd>Async data that reloads when the signals its loader reads change.</dd>
+    <dt>Client-side rendering (CSR)</dt><dd>Building the page in the browser, from an almost empty HTML file and the app's code.</dd>
+    <dt>Origin</dt><dd>A page's scheme, host and port; cookies and many browser rules are per origin.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Typing in the search box changes <code>search</code>. List what runs again, and what doesn't. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The resource's loader runs (a new request), and when it finishes, the closure inside <code>Transition</code> renders the new list, with <code>&lt;For&gt;</code> keeping rows whose barcode is unchanged. The <code>Catalogue</code> component, <code>App</code>, the header, the sign-in logic and the price check don't run again.</p></details>
+    </li>
+    <li>
+      <p>Why can the server's <code>Product</code> type be used in the browser, but not <code>db.rs</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p><code>Product</code> needs only serde, which compiles to Wasm. <code>db.rs</code> needs sqlx and Tokio's sockets, which don't exist in the browser's sandbox; it's compiled only with the <code>ssr</code> feature.</p></details>
+    </li>
+    <li>
+      <p>A colleague writes <code>&lt;p&gt;{selected.get().map(|p| p.name)}&lt;/p&gt;</code>. What goes wrong, and what's the fix? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The signal is read once, when the component runs, so the paragraph never updates. Wrap it in a closure: <code>{move || selected.get().map(|p| p.name)}</code>.</p></details>
+    </li>
+    <li>
+      <p>The owner wants the app at <code>office.kapetinapay.ph</code> and the API at <code>api.kapetinapay.ph</code>. What would you have to change, and what would you suggest instead? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Two origins: the API would need CORS headers allowing the office origin with credentials, and the cookie would need a <code>SameSite</code> and domain that fit, with care for CSRF. Simpler and safer: serve the app and the API from one host, under one origin, which chapter 11 does with the server itself.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://book.leptos.dev/">The Leptos book</a>: reactivity, components and async.</li>
+    <li><a href="https://docs.rs/leptos/0.8.23/leptos/">Leptos 0.8 API documentation</a>.</li>
+    <li><a href="https://docs.rs/gloo-net">gloo-net</a>, and trunk's <a href="https://trunkrs.dev/configuration/">configuration</a> (the proxy).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch9">9 · wasm-bindgen and calling JavaScript</a></div>
+  <div><span>Next</span><a href="#ch11">11 · Server functions and full-stack Leptos</a></div>
+</nav>

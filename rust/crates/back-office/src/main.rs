@@ -1,10 +1,13 @@
 // ANCHOR: main
+#[cfg(feature = "ssr")]
 use back_office::auth::{self, Role};
+#[cfg(feature = "ssr")]
 use back_office::{AppState, app, db};
 
 /// `back-office` serves the API. Two commands set it up, since there's no sign-up page:
 ///   back-office add-staff <username> <cashier|manager|owner>   (password in BACK_OFFICE_PASSWORD)
 ///   back-office new-till-token <till name>                      (prints the token once)
+#[cfg(feature = "ssr")]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     back_office::telemetry::init_logging();
@@ -42,3 +45,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 // ANCHOR_END: main
+
+// ANCHOR: browser_main
+/// The web app's entry point, when trunk builds the crate for the browser (`--features csr`, chapter 10).
+#[cfg(not(feature = "ssr"))]
+fn main() {
+    console_error_panic_hook::set_once(); // a panic shows its message in the browser's console
+    leptos::mount::mount_to_body(back_office::web::App);
+}
+// ANCHOR_END: browser_main

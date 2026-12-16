@@ -2,12 +2,19 @@
 //! The products themselves live in Postgres (chapter 3, db.rs).
 use pos_core::Money;
 
-pub use crate::errors::FieldError;
 use serde::{Deserialize, Serialize};
 
+/// One field that failed validation, by name, with a message a person can act on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FieldError {
+    pub field: &'static str,
+    pub message: String,
+}
+
 // ANCHOR: types
-/// A product as the API sends it. Money goes over the wire as text ("150.00"), never as a float.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// A product as the API sends it. Money goes over the wire as text ("150.00"), never as a float. The web app
+/// (chapter 10) reads it back with the same type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Product {
     pub barcode: String,
     pub name: String,

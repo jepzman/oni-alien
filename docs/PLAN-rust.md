@@ -366,6 +366,13 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `wasm-bindgen-test-runner`. `session/page.sh` serves trunk's output (`Trunk.toml` writes to
   `rust/target/book3-ch09-dist`, no file hashes) and drives it with Playwright: **run rust_outputs with
   `CHROMIUM_PATH=/opt/pw-browsers/chromium`** here (the repo's node_modules Playwright wants another build).
+- Ch. 10 (Leptos 0.8.23): back-office split by features: `ssr` (default; every server dependency optional) and
+  `csr` (leptos/csr). Part I's lib.rs moved unchanged to `server.rs`; `lib.rs` gates modules; `FieldError` moved to
+  `catalogue.rs` (errors re-exports it); `Product` derives Deserialize. `src/web/` (App, SignIn, Catalogue,
+  ProductRow, PriceCheck; `api.rs` with gloo-net 0.6). back-office declares rust-version 1.92 and `leptos =
+  "0.8.23"` (resolver 3 otherwise chose leptos 0.8.3, whose macros fail with current syn). trunk builds the
+  `back-office` bin with `csr`, serves on 8080 and proxies `/v1` to 3000. Session `rust/book3/ch10/session/web-app.sh`
+  + `rust/book3/ch10/drive.cjs` (Playwright; `SHOTS=content/rust/web/img` writes the two screenshots).
 
 ### How a Rust Workshop chapter is built
 

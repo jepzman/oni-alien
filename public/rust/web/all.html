@@ -3560,7 +3560,7 @@ extern <span class="s">&quot;C&quot;</span> {
     on_input.forget(); <span class="c">// the page keeps the listener for as long as it is open</span>
 }</code></pre>
 <p>Three things in it are specific to the boundary. <code>get_element_by_id</code> returns an <code>Element</code>, and only JavaScript knows at run time whether it's an <code>&lt;input&gt;</code>; <code>dyn_into</code> checks, like a downcast, and fails if it isn't. The listener is a Rust closure turned into a JavaScript function by <code>Closure</code>; JavaScript will call it long after <code>main</code> has returned, so something must own it. <code>forget()</code> hands it over for good: right for a listener that lives as long as the page, and a leak for one added and removed repeatedly (keep the <code>Closure</code> and drop it when the listener goes). And every DOM call returns a <code>Result</code> or an <code>Option</code>, because JavaScript can throw or return <code>null</code> anywhere; this program <code>expect</code>s, because without its two elements the page can't work at all.</p>
-<p>That's a lot of ceremony for one input. It's the level a framework is built on, and <a href="index.html#ch10">chapter 10</a>'s Leptos hides almost all of it.</p>
+<p>That's a lot of ceremony for one input. It's the level a framework is built on, and <a href="#chapter-10-leptos">chapter 10</a>'s Leptos hides almost all of it.</p>
 
 <h2 class="sec" id="s9-5"><span class="n">9.5</span>Building and serving with trunk</h2>
 <p>A page needs several steps after <code>cargo build</code>: <code>wasm-bindgen</code>, then <code>wasm-opt</code> to shrink the module, then an HTML file that loads the glue, with all of them in one folder to serve. <code>trunk</code> does all of it, driven by the HTML file. A <code>data-trunk</code> link names the binary to build and the optimisation to apply:</p>
@@ -3710,12 +3710,433 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.01
 
 
 </article>
+<article class="sheet chapter" id="chapter-10-leptos">
+<header class="opener">
+  <p class="eyebrow">Part II · Rust in the browser</p>
+  <p class="chno">10</p>
+  <h1>Leptos: components and signals</h1>
+  <p class="promise">Chapter 9's price page needed forty lines of ceremony for one input. A framework takes that away. This chapter writes the back office's web app with Leptos: components that are ordinary Rust functions, signals that hold state, and views that update exactly the parts of the page that depend on what changed. The app signs a manager in, lists and searches the catalogue through the API of Part I, and shows the chosen product's VAT, computed by <code>pos-core</code> in the browser. The back office's crate now builds two ways: as the server, and as the web app.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Build one crate for the server and for the browser with cargo features.</li><li>Write Leptos components with props, and compose them.</li><li>Hold state in signals, derive values with closures and memos, and explain fine-grained reactivity.</li><li>Load data with resources, and show loading and errors with <code>Transition</code>.</li><li>Render lists with keys, and bind inputs to signals.</li><li>Serve the app and the API from one origin with trunk's proxy.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-09-wasm-bindgen">Chapter 9</a>, and Part I's API: <a href="#chapter-02-routing">chapter 2</a> (routes), <a href="#chapter-05-auth">chapter 5</a> (sign-in). Postgres running, as in <a href="#chapter-03-database">chapter 3</a>.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>60 minutes: the catalogue screen</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch10/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">The owner's request for Part II was simple: "a screen where I can find a product and see its price and VAT, without asking someone to run curl." Chapters 8 and 9 showed that <code>pos-core</code> runs in the browser. Now it needs a real user interface around it: a sign-in form, a list that loads from the server, a search box, a selection. That's state, and state that changes, which is what a UI framework is for.</p>
+
+<h2 class="sec" id="s10-1"><span class="n">10.1</span>Why a framework, and why Leptos</h2>
+<p>Chapter 9's listener did three jobs by hand: find the elements, listen for an event, and update the page. A screen with a list, a search, a selection and a sign-in has dozens of such links, and the hard part is keeping the page in step with the data. Frameworks take different routes to that:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 10.1 · How UI frameworks keep the page up to date</caption>
+<thead><tr><th>Approach</th><th>On a change</th><th>Examples</th></tr></thead>
+<tbody>
+<tr><td>Virtual DOM</td><td>re-run the component, compare the new tree with the old, patch the differences</td><td>React; Yew and Dioxus in Rust</td></tr>
+<tr><td>Fine-grained reactivity</td><td>re-run only the small closures that read the changed value; components run once</td><td>SolidJS, Svelte 5; <strong>Leptos</strong> and Sycamore in Rust</td></tr>
+<tr><td>Immediate mode</td><td>redraw everything, every frame</td><td>egui (Book 2, <a href="../desktop/09-egui.html">chapter 9</a>)</td></tr>
+</tbody>
+</table>
+</div>
+<p>The back office uses <span class="term">Leptos</span> (version 0.8): fine-grained, so there's no diffing to pay for; one of the most used Rust web frameworks; and, for <a href="index.html#ch11">chapter 11</a>, built for the server and the browser together. Book 2's till page was Svelte 5, which works the same way, so the ideas will look familiar if you read it.</p>
+
+<h2 class="sec" id="s10-2"><span class="n">10.2</span>One crate, two builds</h2>
+<p>The web app lives in the back office's crate, so it can use the same <code>Product</code> type the API sends. But the browser can't run Axum or sqlx: Tokio's networking and Postgres's sockets don't exist in Wasm (<a href="#chapter-08-wasm">chapter 8</a>). So the crate gets two <span class="term">features</span>. <code>ssr</code>, on by default, brings in everything the server needs; <code>csr</code> ("client-side rendering") turns on Leptos's browser renderer:</p>
+<p class="code-title"><span>crates/back-office/Cargo.toml</span><span>from the repository</span></p>
+<pre><code>[features]
+default = [&quot;ssr&quot;]
+# The server: Axum, Postgres, sign-in and telemetry.
+ssr = [&quot;dep:axum&quot;, &quot;dep:tokio&quot;, &quot;dep:sqlx&quot;, &quot;dep:rand&quot;, &quot;dep:sha2&quot;, &quot;dep:hex&quot;, &quot;dep:argon2&quot;, &quot;dep:axum-extra&quot;,
+       &quot;dep:time&quot;, &quot;dep:tracing-subscriber&quot;, &quot;dep:tower&quot;, &quot;dep:tower-http&quot;, &quot;dep:metrics&quot;,
+       &quot;dep:metrics-exporter-prometheus&quot;]
+# The web app, rendered in the browser (chapter 10): trunk builds the crate with only this feature.
+csr = [&quot;leptos/csr&quot;]</code></pre>
+<p>Every server dependency is now <code>optional = true</code>, switched on by <code>ssr</code>'s <code>dep:</code> entries. The library compiles the server's modules only with <code>ssr</code>. Part I's <code>lib.rs</code> moved, unchanged, to <code>server.rs</code>, and <code>catalogue</code>, with the types and rules both sides share, is compiled in both builds:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">pub</span> <span class="k">mod</span> catalogue;
+<span class="k">pub</span> <span class="k">mod</span> web;
+
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">pub</span> <span class="k">mod</span> auth;
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">pub</span> <span class="k">mod</span> db;
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">pub</span> <span class="k">mod</span> errors;
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">mod</span> server;
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">pub</span> <span class="k">mod</span> telemetry;
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">pub</span> <span class="k">use</span> server::{AppState, app};</code></pre>
+<p>Nothing changes for the server: <code>cargo build</code>, <code>cargo test</code>, the CI workflow and <code>cargo sqlx prepare</code> all use the default features. The browser build is <code>--no-default-features --features csr</code>, and its <code>main</code> mounts the app:</p>
+<p class="code-title"><span>crates/back-office/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The web app&#x27;s entry point, when trunk builds the crate for the browser (`--features csr`, chapter 10).</span>
+<span class="m">#[cfg(not(feature = &quot;ssr&quot;))]</span>
+<span class="k">fn</span> main() {
+    console_error_panic_hook::set_once(); <span class="c">// a panic shows its message in the browser&#x27;s console</span>
+    leptos::mount::mount_to_body(back_office::web::App);
+}</code></pre>
+<p>One thing had to move: <code>FieldError</code> was defined in <code>errors.rs</code>, which is server-only, but <code>catalogue</code> uses it. It now lives in <code>catalogue.rs</code>, and <code>errors</code> re-exports it. Sorting out which code belongs to which side is most of the work of a full-stack Rust app, and <a href="index.html#ch11">chapter 11</a> returns to it.</p>
+<div class="box box-warn">
+<p class="label">Pin what the resolver chooses</p>
+<p>Leptos 0.8 needs Rust 1.88, newer than the workspace's declared 1.85. Cargo's resolver picks versions that suit the workspace's Rust version, and settled on an old Leptos 0.8 whose macros don't compile with today's <code>syn</code>. The fix was to ask for <code>leptos = "0.8.23"</code> and declare <code>rust-version = "1.92"</code> for the back office, as Book 2 did for the till (<a href="../desktop/18-installers.html">chapter 18</a>).</p>
+</div>
+
+<h2 class="sec" id="s10-3"><span class="n">10.3</span>Components and signals</h2>
+<p>A <span class="term">component</span> is a function marked <code>#[component]</code> that returns a view; its arguments are its props. It runs <em>once</em>, to build its part of the page. A <span class="term">signal</span> holds a value that changes. Reading a signal inside a closure in the view subscribes that closure, and setting the signal re-runs every closure that read it, and nothing else. Here is the whole app:</p>
+<p class="code-title"><span>crates/back-office/src/web/mod.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The whole page: the sign-in form until someone is signed in, then the catalogue.</span>
+<span class="m">#[component]</span>
+<span class="k">pub</span> <span class="k">fn</span> App() -&gt; <span class="k">impl</span> IntoView {
+    <span class="c">// Who is signed in. A signal: reading it inside the view subscribes that part of the page to it.</span>
+    <span class="k">let</span> (me, set_me) = signal(<span class="k">None</span>::&lt;Me&gt;);
+    <span class="c">// A session cookie may already be there from earlier: ask once, when the page opens.</span>
+    spawn_local(async <span class="k">move</span> {
+        <span class="k">if</span> <span class="k">let</span> <span class="k">Ok</span>(who) = api::me().await {
+            set_me.set(<span class="k">Some</span>(who));
+        }
+    });
+    <span class="m">view!</span> {
+        &lt;header&gt;&lt;h1&gt;<span class="s">&quot;Kape&#x27;t Tinapay · back office&quot;</span>&lt;/h1&gt;&lt;/header&gt;
+        &lt;main&gt;
+            {<span class="k">move</span> || <span class="k">match</span> me.get() {
+                <span class="k">None</span> =&gt; <span class="m">view!</span> { &lt;SignIn on_signed_in=<span class="k">move</span> |who| set_me.set(<span class="k">Some</span>(who)) /&gt; }.into_any(),
+                <span class="k">Some</span>(who) =&gt; <span class="m">view!</span> {
+                    &lt;p class=<span class="s">&quot;who&quot;</span>&gt;<span class="s">&quot;Signed in as &quot;</span> {who.staff} <span class="s">&quot; (&quot;</span> {who.role} <span class="s">&quot;)&quot;</span>&lt;/p&gt;
+                    &lt;Catalogue /&gt;
+                }.into_any(),
+            }}
+        &lt;/main&gt;
+    }
+}</code></pre>
+<p><code>signal(None::&lt;Me&gt;)</code> makes a signal and returns its reading and writing halves. The <code>match</code> is inside <code>move || …</code>, so when <code>set_me</code> runs, Leptos re-runs that closure and swaps the sign-in form for the catalogue; the header around it is never touched. The two branches are different views, of different types, so each ends with <code>.into_any()</code>, which erases the type, like a <code>Box&lt;dyn …&gt;</code>.</p>
+<p>Signals are <code>Copy</code>. They're handles to values stored by Leptos's reactive system, not the values themselves, so closures can capture them freely: no <code>Rc&lt;RefCell&lt;…&gt;&gt;</code>, and none of chapter 9's clones. The <code>view!</code> macro is HTML-like Rust: text is quoted, braces hold Rust expressions, <code>on:submit</code> attaches a listener, and a capitalised tag is a component.</p>
+<p>The sign-in form shows three more pieces. <code>RwSignal</code> is a signal with both halves in one handle. <code>bind:value</code> ties an input to a signal both ways: typing sets the signal, setting the signal changes the input. And a component's prop can be a <code>Callback</code>, so the form tells its parent who signed in without knowing what the parent does with it:</p>
+<p class="code-title"><span>crates/back-office/src/web/mod.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Username and password, and the reason if the back office refused them.</span>
+<span class="m">#[component]</span>
+<span class="k">fn</span> SignIn(<span class="m">#[prop(into)]</span> on_signed_in: Callback&lt;Me&gt;) -&gt; <span class="k">impl</span> IntoView {
+    <span class="k">let</span> username = RwSignal::new(String::new());
+    <span class="k">let</span> password = RwSignal::new(String::new());
+    <span class="k">let</span> refused = RwSignal::new(<span class="k">None</span>::&lt;String&gt;);
+    <span class="k">let</span> submit = <span class="k">move</span> |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default(); <span class="c">// the page handles it: no reload</span>
+        <span class="k">let</span> (u, p) = (username.get_untracked(), password.get_untracked());
+        spawn_local(async <span class="k">move</span> {
+            <span class="k">match</span> api::sign_in(&amp;u, &amp;p).await {
+                <span class="k">Ok</span>(who) =&gt; on_signed_in.run(who),
+                <span class="k">Err</span>(reason) =&gt; refused.set(<span class="k">Some</span>(reason)),
+            }
+        });
+    };
+    <span class="m">view!</span> {
+        &lt;form class=<span class="s">&quot;sign-in&quot;</span> on:submit=submit&gt;
+            &lt;label&gt;<span class="s">&quot;Username&quot;</span> &lt;input name=<span class="s">&quot;username&quot;</span> bind:value=username autocomplete=<span class="s">&quot;username&quot;</span> /&gt;&lt;/label&gt;
+            &lt;label&gt;<span class="s">&quot;Password&quot;</span> &lt;input name=<span class="s">&quot;password&quot;</span> <span class="k">type</span>=<span class="s">&quot;password&quot;</span> bind:value=password
+                autocomplete=<span class="s">&quot;current-password&quot;</span> /&gt;&lt;/label&gt;
+            &lt;button <span class="k">type</span>=<span class="s">&quot;submit&quot;</span>&gt;<span class="s">&quot;Sign in&quot;</span>&lt;/button&gt;
+            &lt;Show when=<span class="k">move</span> || refused.get().is_some()&gt;
+                &lt;p class=<span class="s">&quot;refused&quot;</span> role=<span class="s">&quot;alert&quot;</span>&gt;{<span class="k">move</span> || refused.get()}&lt;/p&gt;
+            &lt;/Show&gt;
+        &lt;/form&gt;
+    }
+}</code></pre>
+<p><code>get_untracked</code> reads a signal without subscribing: the submit handler wants the values once, not to re-run when they change. <code>spawn_local</code> runs the sign-in request as a task on the browser's event loop; the page stays responsive while it waits.</p>
+<div class="box box-from">
+<p class="label">Coming from React</p>
+<p>There are no hooks rules, no dependency arrays and no re-renders: the component function doesn't run again. What re-runs are the closures in the view, each when the signals it actually read change. A <code>console.log</code> at the top of a Leptos component prints once.</p>
+</div>
+
+<h2 class="sec" id="s10-4"><span class="n">10.4</span>Talking to the API</h2>
+<p>The web app reads the same JSON API that the tills use, with <code>gloo-net</code>, a thin Rust wrapper over the browser's <code>fetch</code>. The <code>Product</code> type is the one the server serializes, now deriving <code>Deserialize</code> as well, so if the API's shape changes, the web app stops compiling instead of breaking at run time. Errors become the problem details' <code>detail</code> sentence from <a href="#chapter-04-errors">chapter 4</a>:</p>
+<p class="code-title"><span>crates/back-office/src/web/api.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Turns any failure (no network, an error status) into a sentence the page can show.</span>
+async <span class="k">fn</span> read&lt;T: <span class="k">for</span>&lt;&#x27;de&gt; Deserialize&lt;&#x27;de&gt;&gt;(
+    sent: Result&lt;Response, gloo_net::Error&gt;,
+) -&gt; Result&lt;T, String&gt; {
+    <span class="k">let</span> response = sent.map_err(|e| <span class="m">format!</span>(<span class="s">&quot;the back office didn&#x27;t answer: {e}&quot;</span>))?;
+    <span class="k">if</span> !response.ok() {
+        <span class="k">let</span> problem = response.json::&lt;Problem&gt;().await;
+        <span class="k">return</span> <span class="k">Err</span>(problem
+            .map(|p| p.detail)
+            .unwrap_or_else(|_| response.status_text()));
+    }
+    response.json::&lt;T&gt;().await.map_err(|e| e.to_string())
+}
+
+<span class="k">pub</span> async <span class="k">fn</span> me() -&gt; Result&lt;Me, String&gt; {
+    read(Request::get(<span class="s">&quot;/v1/me&quot;</span>).send().await).await
+}
+
+<span class="k">pub</span> async <span class="k">fn</span> products(search: String) -&gt; Result&lt;Vec&lt;Product&gt;, String&gt; {
+    <span class="k">let</span> request = Request::get(<span class="s">&quot;/v1/products&quot;</span>).query([(<span class="s">&quot;q&quot;</span>, search)]);
+    read(request.send().await).await
+}
+
+<span class="m">#[derive(Serialize)]</span>
+<span class="k">struct</span> Credentials&lt;&#x27;a&gt; {
+    username: &amp;&#x27;a str,
+    password: &amp;&#x27;a str,
+}
+
+<span class="c">/// Signs in (the server sets the session cookie), then asks who that is.</span>
+<span class="k">pub</span> async <span class="k">fn</span> sign_in(username: &amp;str, password: &amp;str) -&gt; Result&lt;Me, String&gt; {
+    <span class="k">let</span> body = Credentials { username, password };
+    <span class="k">let</span> sent = Request::post(<span class="s">&quot;/v1/sign-in&quot;</span>)
+        .json(&amp;body)
+        .map_err(|e| e.to_string())?
+        .send()
+        .await;
+    <span class="k">let</span> response = sent.map_err(|e| <span class="m">format!</span>(<span class="s">&quot;the back office didn&#x27;t answer: {e}&quot;</span>))?;
+    <span class="k">if</span> !response.ok() {
+        <span class="k">return</span> <span class="k">Err</span>(response
+            .json::&lt;Problem&gt;()
+            .await
+            .map(|p| p.detail)
+            .unwrap_or_default());
+    }
+    me().await
+}</code></pre>
+<p>No code here handles the session cookie. The page and the API share an <span class="term">origin</span> (scheme, host and port), so the browser sends the cookie with every request by itself, and the cookie's <code>HttpOnly</code> flag from <a href="#chapter-05-auth">chapter 5</a> keeps the app's own code from ever reading it. During development the page comes from trunk on port 8080 and the API from the back office on port 3000, which are different origins. Trunk's <span class="term">proxy</span> joins them: it passes every request for <code>/v1</code> to the back office, so the browser sees one origin.</p>
+<p class="code-title"><span>crates/back-office/Trunk.toml</span><span>from the repository</span></p>
+<pre><code>[[proxy]]
+backend = &quot;http://127.0.0.1:3000/v1&quot;</code></pre>
+<h2 class="sec" id="s10-5"><span class="n">10.5</span>Resources, lists and memos</h2>
+<p>The catalogue loads products, again whenever the search changes:</p>
+<p class="code-title"><span>crates/back-office/src/web/mod.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The product list, searchable, with the selected product&#x27;s VAT worked out by pos-core in the browser.</span>
+<span class="m">#[component]</span>
+<span class="k">fn</span> Catalogue() -&gt; <span class="k">impl</span> IntoView {
+    <span class="k">let</span> search = RwSignal::new(String::new());
+    <span class="c">// Fetched again whenever `search` changes, because the closure reads it.</span>
+    <span class="k">let</span> products = LocalResource::new(<span class="k">move</span> || api::products(search.get()));
+    <span class="k">let</span> selected = RwSignal::new(<span class="k">None</span>::&lt;Product&gt;);
+    <span class="m">view!</span> {
+        &lt;section class=<span class="s">&quot;catalogue&quot;</span>&gt;
+            &lt;label&gt;<span class="s">&quot;Search &quot;</span> &lt;input <span class="k">type</span>=<span class="s">&quot;search&quot;</span> bind:value=search placeholder=<span class="s">&quot;part of a name&quot;</span> /&gt;&lt;/label&gt;
+            &lt;Transition fallback=|| <span class="m">view!</span> { &lt;p&gt;<span class="s">&quot;Loading…&quot;</span>&lt;/p&gt; }&gt;
+                {<span class="k">move</span> || Suspend::new(async <span class="k">move</span> {
+                    <span class="k">match</span> products.await {
+                        <span class="k">Ok</span>(list) <span class="k">if</span> list.is_empty() =&gt; <span class="m">view!</span> { &lt;p&gt;<span class="s">&quot;No products match.&quot;</span>&lt;/p&gt; }.into_any(),
+                        <span class="k">Ok</span>(list) =&gt; <span class="m">view!</span> { &lt;ProductTable list selected /&gt; }.into_any(),
+                        <span class="k">Err</span>(reason) =&gt; <span class="m">view!</span> { &lt;p class=<span class="s">&quot;refused&quot;</span>&gt;{reason}&lt;/p&gt; }.into_any(),
+                    }
+                })}
+            &lt;/Transition&gt;
+            &lt;PriceCheck selected /&gt;
+        &lt;/section&gt;
+    }
+}
+
+<span class="m">#[component]</span>
+<span class="k">fn</span> ProductTable(list: Vec&lt;Product&gt;, selected: RwSignal&lt;Option&lt;Product&gt;&gt;) -&gt; <span class="k">impl</span> IntoView {
+    <span class="m">view!</span> {
+        &lt;table&gt;
+            &lt;thead&gt;&lt;tr&gt;&lt;th&gt;<span class="s">&quot;Barcode&quot;</span>&lt;/th&gt;&lt;th&gt;<span class="s">&quot;Name&quot;</span>&lt;/th&gt;&lt;th class=<span class="s">&quot;num&quot;</span>&gt;<span class="s">&quot;Price&quot;</span>&lt;/th&gt;&lt;th&gt;<span class="s">&quot;VAT&quot;</span>&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;
+            &lt;tbody&gt;
+                &lt;For each=<span class="k">move</span> || list.clone() key=|p| p.barcode.clone() <span class="k">let</span>(product)&gt;
+                    &lt;ProductRow product selected /&gt;
+                &lt;/For&gt;
+            &lt;/tbody&gt;
+        &lt;/table&gt;
+    }
+}
+<span class="c">/// One row; clicking it selects the product. `class:chosen` follows `selected` without redrawing the table.</span>
+<span class="m">#[component]</span>
+<span class="k">fn</span> ProductRow(product: Product, selected: RwSignal&lt;Option&lt;Product&gt;&gt;) -&gt; <span class="k">impl</span> IntoView {
+    <span class="k">let</span> barcode = product.barcode.clone();
+    <span class="k">let</span> chosen = <span class="k">move</span> || selected.with(|s| s.as_ref().is_some_and(|p| p.barcode == barcode));
+    <span class="k">let</span> choose = {
+        <span class="k">let</span> product = product.clone();
+        <span class="k">move</span> |_| selected.set(<span class="k">Some</span>(product.clone()))
+    };
+    <span class="m">view!</span> {
+        &lt;tr class:chosen=chosen on:click=choose&gt;
+            &lt;td class=<span class="s">&quot;mono&quot;</span>&gt;{product.barcode}&lt;/td&gt;
+            &lt;td&gt;{product.name}&lt;/td&gt;
+            &lt;td class=<span class="s">&quot;num&quot;</span>&gt;{product.price}&lt;/td&gt;
+            &lt;td&gt;{product.vat.to_string()}&lt;/td&gt;
+        &lt;/tr&gt;
+    }
+}</code></pre>
+<p>A <span class="term">resource</span> turns async loading into something reactive. <code>LocalResource::new</code> takes a closure that starts the request, and because the closure reads <code>search</code>, typing in the search box starts a new request. ("Local" because a browser future isn't <code>Send</code>; <a href="index.html#ch11">chapter 11</a>'s resources, which also run on the server, are.) Inside <code>&lt;Transition&gt;</code>, <code>Suspend</code> awaits it: the fallback shows on the first load, and afterwards the old list stays on screen until the new one arrives, so the table doesn't flicker on every key. (<code>&lt;Suspense&gt;</code> would show the fallback every time.)</p>
+<p><code>&lt;For&gt;</code> renders a list by <span class="term">key</span>. When the search narrows six products to two, Leptos keeps the two rows whose barcodes are still there and removes the rest, rather than rebuilding the table. Within a row, <code>class:chosen</code> takes a closure, so selecting a product changes one class on two rows and nothing else.</p>
+<p>The price check derives its figures from the selection with a <span class="term">memo</span>, which computes once per change and lets any number of readers share the result. It's <code>pos-core</code>'s VAT rule, the same function the till prints receipts with:</p>
+<p class="code-title"><span>crates/back-office/src/web/mod.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The same split as the till&#x27;s receipt, from the same code: pos-core, compiled to WebAssembly.</span>
+<span class="m">#[component]</span>
+<span class="k">fn</span> PriceCheck(selected: RwSignal&lt;Option&lt;Product&gt;&gt;) -&gt; <span class="k">impl</span> IntoView {
+    <span class="c">// A memo: worked out once per change of `selected`, however many places read it.</span>
+    <span class="k">let</span> breakdown = Memo::new(<span class="k">move</span> |_| {
+        <span class="k">let</span> product = selected.get()?;
+        <span class="k">let</span> gross = Money::parse(&amp;product.price).ok()?;
+        <span class="k">let</span> vat = <span class="k">match</span> product.vat {
+            &#x27;V&#x27; =&gt; TaxRules::philippines_2026().vat_in(gross),
+            _ =&gt; Money::ZERO, <span class="c">// VAT-exempt and zero-rated sales carry no VAT</span>
+        };
+        <span class="k">Some</span>((product.name, gross, gross - vat, vat))
+    });
+    <span class="m">view!</span> {
+        &lt;aside class=<span class="s">&quot;price-check&quot;</span> aria-live=<span class="s">&quot;polite&quot;</span>&gt;
+            {<span class="k">move</span> || <span class="k">match</span> breakdown.get() {
+                <span class="k">None</span> =&gt; <span class="m">view!</span> { &lt;p&gt;<span class="s">&quot;Choose a product to see its VAT.&quot;</span>&lt;/p&gt; }.into_any(),
+                <span class="k">Some</span>((name, gross, net, vat)) =&gt; <span class="m">view!</span> {
+                    &lt;p&gt;&lt;strong&gt;{name}&lt;/strong&gt;&lt;/p&gt;
+                    &lt;p&gt;<span class="s">&quot;₱&quot;</span> {gross.to_string()} <span class="s">&quot; = ₱&quot;</span> {net.to_string()} <span class="s">&quot; + VAT ₱&quot;</span> {vat.to_string()}&lt;/p&gt;
+                }.into_any(),
+            }}
+        &lt;/aside&gt;
+    }
+}</code></pre>
+<h2 class="sec" id="s10-6"><span class="n">10.6</span>Trying it</h2>
+<p>trunk builds the app from <code>index.html</code>, which names the binary and the features:</p>
+<p class="code-title"><span>crates/back-office/index.html</span><span>from the repository</span></p>
+<pre><code>&lt;!-- The web app: this crate&#x27;s back-office binary, built for the browser with only the csr feature. --&gt;
+&lt;link data-trunk rel=&quot;rust&quot; data-bin=&quot;back-office&quot; data-cargo-no-default-features data-cargo-features=&quot;csr&quot;
+      data-wasm-opt=&quot;s&quot;&gt;
+&lt;link data-trunk rel=&quot;css&quot; href=&quot;style/back-office.css&quot;&gt;</code></pre>
+<p>The session starts the back office with one manager, builds the app for release, serves it with <code>trunk serve</code> (which builds, serves and proxies), and then uses it in headless Chromium: a wrong password, the right one, the list, a search, a selection, and a reload:</p>
+<pre class="output"><code>$ trunk build --release 2&gt;&amp;1 | grep -o &#x27;INFO success&#x27;
+INFO success
+$ for f in index.html back-office.css back-office.js back-office_bg.wasm; do printf &#x27;%-20s %8s bytes\n&#x27; $f $(stat -c %s ../../target/back-office-dist/$f); done
+index.html               1127 bytes
+back-office.css          1216 bytes
+back-office.js          38242 bytes
+back-office_bg.wasm    461798 bytes
+$ gzip -9 -c ../../target/back-office-dist/back-office_bg.wasm | wc -c
+173024
+$ node $WORKSHOP_RUST/book3/ch10/drive.cjs http://127.0.0.1:8080/
+wrong password → wrong username or password
+signed in → Signed in as ana (manager)
+6 products:
+  4801000000016 | Cappuccino 12 oz | 150.00 | V
+  4801000000023 | Iced coffee 16 oz | 165.00 | V
+  4801000000030 | Ensaymada, ube | 85.00 | V
+  4801000000047 | Pandesal, 10 pcs | 50.00 | V
+  4801000000061 | Ground coffee 250 g | 395.00 | V
+  4802000000051 | Lakatan bananas, kg | 120.00 | E
+search &quot;coffee&quot;:
+  4801000000023 | Iced coffee 16 oz | 165.00 | V
+  4801000000061 | Ground coffee 250 g | 395.00 | V
+price check → Ground coffee 250 g · ₱395.00 = ₱352.68 + VAT ₱42.32
+after reload → Signed in as ana (manager)</code></pre>
+<figure class="wide" id="fig10-1">
+  <div class="fig-frame"><img src="img/ch10-sign-in.png" width="900" height="440" alt="The back office's web app: a green header reading Kape't Tinapay · back office, a sign-in form with Username ana and a masked password, a Sign in button, and below it in red: wrong username or password." loading="lazy"></div>
+  <figcaption>Figure 10.1 · The sign-in form after a wrong password. The reason is the API's own <code>detail</code>.</figcaption>
+</figure>
+<figure class="wide" id="fig10-2">
+  <div class="fig-frame"><img src="img/ch10-catalogue.png" width="900" height="440" alt="Signed in as ana (manager). The search box holds coffee; the table lists Iced coffee 16 oz at 165.00 and Ground coffee 250 g at 395.00, both V, with the second highlighted. Below: Ground coffee 250 g, ₱395.00 = ₱352.68 + VAT ₱42.32." loading="lazy"></div>
+  <figcaption>Figure 10.2 · Search, selection, and the VAT split by <code>pos-core</code> in the browser.</figcaption>
+</figure>
+<p>After the reload the app asks <code>/v1/me</code> and the cookie is still valid, so the catalogue appears without a sign-in. What the session also shows is the price of all this: 462 KB of Wasm, 173 KB compressed, ten times chapter 9's page. Leptos, its renderer, serde's JSON and <code>fetch</code> make up most of it. That's a one-time download, cached afterwards, and fine for a back office used on the shop's computers; it would matter for a public page read once on a phone, which is part of <a href="index.html#ch13">chapter 13</a>'s question. <a href="index.html#ch11">Chapter 11</a> also changes the first load: the server will send finished HTML, so the page shows before the Wasm arrives.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">In Leptos, components run once and signals do the updating: each closure in a view re-runs when, and only when, the signals it read change.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 10 · The catalogue screen</p>
+<p><strong>You'll</strong> give the back office a web app. <strong>Time:</strong> about 60 minutes. The finished code is <code>rust/book3/ch10/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Split the crate</strong>: add the <code>ssr</code> and <code>csr</code> features, make the server's dependencies optional, move <code>lib.rs</code> to <code>server.rs</code>, and move <code>FieldError</code> into <code>catalogue.rs</code>. Check that <code>cargo test</code> still passes.</li>
+  <li><strong>Add Leptos and gloo-net</strong>, and a browser <code>main</code> behind <code>#[cfg(not(feature = "ssr"))]</code>.</li>
+  <li><strong>Write <code>web/api.rs</code></strong>: <code>me</code>, <code>products</code> and <code>sign_in</code>, with errors as sentences.</li>
+  <li><strong>Write the components</strong>: <code>App</code>, <code>SignIn</code>, <code>Catalogue</code>, <code>ProductRow</code> and <code>PriceCheck</code>.</li>
+  <li><strong>Add <code>index.html</code> and <code>Trunk.toml</code></strong> with the proxy; start the back office, then <code>trunk serve</code>, and open <code>http://127.0.0.1:8080</code>.</li>
+  <li><strong>Check both builds</strong> with clippy: the default, and <code>--no-default-features --features csr --target wasm32-unknown-unknown</code>.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add a sign-out button that calls <code>/v1/sign-out</code> and clears the signal. (2) Wait 300 ms after the last key before searching (a debounce), and count the requests saved. (3) Show "page 2" with the API's <code>page</code> parameter.</p>
+
+<h2 class="sec" id="s10-7"><span class="n">10.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 10.2 · Common mistakes with Leptos</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Reading a signal outside a closure in the view: <code>{me.get()}</code></td><td>the value is read once and never updates</td><td><code>{move || me.get()}</code></td></tr>
+<tr><td>Expecting the component to run again</td><td>code at its top runs once</td><td>put what should change in closures, memos or effects</td></tr>
+<tr><td>Branches of different view types</td><td>a type error from <code>view!</code></td><td><code>.into_any()</code> on each branch, or <code>&lt;Show&gt;</code></td></tr>
+<tr><td><code>&lt;For&gt;</code> with a key that isn't unique or stable</td><td>wrong rows kept, inputs that jump</td><td>a real id: here the barcode</td></tr>
+<tr><td>A server crate in the browser build</td><td>pages of compile errors from Tokio or sqlx for <code>wasm32</code></td><td>make it optional under <code>ssr</code></td></tr>
+<tr><td>Page and API on different origins, no proxy</td><td>CORS errors, and the session cookie isn't sent</td><td>one origin: trunk's proxy now, the server itself in chapter 11</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum10">
+  <h2 id="sum10">Summary</h2>
+  <ul>
+    <li>The back office builds as the server (<code>ssr</code>, the default) or as the web app (<code>csr</code>); shared types and rules compile in both.</li>
+    <li>Leptos components run once; signals hold state; closures in a view re-run when the signals they read change.</li>
+    <li><code>bind:value</code> ties inputs to signals; <code>Callback</code> props let a child report to its parent.</li>
+    <li>Resources load data reactively, <code>Transition</code> shows it, <code>&lt;For&gt;</code> renders lists by key, and memos share derived values.</li>
+    <li>The app reuses the API, its types and <code>pos-core</code>; trunk's proxy gives the page and the API one origin, so the session cookie just works.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Leptos</dt><dd>A Rust web framework built on fine-grained reactivity, for the browser, the server, or both.</dd>
+    <dt>Component</dt><dd>A function that builds part of the page from its props; in Leptos it runs once.</dd>
+    <dt>Signal</dt><dd>A reactive value: reading it in a reactive context subscribes, setting it notifies the subscribers.</dd>
+    <dt>Fine-grained reactivity</dt><dd>Updating only the parts of a page that read a changed value, with no virtual DOM to compare.</dd>
+    <dt>Memo</dt><dd>A derived value computed once per change of its inputs and shared by its readers.</dd>
+    <dt>Resource</dt><dd>Async data that reloads when the signals its loader reads change.</dd>
+    <dt>Client-side rendering (CSR)</dt><dd>Building the page in the browser, from an almost empty HTML file and the app's code.</dd>
+    <dt>Origin</dt><dd>A page's scheme, host and port; cookies and many browser rules are per origin.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Typing in the search box changes <code>search</code>. List what runs again, and what doesn't. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The resource's loader runs (a new request), and when it finishes, the closure inside <code>Transition</code> renders the new list, with <code>&lt;For&gt;</code> keeping rows whose barcode is unchanged. The <code>Catalogue</code> component, <code>App</code>, the header, the sign-in logic and the price check don't run again.</p></details>
+    </li>
+    <li>
+      <p>Why can the server's <code>Product</code> type be used in the browser, but not <code>db.rs</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p><code>Product</code> needs only serde, which compiles to Wasm. <code>db.rs</code> needs sqlx and Tokio's sockets, which don't exist in the browser's sandbox; it's compiled only with the <code>ssr</code> feature.</p></details>
+    </li>
+    <li>
+      <p>A colleague writes <code>&lt;p&gt;{selected.get().map(|p| p.name)}&lt;/p&gt;</code>. What goes wrong, and what's the fix? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The signal is read once, when the component runs, so the paragraph never updates. Wrap it in a closure: <code>{move || selected.get().map(|p| p.name)}</code>.</p></details>
+    </li>
+    <li>
+      <p>The owner wants the app at <code>office.kapetinapay.ph</code> and the API at <code>api.kapetinapay.ph</code>. What would you have to change, and what would you suggest instead? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Two origins: the API would need CORS headers allowing the office origin with credentials, and the cookie would need a <code>SameSite</code> and domain that fit, with care for CSRF. Simpler and safer: serve the app and the API from one host, under one origin, which chapter 11 does with the server itself.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://book.leptos.dev/">The Leptos book</a>: reactivity, components and async.</li>
+    <li><a href="https://docs.rs/leptos/0.8.23/leptos/">Leptos 0.8 API documentation</a>.</li>
+    <li><a href="https://docs.rs/gloo-net">gloo-net</a>, and trunk's <a href="https://trunkrs.dev/configuration/">configuration</a> (the proxy).</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 53 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 60 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
 <p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-G">G</a> · <a href="#gloss-H">H</a> · <a href="#gloss-I">I</a> · <a href="#gloss-J">J</a> · <a href="#gloss-L">L</a> · <a href="#gloss-M">M</a> · <a href="#gloss-O">O</a> · <a href="#gloss-P">P</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-T">T</a> · <a href="#gloss-U">U</a> · <a href="#gloss-W">W</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
@@ -3723,11 +4144,11 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.01
 <h2 class="sec" id="gloss-B"><span class="n"></span>B</h2>
 <dl class="terms"><dt>Bearer token</dt><dd>A secret sent in the <code>Authorization</code> header; whoever bears it is authenticated. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Breaking change</dt><dd>A change to an API that makes existing clients fail. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd></dl>
 <h2 class="sec" id="gloss-C"><span class="n"></span>C</h2>
-<dl class="terms"><dt>Cardinality</dt><dd>The number of distinct label combinations of a metric, each a separate time series. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>cdylib</dt><dd>A crate type for a library loaded by something other than Rust; on Wasm targets, a module. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd><dt>Closure (wasm-bindgen)</dt><dd>A Rust closure wrapped so JavaScript can call it, which must be kept alive while JavaScript may. <a class="ref" href="#chapter-09-wasm-bindgen">Ch. 9</a></dd><dt>Compile-time checked query</dt><dd>A query whose SQL and types are verified against a database while the program compiles. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>Connection pool</dt><dd>A set of open database connections lent to queries as needed. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>CSRF</dt><dd>Cross-site request forgery: another site making a signed-in browser send a request. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd></dl>
+<dl class="terms"><dt>Cardinality</dt><dd>The number of distinct label combinations of a metric, each a separate time series. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>cdylib</dt><dd>A crate type for a library loaded by something other than Rust; on Wasm targets, a module. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd><dt>Client-side rendering (CSR)</dt><dd>Building the page in the browser, from an almost empty HTML file and the app's code. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Closure (wasm-bindgen)</dt><dd>A Rust closure wrapped so JavaScript can call it, which must be kept alive while JavaScript may. <a class="ref" href="#chapter-09-wasm-bindgen">Ch. 9</a></dd><dt>Compile-time checked query</dt><dd>A query whose SQL and types are verified against a database while the program compiles. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>Component</dt><dd>A function that builds part of the page from its props; in Leptos it runs once. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Connection pool</dt><dd>A set of open database connections lent to queries as needed. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>CSRF</dt><dd>Cross-site request forgery: another site making a signed-in browser send a request. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd></dl>
 <h2 class="sec" id="gloss-E"><span class="n"></span>E</h2>
 <dl class="terms"><dt>End-to-end test</dt><dd>A test that drives the whole system through its real interface, here HTTP over TCP. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd><dt>Event</dt><dd>A structured log record with a level, a message and fields. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>Export</dt><dd>A function or memory that a module offers to its host. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd><dt>Extractor</dt><dd>A type that builds a handler argument from the request. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd></dl>
 <h2 class="sec" id="gloss-F"><span class="n"></span>F</h2>
-<dl class="terms"><dt>Fallback</dt><dd>The handler a router uses for requests that match no route. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Fixture</dt><dd>Known data loaded before a test runs. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd></dl>
+<dl class="terms"><dt>Fallback</dt><dd>The handler a router uses for requests that match no route. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Fine-grained reactivity</dt><dd>Updating only the parts of a page that read a changed value, with no virtual DOM to compare. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Fixture</dt><dd>Known data loaded before a test runs. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd></dl>
 <h2 class="sec" id="gloss-G"><span class="n"></span>G</h2>
 <dl class="terms"><dt>Glue code</dt><dd>Generated JavaScript that converts values to and from numbers in Wasm memory on each call. <a class="ref" href="#chapter-09-wasm-bindgen">Ch. 9</a></dd></dl>
 <h2 class="sec" id="gloss-H"><span class="n"></span>H</h2>
@@ -3737,17 +4158,17 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.01
 <h2 class="sec" id="gloss-J"><span class="n"></span>J</h2>
 <dl class="terms"><dt>js-sys</dt><dd>Generated Rust bindings to JavaScript's built-in objects. <a class="ref" href="#chapter-09-wasm-bindgen">Ch. 9</a></dd></dl>
 <h2 class="sec" id="gloss-L"><span class="n"></span>L</h2>
-<dl class="terms"><dt>Lazy pool</dt><dd>A connection pool that connects only when a query first needs it. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Linear memory</dt><dd>A module's single array of bytes, in 64 KiB pages, readable by the host. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd></dl>
+<dl class="terms"><dt>Lazy pool</dt><dd>A connection pool that connects only when a query first needs it. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Leptos</dt><dd>A Rust web framework built on fine-grained reactivity, for the browser, the server, or both. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Linear memory</dt><dd>A module's single array of bytes, in 64 KiB pages, readable by the host. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-M"><span class="n"></span>M</h2>
-<dl class="terms"><dt>Migration</dt><dd>A versioned change to the database's schema, applied once and recorded. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>Module</dt><dd>A <code>.wasm</code> file: functions, memory, imports and exports. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd></dl>
+<dl class="terms"><dt>Memo</dt><dd>A derived value computed once per change of its inputs and shared by its readers. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Migration</dt><dd>A versioned change to the database's schema, applied once and recorded. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>Module</dt><dd>A <code>.wasm</code> file: functions, memory, imports and exports. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-O"><span class="n"></span>O</h2>
-<dl class="terms"><dt>Offline mode (sqlx)</dt><dd>Building with saved query checks from <code>.sqlx/</code> instead of a live database. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>oneshot</dt><dd>Tower's way to send one request to a service and await its response, used in tests. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd></dl>
+<dl class="terms"><dt>Offline mode (sqlx)</dt><dd>Building with saved query checks from <code>.sqlx/</code> instead of a live database. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>oneshot</dt><dd>Tower's way to send one request to a service and await its response, used in tests. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Origin</dt><dd>A page's scheme, host and port; cookies and many browser rules are per origin. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd></dl>
 <h2 class="sec" id="gloss-P"><span class="n"></span>P</h2>
 <dl class="terms"><dt>Problem details</dt><dd>RFC 9457's JSON format for HTTP errors, served as <code>application/problem+json</code>. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd></dl>
 <h2 class="sec" id="gloss-R"><span class="n"></span>R</h2>
 <dl class="terms"><dt>Rejection</dt><dd>Axum's response when an extractor can't build its value from the request. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Request id</dt><dd>An identifier carried with a request so its log lines can be found across systems. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>Request line</dt><dd>The first line of an HTTP request: method, target and version. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Resource</dt><dd>A thing an API exposes, such as products, addressed by paths. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Route</dt><dd>A path pattern and the handlers for its methods. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Router</dt><dd>The part of a framework that sends each request to the handler for its method and path. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Row lock</dt><dd>A lock on one row, taken by <code>SELECT … FOR UPDATE</code> and held until the transaction ends. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
-<dl class="terms"><dt>Salt</dt><dd>Random data hashed with each password, so equal passwords hash differently. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Service container</dt><dd>A container CI starts beside a job, such as a database, and removes afterwards. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd><dt>Session</dt><dd>A server-side record that a browser has signed in, identified by a token in a cookie. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Span</dt><dd>A named stretch of work with fields, inside which events happen. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>Status code</dt><dd>The number in a response's first line that says how the request went: 200 OK, 404 Not Found, and so on. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Subscriber</dt><dd>What receives spans and events and writes them somewhere. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd></dl>
+<dl class="terms"><dt>Salt</dt><dd>Random data hashed with each password, so equal passwords hash differently. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Service container</dt><dd>A container CI starts beside a job, such as a database, and removes afterwards. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd><dt>Session</dt><dd>A server-side record that a browser has signed in, identified by a token in a cookie. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Signal</dt><dd>A reactive value: reading it in a reactive context subscribes, setting it notifies the subscribers. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Span</dt><dd>A named stretch of work with fields, inside which events happen. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>Status code</dt><dd>The number in a response's first line that says how the request went: 200 OK, 404 Not Found, and so on. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Subscriber</dt><dd>What receives spans and events and writes them somewhere. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd></dl>
 <h2 class="sec" id="gloss-T"><span class="n"></span>T</h2>
 <dl class="terms"><dt>Test runner (cargo)</dt><dd>A program cargo uses to run test binaries for a target, set with <code>CARGO_TARGET_&lt;TRIPLE&gt;_RUNNER</code>. <a class="ref" href="#chapter-09-wasm-bindgen">Ch. 9</a></dd><dt>Trap</dt><dd>An error that stops a Wasm function at once, such as an out-of-bounds access or <code>unreachable</code>; the host sees an exception. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd><dt>trunk</dt><dd>A build tool that turns an <code>index.html</code> and a Rust crate into a finished, optimised page. <a class="ref" href="#chapter-09-wasm-bindgen">Ch. 9</a></dd></dl>
 <h2 class="sec" id="gloss-U"><span class="n"></span>U</h2>
@@ -3780,6 +4201,8 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.01
 <ol class="answers"><li><p class="q">Why does <code>vat_in(11200)</code> fail in JavaScript while <code>vat_in(11200n)</code> works?</p><p>The function takes an <code>i64</code>, which JavaScript represents as a <code>BigInt</code>. A plain number is a 64-bit float that can't represent every 64-bit integer, so the engine refuses to convert it silently.</p></li><li><p class="q">Why does passing a string need <code>alloc</code> and <code>dealloc</code>, when passing a number doesn't?</p><p>Only numbers cross the boundary. Text has to be put in the module's memory first, at a place the module's allocator knows is free; the function receives its address and length. Afterwards the room has to be given back, or the memory leaks.</p></li><li><p class="q">A module calls <code>std::fs::read</code> in the browser. What happens, and what would have to change for it to read a file the user chose?</p><p>It returns an "unsupported" error: <code>wasm32-unknown-unknown</code> has no file system. The page's JavaScript would read the chosen file (with the File API) and copy its bytes into the module's memory, or give the module an import that does.</p></li><li><p class="q">The back office's price screen will show VAT as the manager types. Argue for computing it with <code>pos-core</code> in Wasm rather than in JavaScript, and name one cost.</p><p>One rule in one place: the page shows exactly what the till and the server will compute, rounding included, and a change to the rule changes all three. The costs: a download (about 13 KB compressed here, more with a framework), a build step, and a boundary to cross.</p></li></ol>
 <h2 class="sec" id="ans9"><span class="n">9</span><a href="#chapter-09-wasm-bindgen">wasm-bindgen and calling JavaScript</a></h2>
 <ol class="answers"><li><p class="q">What does <code>Result&lt;i64, JsError&gt;</code> become in JavaScript, and what happened to it in chapter 8?</p><p>A function that returns a <code>bigint</code> or throws an <code>Error</code> carrying the message. In chapter 8, with only numbers available, the error became a sentinel value and the reason was lost.</p></li><li><p class="q">A page creates a <code>PriceBreakdown</code> for every keystroke and never calls <code>free()</code>. What happens?</p><p>Each one is allocated in Wasm memory. They're freed only after JavaScript's garbage collector collects the wrappers and runs their finalizers, which may be much later; meanwhile Wasm memory grows, and it never shrinks. Calling <code>free()</code> (or <code>using</code>) releases each at once.</p></li><li><p class="q">Why does the listener need <code>forget()</code> (or to be kept somewhere), when an ordinary Rust closure would just be dropped?</p><p>JavaScript calls it whenever the user types, long after <code>main</code> returns. If Rust dropped it, the JavaScript function would point to freed code and data. <code>forget()</code> gives up Rust's ownership so it lives as long as the page.</p></li><li><p class="q">The price page should also show the price after a senior citizen discount. Where should the rule live, and what should cross the boundary?</p><p>In <code>pos-core</code>, where the till already uses it, with a plain Rust function around it tested natively. One call per keystroke should cross: the typed text in, the finished breakdown (or an error message) out, not one call per figure.</p></li></ol>
+<h2 class="sec" id="ans10"><span class="n">10</span><a href="#chapter-10-leptos">Leptos: components and signals</a></h2>
+<ol class="answers"><li><p class="q">Typing in the search box changes <code>search</code>. List what runs again, and what doesn't.</p><p>The resource's loader runs (a new request), and when it finishes, the closure inside <code>Transition</code> renders the new list, with <code>&lt;For&gt;</code> keeping rows whose barcode is unchanged. The <code>Catalogue</code> component, <code>App</code>, the header, the sign-in logic and the price check don't run again.</p></li><li><p class="q">Why can the server's <code>Product</code> type be used in the browser, but not <code>db.rs</code>?</p><p><code>Product</code> needs only serde, which compiles to Wasm. <code>db.rs</code> needs sqlx and Tokio's sockets, which don't exist in the browser's sandbox; it's compiled only with the <code>ssr</code> feature.</p></li><li><p class="q">A colleague writes <code>&lt;p&gt;{selected.get().map(|p| p.name)}&lt;/p&gt;</code>. What goes wrong, and what's the fix?</p><p>The signal is read once, when the component runs, so the paragraph never updates. Wrap it in a closure: <code>{move || selected.get().map(|p| p.name)}</code>.</p></li><li><p class="q">The owner wants the app at <code>office.kapetinapay.ph</code> and the API at <code>api.kapetinapay.ph</code>. What would you have to change, and what would you suggest instead?</p><p>Two origins: the API would need CORS headers allowing the office origin with credentials, and the cookie would need a <code>SameSite</code> and domain that fit, with care for CSRF. Simpler and safer: serve the app and the API from one host, under one origin, which chapter 11 does with the server itself.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>

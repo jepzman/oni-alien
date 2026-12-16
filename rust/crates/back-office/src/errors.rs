@@ -9,13 +9,9 @@ use serde::Serialize;
 use crate::catalogue::Refused;
 use crate::db::Failure;
 
+pub use crate::catalogue::FieldError;
+
 // ANCHOR: problem
-/// One field that failed validation, by name, with a message a person can act on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FieldError {
-    pub field: &'static str,
-    pub message: String,
-}
 
 /// Everything the API can answer with instead of what was asked for.
 #[derive(Debug)]
