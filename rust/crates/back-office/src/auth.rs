@@ -8,7 +8,7 @@ use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use axum_extra::extract::cookie::CookieJar;
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
@@ -47,6 +47,19 @@ pub fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 // ANCHOR_END: secrets
+
+/// The session cookie, for the API's sign-in (chapter 5) and the web app's (chapter 11): HttpOnly (page scripts
+/// can't read it), Secure (HTTPS only; browsers and curl make an exception for localhost), SameSite=Lax (not sent
+/// on cross-site POSTs, which is what keeps forms on other sites from using it), gone after 8 hours.
+pub fn session_cookie(token: String) -> Cookie<'static> {
+    Cookie::build((SESSION_COOKIE, token))
+        .http_only(true)
+        .secure(true)
+        .same_site(SameSite::Lax)
+        .path("/")
+        .max_age(time::Duration::hours(8))
+        .build()
+}
 
 // ANCHOR: caller
 /// Staff roles, in increasing power.
@@ -121,7 +134,8 @@ async fn till(pool: &PgPool, token: &str) -> Result<Caller, ApiError> {
         .ok_or_else(|| ApiError::Unauthorized("unknown or revoked till token".into()))
 }
 
-async fn session(pool: &PgPool, token: &str) -> Result<Caller, ApiError> {
+/// The staff member a session token belongs to (the web app asks this right after signing in, chapter 11).
+pub async fn session(pool: &PgPool, token: &str) -> Result<Caller, ApiError> {
     let row = sqlx::query!(
         "SELECT s.username, s.role FROM sessions JOIN staff s ON s.id = sessions.staff_id
          WHERE sessions.token_hash = $1 AND sessions.expires_at > now()",

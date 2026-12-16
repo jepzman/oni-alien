@@ -46,11 +46,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 // ANCHOR_END: main
 
-// ANCHOR: browser_main
-/// The web app's entry point, when trunk builds the crate for the browser (`--features csr`, chapter 10).
+/// With `hydrate` the crate's library is the browser half, and this binary has nothing to do.
 #[cfg(not(feature = "ssr"))]
-fn main() {
-    console_error_panic_hook::set_once(); // a panic shows its message in the browser's console
-    leptos::mount::mount_to_body(back_office::web::App);
-}
-// ANCHOR_END: browser_main
+fn main() {}

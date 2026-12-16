@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Server functions and full-stack Leptos · Rust on the Web</title>
+<meta name="description" content="One crate for server and browser: server functions, hydration and the boundary between them.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=a44f5b230c">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 3</a> · <a href="index.html">Rust on the Web</a></span><span>Part II · Chapter 11</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Rust in the browser</p>
+  <p class="chno">11</p>
+  <h1>Server functions and full-stack Leptos</h1>
+  <p class="promise">Chapter 10's app reached the server through a JSON API written for the tills, and showed nothing until its 462 KB of Wasm had arrived. This chapter makes the back office one full-stack app. The server renders each page to HTML, so it appears at once, and the browser's Wasm then takes it over: that's hydration. The calls to the API become server functions, async Rust functions that run on the server and are called from components as if they were local. They're plain HTTP endpoints too, so curl can call them, and so can an attacker, which is the boundary to get right.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain server-side rendering and hydration, and what each costs.</li><li>Build one crate as a server (<code>ssr</code>) and a hydrating browser module (<code>hydrate</code>) with cargo-leptos.</li><li>Serve Leptos pages, server functions and static files from the Axum app of Part I.</li><li>Write server functions that use the database, the caller and the response.</li><li>Choose a rendering mode for a route, and know which needs JavaScript.</li><li>Keep server-only code out of the browser build, and secure every server function.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="10-leptos.html">Chapter 10</a>. <code>cargo install cargo-leptos --locked</code> (this book used 0.3.13).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>60 minutes: one app, server and browser</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch11/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Chapter 10 had three pieces running for one screen: the back office on port 3000, trunk on port 8080 proxying to it, and a browser downloading half a megabyte before showing a form. Each piece did its job, but every new screen would need a new endpoint in the API, a client function in <code>api.rs</code>, and types kept in step by hand. Leptos was designed to remove that seam: the same components render on the server and run in the browser, and a function can be written once and called across the network.</p>
+
+<h2 class="sec" id="s11-1"><span class="n">11.1</span>Rendering on the server, then hydrating</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 11.1 · Three ways to deliver a page</caption>
+<thead><tr><th>Approach</th><th>The browser receives</th><th>Shows content</th><th>Interactive</th></tr></thead>
+<tbody>
+<tr><td>Client-side rendering (chapter 10)</td><td>an empty page and the app's Wasm</td><td>after the Wasm loads and fetches its data</td><td>at the same moment</td></tr>
+<tr><td>Server-side rendering only</td><td>finished HTML</td><td>at once</td><td>only through links and forms</td></tr>
+<tr><td><strong>Server-side rendering with hydration</strong></td><td>finished HTML, its data, and the app's Wasm</td><td>at once</td><td>once the Wasm loads</td></tr>
+</tbody>
+</table>
+</div>
+<p>With <span class="term">server-side rendering</span> (SSR), the server runs the components and sends their HTML. With <span class="term">hydration</span>, the browser then runs the same components over that HTML: instead of creating the elements, Leptos walks the ones already there and attaches signals and listeners to them. For that, the browser must build exactly the view the server built, from exactly the same data. So the server puts each resource's data into the page, and the browser reads it from there rather than asking the server a second time.</p>
+<p>The crate's features change to match. <code>csr</code> is gone; <code>ssr</code> now also turns on Leptos's HTML renderer and the Axum integration; <code>hydrate</code> is the browser build. The library is also a <code>cdylib</code> now, because the browser half is the library, built for <code>wasm32</code>:</p>
+<p class="code-title"><span>crates/back-office/Cargo.toml</span><span>from the repository</span></p>
+<pre><code>[features]
+default = [&quot;ssr&quot;]
+# The server: Axum, Postgres, sign-in and telemetry, and Leptos rendering pages to HTML (chapter 11).
+ssr = [&quot;leptos/ssr&quot;, &quot;leptos_router/ssr&quot;, &quot;dep:leptos_axum&quot;, &quot;dep:axum&quot;, &quot;dep:tokio&quot;, &quot;dep:sqlx&quot;, &quot;dep:rand&quot;, &quot;dep:sha2&quot;, &quot;dep:hex&quot;,
+       &quot;dep:argon2&quot;, &quot;dep:axum-extra&quot;, &quot;dep:time&quot;, &quot;dep:tracing-subscriber&quot;, &quot;dep:tower&quot;, &quot;dep:tower-http&quot;,
+       &quot;dep:metrics&quot;, &quot;dep:metrics-exporter-prometheus&quot;]
+# The browser: the same components, taking over the server&#x27;s HTML (hydrating it). cargo-leptos builds the
+# library with only this feature, for wasm32.
+hydrate = [&quot;leptos/hydrate&quot;, &quot;dep:wasm-bindgen&quot;]</code></pre>
+<p>The library exports the function the page calls once its Wasm has loaded:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">pub</span> <span class="k">mod</span> catalogue;
+<span class="k">pub</span> <span class="k">mod</span> web;
+
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">pub</span> <span class="k">mod</span> auth;
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">pub</span> <span class="k">mod</span> db;
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">pub</span> <span class="k">mod</span> errors;
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">mod</span> server;
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">pub</span> <span class="k">mod</span> telemetry;
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">pub</span> <span class="k">use</span> server::{AppState, app};
+
+<span class="c">/// The browser&#x27;s entry point: wasm-bindgen exports it, and the page&#x27;s hydration script calls it once the module</span>
+<span class="c">/// has loaded. Leptos walks the server&#x27;s HTML and attaches the components&#x27; signals and listeners to it.</span>
+<span class="m">#[cfg(feature = &quot;hydrate&quot;)]</span>
+<span class="m">#[wasm_bindgen::prelude::wasm_bindgen]</span>
+<span class="k">pub</span> <span class="k">fn</span> hydrate() {
+    console_error_panic_hook::set_once(); <span class="c">// a panic shows its message in the browser&#x27;s console</span>
+    leptos::mount::hydrate_body(web::App);
+}</code></pre>
+<h2 class="sec" id="s11-2"><span class="n">11.2</span>Building both halves with cargo-leptos</h2>
+<p>A full-stack build is two cargo builds with different features and targets, plus wasm-bindgen, wasm-opt and the CSS, with the results where the server expects them. <span class="term">cargo-leptos</span> does all of it from settings in <code>Cargo.toml</code>, as trunk did from <code>index.html</code>:</p>
+<p class="code-title"><span>crates/back-office/Cargo.toml</span><span>from the repository</span></p>
+<pre><code># cargo-leptos (chapter 11): `cargo leptos build` in this folder builds the server binary with `ssr` and the
+# library for wasm32 with `hydrate`, runs wasm-bindgen, and puts the browser&#x27;s files in target/site/pkg.
+[package.metadata.leptos]
+output-name = &quot;back-office&quot;
+site-root = &quot;target/site&quot;
+site-pkg-dir = &quot;pkg&quot;
+style-file = &quot;style/back-office.css&quot;
+site-addr = &quot;127.0.0.1:3000&quot;
+reload-port = 3001
+bin-features = [&quot;ssr&quot;]
+bin-default-features = false
+lib-features = [&quot;hydrate&quot;]
+lib-default-features = false
+lib-profile-release = &quot;wasm-small&quot;</code></pre>
+<p><code>cargo leptos build --release</code> builds the server binary with <code>ssr</code> and the library with <code>hydrate</code>, and writes the browser's files to <code>target/site/pkg</code>. <code>cargo leptos watch</code> rebuilds both on every change, restarts the server and reloads the browser, through the <code>reload-port</code>. trunk's <code>index.html</code> and <code>Trunk.toml</code> are deleted: the server now writes the HTML.</p>
+<p>The document around the app is a component too, the <span class="term">shell</span>. Only the server renders it. <code>HydrationScripts</code> adds the script that loads <code>/pkg/back-office.js</code> and calls <code>hydrate()</code>; <code>AutoReload</code> does nothing unless the server runs under <code>cargo leptos watch</code>:</p>
+<p class="code-title"><span>crates/back-office/src/web/mod.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The HTML document around the app. Only the server renders it; the browser hydrates `App` inside `&lt;body&gt;`.</span>
+<span class="k">pub</span> <span class="k">fn</span> shell(options: LeptosOptions) -&gt; <span class="k">impl</span> IntoView {
+    <span class="m">view!</span> {
+        &lt;!DOCTYPE html&gt;
+        &lt;html lang=<span class="s">&quot;en&quot;</span>&gt;
+            &lt;head&gt;
+                &lt;meta charset=<span class="s">&quot;utf-8&quot;</span> /&gt;
+                &lt;meta name=<span class="s">&quot;viewport&quot;</span> content=<span class="s">&quot;width=device-width, initial-scale=1&quot;</span> /&gt;
+                &lt;title&gt;<span class="s">&quot;Back office · Kape&#x27;t Tinapay&quot;</span>&lt;/title&gt;
+                &lt;link rel=<span class="s">&quot;stylesheet&quot;</span> href=<span class="s">&quot;/pkg/back-office.css&quot;</span> /&gt;
+                &lt;AutoReload options=options.clone() /&gt;
+                &lt;HydrationScripts options /&gt;
+            &lt;/head&gt;
+            &lt;body&gt;
+                &lt;App /&gt;
+            &lt;/body&gt;
+        &lt;/html&gt;
+    }
+}</code></pre>
+<h2 class="sec" id="s11-3"><span class="n">11.3</span>Serving it from the back office</h2>
+<p>The Axum app of Part I gains one line: anything that isn't the API, <code>/health</code> or <code>/metrics</code> goes to the web app. The web app is a router of its own:</p>
+<p class="code-title"><span>crates/back-office/src/server.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Where cargo-leptos put the browser&#x27;s files (`target/site/pkg`), and the names the pages use for them. The</span>
+<span class="c">/// server may run from anywhere: BACK_OFFICE_SITE says where the site folder is.</span>
+<span class="k">fn</span> site() -&gt; LeptosOptions {
+    <span class="k">let</span> root = std::env::var(<span class="s">&quot;BACK_OFFICE_SITE&quot;</span>).unwrap_or_else(|_| <span class="s">&quot;target/site&quot;</span>.into());
+    LeptosOptions::builder()
+        .output_name(<span class="s">&quot;back-office&quot;</span>)
+        .site_root(root)
+        .site_pkg_dir(<span class="s">&quot;pkg&quot;</span>)
+        .build()
+}
+
+<span class="c">/// The web app: each page rendered to HTML, the server functions under `/api`, and the browser&#x27;s files under</span>
+<span class="c">/// `/pkg`. Server functions find the pool and the caller through the `AppState` put in their context.</span>
+<span class="k">fn</span> web_app(state: &amp;AppState) -&gt; Router {
+    <span class="k">let</span> options = site();
+    <span class="k">let</span> pkg = <span class="m">format!</span>(<span class="s">&quot;{}/{}&quot;</span>, options.site_root, options.site_pkg_dir);
+    <span class="k">let</span> context = {
+        <span class="k">let</span> state = state.clone();
+        <span class="k">move</span> || provide_context(state.clone())
+    };
+    <span class="k">let</span> shell = {
+        <span class="k">let</span> options = options.clone();
+        <span class="k">move</span> || <span class="k">crate</span>::web::shell(options.clone())
+    };
+    Router::new()
+        .leptos_routes_with_context(
+            &amp;options,
+            generate_route_list(<span class="k">crate</span>::web::App),
+            context,
+            shell,
+        )
+        .nest_service(<span class="s">&quot;/pkg&quot;</span>, ServeDir::new(pkg))
+        .fallback(|| async { ApiError::NotFound(<span class="s">&quot;no such page or endpoint&quot;</span>.into()) })
+        .with_state(options)
+}</code></pre>
+<p><code>generate_route_list</code> asks the app which routes it has (its <code>&lt;Router&gt;</code>, below), and <code>leptos_routes_with_context</code> adds an Axum route that renders each one, plus the routes for every server function. The context closure runs for each of those requests and puts the <code>AppState</code> (the database pool) where server functions can find it. <code>/pkg</code> is served from disk by <code>tower-http</code>'s <code>ServeDir</code>, which sends <code>.wasm</code> files as <code>application/wasm</code>. Because the web app hangs off the same router, the request ids, the trace spans and the access log of <a href="07-tracing.html">chapter 7</a> cover its pages and calls too. And the page and the API share one origin, without a proxy.</p>
+<p>The app now has a router with one route, the home page; <a href="index.html#ch12">chapter 12</a> adds more. The sign-in form became a <span class="term">server action</span>: <code>ServerAction::&lt;api::SignIn&gt;</code> calls the server function, and tracks whether a call is pending and what the last one returned:</p>
+<p class="code-title"><span>crates/back-office/src/web/mod.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The whole app: one page for now (chapter 12 adds more routes).</span>
+<span class="m">#[component]</span>
+<span class="k">pub</span> <span class="k">fn</span> App() -&gt; <span class="k">impl</span> IntoView {
+    <span class="m">view!</span> {
+        &lt;header&gt;&lt;h1&gt;<span class="s">&quot;Kape&#x27;t Tinapay · back office&quot;</span>&lt;/h1&gt;&lt;/header&gt;
+        &lt;Router&gt;
+            &lt;main&gt;
+                &lt;Routes fallback=|| <span class="m">view!</span> { &lt;p&gt;<span class="s">&quot;There&#x27;s no such page.&quot;</span>&lt;/p&gt; }&gt;
+                    <span class="c">// Async: the server waits for the page&#x27;s data and sends it whole, so the page works even</span>
+                    <span class="c">// before (or without) the WebAssembly; the default streams it out of order instead.</span>
+                    &lt;Route path=<span class="m">path!</span>(<span class="s">&quot;/&quot;</span>) view=Home ssr=SsrMode::Async /&gt;
+                &lt;/Routes&gt;
+            &lt;/main&gt;
+        &lt;/Router&gt;
+    }
+}
+
+<span class="c">/// The sign-in form until someone is signed in, then the catalogue.</span>
+<span class="m">#[component]</span>
+<span class="k">fn</span> Home() -&gt; <span class="k">impl</span> IntoView {
+    <span class="k">let</span> sign_in = ServerAction::&lt;api::SignIn&gt;::new();
+    <span class="c">// Who was signed in when the page was asked for: loaded while the server renders it.</span>
+    <span class="k">let</span> me = Resource::new(|| (), |_| api::who_am_i());
+    <span class="c">// Who has signed in since. A memo only notifies when its value changes, so a refused attempt (None again)</span>
+    <span class="c">// doesn&#x27;t rebuild the form and empty it.</span>
+    <span class="k">let</span> signed_in = Memo::new(<span class="k">move</span> |_| sign_in.value().get().and_then(Result::ok));
+    <span class="m">view!</span> {
+        &lt;Suspense fallback=|| <span class="m">view!</span> { &lt;p&gt;<span class="s">&quot;Loading…&quot;</span>&lt;/p&gt; }&gt;
+            {<span class="k">move</span> || Suspend::new(async <span class="k">move</span> {
+                <span class="k">let</span> already = me.await.ok();
+                <span class="k">move</span> || <span class="k">match</span> signed_in.get().or_else(|| already.clone()) {
+                    <span class="k">Some</span>(who) =&gt; <span class="m">view!</span> {
+                        &lt;p class=<span class="s">&quot;who&quot;</span>&gt;<span class="s">&quot;Signed in as &quot;</span> {who.staff} <span class="s">&quot; (&quot;</span> {who.role} <span class="s">&quot;)&quot;</span>&lt;/p&gt;
+                        &lt;Catalogue /&gt;
+                    }.into_any(),
+                    <span class="k">None</span> =&gt; <span class="m">view!</span> { &lt;SignIn sign_in /&gt; }.into_any(),
+                }
+            })}
+        &lt;/Suspense&gt;
+    }
+}</code></pre>
+<p><code>me</code> is a <code>Resource</code> now, not a <code>LocalResource</code>: its loader runs on the server while the page renders, so its future must be <code>Send</code>. The memo is a fix found by the session below. A first version reloaded <code>me</code> after every sign-in attempt, and after a wrong password that rebuilt the form and emptied the username field. A memo notifies only when its value changes, and a refused attempt leaves it at <code>None</code>.</p>
+
+<h2 class="sec" id="s11-4"><span class="n">11.4</span>Server functions</h2>
+<p>A <span class="term">server function</span> is an <code>async fn</code> marked <code>#[server]</code>. The macro compiles it twice. In the server build, the body runs, and the function is also registered as an endpoint, here <code>/api/products</code>. In the browser build, the body is <em>removed</em> and replaced by an HTTP call to that endpoint, which serializes the arguments and deserializes the result. Components call it the same way in both builds:</p>
+<p class="code-title"><span>crates/back-office/src/web/api.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Who is signed in, or an error if no one is.</span>
+<span class="m">#[server(endpoint = &quot;me&quot;)]</span>
+<span class="k">pub</span> async <span class="k">fn</span> who_am_i() -&gt; Result&lt;Me, ServerFnError&gt; {
+    <span class="k">use</span> <span class="k">crate</span>::auth::Caller;
+    <span class="k">match</span> caller().await? {
+        (_, Caller::Staff { username, role }) =&gt; <span class="k">Ok</span>(Me {
+            staff: username,
+            role: <span class="m">format!</span>(<span class="s">&quot;{role:?}&quot;</span>).to_lowercase(),
+        }),
+        (_, Caller::Till { .. }) =&gt; <span class="k">Err</span>(refused(<span class="k">crate</span>::errors::ApiError::Forbidden(
+            <span class="s">&quot;tills don&#x27;t use the web app&quot;</span>.into(),
+        ))),
+    }
+}
+
+<span class="c">/// The products whose name contains `search`: the first page, as the API&#x27;s `GET /v1/products?q=` gives it.</span>
+<span class="m">#[server(endpoint = &quot;products&quot;)]</span>
+<span class="k">pub</span> async <span class="k">fn</span> products(search: String) -&gt; Result&lt;Vec&lt;Product&gt;, ServerFnError&gt; {
+    <span class="k">let</span> (state, _caller) = caller().await?;
+    <span class="k">crate</span>::db::list(&amp;state.pool, <span class="k">Some</span>(&amp;search), 1, 20)
+        .await
+        .map_err(|e| refused(e.into()))
+}
+
+<span class="c">/// Checks the password and sets the session cookie on the response, then says who signed in.</span>
+<span class="m">#[server(endpoint = &quot;sign-in&quot;)]</span>
+<span class="k">pub</span> async <span class="k">fn</span> sign_in(username: String, password: String) -&gt; Result&lt;Me, ServerFnError&gt; {
+    <span class="k">use</span> axum::http::{HeaderValue, header::SET_COOKIE};
+    <span class="k">let</span> state = expect_context::&lt;<span class="k">crate</span>::AppState&gt;();
+    <span class="k">let</span> token = <span class="k">crate</span>::auth::sign_in(&amp;state.pool, &amp;username, &amp;password)
+        .await
+        .map_err(refused)?;
+    <span class="c">// This request didn&#x27;t carry the new cookie, so ask who the new session belongs to directly.</span>
+    <span class="k">let</span> who = <span class="k">crate</span>::auth::session(&amp;state.pool, &amp;token)
+        .await
+        .map_err(refused)?;
+    <span class="k">let</span> cookie = <span class="k">crate</span>::auth::session_cookie(token).to_string();
+    <span class="k">let</span> response = expect_context::&lt;leptos_axum::ResponseOptions&gt;();
+    response.insert_header(SET_COOKIE, HeaderValue::from_str(&amp;cookie)?);
+    <span class="k">match</span> who {
+        <span class="k">crate</span>::auth::Caller::Staff { username, role } =&gt; <span class="k">Ok</span>(Me {
+            staff: username,
+            role: <span class="m">format!</span>(<span class="s">&quot;{role:?}&quot;</span>).to_lowercase(),
+        }),
+        <span class="k">crate</span>::auth::Caller::Till { .. } =&gt; <span class="m">unreachable!</span>(<span class="s">&quot;a session belongs to staff&quot;</span>),
+    }
+}</code></pre>
+<p>The body uses the database, the session cookie and the response's headers directly, with no JSON API in between: <code>products</code> calls Part I's <code>db::list</code>, and <code>sign_in</code> calls <code>auth::sign_in</code> and sets the same cookie as <code>POST /v1/sign-in</code>. The helpers they use exist only on the server:</p>
+<p class="code-title"><span>crates/back-office/src/web/api.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Server side only: an `ApiError` as a server function&#x27;s error, with the API&#x27;s status code on the response</span>
+<span class="c">/// (401 for a wrong password, not the 500 a server function answers by default).</span>
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+<span class="k">fn</span> refused(error: <span class="k">crate</span>::errors::ApiError) -&gt; ServerFnError {
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(response) = use_context::&lt;leptos_axum::ResponseOptions&gt;() {
+        response.set_status(error.status());
+    }
+    ServerFnError::new(error.detail())
+}
+
+<span class="c">/// Server side only: the request&#x27;s caller, through the same extractor the JSON API uses (chapter 5).</span>
+<span class="m">#[cfg(feature = &quot;ssr&quot;)]</span>
+async <span class="k">fn</span> caller() -&gt; Result&lt;(<span class="k">crate</span>::AppState, <span class="k">crate</span>::auth::Caller), ServerFnError&gt; {
+    <span class="k">use</span> axum::extract::FromRequestParts;
+    <span class="k">let</span> state = expect_context::&lt;<span class="k">crate</span>::AppState&gt;(); <span class="c">// provided for every request in server.rs</span>
+    <span class="k">let</span> <span class="k">mut</span> parts = expect_context::&lt;axum::http::request::Parts&gt;(); <span class="c">// the request&#x27;s headers, from leptos_axum</span>
+    <span class="k">let</span> caller = <span class="k">crate</span>::auth::Caller::from_request_parts(&amp;<span class="k">mut</span> parts, &amp;state)
+        .await
+        .map_err(refused)?;
+    <span class="k">Ok</span>((state, caller))
+}</code></pre>
+<p><code>leptos_axum</code> puts the request's headers in the context, so <code>caller</code> runs the very <code>Caller</code> extractor from <a href="05-auth.html">chapter 5</a>: a server function sees the same session and the same roles as the API. <code>refused</code> turns the API's errors into server-function errors and keeps the API's status codes; without it, every failure is a 500.</p>
+<div class="box box-warn">
+<p class="label">A server function is a public endpoint</p>
+<p>The macro makes calling the server feel like calling a function, but anyone can send that POST request, with any arguments, as the session shows with curl. So each server function checks its caller and its arguments itself, as an API handler does: <code>products</code> calls <code>caller()</code> first. The session cookie's <code>SameSite=Lax</code> setting keeps other sites' forms from calling them with a manager's session, because browsers don't send a Lax cookie with a cross-site POST.</p>
+</div>
+<p>One more thing comes from the code being removed in the browser build: whatever is only in a server function's body, such as SQL, table names, or how passwords are checked, never reaches the browser's Wasm. Code that a server function calls must still compile for the server only, which is why <code>caller</code> and <code>refused</code> are <code>#[cfg(feature = "ssr")]</code>, and why the body refers to <code>crate::db</code> by its full path rather than through a <code>use</code> at the top, which the browser build would reject.</p>
+<p>Server functions can be tested like any other route, through the router, with chapter 6's <code>oneshot</code>:</p>
+<p class="code-title"><span>crates/back-office/src/server.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A server function is an ordinary POST endpoint: form-encoded arguments in, JSON out, through the same</span>
+<span class="c">/// router, extractor and status codes as the API.</span>
+<span class="m">#[sqlx::test(fixtures(&quot;products&quot;))]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> server_functions_answer_like_the_api(pool: PgPool) {
+    <span class="k">let</span> call = |cookie: Option&lt;(&amp;&#x27;<span class="k">static</span> str, String)&gt;| {
+        <span class="k">let</span> <span class="k">mut</span> request = Request::post(<span class="s">&quot;/api/products&quot;</span>)
+            .header(<span class="s">&quot;content-type&quot;</span>, <span class="s">&quot;application/x-www-form-urlencoded&quot;</span>);
+        <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>((name, value)) = cookie {
+            request = request.header(name, value);
+        }
+        <span class="k">let</span> state = AppState {
+            pool: pool.clone(),
+            metrics: <span class="k">None</span>,
+        };
+        async <span class="k">move</span> {
+            <span class="k">let</span> response = app(state)
+                .oneshot(request.body(Body::from(<span class="s">&quot;search=coffee&quot;</span>)).unwrap())
+                .await
+                .unwrap();
+            <span class="k">let</span> status = response.status();
+            <span class="k">let</span> body = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    <span class="k">let</span> (status, body) = call(<span class="k">None</span>).await;
+    <span class="m">assert_eq!</span>(status, StatusCode::UNAUTHORIZED);
+    <span class="m">assert!</span>(body.contains(<span class="s">&quot;sign in, or send a till token&quot;</span>), <span class="s">&quot;{body}&quot;</span>);
+
+    <span class="k">let</span> cookie = signed_in(&amp;pool, <span class="s">&quot;ana&quot;</span>, Role::Manager).await;
+    <span class="k">let</span> (status, body) = call(cookie).await;
+    <span class="m">assert_eq!</span>(status, StatusCode::OK);
+    <span class="k">let</span> names: Vec&lt;String&gt; = serde_json::from_str::&lt;Vec&lt;Product&gt;&gt;(&amp;body)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    <span class="m">assert_eq!</span>(names, [<span class="s">&quot;Iced coffee 16 oz&quot;</span>, <span class="s">&quot;Ground coffee 250 g&quot;</span>]);
+}</code></pre>
+<h2 class="sec" id="s11-5"><span class="n">11.5</span>Trying it</h2>
+<p>The session builds with cargo-leptos, starts the back office alone (no trunk), and calls the server functions with curl: without a session, with a wrong password, with the right one, and with the cookie. Then it asks for the home page as HTML, and runs the browser: chapter 10's steps, a reload while counting the calls the page makes, and the same page with JavaScript turned off:</p>
+<pre class="output"><code>$ for f in back-office.css back-office.js back-office.wasm; do printf &#x27;%-18s %8s bytes\n&#x27; $f $(stat -c %s ../../target/site/pkg/$f); done
+back-office.css        1206 bytes
+back-office.js        23533 bytes
+back-office.wasm     643260 bytes
+$ gzip -9 -c ../../target/site/pkg/back-office.wasm | wc -c
+250958
+$ curl -s -w &#x27; %{http_code}\n&#x27; http://127.0.0.1:3000/api/products -d search=coffee
+ServerError|sign in, or send a till token 401
+$ curl -s -w &#x27; %{http_code}\n&#x27; http://127.0.0.1:3000/api/sign-in -d username=ana -d password=guess
+ServerError|wrong username or password 401
+$ curl -s -w &#x27; %{http_code}\n&#x27; -c ana.cookies http://127.0.0.1:3000/api/sign-in -d username=ana -d &#x27;password=ensaymada at seven&#x27;
+{&quot;staff&quot;:&quot;ana&quot;,&quot;role&quot;:&quot;manager&quot;} 200
+$ curl -s -w &#x27; %{http_code}\n&#x27; -b ana.cookies http://127.0.0.1:3000/api/products -d search=coffee
+[{&quot;barcode&quot;:&quot;4801000000023&quot;,&quot;name&quot;:&quot;Iced coffee 16 oz&quot;,&quot;price&quot;:&quot;165.00&quot;,&quot;vat&quot;:&quot;V&quot;},{&quot;barcode&quot;:&quot;4801000000061&quot;,&quot;name&quot;:&quot;Ground coffee 250 g&quot;,&quot;price&quot;:&quot;395.00&quot;,&quot;vat&quot;:&quot;V&quot;}] 200
+$ curl -s -b ana.cookies http://127.0.0.1:3000/ | grep -o &#x27;&lt;td&gt;[A-Z][a-z][^&lt;]*&lt;/td&gt;&#x27;
+&lt;td&gt;Cappuccino 12 oz&lt;/td&gt;
+&lt;td&gt;Iced coffee 16 oz&lt;/td&gt;
+&lt;td&gt;Ensaymada, ube&lt;/td&gt;
+&lt;td&gt;Pandesal, 10 pcs&lt;/td&gt;
+&lt;td&gt;Ground coffee 250 g&lt;/td&gt;
+&lt;td&gt;Lakatan bananas, kg&lt;/td&gt;
+$ node $WORKSHOP_RUST/book3/ch11/drive.cjs http://127.0.0.1:3000/
+wrong password → wrong username or password
+signed in → Signed in as ana (manager)
+price check → Ground coffee 250 g · ₱395.00 = ₱352.68 + VAT ₱42.32
+server functions called: /api/sign-in, /api/products
+after reload → Signed in as ana (manager), 6 rows, 0 server function calls
+without JavaScript → Signed in as ana (manager), 6 rows:
+  4801000000016 | Cappuccino 12 oz | 150.00 | V
+  4801000000023 | Iced coffee 16 oz | 165.00 | V
+  4801000000030 | Ensaymada, ube | 85.00 | V 
+  …</code></pre>
+<p>Server functions take form-encoded arguments (<code>search=coffee</code>) and answer JSON; an error comes back with its status and a short encoding, <code>ServerError|…</code>, that the browser build turns back into a <code>ServerFnError</code>. The home page arrives with the product names already in it. After the reload, the page made <strong>no</strong> server function calls: the server had loaded <code>who_am_i</code> and <code>products</code> while rendering, and put their results in the HTML for the browser's resources. And with JavaScript off, the page still shows who is signed in and the catalogue.</p>
+<p>That last line needed one setting. By default Leptos <em>streams</em> a page out of order: it sends the HTML at once with each <code>&lt;Suspense&gt;</code>'s fallback in place, and sends each part when its data is ready, with a small script that moves it into place. That's the fastest first paint, but without JavaScript the page stays on "Loading…". The home route asks for <code>SsrMode::Async</code> instead:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 11.2 · Leptos's rendering modes, per route</caption>
+<thead><tr><th>Mode</th><th>The server sends</th><th>Without JavaScript</th></tr></thead>
+<tbody>
+<tr><td><code>OutOfOrder</code> (default)</td><td>the page at once, then each suspended part when ready</td><td>fallbacks only</td></tr>
+<tr><td><code>InOrder</code></td><td>the page in order, waiting at each suspended part</td><td>complete</td></tr>
+<tr><td><code>PartiallyBlocked</code></td><td>out of order, but blocking resources rendered in place</td><td>complete for those</td></tr>
+<tr><td><code>Async</code> (the home page)</td><td>nothing until every resource is ready, then the whole page</td><td>complete</td></tr>
+</tbody>
+</table>
+</div>
+<p>For the back office, used on a fast network with small queries, waiting for the data costs a few milliseconds, and in return the page is complete and usable before the Wasm arrives. That matters: the Wasm is now 643 KB (251 KB compressed), larger than chapter 10's because hydration and the router add code. With SSR the size delays interactivity, not the content. <a href="index.html#ch12">Chapter 12</a> makes the forms work before the Wasm too.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Render on the server, hydrate in the browser, and cross between them with server functions: async functions whose bodies stay on the server, and which must check their caller like any endpoint.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 11 · One app, server and browser</p>
+<p><strong>You'll</strong> turn chapter 10's app into a full-stack one. <strong>Time:</strong> about 60 minutes. The finished code is <code>rust/book3/ch11/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Change the features</strong>: <code>hydrate</code> instead of <code>csr</code>, <code>leptos/ssr</code> and <code>leptos_axum</code> in <code>ssr</code>, a <code>cdylib</code> library, and the <code>[package.metadata.leptos]</code> table. Delete <code>index.html</code> and <code>Trunk.toml</code>.</li>
+  <li><strong>Add <code>hydrate()</code></strong> to <code>lib.rs</code>, the <code>shell</code>, and a router with the home route.</li>
+  <li><strong>Mount the web app</strong> as the fallback of the API's router, with the <code>AppState</code> in its context and <code>/pkg</code> served from disk.</li>
+  <li><strong>Turn <code>api.rs</code> into server functions</strong>, with <code>caller()</code> and <code>refused()</code>; move the session cookie into <code>auth::session_cookie</code> so both sign-ins set the same one.</li>
+  <li><strong>Build and run</strong>: <code>cargo leptos watch</code>, then call <code>/api/products</code> with curl, with and without a session.</li>
+  <li><strong>Test</strong> a server function through the router, and check both builds with clippy.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Switch the home route to <code>OutOfOrder</code> and compare the HTML curl receives. (2) Add a <code>sign_out</code> server function and button. (3) Give a server function a custom error type that implements <code>FromServerFnError</code>, carrying the field errors of <a href="04-errors.html">chapter 4</a>.</p>
+
+<h2 class="sec" id="s11-6"><span class="n">11.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 11.3 · Common mistakes with full-stack Leptos</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>A server function that trusts its caller</td><td>anyone with curl can read or change data</td><td>check the caller and the arguments in every one</td></tr>
+<tr><td>A <code>use</code> of server-only code at the top of a shared module</td><td>the <code>hydrate</code> build fails to compile</td><td>full paths inside the body, or <code>#[cfg(feature = "ssr")]</code></td></tr>
+<tr><td>Different HTML on the server and in the browser</td><td>hydration errors, or listeners on the wrong elements</td><td>render from the same data: resources, not browser-only state</td></tr>
+<tr><td><code>LocalResource</code> for data the page needs at once</td><td>the server renders without it, and the browser fetches it after loading</td><td><code>Resource</code>, loaded during SSR</td></tr>
+<tr><td>Rebuilding a form from a value that changes on every attempt</td><td>the fields empty after an error</td><td>derive with a memo, or keep the form outside the changing part</td></tr>
+<tr><td>Running the server binary without its site folder</td><td>pages load, but unstyled and never interactive</td><td>ship <code>target/site</code> with it and point <code>BACK_OFFICE_SITE</code> at it</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum11">
+  <h2 id="sum11">Summary</h2>
+  <ul>
+    <li>The server renders pages to HTML with their data; the browser hydrates them, attaching the same components to the existing elements.</li>
+    <li>cargo-leptos builds the server with <code>ssr</code> and the library for <code>wasm32</code> with <code>hydrate</code>, from <code>[package.metadata.leptos]</code>.</li>
+    <li>The Axum app serves the web app as its fallback: pages, server functions under <code>/api</code>, and <code>/pkg</code>, with one origin and one log.</li>
+    <li>Server functions run on the server and are called from components like local functions; their bodies never reach the browser, but they're public endpoints and check their caller.</li>
+    <li>Rendering modes trade first paint against completeness; <code>SsrMode::Async</code> makes the home page complete without JavaScript.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Server-side rendering (SSR)</dt><dd>Running the components on the server and sending their HTML.</dd>
+    <dt>Hydration</dt><dd>Running the same components in the browser over the server's HTML, attaching state and listeners instead of creating elements.</dd>
+    <dt>Server function</dt><dd>An async function whose body runs on the server, called from the browser through a generated HTTP request.</dd>
+    <dt>Server action</dt><dd>A wrapper that dispatches calls to a server function and tracks their pending state and last result.</dd>
+    <dt>Shell</dt><dd>The HTML document around a Leptos app, rendered only on the server.</dd>
+    <dt>cargo-leptos</dt><dd>The build tool that builds a Leptos app's server and browser halves together.</dd>
+    <dt>Out-of-order streaming</dt><dd>Sending a page at once with placeholders, then each part as its data is ready.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>After the reload, the page made no server function calls, yet it shows the catalogue and can search. Explain both halves. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The server ran the resources while rendering and put their results in the HTML; on hydration the browser's resources read those instead of calling the server. Searching changes <code>search</code>, which makes the resource load again, and that call goes to <code>/api/products</code>.</p></details>
+    </li>
+    <li>
+      <p>Why can't the browser build contain a <code>use crate::db;</code> at the top of <code>api.rs</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p><code>db</code> is compiled only with <code>ssr</code>. In the <code>hydrate</code> build the module doesn't exist, so the import fails. The server function bodies, which use it, are removed in that build, so referring to it by full path inside the body compiles in both.</p></details>
+    </li>
+    <li>
+      <p>A colleague adds a server function <code>set_price(barcode, price)</code> that updates the database. What two checks must it make, and why aren't the web app's own checks enough? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>That the caller is signed in as a manager or above, and that the price is valid. The endpoint can be called directly with any arguments, without the web app, so its checks in the browser protect nothing.</p></details>
+    </li>
+    <li>
+      <p>When would you choose <code>OutOfOrder</code> over <code>Async</code> for a route? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>When parts of the page depend on slow data and the rest is worth showing at once, and the readers have JavaScript: a dashboard with a slow report, say. For a page that must work before or without the Wasm, or whose data is quick, <code>Async</code> (or <code>InOrder</code>) is simpler.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The Leptos book: <a href="https://book.leptos.dev/ssr/index.html">server-side rendering</a> and <a href="https://book.leptos.dev/server/index.html">server functions</a>.</li>
+    <li><a href="https://docs.rs/leptos_axum">leptos_axum</a> and <a href="https://github.com/leptos-rs/cargo-leptos">cargo-leptos</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="10-leptos.html">10 · Leptos: components and signals</a></div>
+  <div><span>Next</span><a href="index.html#ch12">12 · Forms, routing and state</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

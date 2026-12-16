@@ -125,6 +125,41 @@ impl IntoResponse for ApiError {
 }
 // ANCHOR_END: problem
 
+// ANCHOR: detail
+impl ApiError {
+    /// The status code this error is answered with.
+    pub fn status(&self) -> StatusCode {
+        use ApiError::*;
+        match self {
+            NotFound(_) => StatusCode::NOT_FOUND,
+            Conflict(_) => StatusCode::CONFLICT,
+            Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Forbidden(_) => StatusCode::FORBIDDEN,
+            Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            BadRequest(_) => StatusCode::BAD_REQUEST,
+            UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// The sentence a person should read: the problem's `detail`, or for validation every field's message. The web
+    /// app's server functions (chapter 11) send this instead of a whole problem document.
+    pub fn detail(&self) -> String {
+        use ApiError::*;
+        match self {
+            NotFound(d) | Conflict(d) | Unauthorized(d) | Forbidden(d) | BadRequest(d) => d.clone(),
+            Invalid(errors) => errors
+                .iter()
+                .map(|e| format!("{}: {}", e.field, e.message))
+                .collect::<Vec<_>>()
+                .join("; "),
+            UnsupportedMediaType => "send JSON, with content-type: application/json".into(),
+            Internal => "please try again".into(),
+        }
+    }
+}
+// ANCHOR_END: detail
+
 // ANCHOR: from
 impl From<Failure> for ApiError {
     fn from(failure: Failure) -> ApiError {

@@ -1,18 +1,23 @@
-//! The server half of the back office: the Axum app the tills, the owner and the accountant talk to. Compiled only
-//! with the `ssr` feature (the default); the browser build of the crate leaves it out (chapter 10).
+//! The server half of the back office: the Axum app the tills, the owner and the accountant talk to, and from
+//! chapter 11 the web app's pages and server functions. Compiled only with the `ssr` feature (the default); the
+//! browser build of the crate leaves it out.
 use crate::auth::{self, Caller, Role, SESSION_COOKIE};
 use crate::{catalogue, db, errors, telemetry};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use axum_extra::extract::cookie::{Cookie, CookieJar};
 use catalogue::{NewProduct, Product, Refused, validate};
 use errors::{ApiError, AppJson};
 use serde::Deserialize;
 use sqlx::PgPool;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
+
+use leptos::prelude::{LeptosOptions, provide_context};
+use leptos_axum::{LeptosRoutes, generate_route_list};
+use tower_http::services::ServeDir;
 
 // ANCHOR: state
 /// What every handler shares: a pool of database connections. The pool is already shared and thread-safe, so the
@@ -26,7 +31,7 @@ pub struct AppState {
 // ANCHOR_END: state
 
 // ANCHOR: router
-/// The whole API, under `/v1`: every route and its handler, and a JSON 404 for any other path.
+/// The whole API, under `/v1`: every route and its handler. Any other path goes to the web app (chapter 11).
 pub fn app(state: AppState) -> Router {
     let v1 = Router::new()
         .route("/products", get(list_products).post(add_product))
@@ -41,7 +46,7 @@ pub fn app(state: AppState) -> Router {
         .nest("/v1", v1)
         .route("/health", get(health))
         .route("/metrics", get(metrics))
-        .fallback(|| async { ApiError::NotFound("no such endpoint".into()) })
+        .fallback_service(web_app(&state))
         .layer(
             // ANCHOR: layers
             // Every request gets an id (kept from an `x-request-id` header if the caller sent one, so a request
@@ -88,6 +93,44 @@ async fn metrics(State(state): State<AppState>) -> Result<String, ApiError> {
 }
 // ANCHOR_END: health
 // ANCHOR_END: router
+
+// ANCHOR: web_app
+/// Where cargo-leptos put the browser's files (`target/site/pkg`), and the names the pages use for them. The
+/// server may run from anywhere: BACK_OFFICE_SITE says where the site folder is.
+fn site() -> LeptosOptions {
+    let root = std::env::var("BACK_OFFICE_SITE").unwrap_or_else(|_| "target/site".into());
+    LeptosOptions::builder()
+        .output_name("back-office")
+        .site_root(root)
+        .site_pkg_dir("pkg")
+        .build()
+}
+
+/// The web app: each page rendered to HTML, the server functions under `/api`, and the browser's files under
+/// `/pkg`. Server functions find the pool and the caller through the `AppState` put in their context.
+fn web_app(state: &AppState) -> Router {
+    let options = site();
+    let pkg = format!("{}/{}", options.site_root, options.site_pkg_dir);
+    let context = {
+        let state = state.clone();
+        move || provide_context(state.clone())
+    };
+    let shell = {
+        let options = options.clone();
+        move || crate::web::shell(options.clone())
+    };
+    Router::new()
+        .leptos_routes_with_context(
+            &options,
+            generate_route_list(crate::web::App),
+            context,
+            shell,
+        )
+        .nest_service("/pkg", ServeDir::new(pkg))
+        .fallback(|| async { ApiError::NotFound("no such page or endpoint".into()) })
+        .with_state(options)
+}
+// ANCHOR_END: web_app
 
 /// `?q=coffee&page=2`: both optional.
 #[derive(Debug, Deserialize)]
@@ -165,21 +208,14 @@ pub struct Credentials {
     password: String,
 }
 
-/// Signs in and sets the session cookie: HttpOnly (page scripts can't read it), Secure (HTTPS only; browsers and
-/// curl make an exception for localhost), SameSite=Lax (not sent on cross-site POSTs), gone after 8 hours.
+/// Signs in and sets the session cookie (`auth::session_cookie`).
 async fn sign_in(
     State(state): State<AppState>,
     jar: CookieJar,
     AppJson(c): AppJson<Credentials>,
 ) -> Answer<(CookieJar, StatusCode)> {
     let token = auth::sign_in(&state.pool, &c.username, &c.password).await?;
-    let cookie = Cookie::build((SESSION_COOKIE, token))
-        .http_only(true)
-        .secure(true)
-        .same_site(SameSite::Lax)
-        .path("/")
-        .max_age(time::Duration::hours(8));
-    Ok((jar.add(cookie), StatusCode::NO_CONTENT))
+    Ok((jar.add(auth::session_cookie(token)), StatusCode::NO_CONTENT))
 }
 
 async fn sign_out(
@@ -453,4 +489,46 @@ mod tests {
         );
     }
     // ANCHOR_END: auth_test
+
+    // ANCHOR: server_fn_test
+    /// A server function is an ordinary POST endpoint: form-encoded arguments in, JSON out, through the same
+    /// router, extractor and status codes as the API.
+    #[sqlx::test(fixtures("products"))]
+    #[ignore = "needs Postgres: set DATABASE_URL and pass --include-ignored"]
+    async fn server_functions_answer_like_the_api(pool: PgPool) {
+        let call = |cookie: Option<(&'static str, String)>| {
+            let mut request = Request::post("/api/products")
+                .header("content-type", "application/x-www-form-urlencoded");
+            if let Some((name, value)) = cookie {
+                request = request.header(name, value);
+            }
+            let state = AppState {
+                pool: pool.clone(),
+                metrics: None,
+            };
+            async move {
+                let response = app(state)
+                    .oneshot(request.body(Body::from("search=coffee")).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        let (status, body) = call(None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.contains("sign in, or send a till token"), "{body}");
+
+        let cookie = signed_in(&pool, "ana", Role::Manager).await;
+        let (status, body) = call(cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<String> = serde_json::from_str::<Vec<Product>>(&body)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, ["Iced coffee 16 oz", "Ground coffee 250 g"]);
+    }
+    // ANCHOR_END: server_fn_test
 }

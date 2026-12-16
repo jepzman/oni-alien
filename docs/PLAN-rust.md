@@ -373,6 +373,16 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   "0.8.23"` (resolver 3 otherwise chose leptos 0.8.3, whose macros fail with current syn). trunk builds the
   `back-office` bin with `csr`, serves on 8080 and proxies `/v1` to 3000. Session `rust/book3/ch10/session/web-app.sh`
   + `rust/book3/ch10/drive.cjs` (Playwright; `SHOTS=content/rust/web/img` writes the two screenshots).
+- Ch. 11 (full-stack, cargo-leptos 0.3.13, leptos_axum 0.8.10, leptos_router 0.8.17): features `ssr` (+ leptos/ssr,
+  leptos_router/ssr, leptos_axum) and `hydrate` (+ wasm-bindgen =0.2.130); lib is `cdylib` + `rlib`;
+  `[package.metadata.leptos]` (site in workspace `target/site`, lib-profile-release `wasm-small`). trunk files
+  deleted. `server.rs::web_app` is the API router's `fallback_service` (leptos_routes_with_context with AppState in
+  context, ServeDir for /pkg; `BACK_OFFICE_SITE` env, default `target/site`). `web/api.rs` = server functions with
+  fixed endpoints (`/api/me` → fn `who_am_i`, because `#[server] fn me` generates a struct `Me`), `caller()` runs
+  the Caller extractor on `Parts` from context, `refused()` sets the ApiError's status (`ApiError::status`/`detail`
+  added). `auth::session_cookie`, `auth::session` now pub. Home route `SsrMode::Async` (out-of-order streaming
+  shows only fallbacks without JS). `[lints.rust] unexpected_cfgs` allows `target_os = "qnx"` (from #[server]).
+  Sessions' `DROP DATABASE … WITH (FORCE)`: a failed run leaves its server holding the database.
 
 ### How a Rust Workshop chapter is built
 

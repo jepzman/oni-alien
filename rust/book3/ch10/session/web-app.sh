@@ -1,6 +1,6 @@
 @ cargo build --quiet -p back-office --manifest-path $WORKSHOP_RUST/Cargo.toml
 @ mkdir -p bin && printf '#!/bin/sh\nDATABASE_URL=postgres://workshop:workshop@127.0.0.1/back_office_ch10 NO_COLOR=1 exec %s/debug/back-office "$@"\n' "${CARGO_TARGET_DIR:-$WORKSHOP_RUST/target}" > bin/back-office && chmod +x bin/back-office
-@ PGPASSWORD=workshop psql -q -h 127.0.0.1 -U workshop -d postgres -c 'DROP DATABASE IF EXISTS back_office_ch10' -c 'CREATE DATABASE back_office_ch10'
+@ PGPASSWORD=workshop psql -q -h 127.0.0.1 -U workshop -d postgres -c 'DROP DATABASE IF EXISTS back_office_ch10 WITH (FORCE)' -c 'CREATE DATABASE back_office_ch10'
 @ BACK_OFFICE_PASSWORD='ensaymada at seven' back-office add-staff ana manager > /dev/null 2>&1
 @ back-office > server.log 2>&1 & echo $! > $WORKSHOP_RUST/server.pid
 @ cd $WORKSHOP_RUST/crates/back-office
