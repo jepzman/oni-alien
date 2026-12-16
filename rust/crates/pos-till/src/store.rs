@@ -3,6 +3,7 @@
 use pos_core::sample::line;
 use pos_core::{Invoice, Line, Money, TaxTreatment};
 
+use crate::journal::{self, Check};
 use crate::readings::{self, Reading, ReadingKind};
 use sqlx::sqlite::{Sqlite, SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions};
 use sqlx::{FromRow, Row, Transaction};
@@ -135,6 +136,8 @@ impl Store {
             .bind(reason.trim())
             .execute(&mut *tx)
             .await?;
+        let slip = format!("VOID\nInvoice No. {number:010}\nReason: {}", reason.trim());
+        journal::append(&mut tx, at, "void", &slip).await?;
         Ok(tx.commit().await?)
     }
     // ANCHOR_END: void
@@ -166,10 +169,23 @@ impl Store {
             .bind(&text)
             .execute(&mut *tx)
             .await?;
+        journal::append(&mut tx, at, "z-reading", &text).await?;
         tx.commit().await?;
         Ok((reading, text))
     }
     // ANCHOR_END: readings
+
+    /// The pool itself, for tests that go behind the store's back (chapter 15's tampering test).
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Recomputes the journal's hash chain (chapter 15).
+    pub async fn verify_journal(&self) -> Result<Check, sqlx::Error> {
+        let mut conn = self.pool.acquire().await?;
+        journal::verify(&mut conn).await
+    }
 
     // ANCHOR: summary
     /// The day's (YYYY-MM-DD) valid sales and voids, each counted and totalled.
@@ -235,6 +251,10 @@ async fn period(
     .bind(since)
     .fetch_one(&mut *conn)
     .await?;
+    let journal_hash: Option<String> =
+        sqlx::query_scalar("SELECT hash FROM journal ORDER BY seq DESC LIMIT 1")
+            .fetch_optional(&mut *conn)
+            .await?;
     let money = |i| Money::centavos(row.get(i));
     let old_grand_total = Money::centavos(grand_total.unwrap_or(0));
     let first: Option<i64> = row.get(0);
@@ -256,6 +276,7 @@ async fn period(
         voided: money(11),
         old_grand_total,
         new_grand_total: old_grand_total + money(9),
+        journal_hash: journal_hash.map(|h| h[..16].to_string()),
     })
 }
 // ANCHOR_END: period
@@ -305,6 +326,13 @@ impl NewSale {
                 .execute(&mut *self.tx)
                 .await?;
         }
+        journal::append(
+            &mut self.tx,
+            &invoice.draft.at.to_string(),
+            "invoice",
+            receipt,
+        )
+        .await?;
         self.tx.commit().await
     }
 }

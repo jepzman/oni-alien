@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import {
-    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity, voidInvoice, xReading, zReading,
-    type BuyerInput, type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type PrinterEvent, type ProductView, type ReadingView,
+    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity, verifyJournal, voidInvoice, xReading, zReading,
+    type BuyerInput, type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type JournalCheck, type PrinterEvent, type ProductView, type ReadingView,
   } from "./lib/api";
 
   let products = $state<ProductView[]>([]);
@@ -17,6 +17,15 @@
   let buyer = $state<BuyerInput>(noBuyer());
   let voidReason = $state("");
   let report = $state<ReadingView | null>(null); // an X or Z reading on screen
+  let journal = $state<JournalCheck | null>(null);
+
+  async function checkJournal() {
+    try {
+      journal = await verifyJournal();
+    } catch (error) {
+      problem = asCommandError(error);
+    }
+  }
 
   async function showReading(take: () => Promise<ReadingView>) {
     try {
@@ -128,7 +137,11 @@
     <div class="readings">
       <button class="light" onclick={() => showReading(xReading)}>X reading</button>
       <button class="light" onclick={() => showReading(zReading)}>Z reading (end of day)</button>
+      <button class="light" onclick={checkJournal}>Check journal</button>
     </div>
+    {#if journal}
+      <p class="journal" class:broken={!journal.intact} role="status">{journal.message}</p>
+    {/if}
   </section>
 
   <section class="cart">
@@ -236,6 +249,8 @@
   .voided { margin: 10px 0 0; font-size: 13px; color: #f0b48a; }
   /* min-height: 0 lets the receipt shrink and scroll inside the panel, so the buttons below it stay on screen */
   .readings { display: flex; gap: 10px; margin-top: 16px; }
+  .journal { margin: 12px 0 0; padding: 10px 12px; border-radius: 6px; background: #e3f1e7; color: #2b6e45; }
+  .journal.broken { background: #8a3208; color: #fff; font-weight: 600; }
   .light { padding: 10px 14px; font: inherit; font-size: 14px; border: 1px solid #ddd3c6; border-radius: 8px;
     background: #fff; color: inherit; }
   .receipt { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 12px; background: #fbf8f3; color: #1e1b18; border-radius: 6px;

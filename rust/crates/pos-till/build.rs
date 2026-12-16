@@ -14,6 +14,7 @@ const COMMANDS: &[&str] = &[
     "void_invoice",
     "x_reading",
     "z_reading",
+    "verify_journal",
 ];
 
 fn main() {

@@ -304,8 +304,9 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
 - Ch. 14 (X and Z readings): `0003_readings.sql` stores each sale's breakdown and a `z_readings` table; periods
   are bounded by invoice numbers; `Store::x_reading` / `z_reading` (BEGIN IMMEDIATE); `readings::render`. Fields
   and the grand total's definition are "to verify" (pos-reference §2b, CPA question 13).
-- **Stopped here on the owner's request (2026-12-15).** Next: ch. 15 (e-journal), ch. 16 (registration), Part V
-  (17–21), appendices A–C.
+- Ch. 15 (e-journal, 2026-12-16; owner: "finish part 4"): `0004_journal.sql` (append-only by triggers),
+  `journal.rs` (SHA-256 hash chain, length-prefixed fields; `verify`), written in the same transaction as each
+  invoice, void and Z reading; Z readings print the head hash. Retention/export wait for CPA question 14.
 
 ### How a Rust Workshop chapter is built
 

@@ -184,6 +184,28 @@ case "$scenario" in
       shot '$out/ch14-z-reading.png'"
     sleep 1; rm -rf "$XDG_DATA_HOME"
     ;;
+  ch15)
+    # Two sales and a journal check; then the database is edited behind the till's back, and checked again.
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    export XDG_DATA_HOME="$(mktemp -d)" TILL_CLOCK="2026-12-15 11:30"
+    with_till "$ws/target/debug/pos-till" "
+      tap 100 170; tap 776 547; sleep 2; tap 720 558
+      tap 270 170; tap 776 547; sleep 2; tap 720 558
+      tap 380 366
+      xdotool mousemove 0 0; sleep 0.8
+      shot '$out/ch15-intact.png'"
+    sleep 1
+    python3 -c 'import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DROP TRIGGER journal_no_update")
+db.execute("UPDATE journal SET document = replace(document, \"165.00\", \"16.50\") WHERE seq = 2")
+db.commit()' "$XDG_DATA_HOME/dev.rustworkshop.till/till.db"
+    with_till "$ws/target/debug/pos-till" "
+      tap 380 366
+      xdotool mousemove 0 0; sleep 0.8
+      shot '$out/ch15-broken.png'"
+    sleep 1; rm -rf "$XDG_DATA_HOME"
+    ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac
 echo "wrote $out/$scenario-*.png"

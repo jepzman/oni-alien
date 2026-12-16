@@ -26,6 +26,8 @@ pub struct Reading {
     /// The accumulated grand total before and after this period: it only ever grows.
     pub old_grand_total: Money,
     pub new_grand_total: Money,
+    /// The electronic journal's latest hash when the reading was taken (chapter 15), shortened for printing.
+    pub journal_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +75,10 @@ pub fn render(r: &Reading, width: usize) -> String {
     out += &format!("{rule}\n");
     out += &row("Old grand total", r.old_grand_total.to_string());
     out += &row("New grand total", r.new_grand_total.to_string());
+    if let Some(hash) = &r.journal_hash {
+        out += &format!("{rule}\n");
+        out += &row("Journal", hash.clone());
+    }
     out
 }
 // ANCHOR_END: render

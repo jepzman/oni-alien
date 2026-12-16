@@ -57,6 +57,14 @@ check against the BIR's own text (bir.gov.ph) before a chapter states it as fact
 | An accumulated grand total that is never reset: old and new grand total on each Z reading | `old_grand_total`, `new_grand_total` (net sales of valid invoices) | **to verify**, including what it accumulates (question 13) |
 | Readings show first and last invoice numbers, gross and net sales, discounts, the VAT breakdown, voids | `readings::render` | to verify (exact field list, question 13) |
 
+## 2c. The electronic journal (built 2026-12-16: `rust/crates/pos-till/src/journal.rs`, `0004_journal.sql`)
+
+| Rule | Code | Status |
+| --- | --- | --- |
+| A POS keeps an electronic journal: a copy of every document it issues, in order | `journal` table, written in the same transaction as each invoice, void and Z reading | to verify (long-standing requirement; exact contents per current issuances, question 14) |
+| The journal can't be altered or deleted | SQLite triggers refuse UPDATE and DELETE; a SHA-256 hash chain shows any change; the Z reading prints the head hash | design choice; the BIR's technical requirement to verify |
+| Kept for the retention period (commonly said to be five years) and given to the BIR on request, in a set format | not built: retention and export format | **to verify** (question 14) |
+
 ## 3. Example data (made up)
 
 Kape't Tinapay Cafe & Pantry, operated by Bahay Kalakal Trading Corp., 12 Mabini St., Brgy. San Roque,
@@ -96,6 +104,9 @@ the answer and the date here; then set the row's status to **confirmed (CPA, dat
 13. X and Z readings: which fields must they show today (and under which issuance: RR 11-2004, RMO 24-2023,
     RMC 72-2025?), and what exactly does the accumulated grand total accumulate (gross or net sales; are voids,
     returns and discounts included)? (Book 2 ch. 14)
+14. The electronic journal: what must it contain, how long must it be kept (five years, or the NIRC's general
+    retention period), in what format must it be exported or submitted, and are there technical requirements for
+    making it tamper-evident? (Book 2 ch. 15)
 
 ## 5. Sources read (2026-12-15)
 

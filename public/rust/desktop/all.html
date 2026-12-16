@@ -133,7 +133,7 @@
 <tr><td>Barcode scanner input</td><td>most scanners pretend to be a keyboard and "type" the code</td><td><a href="#chapter-07-till-hardware">7</a></td></tr>
 <tr><td>Prints receipts, opens the drawer</td><td>ESC/POS printers and drawers wired through them</td><td><a href="#chapter-07-till-hardware">7</a>, <a href="#chapter-12-invoice">12</a></td></tr>
 <tr><td>Starts fast, runs on old laptops</td><td>small shops don't buy new hardware for a till</td><td><a href="#chapter-11-choosing">11</a></td></tr>
-<tr><td>Can't be talked into misbehaving</td><td>the till handles money and tax records</td><td><a href="#chapter-08-security">8</a>, <a href="index.html#ch15">15</a></td></tr>
+<tr><td>Can't be talked into misbehaving</td><td>the till handles money and tax records</td><td><a href="#chapter-08-security">8</a>, <a href="#chapter-15-e-journal">15</a></td></tr>
 <tr><td>Updates without a technician</td><td>tax rules change; bugs get fixed</td><td><a href="index.html#ch19">19</a></td></tr>
 </tbody>
 </table>
@@ -4978,16 +4978,323 @@ async <span class="k">fn</span> z_reading(
 
 
 </article>
+<article class="sheet chapter" id="chapter-15-e-journal">
+<header class="opener">
+  <p class="eyebrow">Part IV · A BIR-ready till</p>
+  <p class="chno">15</p>
+  <h1>The electronic journal</h1>
+  <p class="promise">A POS keeps an electronic journal: a copy of every document it issues, in order, that nobody can quietly change. This chapter builds it in three layers. Every invoice, void and Z reading is written to the journal in the same transaction that saves it. SQLite triggers refuse any edit. And a chain of SHA-256 hashes, with the latest printed on each Z reading, shows any change made by someone who got around the triggers. Retention and export are covered, and what's still to verify is marked.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain the difference between preventing a change and detecting one.</li><li>Make a table append-only with SQLite triggers.</li><li>Build and verify a hash chain with the <code>sha2</code> crate.</li><li>Anchor the chain outside the database, so even a full rewrite shows.</li><li>Test tampering, not just normal use.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-14-x-and-z">Chapter 14</a>. Book 1's <a href="../ground-up/24-double-entry.html">ch. 24</a> (a ledger that can't be edited).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes: the journal</dd>
+      <dt>Code</dt><dd><code>rust/book2/ch15/</code>: the till at the end of this chapter</dd>
+    </dl>
+  </div>
+</section>
+
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>What's still to verify</p>
+<p>That a POS must keep an electronic journal of what it issues is a long-standing BIR requirement. What exactly it must hold, how long it must be kept (five years is often quoted), the format for handing it over, and any technical rules for tamper-evidence are CPA question 14 (<code>docs/pos-reference.md</code> §2c). The hash chain here is this book's design, not a BIR specification.</p>
+</div>
+
+<p class="lead">The sales table already holds every receipt's text. Why a journal too? Because the sales table is the till's working data, shaped for the till's queries and changed by its migrations. The journal is evidence: the documents exactly as issued, in issue order, with nothing ever removed. Evidence needs a different kind of protection.</p>
+
+<h2 class="sec" id="s15-1"><span class="n">15.1</span>Prevent, then detect</h2>
+<p>Nothing on a computer the shop controls can make data truly unchangeable: whoever holds the file can edit it. What software can do is make an accidental or casual change impossible, and make a deliberate change visible. The journal uses three layers:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 15.1 · The journal's three layers</caption>
+<thead><tr><th>Layer</th><th>Stops</th><th>Doesn't stop</th></tr></thead>
+<tbody>
+<tr><td>Written in the same transaction as the document</td><td>a document saved without its journal entry, or the reverse</td><td>nothing else; it's about completeness</td></tr>
+<tr><td>Triggers that refuse <code>UPDATE</code> and <code>DELETE</code></td><td>bugs, and anyone editing with an ordinary SQLite tool</td><td>someone who drops the triggers first</td></tr>
+<tr><td>A hash chain, its head printed on each Z reading</td><td>any change going unnoticed, even with the triggers dropped</td><td>a change made before the next reading is printed, if the whole chain is recomputed (see Section 15.4)</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s15-2"><span class="n">15.2</span>Append-only</h2>
+<p>The journal is one table, and two triggers make it append-only:</p>
+<p class="code-title"><span>crates/pos-till/migrations/0004_journal.sql</span><span>from the repository</span></p>
+<pre><code>-- Book 2, chapter 15 · the electronic journal: a copy of every document the till issues, in order, never changed.
+CREATE TABLE journal (
+    seq       INTEGER PRIMARY KEY,  -- 1, 2, 3, …
+    at        TEXT    NOT NULL,
+    kind      TEXT    NOT NULL CHECK (kind IN (&#x27;invoice&#x27;, &#x27;void&#x27;, &#x27;z-reading&#x27;)),
+    document  TEXT    NOT NULL,     -- exactly as printed or shown
+    prev_hash TEXT    NOT NULL,     -- the hash of the entry before (64 zeros for the first)
+    hash      TEXT    NOT NULL      -- SHA-256 of prev_hash, seq, at, kind and document
+);
+
+-- Accidents and casual edits are refused outright. (Anyone who can drop these triggers can edit the file; the
+-- hash chain is what shows that they did.)
+CREATE TRIGGER journal_no_update BEFORE UPDATE ON journal
+BEGIN SELECT RAISE(ABORT, &#x27;the electronic journal is append-only&#x27;); END;
+CREATE TRIGGER journal_no_delete BEFORE DELETE ON journal
+BEGIN SELECT RAISE(ABORT, &#x27;the electronic journal is append-only&#x27;); END;</code></pre>
+<p>Each entry is written by one function, called inside the transaction that saves the invoice, the void or the Z reading. If the journal entry can't be written, the document isn't saved either:</p>
+<p class="code-title"><span>crates/pos-till/src/journal.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Adds a document to the journal. Called inside the transaction that saves the sale, void or reading, so the</span>
+<span class="c">/// document and its journal entry are saved together or not at all.</span>
+<span class="k">pub</span> async <span class="k">fn</span> append(
+    conn: &amp;<span class="k">mut</span> SqliteConnection,
+    at: &amp;str,
+    kind: &amp;str,
+    document: &amp;str,
+) -&gt; Result&lt;(), sqlx::Error&gt; {
+    <span class="k">let</span> last: Option&lt;(i64, String)&gt; =
+        sqlx::query_as(<span class="s">&quot;SELECT seq, hash FROM journal ORDER BY seq DESC LIMIT 1&quot;</span>)
+            .fetch_optional(&amp;<span class="k">mut</span> *conn)
+            .await?;
+    <span class="k">let</span> (seq, prev_hash) = last.map_or((1, GENESIS.to_string()), |(s, h)| (s + 1, h));
+    <span class="k">let</span> hash = entry_hash(&amp;prev_hash, seq, at, kind, document);
+    sqlx::query(<span class="s">&quot;INSERT INTO journal VALUES (?, ?, ?, ?, ?, ?)&quot;</span>)
+        .bind(seq)
+        .bind(at)
+        .bind(kind)
+        .bind(document)
+        .bind(&amp;prev_hash)
+        .bind(&amp;hash)
+        .execute(&amp;<span class="k">mut</span> *conn)
+        .await?;
+    <span class="k">Ok</span>(())
+}</code></pre>
+<h2 class="sec" id="s15-3"><span class="n">15.3</span>A hash chain</h2>
+<p>A cryptographic hash such as SHA-256 turns any text into 32 bytes, and changing a single character changes the result completely. Each journal entry stores the hash of its own content <em>and of the previous entry's hash</em>. Change entry 2, and its hash no longer matches; recompute entry 2's hash, and entry 3's link no longer matches. The only way to hide a change is to recompute every hash after it.</p>
+<p class="code-title"><span>crates/pos-till/src/journal.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The hash before the first entry.</span>
+<span class="k">pub</span> <span class="k">const</span> GENESIS: &amp;str = <span class="s">&quot;0000000000000000000000000000000000000000000000000000000000000000&quot;</span>;
+
+<span class="c">/// An entry&#x27;s hash covers the previous entry&#x27;s hash, so changing any entry changes every hash after it.</span>
+<span class="k">pub</span> <span class="k">fn</span> entry_hash(prev_hash: &amp;str, seq: i64, at: &amp;str, kind: &amp;str, document: &amp;str) -&gt; String {
+    <span class="k">let</span> <span class="k">mut</span> h = Sha256::new();
+    <span class="k">for</span> field <span class="k">in</span> [prev_hash, &amp;seq.to_string(), at, kind, document] {
+        h.update((field.len() <span class="k">as</span> u64).to_be_bytes()); <span class="c">// each field&#x27;s length first: no two entries hash alike</span>
+        h.update(field.as_bytes());
+    }
+    h.finalize().iter().map(|b| <span class="m">format!</span>(<span class="s">&quot;{b:02x}&quot;</span>)).collect()
+}</code></pre>
+<p>Each field goes in with its length first. Without that, an entry with kind <code>"void"</code> and document <code>"X…"</code> could hash the same as one with kind <code>"voidX"</code> and document <code>"…"</code>; with lengths, every entry's bytes are unambiguous. Verifying walks the chain from the start:</p>
+<p class="code-title"><span>crates/pos-till/src/journal.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// What a check of the journal found.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">enum</span> Check {
+    <span class="c">/// Every entry&#x27;s hash is right and chains to the one before.</span>
+    Intact { entries: i64 },
+    <span class="c">/// The first entry whose hash or link doesn&#x27;t match: it, or something before it, was changed or removed.</span>
+    BrokenAt { seq: i64 },
+}
+
+<span class="c">/// Recomputes every hash from the start.</span>
+<span class="k">pub</span> async <span class="k">fn</span> verify(conn: &amp;<span class="k">mut</span> SqliteConnection) -&gt; Result&lt;Check, sqlx::Error&gt; {
+    <span class="k">let</span> rows: Vec&lt;(i64, String, String, String, String, String)&gt; =
+        sqlx::query_as(<span class="s">&quot;SELECT seq, at, kind, document, prev_hash, hash FROM journal ORDER BY seq&quot;</span>)
+            .fetch_all(&amp;<span class="k">mut</span> *conn)
+            .await?;
+    <span class="k">let</span> <span class="k">mut</span> expected_prev = GENESIS.to_string();
+    <span class="k">for</span> (n, (seq, at, kind, document, prev_hash, hash)) <span class="k">in</span> rows.iter().enumerate() {
+        <span class="k">let</span> in_order = *seq == n <span class="k">as</span> i64 + 1;
+        <span class="k">if</span> !in_order
+            || *prev_hash != expected_prev
+            || *hash != entry_hash(prev_hash, *seq, at, kind, document)
+        {
+            <span class="k">return</span> <span class="k">Ok</span>(Check::BrokenAt { seq: n <span class="k">as</span> i64 + 1 });
+        }
+        expected_prev = hash.clone();
+    }
+    <span class="k">Ok</span>(Check::Intact {
+        entries: rows.len() <span class="k">as</span> i64,
+    })
+}</code></pre>
+<p>The test does what an auditor would worry about. It tries an edit (refused by the trigger), then drops the trigger and edits anyway, turning an iced coffee's ₱165.00 into ₱16.50 in the journal's copy of the invoice:</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[tokio::test]</span>
+async <span class="k">fn</span> the_journal_refuses_edits_and_shows_tampering() {
+    <span class="k">let</span> store = Store::open(<span class="s">&quot;sqlite::memory:&quot;</span>).await.unwrap();
+    <span class="k">let</span> <span class="k">mut</span> till = Till::from_parts(store.catalogue().await.unwrap(), FIRST_INVOICE);
+    sell(&amp;store, &amp;<span class="k">mut</span> till, 0).await;
+    <span class="k">let</span> second = sell(&amp;store, &amp;<span class="k">mut</span> till, 1).await;
+    store
+        .void_sale(second, <span class="s">&quot;2026-12-15 12:00&quot;</span>, <span class="s">&quot;wrong item&quot;</span>)
+        .await
+        .unwrap();
+    store.z_reading(<span class="s">&quot;2026-12-15 21:00&quot;</span>, 32).await.unwrap();
+    <span class="k">let</span> intact = journal::Check::Intact { entries: 4 }; <span class="c">// two invoices, a void, a Z reading</span>
+    <span class="m">assert_eq!</span>(store.verify_journal().await.unwrap(), intact);
+    <span class="k">let</span> (_, z) = store.z_reading(<span class="s">&quot;2026-12-15 21:05&quot;</span>, 32).await.unwrap(); <span class="c">// prints the journal&#x27;s head</span>
+    <span class="m">println!</span>(<span class="s">&quot;{z}&quot;</span>);
+    <span class="k">let</span> intact = journal::Check::Intact { entries: 5 };
+    <span class="m">assert_eq!</span>(store.verify_journal().await.unwrap(), intact);
+
+    <span class="k">let</span> edit =
+        <span class="s">&quot;UPDATE journal SET document = replace(document, &#x27;165.00&#x27;, &#x27;16.50&#x27;) WHERE seq = 2&quot;</span>;
+    <span class="k">let</span> refused = sqlx::query(edit).execute(store.pool()).await.unwrap_err();
+    <span class="m">assert!</span>(refused.to_string().contains(<span class="s">&quot;append-only&quot;</span>), <span class="s">&quot;{refused}&quot;</span>);
+
+    <span class="c">// Someone with the file drops the trigger and edits anyway: the chain shows where.</span>
+    sqlx::query(<span class="s">&quot;DROP TRIGGER journal_no_update&quot;</span>)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query(edit).execute(store.pool()).await.unwrap();
+    <span class="k">let</span> broken = journal::Check::BrokenAt { seq: 2 };
+    <span class="m">assert_eq!</span>(store.verify_journal().await.unwrap(), broken);
+}</code></pre>
+<p>On the till, a "Check journal" button runs the same verification. Here it is before and after the same edit, made to the till's real database file with Python's <code>sqlite3</code> while the till was closed:</p>
+<figure class="wide" id="fig15-1">
+  <div class="fig-frame"><img src="img/ch15-intact.png" width="900" height="600" alt="The till after two sales, with X reading, Z reading and Check journal buttons. A green message reads: Electronic journal intact: 2 entries, every hash checked." loading="lazy"></div>
+  <figcaption>Figure 15.1 · Two sales, two journal entries, every hash right.</figcaption>
+</figure>
+<figure class="wide" id="fig15-2">
+  <div class="fig-frame"><img src="img/ch15-broken.png" width="900" height="600" alt="The same till after the database was edited outside it. A dark red message reads: Electronic journal BROKEN at entry 2: it, or an entry before it, was changed." loading="lazy"></div>
+  <figcaption>Figure 15.2 · After dropping the trigger and editing entry 2 outside the till: the check points to the entry.</figcaption>
+</figure>
+
+<h2 class="sec" id="s15-4"><span class="n">15.4</span>Anchoring the chain</h2>
+<p>Someone with the file and this book could edit an entry and then recompute every hash after it, and the chain would check out. The answer is to put the chain's latest hash somewhere they can't reach. Each Z reading now prints it:</p>
+<pre class="output"><code>$ cargo test --quiet -p pos-till the_journal -- --nocapture
+
+running 1 test
+           Z READING            
+        2026-12-15 21:05        
+--------------------------------
+Z counter                      2
+Invoices                    none
+--------------------------------
+Sales                          0
+Gross sales                 0.00
+Less discounts              0.00
+Net sales                   0.00
+VATable sales               0.00
+VAT amount                  0.00
+VAT-exempt sales            0.00
+Zero-rated sales            0.00
+--------------------------------
+Voids                          0
+Voided amount               0.00
+--------------------------------
+Old grand total           150.00
+New grand total           150.00
+--------------------------------
+Journal         2c19bf7a2f00f6ab
+
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s</code></pre>
+<p>The Z reading is printed and filed every day, so yesterday's paper holds yesterday's head hash. Rewriting the chain changes every hash from the edit onwards, and the printed readings no longer match the journal. A shop can go further: send each day's head hash to its accountant by email, or, as Book 4 will, to a server. The more places hold the hash, the harder a rewrite is to hide.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">You can't stop the owner of a file from changing it. You can make every change visible, by chaining hashes and keeping the latest one somewhere else.</p>
+</div>
+
+<h2 class="sec" id="s15-5"><span class="n">15.5</span>Keeping it</h2>
+<p>The journal lives in the till's database, so it's in every backup (<a href="#chapter-06-local-data">Chapter 6</a>'s <code>VACUUM INTO</code> copies it, hashes and all). Two things aren't built, because their rules are still to verify: deleting entries once the retention period has passed (the triggers refuse even that, deliberately, until the period and procedure are confirmed), and exporting the journal in whatever format the BIR asks for. Both are small additions once question 14 is answered: an export is a query and a text file, and the hash chain lets anyone check the exported copy too.</p>
+
+<div class="box box-build">
+<p class="label">Build step 15 · The journal</p>
+<p><strong>You'll</strong> add the journal, its triggers and hash chain, and the check. <strong>Time:</strong> about 40 minutes. The finished code is <code>rust/book2/ch15/</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>0004_journal.sql</code></strong> and <code>journal.rs</code>, with <code>sha2 = "0.10"</code>.</li>
+  <li><strong>Call <code>journal::append</code></strong> in <code>NewSale::save</code>, <code>void_sale</code> and <code>z_reading</code>, before each commit.</li>
+  <li><strong>Add <code>verify_journal</code></strong> as a command (declared and granted), and the button.</li>
+  <li><strong>Print the head hash</strong> on Z readings.</li>
+  <li><strong>Tamper on purpose</strong>: close the till, try an <code>UPDATE</code> with the <code>sqlite3</code> tool, then drop the trigger and try again; check the journal.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Export a day's journal to a text file with the hash after each entry, and write a small separate program that verifies the file. (2) Check the journal automatically when the till starts, and refuse to sell if it's broken. (3) Include the previous Z reading's printed hash in the next one, so the paper trail chains too.</p>
+
+<h2 class="sec" id="s15-6"><span class="n">15.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 15.2 · Common mistakes with an electronic journal</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Writing the journal after the commit</td><td>a crash leaves a sale with no journal entry</td><td>in the same transaction</td></tr>
+<tr><td>Trusting triggers alone</td><td>anyone with the file can drop them</td><td>hashes to detect what triggers can't prevent</td></tr>
+<tr><td>Hashing fields joined without lengths</td><td>different entries can hash the same</td><td>length-prefix each field</td></tr>
+<tr><td>Keeping the only copy of the head hash in the same file</td><td>a full rewrite goes unnoticed</td><td>print it, send it, store it elsewhere</td></tr>
+<tr><td>Journaling a re-rendered document</td><td>the journal differs from what the customer received</td><td>store exactly the text that was printed</td></tr>
+<tr><td>Testing only the happy path</td><td>the tamper detection may never have worked</td><td>a test that tampers</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum15">
+  <h2 id="sum15">Summary</h2>
+  <ul>
+    <li>The journal holds every invoice, void and Z reading as issued, written in the same transaction as each.</li>
+    <li>Triggers refuse edits and deletions; they prevent accidents, not determined changes.</li>
+    <li>A SHA-256 hash chain makes any change visible, and its head, printed on each Z reading, makes a full rewrite visible too.</li>
+    <li>Retention, deletion and export wait for the CPA's answers; the chain lets any exported copy be checked.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Electronic journal</dt><dd>A POS's ordered, unaltered copy of every document it issues.</dd>
+    <dt>Append-only</dt><dd>Allowing new records to be added but none to be changed or removed.</dd>
+    <dt>Hash chain</dt><dd>A sequence of records in which each one's hash includes the previous one's, so a change breaks every link after it.</dd>
+    <dt>Anchoring</dt><dd>Keeping a copy of a chain's latest hash outside the system that holds the chain.</dd>
+    <dt>Tamper-evident</dt><dd>Showing that a change was made, rather than preventing it.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>The triggers already refuse edits. Why the hashes? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Anyone who can open the database file can drop the triggers. The hashes don't stop that edit, but they make it visible afterwards.</p></details>
+    </li>
+    <li>
+      <p>Why does each hash include the previous entry's hash? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>So that hiding a change to one entry means recomputing every entry after it; and with the head hash kept elsewhere, even that shows.</p></details>
+    </li>
+    <li>
+      <p>Someone deletes the last journal entry with the triggers dropped. Does <code>verify</code> notice? What does? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Not by itself: the remaining chain is consistent, and if the entry came after the last printed Z reading, no anchor covers it yet. What does notice is a cross-check: the sales table still holds an invoice that has no journal entry, and the journal's invoices skip a number. Anchors protect what was before them; cross-checks between records protect the rest.</p></details>
+    </li>
+    <li>
+      <p>Why must the journal entry be written in the same transaction as the sale? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Otherwise a crash between the two leaves a sale without its journal entry (or the reverse), and the journal is no longer complete.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The <a href="https://docs.rs/sha2">sha2</a> crate, from RustCrypto.</li>
+    <li>SQLite: <a href="https://www.sqlite.org/lang_createtrigger.html">CREATE TRIGGER</a> and <code>RAISE</code>.</li>
+    <li>Certificate Transparency's <a href="https://certificate.transparency.dev/howctworks/">append-only logs</a>, the same idea at internet scale.</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 67 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 72 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
-<p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-D">D</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-G">G</a> · <a href="#gloss-I">I</a> · <a href="#gloss-K">K</a> · <a href="#gloss-M">M</a> · <a href="#gloss-N">N</a> · <a href="#gloss-P">P</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-T">T</a> · <a href="#gloss-U">U</a> · <a href="#gloss-V">V</a> · <a href="#gloss-W">W</a> · <a href="#gloss-X">X</a> · <a href="#gloss-Z">Z</a></p>
+<p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-D">D</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-G">G</a> · <a href="#gloss-H">H</a> · <a href="#gloss-I">I</a> · <a href="#gloss-K">K</a> · <a href="#gloss-M">M</a> · <a href="#gloss-N">N</a> · <a href="#gloss-P">P</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-T">T</a> · <a href="#gloss-U">U</a> · <a href="#gloss-V">V</a> · <a href="#gloss-W">W</a> · <a href="#gloss-X">X</a> · <a href="#gloss-Z">Z</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
-<dl class="terms"><dt>AccessKit</dt><dd>A Rust library that lets custom-drawn toolkits expose their UI to platform accessibility APIs. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd><dt>Accumulated grand total</dt><dd>A running total of sales that is never reset. <a class="ref" href="#chapter-14-x-and-z">Ch. 14</a></dd><dt>App data folder</dt><dd>The per-user, per-app folder for an application's own data, found with <code>app_data_dir()</code>. <a class="ref" href="#chapter-06-local-data">Ch. 6</a></dd><dt>AppHandle</dt><dd>A cloneable handle to the running Tauri app, used to emit events and reach state from anywhere. <a class="ref" href="#chapter-05-state-and-events">Ch. 5</a></dd><dt>App identifier</dt><dd>The unique reverse-domain name of a Tauri app, which names its data and config folders. <a class="ref" href="#chapter-06-local-data">Ch. 6</a></dd><dt>Async command</dt><dd>A command declared <code>async</code>, run on Tauri's async runtime instead of the main thread. <a class="ref" href="#chapter-05-state-and-events">Ch. 5</a></dd></dl>
+<dl class="terms"><dt>AccessKit</dt><dd>A Rust library that lets custom-drawn toolkits expose their UI to platform accessibility APIs. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd><dt>Accumulated grand total</dt><dd>A running total of sales that is never reset. <a class="ref" href="#chapter-14-x-and-z">Ch. 14</a></dd><dt>Anchoring</dt><dd>Keeping a copy of a chain's latest hash outside the system that holds the chain. <a class="ref" href="#chapter-15-e-journal">Ch. 15</a></dd><dt>App data folder</dt><dd>The per-user, per-app folder for an application's own data, found with <code>app_data_dir()</code>. <a class="ref" href="#chapter-06-local-data">Ch. 6</a></dd><dt>Append-only</dt><dd>Allowing new records to be added but none to be changed or removed. <a class="ref" href="#chapter-15-e-journal">Ch. 15</a></dd><dt>AppHandle</dt><dd>A cloneable handle to the running Tauri app, used to emit events and reach state from anywhere. <a class="ref" href="#chapter-05-state-and-events">Ch. 5</a></dd><dt>App identifier</dt><dd>The unique reverse-domain name of a Tauri app, which names its data and config folders. <a class="ref" href="#chapter-06-local-data">Ch. 6</a></dd><dt>Async command</dt><dd>A command declared <code>async</code>, run on Tauri's async runtime instead of the main thread. <a class="ref" href="#chapter-05-state-and-events">Ch. 5</a></dd></dl>
 <h2 class="sec" id="gloss-B"><span class="n"></span>B</h2>
 <dl class="terms"><dt>BEGIN IMMEDIATE</dt><dd>An SQLite transaction that takes the database's write lock when it starts, rather than at its first write. <a class="ref" href="#chapter-13-serial-numbers">Ch. 13</a></dd><dt>bigint</dt><dd>JavaScript's arbitrary-size integer type, which ts-rs uses for 64-bit Rust integers. <a class="ref" href="#chapter-06-local-data">Ch. 6</a></dd><dt>Bindings</dt><dd>Code or type definitions that connect two languages; here, the generated TypeScript types. <a class="ref" href="#chapter-04-commands-and-types">Ch. 4</a></dd><dt>Business buyer</dt><dd>A buyer purchasing for its business, who may claim the input VAT and needs its details on the invoice. <a class="ref" href="#chapter-12-invoice">Ch. 12</a></dd></dl>
 <h2 class="sec" id="gloss-C"><span class="n"></span>C</h2>
@@ -4995,11 +5302,13 @@ async <span class="k">fn</span> z_reading(
 <h2 class="sec" id="gloss-D"><span class="n"></span>D</h2>
 <dl class="terms"><dt>Decision record</dt><dd>A short document stating a technical choice, the options and the reasons, kept with the project. <a class="ref" href="#chapter-11-choosing">Ch. 11</a></dd><dt>Declarative UI</dt><dd>Describing the screen as a function of state, and letting the framework apply the changes. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd><dt>Dev server</dt><dd>Vite's development server, which serves the page and reloads it when files change. <a class="ref" href="#chapter-03-first-tauri-app">Ch. 3</a></dd><dt>Drawer kick</dt><dd>The pulse a receipt printer sends on its DK port to open a cash drawer. <a class="ref" href="#chapter-07-till-hardware">Ch. 7</a></dd></dl>
 <h2 class="sec" id="gloss-E"><span class="n"></span>E</h2>
-<dl class="terms"><dt>eframe</dt><dd>egui's framework for running an app in a native window or a browser. <a class="ref" href="#chapter-09-egui">Ch. 9</a></dd><dt>egui</dt><dd>An immediate-mode GUI library for Rust, drawn with its own renderer. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd><dt>egui_kittest</dt><dd>A test harness for egui that finds and drives widgets through their accessibility tree. <a class="ref" href="#chapter-09-egui">Ch. 9</a></dd><dt>Elm architecture</dt><dd>A UI structure in which messages update state and a view function describes the UI from state. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd><dt>Embedded system</dt><dd>In Slint's licence: a computer system designed to perform a specific task within a larger mechanical or electrical system. <a class="ref" href="#chapter-10-slint">Ch. 10</a></dd><dt>ESC/POS</dt><dd>Epson's command set for receipt printers, followed by most of them: control sequences starting with ESC or GS. <a class="ref" href="#chapter-07-till-hardware">Ch. 7</a></dd><dt>Event</dt><dd>Something the app must react to: input, a redraw request, a timer, a message from another thread. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd><dt>Event loop</dt><dd>The loop on the UI thread that waits for events, dispatches them and redraws. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd></dl>
+<dl class="terms"><dt>eframe</dt><dd>egui's framework for running an app in a native window or a browser. <a class="ref" href="#chapter-09-egui">Ch. 9</a></dd><dt>egui</dt><dd>An immediate-mode GUI library for Rust, drawn with its own renderer. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd><dt>egui_kittest</dt><dd>A test harness for egui that finds and drives widgets through their accessibility tree. <a class="ref" href="#chapter-09-egui">Ch. 9</a></dd><dt>Electronic journal</dt><dd>A POS's ordered, unaltered copy of every document it issues. <a class="ref" href="#chapter-15-e-journal">Ch. 15</a></dd><dt>Elm architecture</dt><dd>A UI structure in which messages update state and a view function describes the UI from state. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd><dt>Embedded system</dt><dd>In Slint's licence: a computer system designed to perform a specific task within a larger mechanical or electrical system. <a class="ref" href="#chapter-10-slint">Ch. 10</a></dd><dt>ESC/POS</dt><dd>Epson's command set for receipt printers, followed by most of them: control sequences starting with ESC or GS. <a class="ref" href="#chapter-07-till-hardware">Ch. 7</a></dd><dt>Event</dt><dd>Something the app must react to: input, a redraw request, a timer, a message from another thread. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd><dt>Event loop</dt><dd>The loop on the UI thread that waits for events, dispatches them and redraws. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-F"><span class="n"></span>F</h2>
 <dl class="terms"><dt>Failure atomicity</dt><dd>The property that an operation which fails leaves the state as it was before it began. <a class="ref" href="#chapter-12-invoice">Ch. 12</a></dd><dt>Feature unification</dt><dd>Cargo's merging of all features requested for a crate across one build, so one dependent's features apply to all. <a class="ref" href="#chapter-11-choosing">Ch. 11</a></dd></dl>
 <h2 class="sec" id="gloss-G"><span class="n"></span>G</h2>
 <dl class="terms"><dt>Gap-free series</dt><dd>A sequence of document numbers with none skipped and none repeated. <a class="ref" href="#chapter-13-serial-numbers">Ch. 13</a></dd><dt>Global (Slint)</dt><dd>A singleton in the markup that holds properties and callbacks shared by all components. <a class="ref" href="#chapter-10-slint">Ch. 10</a></dd><dt>gtk-rs</dt><dd>Rust bindings to GTK, the native toolkit of the GNOME desktop. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd></dl>
+<h2 class="sec" id="gloss-H"><span class="n"></span>H</h2>
+<dl class="terms"><dt>Hash chain</dt><dd>A sequence of records in which each one's hash includes the previous one's, so a change breaks every link after it. <a class="ref" href="#chapter-15-e-journal">Ch. 15</a></dd></dl>
 <h2 class="sec" id="gloss-I"><span class="n"></span>I</h2>
 <dl class="terms"><dt>iced</dt><dd>A Rust GUI library built on the Elm architecture: state, messages, update and view. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd><dt>Immediate mode</dt><dd>A UI redrawn from application state every frame, with no persistent widget tree. <a class="ref" href="#chapter-01-how-guis-work">Ch. 1</a></dd><dt>IPC</dt><dd>Inter-process communication: here, the page calling Rust commands and getting results, as JSON. <a class="ref" href="#chapter-03-first-tauri-app">Ch. 3</a></dd><dt>IPC boundary</dt><dd>Where messages from the web page enter the Rust side of a Tauri app. <a class="ref" href="#chapter-08-security">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-K"><span class="n"></span>K</h2>
@@ -5015,7 +5324,7 @@ async <span class="k">fn</span> z_reading(
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
 <dl class="terms"><dt>Script injection (XSS)</dt><dd>Getting a page to run attacker-supplied script, usually by having data treated as HTML. <a class="ref" href="#chapter-08-security">Ch. 8</a></dd><dt>Seeding</dt><dd>Filling a new database with starting data, such as a catalogue. <a class="ref" href="#chapter-06-local-data">Ch. 6</a></dd><dt>Serial device</dt><dd>A device read and written as a byte stream on a port, such as <code>/dev/ttyUSB0</code> or <code>COM3</code>. <a class="ref" href="#chapter-07-till-hardware">Ch. 7</a></dd><dt>setup hook</dt><dd>A function Tauri runs once at start-up, before the window is shown, to build state. <a class="ref" href="#chapter-06-local-data">Ch. 6</a></dd><dt>Slint</dt><dd>A GUI toolkit with its own declarative language, for desktop, embedded and mobile. <a class="ref" href="#chapter-02-landscape">Ch. 2</a></dd><dt>spawn_blocking</dt><dd>Runs a closure on a thread pool meant for slow, blocking work, without holding up the caller. <a class="ref" href="#chapter-05-state-and-events">Ch. 5</a></dd><dt>Stripped binary</dt><dd>A program file with its symbol table removed, as installers usually ship it. <a class="ref" href="#chapter-11-choosing">Ch. 11</a></dd><dt>Structured error</dt><dd>An error sent as data with fields (here a kind and a message), rather than as text alone. <a class="ref" href="#chapter-04-commands-and-types">Ch. 4</a></dd><dt>Svelte</dt><dd>A web UI framework that compiles components to small JavaScript; <code>$state</code> marks values that redraw the page when changed. <a class="ref" href="#chapter-03-first-tauri-app">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-T"><span class="n"></span>T</h2>
-<dl class="terms"><dt>Tagged enum</dt><dd>An enum serialised with a field naming its variant, which TypeScript sees as a union it can narrow. <a class="ref" href="#chapter-05-state-and-events">Ch. 5</a></dd><dt>Tauri</dt><dd>A framework for desktop (and mobile) apps with a Rust process and a web page in the system's web view. <a class="ref" href="#chapter-03-first-tauri-app">Ch. 3</a></dd><dt>Threat model</dt><dd>A statement of what is protected, from what, and what an attacker could reach. <a class="ref" href="#chapter-08-security">Ch. 8</a></dd><dt>ts-rs</dt><dd>A crate that generates TypeScript type definitions from Rust types. <a class="ref" href="#chapter-04-commands-and-types">Ch. 4</a></dd></dl>
+<dl class="terms"><dt>Tagged enum</dt><dd>An enum serialised with a field naming its variant, which TypeScript sees as a union it can narrow. <a class="ref" href="#chapter-05-state-and-events">Ch. 5</a></dd><dt>Tamper-evident</dt><dd>Showing that a change was made, rather than preventing it. <a class="ref" href="#chapter-15-e-journal">Ch. 15</a></dd><dt>Tauri</dt><dd>A framework for desktop (and mobile) apps with a Rust process and a web page in the system's web view. <a class="ref" href="#chapter-03-first-tauri-app">Ch. 3</a></dd><dt>Threat model</dt><dd>A statement of what is protected, from what, and what an attacker could reach. <a class="ref" href="#chapter-08-security">Ch. 8</a></dd><dt>ts-rs</dt><dd>A crate that generates TypeScript type definitions from Rust types. <a class="ref" href="#chapter-04-commands-and-types">Ch. 4</a></dd></dl>
 <h2 class="sec" id="gloss-U"><span class="n"></span>U</h2>
 <dl class="terms"><dt>Unix time</dt><dd>Seconds since 1 January 1970 UTC: an instant that doesn't depend on any time zone. <a class="ref" href="#chapter-12-invoice">Ch. 12</a></dd></dl>
 <h2 class="sec" id="gloss-V"><span class="n"></span>V</h2>
@@ -5062,6 +5371,8 @@ async <span class="k">fn</span> z_reading(
 <ol class="answers"><li><p class="q">In Chapter 6's design, how could a number be skipped?</p><p>The number was taken from the till's memory when the invoice was issued; if the save then failed, the memory had moved on but the database hadn't, and the next sale took the following number.</p></li><li><p class="q">Why does <code>NewSale</code> have no <code>cancel</code> method?</p><p>Dropping its transaction without committing rolls it back, so every path that doesn't call <code>save</code>, including errors and panics, cancels automatically. A cancel method could be forgotten; a drop can't.</p></li><li><p class="q">What would go wrong with a plain <code>BEGIN</code> instead of <code>BEGIN IMMEDIATE</code>, with two programs on one database?</p><p>A deferred transaction takes the write lock only at its first write. Both could read the same maximum number before either writes, and both would try to use it; one would then fail on the primary key, after issuing an invoice with that number.</p></li><li><p class="q">Why is a void a row in its own table rather than a column updated on the sale?</p><p>Sales are never changed after they're saved, so their history can always be trusted, and the void carries its own facts (when, why). It's the ledger's rule from Book 1: correct by adding, never by editing.</p></li><li><p class="q">A cashier voids invoice 1025. What number does the next sale get, and why?</p><p>1026. 1025 was issued and stays used; a void doesn't return a number to the series.</p></li></ol>
 <h2 class="sec" id="ans14"><span class="n">14</span><a href="#chapter-14-x-and-z">X and Z readings</a></h2>
 <ol class="answers"><li><p class="q">Why does the till store each sale's VAT breakdown instead of computing it in the reading?</p><p>So the reading adds up exactly the amounts printed on the invoices. VAT computed again on a total would round differently from the sum of the invoices.</p></li><li><p class="q">Why are periods bounded by invoice numbers, not by dates?</p><p>Numbers are consecutive and independent of clocks and time zones; every sale has exactly one, so every sale falls in exactly one period.</p></li><li><p class="q">Z reading 7 says the new grand total is ₱812,400.50; Z reading 8 says the old grand total is ₱812,350.50. What do you conclude?</p><p>The chain is broken: something changed the data between the two readings, or a reading was altered. It's exactly what the grand total exists to reveal.</p></li><li><p class="q">What would go wrong if <code>z_reading</code> read the figures and saved the reading in two separate transactions?</p><p>A sale saved in between would have a number at or below the saved last invoice but not be counted in the reading, and the next period would start after it: a sale in no period.</p></li></ol>
+<h2 class="sec" id="ans15"><span class="n">15</span><a href="#chapter-15-e-journal">The electronic journal</a></h2>
+<ol class="answers"><li><p class="q">The triggers already refuse edits. Why the hashes?</p><p>Anyone who can open the database file can drop the triggers. The hashes don't stop that edit, but they make it visible afterwards.</p></li><li><p class="q">Why does each hash include the previous entry's hash?</p><p>So that hiding a change to one entry means recomputing every entry after it; and with the head hash kept elsewhere, even that shows.</p></li><li><p class="q">Someone deletes the last journal entry with the triggers dropped. Does <code>verify</code> notice? What does?</p><p>Not by itself: the remaining chain is consistent, and if the entry came after the last printed Z reading, no anchor covers it yet. What does notice is a cross-check: the sales table still holds an invoice that has no journal entry, and the journal's invoices skip a number. Anchors protect what was before them; cross-checks between records protect the rest.</p></li><li><p class="q">Why must the journal entry be written in the same transaction as the sale?</p><p>Otherwise a crash between the two leaves a sale without its journal entry (or the reverse), and the journal is no longer complete.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 2 · Rust on the Desktop</span><span>by Jefrey Romel Tagunicar</span></footer>

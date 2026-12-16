@@ -6,6 +6,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 pub mod hardware;
+pub mod journal;
 pub mod readings;
 pub mod store;
 use hardware::{Printer, Settings, escpos};
@@ -318,6 +319,40 @@ async fn z_reading(
 }
 // ANCHOR_END: reading_commands
 
+// ANCHOR: journal_command
+/// The result of checking the electronic journal, for the page.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
+pub struct JournalCheck {
+    pub intact: bool,
+    pub message: String,
+}
+
+#[tauri::command]
+async fn verify_journal(store: State<'_, Store>) -> Result<JournalCheck, CommandError> {
+    let check = store
+        .verify_journal()
+        .await
+        .map_err(CommandError::storage)?;
+    Ok(match check {
+        journal::Check::Intact { entries } => JournalCheck {
+            intact: true,
+            message: format!("Electronic journal intact: {entries} entries, every hash checked."),
+        },
+        journal::Check::BrokenAt { seq } => JournalCheck {
+            intact: false,
+            message: format!(
+                "Electronic journal BROKEN at entry {seq}: it, or an entry before it, was changed."
+            ),
+        },
+    })
+}
+// ANCHOR_END: journal_command
+
 // ANCHOR: hardware_info
 /// What the till is connected to, for its header.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -378,6 +413,7 @@ pub fn run() {
             void_invoice,
             x_reading,
             z_reading,
+            verify_journal,
             hardware_info
         ])
         .run(tauri::generate_context!())
@@ -526,6 +562,41 @@ mod tests {
         assert_eq!(z3.new_grand_total, z2.new_grand_total);
     }
     // ANCHOR_END: reading_test
+
+    // ANCHOR: journal_test
+    #[tokio::test]
+    async fn the_journal_refuses_edits_and_shows_tampering() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let mut till = Till::from_parts(store.catalogue().await.unwrap(), FIRST_INVOICE);
+        sell(&store, &mut till, 0).await;
+        let second = sell(&store, &mut till, 1).await;
+        store
+            .void_sale(second, "2026-12-15 12:00", "wrong item")
+            .await
+            .unwrap();
+        store.z_reading("2026-12-15 21:00", 32).await.unwrap();
+        let intact = journal::Check::Intact { entries: 4 }; // two invoices, a void, a Z reading
+        assert_eq!(store.verify_journal().await.unwrap(), intact);
+        let (_, z) = store.z_reading("2026-12-15 21:05", 32).await.unwrap(); // prints the journal's head
+        println!("{z}");
+        let intact = journal::Check::Intact { entries: 5 };
+        assert_eq!(store.verify_journal().await.unwrap(), intact);
+
+        let edit =
+            "UPDATE journal SET document = replace(document, '165.00', '16.50') WHERE seq = 2";
+        let refused = sqlx::query(edit).execute(store.pool()).await.unwrap_err();
+        assert!(refused.to_string().contains("append-only"), "{refused}");
+
+        // Someone with the file drops the trigger and edits anyway: the chain shows where.
+        sqlx::query("DROP TRIGGER journal_no_update")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query(edit).execute(store.pool()).await.unwrap();
+        let broken = journal::Check::BrokenAt { seq: 2 };
+        assert_eq!(store.verify_journal().await.unwrap(), broken);
+    }
+    // ANCHOR_END: journal_test
 
     // ANCHOR: acl_test
     /// Sends one IPC call from `page`, as the page's JavaScript would, and returns Tauri's answer.
