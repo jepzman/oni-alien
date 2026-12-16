@@ -181,6 +181,25 @@ impl Store {
         &self.pool
     }
 
+    // ANCHOR: day_closed
+    /// Whether `day` (YYYY-MM-DD) is closed: a Z reading was taken that day and nothing was sold after it.
+    /// The till only installs updates then (chapter 19).
+    pub async fn day_closed(&self, day: &str) -> Result<bool, sqlx::Error> {
+        let closed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM z_readings z
+                            WHERE substr(z.taken_at, 1, 10) = ?
+                              AND z.z_counter = (SELECT MAX(z_counter) FROM z_readings)
+                              AND NOT EXISTS (SELECT 1 FROM sales s
+                                              WHERE s.invoice_number > COALESCE(z.last_invoice,
+                                                    (SELECT COALESCE(MAX(last_invoice), 0) FROM z_readings))))",
+        )
+        .bind(day)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(closed)
+    }
+    // ANCHOR_END: day_closed
+
     /// Recomputes the journal's hash chain (chapter 15).
     pub async fn verify_journal(&self) -> Result<Check, sqlx::Error> {
         let mut conn = self.pool.acquire().await?;

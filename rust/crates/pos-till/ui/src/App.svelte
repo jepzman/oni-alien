@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import {
-    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity, verifyJournal, voidInvoice, xReading, zReading,
-    type BuyerInput, type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type JournalCheck, type PrinterEvent, type ProductView, type ReadingView,
+    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity, checkUpdate, installUpdate, verifyJournal, voidInvoice, xReading, zReading,
+    type BuyerInput, type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type JournalCheck, type PrinterEvent, type ProductView, type ReadingView, type UpdateInfo,
   } from "./lib/api";
 
   let products = $state<ProductView[]>([]);
@@ -18,6 +18,17 @@
   let voidReason = $state("");
   let report = $state<ReadingView | null>(null); // an X or Z reading on screen
   let journal = $state<JournalCheck | null>(null);
+  let update = $state<UpdateInfo | null>(null);
+
+  // ANCHOR: update
+  async function lookForUpdate() {
+    try {
+      update = await checkUpdate();
+    } catch (error) {
+      problem = asCommandError(error);
+    }
+  }
+  // ANCHOR_END: update
 
   async function checkJournal() {
     try {
@@ -138,7 +149,22 @@
       <button class="light" onclick={() => showReading(xReading)}>X reading</button>
       <button class="light" onclick={() => showReading(zReading)}>Z reading (end of day)</button>
       <button class="light" onclick={checkJournal}>Check journal</button>
+      <button class="light" onclick={lookForUpdate}>Updates</button>
     </div>
+    {#if update}
+      <p class="update" role="status">
+        {#if update.available}
+          Version {update.available} is available (this is {update.current}). {update.notes}
+          {#if update.canInstallNow}
+            <button class="clear" onclick={() => installUpdate().catch((e) => (problem = asCommandError(e)))}>Install and restart</button>
+          {:else}
+            <em>It {update.reason}.</em>
+          {/if}
+        {:else}
+          The till is up to date ({update.current}).
+        {/if}
+      </p>
+    {/if}
     {#if journal}
       <p class="journal" class:broken={!journal.intact} role="status">{journal.message}</p>
     {/if}
@@ -249,6 +275,9 @@
   .voided { margin: 10px 0 0; font-size: 13px; color: #f0b48a; }
   /* min-height: 0 lets the receipt shrink and scroll inside the panel, so the buttons below it stay on screen */
   .readings { display: flex; gap: 10px; margin-top: 16px; }
+  .update { margin: 12px 0 0; padding: 10px 12px; border-radius: 6px; background: #fff4c2; color: #5a4a00; }
+  .update em { display: block; margin-top: 4px; }
+  .update .clear { display: block; margin-top: 8px; padding: 8px 14px; }
   .journal { margin: 12px 0 0; padding: 10px 12px; border-radius: 6px; background: #e3f1e7; color: #2b6e45; }
   .journal.broken { background: #8a3208; color: #fff; font-weight: 600; }
   .light { padding: 10px 14px; font: inherit; font-size: 14px; border: 1px solid #ddd3c6; border-radius: 8px;

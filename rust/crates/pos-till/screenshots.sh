@@ -206,6 +206,28 @@ db.commit()' "$XDG_DATA_HOME/dev.rustworkshop.till/till.db"
       shot '$out/ch15-broken.png'"
     sleep 1; rm -rf "$XDG_DATA_HOME"
     ;;
+  ch19)
+    # A local "update server" offers 0.1.1. During a sale the till only says so; after the Z reading it may install.
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    site="$(mktemp -d)"
+    cp "$here/tests/fixtures/update-demo.bin" "$site/"
+    printf '{"version":"0.1.1","notes":"Fixes the receipt columns on 80 mm paper.","pub_date":"2026-12-16T08:00:00Z","platforms":{"linux-x86_64":{"signature":"%s","url":"http://127.0.0.1:8787/update-demo.bin"}}}\n' \
+      "$(cat "$here/tests/fixtures/update-demo.bin.sig")" > "$site/latest.json"
+    (cd "$site" && exec python3 -m http.server 8787 --bind 127.0.0.1 >/dev/null 2>&1) &
+    server=$!
+    export XDG_DATA_HOME="$(mktemp -d)" TILL_CLOCK="2026-12-15 21:10" TILL_UPDATE_ENDPOINT="http://127.0.0.1:8787/latest.json"
+    with_till "$ws/target/debug/pos-till" "
+      tap 100 170
+      tap 480 366
+      xdotool mousemove 0 0; sleep 1
+      shot '$out/ch19-update-waits.png'
+      tap 776 547; sleep 2; tap 720 558
+      tap 212 366; sleep 1; tap 720 558
+      tap 480 366
+      xdotool mousemove 0 0; sleep 1
+      shot '$out/ch19-update-ready.png'"
+    kill $server; sleep 1; rm -rf "$XDG_DATA_HOME" "$site"
+    ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac
 echo "wrote $out/$scenario-*.png"

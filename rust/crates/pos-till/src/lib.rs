@@ -48,6 +48,7 @@ pub enum ErrorKind {
     IncompleteBuyer,
     BadTin,
     VoidRefused,
+    Update,
     Storage,
 }
 
@@ -353,6 +354,115 @@ async fn verify_journal(store: State<'_, Store>) -> Result<JournalCheck, Command
 }
 // ANCHOR_END: journal_command
 
+// ANCHOR: update
+/// What the page shows about updates.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = "../ui/src/lib/bindings/")
+)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub current: String,
+    /// The newer version on offer, if any.
+    pub available: Option<String>,
+    pub notes: Option<String>,
+    /// Whether it may be installed now, and if not, why not.
+    pub can_install_now: bool,
+    pub reason: String,
+}
+
+/// The updater, with the endpoint from the config, or from TILL_UPDATE_ENDPOINT for local testing.
+/// (Release builds accept only https endpoints, so a test server on http works in debug builds only.)
+fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, CommandError> {
+    use tauri_plugin_updater::UpdaterExt;
+    let failed = |error: tauri_plugin_updater::Error| CommandError {
+        kind: ErrorKind::Update,
+        message: format!("update check failed: {error}"),
+    };
+    let mut builder = app.updater_builder();
+    if let Some(url) = std::env::var("TILL_UPDATE_ENDPOINT")
+        .ok()
+        .and_then(|u| u.parse().ok())
+    {
+        builder = builder.endpoints(vec![url]).map_err(failed)?;
+    }
+    builder.build().map_err(failed)
+}
+
+/// Why an update may not be installed right now, if it may not.
+async fn install_blocker(
+    till: &Mutex<Till>,
+    store: &Store,
+) -> Result<Option<&'static str>, CommandError> {
+    if !till
+        .lock()
+        .expect("till state poisoned")
+        .cart_view()
+        .lines
+        .is_empty()
+    {
+        return Ok(Some("a sale is open"));
+    }
+    let closed = store
+        .day_closed(&now().date.to_string())
+        .await
+        .map_err(CommandError::storage)?;
+    Ok((!closed).then_some("today's Z reading hasn't been taken yet"))
+}
+
+/// Looks for an update. Never installs: see `install_update`.
+#[tauri::command]
+async fn check_update(
+    app: AppHandle,
+    till: State<'_, Mutex<Till>>,
+    store: State<'_, Store>,
+) -> Result<UpdateInfo, CommandError> {
+    let found = updater(&app)?.check().await.map_err(|error| CommandError {
+        kind: ErrorKind::Update,
+        message: format!("update check failed: {error}"),
+    })?;
+    let blocker = install_blocker(&till, &store).await?;
+    Ok(UpdateInfo {
+        current: app.package_info().version.to_string(),
+        available: found.as_ref().map(|u| u.version.clone()),
+        notes: found.and_then(|u| u.body),
+        can_install_now: blocker.is_none(),
+        reason: blocker.map_or("the day is closed".into(), |b| {
+            format!("installs after the day is closed: {b}")
+        }),
+    })
+}
+
+/// Downloads, verifies and installs the update, then restarts: only between days, never with a sale open.
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    till: State<'_, Mutex<Till>>,
+    store: State<'_, Store>,
+) -> Result<(), CommandError> {
+    let refuse = |message: String| CommandError {
+        kind: ErrorKind::Update,
+        message,
+    };
+    if let Some(blocker) = install_blocker(&till, &store).await? {
+        return Err(refuse(format!("not now: {blocker}")));
+    }
+    let update = updater(&app)?
+        .check()
+        .await
+        .map_err(|e| refuse(format!("update check failed: {e}")))?
+        .ok_or_else(|| refuse("there is no update".into()))?;
+    // The plugin checks the download's signature against the public key in tauri.conf.json before installing.
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| refuse(format!("the update was not installed: {e}")))?;
+    app.restart()
+}
+// ANCHOR_END: update
+
 // ANCHOR: hardware_info
 /// What the till is connected to, for its header.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -382,6 +492,7 @@ fn hardware_info(
 // ANCHOR: run
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             // The database lives in the app's own data folder, named after its identifier.
             let dir = app.path().app_data_dir()?;
@@ -414,6 +525,8 @@ pub fn run() {
             x_reading,
             z_reading,
             verify_journal,
+            check_update,
+            install_update,
             hardware_info
         ])
         .run(tauri::generate_context!())
@@ -597,6 +710,53 @@ mod tests {
         assert_eq!(store.verify_journal().await.unwrap(), broken);
     }
     // ANCHOR_END: journal_test
+
+    // ANCHOR: update_test
+    #[tokio::test]
+    async fn updates_wait_until_the_day_is_closed() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let mut till = Till::from_parts(store.catalogue().await.unwrap(), FIRST_INVOICE);
+        let today = "2026-12-15";
+        assert!(!store.day_closed(today).await.unwrap()); // no Z reading yet
+        sell(&store, &mut till, 0).await;
+        store.z_reading("2026-12-15 21:00", 32).await.unwrap();
+        assert!(store.day_closed(today).await.unwrap());
+        sell(&store, &mut till, 1).await; // a late sale after the Z reading reopens the day
+        assert!(!store.day_closed(today).await.unwrap());
+        store.z_reading("2026-12-15 21:30", 32).await.unwrap();
+        assert!(store.day_closed(today).await.unwrap());
+        assert!(!store.day_closed("2026-12-16").await.unwrap()); // tomorrow isn't closed yet
+    }
+
+    /// The public key from tauri.conf.json, as the updater plugin reads it: base64 of a minisign key file.
+    fn update_public_key() -> minisign_verify::PublicKey {
+        use base64::Engine;
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let encoded = config["plugins"]["updater"]["pubkey"].as_str().unwrap();
+        let text = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        minisign_verify::PublicKey::decode(std::str::from_utf8(&text).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn only_a_signed_unchanged_update_verifies() {
+        use base64::Engine;
+        let sig = include_str!("../tests/fixtures/update-demo.bin.sig");
+        let sig = base64::engine::general_purpose::STANDARD
+            .decode(sig.trim())
+            .unwrap();
+        let sig = minisign_verify::Signature::decode(std::str::from_utf8(&sig).unwrap()).unwrap();
+        let package = include_bytes!("../tests/fixtures/update-demo.bin").to_vec();
+        let key = update_public_key();
+        assert!(key.verify(&package, &sig, false).is_ok());
+
+        let mut tampered = package.clone();
+        tampered[0] ^= 1; // one bit changed in transit, or by someone else
+        assert!(key.verify(&tampered, &sig, false).is_err());
+    }
+    // ANCHOR_END: update_test
 
     // ANCHOR: acl_test
     /// Sends one IPC call from `page`, as the page's JavaScript would, and returns Tauri's answer.

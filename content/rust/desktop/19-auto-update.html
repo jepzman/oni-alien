@@ -1,0 +1,156 @@
+<!-- The Rust Workshop · Book 2 · Rust on the Desktop · Chapter 19. Body only.
+     Code: rust/book2/ch19/ (snapshot) · screenshots: pos-till/screenshots.sh ch19 (a local server plays the update site) -->
+<header class="opener">
+  <p class="eyebrow">Part V · Shipping</p>
+  <p class="chno">19</p>
+  <h1>Auto-update</h1>
+  <p class="promise">A bug fix is no use on a till that never gets it, and a till that restarts itself in the middle of a sale is worse than the bug. This chapter adds Tauri's updater: signed update packages, a file on a server that announces the latest version, and a rule of the till's own about when to install. It only installs between days, with no sale open and the Z reading taken. The check runs for real against a local test server; the install path is described, because a package can only be installed onto an installed till.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain how Tauri's updater finds, verifies and installs an update.</li><li>Generate an update signing key and keep the private half out of the repository.</li><li>Decide when an app may update itself, and enforce it in Rust.</li><li>Test a signature check, including the failing case.</li><li>Plan for an update that goes wrong.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch18">Chapter 18</a> (installers). <a href="#ch14">Chapter 14</a> (the Z reading).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>45 minutes: updates between days</dd>
+      <dt>Code</dt><dd><code>rust/book2/ch19/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Most desktop apps update whenever they like: on start, in the background, with a "restart now" prompt. A till can't. It's running from opening to closing, a sale may be half rung up, and an invoice series must not be interrupted by a version change in the middle of a day. So the till's updater does the ordinary things, and adds one rule.</p>
+
+<h2 class="sec" id="s19-1"><span class="n">19.1</span>How Tauri's updater works</h2>
+<ol>
+  <li><strong>The release</strong> is built with updater artifacts: each installer plus a signature made with the developer's private key.</li>
+  <li><strong>An endpoint</strong>, a JSON file at a fixed URL, announces the latest version, its notes, and for each platform the download URL and signature.</li>
+  <li><strong>The app checks</strong> the endpoint and compares versions.</li>
+  <li><strong>It downloads</strong> the package, <strong>verifies the signature</strong> against the public key compiled into the app, and only then installs and restarts.</li>
+</ol>
+<p>The signature is the point. Whoever controls the endpoint, or the network between it and the shop, can offer any file; only the holder of the private key can make a file the till will install. This is separate from <a href="#ch17">Chapter 17</a>'s code signing: that convinces the operating system, this convinces the till.</p>
+<p>The key pair comes from the CLI. The public key goes in the configuration; the private key goes nowhere near the repository:</p>
+<pre><code>ui/node_modules/.bin/tauri signer generate -w ~/.tauri/till.key</code></pre>
+{{listing rust/crates/pos-till/tauri.conf.json@book2-ch19}}
+<p>The key in this book's configuration is a demonstration key, whose private half was used once to sign a test file and then discarded. To ship updates of your own, generate your own pair, put your public key here, and give your private key to the release build as the secret <code>TAURI_SIGNING_PRIVATE_KEY</code> (<a href="#ch21">Chapter 21</a>). Lose it and you can never sign another update for the tills already out there; they'd have to be reinstalled by hand.</p>
+
+<h2 class="sec" id="s19-2"><span class="n">19.2</span>When a till may update</h2>
+<p>The updater plugin is registered with one line in <code>run()</code>, and the till uses it from Rust only, through two commands of its own, so the page can't trigger an install by itself (<a href="#ch8">Chapter 8</a>). Checking is always allowed. Installing is allowed only when the cart is empty and the day is closed: a Z reading has been taken today, and nothing has been sold since.</p>
+{{listing rust/crates/pos-till/src/lib.rs#update@book2-ch19}}
+<p>"The day is closed" is a question for the database, answered with what <a href="#ch14">Chapter 14</a> already records:</p>
+{{listing rust/crates/pos-till/src/store.rs#day_closed@book2-ch19}}
+<p>A late sale after the Z reading reopens the day; the next Z reading closes it again. The rule ties updates to the shop's own rhythm: the till's software changes only between one Z reading and the next day's first invoice, so every period in the readings ran on one version.</p>
+<figure class="wide" id="fig19-1">
+  <div class="fig-frame"><img src="img/ch19-update-waits.png" width="900" height="600" alt="The till with a cappuccino in the cart. A yellow banner reads: Version 0.1.1 is available (this is 0.1.0). Fixes the receipt columns on 80 mm paper. It installs after the day is closed: a sale is open." loading="lazy"></div>
+  <figcaption>Figure 19.1 · An update found during a sale: the till says so, and waits.</figcaption>
+</figure>
+<figure class="wide" id="fig19-2">
+  <div class="fig-frame"><img src="img/ch19-update-ready.png" width="900" height="600" alt="The till after the sale and the day's Z reading. The banner now offers an Install and restart button." loading="lazy"></div>
+  <figcaption>Figure 19.2 · After the Z reading, with the cart empty: the update may be installed.</figcaption>
+</figure>
+<p>For these screenshots a small Python web server on the build machine played the update site, serving a <code>latest.json</code> that offered version 0.1.1, and <code>TILL_UPDATE_ENDPOINT</code> pointed the till at it. The updater accepts a plain-HTTP endpoint only in debug builds; release builds insist on HTTPS. The install button wasn't pressed: the "update" is a test file, and the plugin installs a package onto an installed till (AppImage, <code>.deb</code> or <code>.rpm</code> on Linux; the MSI or NSIS installer on Windows; the app bundle on macOS), not onto a binary run from <code>target/</code>.</p>
+
+<h2 class="sec" id="s19-3"><span class="n">19.3</span>Testing the signature check</h2>
+<p>The plugin verifies signatures with the <code>minisign-verify</code> crate. A test does the same with the public key read from <code>tauri.conf.json</code>, a fixture file signed with the demonstration key, and a copy of it with one bit flipped:</p>
+{{listing rust/crates/pos-till/src/lib.rs#update_test@book2-ch19}}
+{{output ch19-update-tests}}
+<p>The failing half of the test matters more than the passing half. A verification that has never been seen to reject anything might not be verifying at all.</p>
+
+<h2 class="sec" id="s19-4"><span class="n">19.4</span>When an update goes wrong</h2>
+<p>Tauri's updater has no automatic rollback: once a new version is installed, the old one is gone. For a till, three habits make up for that.</p>
+<ul>
+  <li><strong>Keep old installers.</strong> Every release's installers stay downloadable (<a href="#ch21">Chapter 21</a> attaches them to GitHub releases), so a bad version can be replaced by reinstalling the previous one. The data folder survives (<a href="#ch18">Chapter 18</a>).</li>
+  <li><strong>Make migrations forward-only and safe.</strong> A new version may add tables and columns (<a href="#ch14">Chapter 14</a>'s migration did), but an older version then sees a database newer than itself. sqlx refuses to run against a database with migrations it doesn't know, which is the safe failure: back up before updating, and restore the backup with the old version.</li>
+  <li><strong>Release to one till first.</strong> A shop with several tills, or a vendor with many shops, can point one till at a "beta" endpoint for a day before everyone else.</li>
+</ul>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Verify every update with a key only you hold, and choose the moment to install from the business's rhythm, not the software's.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 19 · Updates between days</p>
+<p><strong>You'll</strong> add the updater with the till's install rule. <strong>Time:</strong> about 45 minutes. The finished code is <code>rust/book2/ch19/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Generate your key pair</strong> and store the private key safely (a password manager, and your CI's secrets).</li>
+  <li><strong>Add <code>tauri-plugin-updater</code></strong>, register it, and add <code>plugins.updater</code> to the configuration with your public key and endpoint.</li>
+  <li><strong>Write <code>day_closed</code></strong> and the two commands; declare and grant them.</li>
+  <li><strong>Add the tests</strong>, including the tampered package.</li>
+  <li><strong>Try it</strong> with a local <code>latest.json</code> and <code>TILL_UPDATE_ENDPOINT</code>: during a sale, and after a Z reading.</li>
+  <li><strong>End to end</strong> (optional, on a test machine): install version 0.1.0 from its installer, build 0.1.1 with <code>bundle.createUpdaterArtifacts</code> and your private key, serve its <code>latest.json</code> over HTTPS, and update.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Check for updates automatically after each Z reading. (2) Back up the database (<code>VACUUM INTO</code>) just before installing. (3) A "beta" endpoint chosen in <code>settings.json</code>.</p>
+
+<h2 class="sec" id="s19-5"><span class="n">19.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 19.1 · Common mistakes with auto-update</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>The private key in the repository</td><td>anyone can push an update to every till</td><td>a secret in CI and an offline backup</td></tr>
+<tr><td>Losing the private key</td><td>installed tills can never be updated again</td><td>back it up, like a domain name or a bank login</td></tr>
+<tr><td>Installing whenever an update appears</td><td>a restart in the middle of a sale</td><td>install only when the day is closed</td></tr>
+<tr><td>Letting the page start an install</td><td>a compromised page forces restarts</td><td>a Rust command with its own rule</td></tr>
+<tr><td>A plain-HTTP endpoint</td><td>release builds refuse it; anyone on the network sees the check</td><td>HTTPS</td></tr>
+<tr><td>Deleting old installers</td><td>no way back from a bad release</td><td>keep every release downloadable</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum19">
+  <h2 id="sum19">Summary</h2>
+  <ul>
+    <li>The updater reads a version file, downloads the package, checks its signature against the built-in public key, then installs.</li>
+    <li>The private signing key never enters the repository; losing it strands every installed till.</li>
+    <li>The till checks any time but installs only with an empty cart and a closed day, through its own Rust commands.</li>
+    <li>A test proves the signature check rejects a changed package.</li>
+    <li>No automatic rollback: keep old installers, back up before updating, release to one till first.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Update endpoint</dt><dd>The URL of a JSON file announcing the latest version and where to download it.</dd>
+    <dt>Updater artifact</dt><dd>An installer built for the updater, with its signature.</dd>
+    <dt>Minisign</dt><dd>A small public-key signature format, used by Tauri's updater.</dd>
+    <dt>Update window</dt><dd>The times when an app may install an update; for the till, between a day's Z reading and the next sale.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Someone takes over the update site and points <code>latest.json</code> at their own file. What happens on the till? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The till downloads it, fails to verify its signature against the built-in public key, and refuses to install it.</p></details>
+    </li>
+    <li>
+      <p>Why are the update commands Rust commands instead of the plugin's JavaScript API? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>So the rule about when to install is enforced in Rust, where the page can't skip it, and the page doesn't need the plugin's permissions at all.</p></details>
+    </li>
+    <li>
+      <p>A cashier makes a sale at 21:20, after the 21:00 Z reading. Can the till update at 21:25? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>No: the late sale reopens the day. After another Z reading, it can.</p></details>
+    </li>
+    <li>
+      <p>Version 0.1.2 added a migration, and has a bug. How do you go back to 0.1.1? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Reinstall 0.1.1 from its kept installer and restore the database backup taken before the update; 0.1.1 would refuse the newer database. Better still, release to one till first.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Tauri 2: the <a href="https://v2.tauri.app/plugin/updater/">updater plugin</a>.</li>
+    <li><a href="https://jedisct1.github.io/minisign/">Minisign</a>, the signature format.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch18">18 · Installers for Windows, macOS and Linux</a></div>
+  <div><span>Next</span><a href="#ch20">20 · Logs and crash reports</a></div>
+</nav>

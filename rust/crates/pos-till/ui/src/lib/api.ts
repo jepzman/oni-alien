@@ -13,8 +13,9 @@ import type { JournalCheck } from "./bindings/JournalCheck";
 import type { PrinterEvent } from "./bindings/PrinterEvent";
 import type { ProductView } from "./bindings/ProductView";
 import type { ReadingView } from "./bindings/ReadingView";
+import type { UpdateInfo } from "./bindings/UpdateInfo";
 
-export type { BuyerInput, CartView, CheckoutView, CommandError, DaySummary, HardwareInfo, JournalCheck, PrinterEvent, ProductView, ReadingView };
+export type { BuyerInput, CartView, CheckoutView, CommandError, DaySummary, HardwareInfo, JournalCheck, PrinterEvent, ProductView, ReadingView, UpdateInfo };
 
 export const catalogue = () => invoke<ProductView[]>("catalogue");
 export const addToCart = (id: number) => invoke<CartView>("add_to_cart", { id });
@@ -25,6 +26,8 @@ export const removeLine = (index: number) => invoke<CartView>("remove_line", { i
 export const clearCart = () => invoke<CartView>("clear_cart");
 export const checkout = (buyer: BuyerInput) => invoke<CheckoutView>("checkout", { buyer });
 export const daySummary = () => invoke<DaySummary>("day_summary");
+export const checkUpdate = () => invoke<UpdateInfo>("check_update");
+export const installUpdate = () => invoke<void>("install_update");
 export const verifyJournal = () => invoke<JournalCheck>("verify_journal");
 export const xReading = () => invoke<ReadingView>("x_reading");
 export const zReading = () => invoke<ReadingView>("z_reading");

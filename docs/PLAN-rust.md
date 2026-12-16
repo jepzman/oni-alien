@@ -317,6 +317,10 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   while npm @tauri-apps/api was 2.13 (resolver 3 held Rust back for `rust-version` 1.85); pos-till now declares
   1.92 and uses tauri 2.13.1. Before-commands no longer use `--prefix ui` (the CLI runs them in `ui/`).
   Disk: rust/target can reach 50+ GB from per-chapter builds; `rm -rf rust/target` and rerun if space runs out.
+- Ch. 19 (auto-update): tauri-plugin-updater 2.12, used from Rust only (`check_update`, `install_update`);
+  installs only with an empty cart and a closed day (`Store::day_closed`). The pubkey in tauri.conf.json is a
+  **demonstration key whose private half was discarded**: the owner must generate their own pair for real releases
+  (secret `TAURI_SIGNING_PRIVATE_KEY`). Signature test uses a fixture signed once with the demo key.
 
 ### How a Rust Workshop chapter is built
 

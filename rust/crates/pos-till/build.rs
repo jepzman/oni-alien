@@ -15,6 +15,8 @@ const COMMANDS: &[&str] = &[
     "x_reading",
     "z_reading",
     "verify_journal",
+    "check_update",
+    "install_update",
 ];
 
 fn main() {
