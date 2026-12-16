@@ -696,7 +696,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test tests::routes_answer_with_the_right_status ... ok</code></pre>
-<p><a href="index.html#ch6">Chapter 6</a> builds on this for the whole service, including a real database.</p>
+<p><a href="#chapter-06-testing">Chapter 6</a> builds on this for the whole service, including a real database.</p>
 <div class="box box-key">
 <p class="label">Key idea</p>
 <p class="big">The router is the API's table of contents; extractors turn each request into typed values before your code runs; and money crosses the wire as text.</p>
@@ -1168,7 +1168,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test tests::a_search_for_a_wildcard_finds_only_that_character ... ignored, needs Postgres: set DATABASE_URL and pass --include-ignored
 test tests::products_round_trip_through_the_database ... ignored, needs Postgres: set DATABASE_URL and pass --include-ignored</code></pre>
-<p>The second run is what CI sees for now: the validation tests pass and the database tests are skipped, saying why. <a href="index.html#ch6">Chapter 6</a> runs them in CI too, with a Postgres service, and <a href="index.html#ch24">Chapter 24</a> makes that part of every deploy.</p>
+<p>The second run is what CI sees for now: the validation tests pass and the database tests are skipped, saying why. <a href="#chapter-06-testing">Chapter 6</a> runs them in CI too, with a Postgres service, and <a href="index.html#ch24">Chapter 24</a> makes that part of every deploy.</p>
 <div class="box box-key">
 <p class="label">Key idea</p>
 <p class="big">Check queries when the code compiles, let constraints settle what Rust can't see, and put every change and its record in one transaction.</p>
@@ -2291,14 +2291,356 @@ test tests::who_may_do_what ... ok</code></pre>
 
 
 </article>
+<article class="sheet chapter" id="chapter-06-testing">
+<header class="opener">
+  <p class="eyebrow">Part I · The server</p>
+  <p class="chno">6</p>
+  <h1>Testing a web service</h1>
+  <p class="promise">The back office already has tests: validation tests, router tests without a network, database tests with a fresh Postgres each. This chapter puts them in order, from fast and narrow to slow and broad. It adds SQL fixtures, so tests start from a known shop instead of building one line by line, and end-to-end tests that run the real server on a real port and talk to it like a browser. A CI workflow runs all of them against a Postgres service on every change.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Choose the narrowest kind of test that can catch a given bug.</li><li>Load test data with <code>#[sqlx::test]</code> fixtures.</li><li>Run the real server on a free port and test it over HTTP.</li><li>Test concurrency with many requests in flight.</li><li>Run database tests in CI with a service container.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-05-auth">Chapter 5</a>. Book 1's <a href="../ground-up/15-testing.html">chapter 15</a> (testing).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes: fixtures, end to end, CI</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch06/snapshot</code>, <code>.github/workflows/back-office.yml</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">A web service fails in more places than a library. The logic can be wrong; so can the routing, the JSON, the SQL, the cookie, the transaction, or the way two requests interleave. No single kind of test reaches all of those cheaply, so the back office has four.</p>
+
+<h2 class="sec" id="s6-1"><span class="n">6.1</span>Four kinds of test</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 6.1 · The back office's tests, narrowest first</caption>
+<thead><tr><th>Kind</th><th>Reaches</th><th>Needs</th><th>Example</th></tr></thead>
+<tbody>
+<tr><td>Unit</td><td>one function</td><td>nothing</td><td>every invalid field reported at once; passwords salted</td></tr>
+<tr><td>Router, no database</td><td>routing, extractors, auth refusals, error shapes</td><td>a lazy pool that never connects</td><td>unknown paths and missing credentials get problem details</td></tr>
+<tr><td>Router with a database</td><td>handlers, SQL, constraints, transactions</td><td>Postgres; a fresh database per test</td><td>who may do what; price history</td></tr>
+<tr><td>End to end</td><td>the real server over TCP: cookies, headers, concurrency</td><td>Postgres and a free port</td><td>sign in, change a price, sign out</td></tr>
+</tbody>
+</table>
+</div>
+<p>Write each test at the narrowest level that can catch the bug it's for: a validation rule doesn't need a database, and a cookie attribute can't be checked without a real HTTP response. Most tests should be near the top of the table; a few at the bottom prove the pieces fit.</p>
+
+<h2 class="sec" id="s6-2"><span class="n">6.2</span>Fixtures: a known shop</h2>
+<p>The tests in Chapter 5 built their own data: add a staff member, sign in, insert a product. That's fine once; by the fifth test it's noise. <code>#[sqlx::test]</code> can load SQL files into each fresh database before the test runs. The back office's fixtures are the sample shop's products and three staff members, one per role, all with a known test password:</p>
+<p class="code-title"><span>crates/back-office/src/fixtures/products.sql</span><span>from the repository</span></p>
+<pre><code>-- The sample shop&#x27;s catalogue, as in Books 1 and 2.
+INSERT INTO products (barcode, name, price_centavos, vat) VALUES
+    (&#x27;4801000000016&#x27;, &#x27;Cappuccino 12 oz&#x27;, 15000, &#x27;V&#x27;),
+    (&#x27;4801000000023&#x27;, &#x27;Iced coffee 16 oz&#x27;, 16500, &#x27;V&#x27;),
+    (&#x27;4801000000030&#x27;, &#x27;Ensaymada, ube&#x27;, 8500, &#x27;V&#x27;),
+    (&#x27;4801000000047&#x27;, &#x27;Pandesal, 10 pcs&#x27;, 5000, &#x27;V&#x27;),
+    (&#x27;4802000000051&#x27;, &#x27;Lakatan bananas, kg&#x27;, 12000, &#x27;E&#x27;),
+    (&#x27;4801000000061&#x27;, &#x27;Ground coffee 250 g&#x27;, 39500, &#x27;V&#x27;);</code></pre>
+<p>The staff fixture holds a real Argon2id hash, made once by <code>auth::hash_password</code> and pasted in, because the database stores only hashes and the fixture must match what the code would have written. The roles test now starts from that shop:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The fixtures (src/fixtures/*.sql) load staff and products into the fresh database before the test.</span>
+<span class="m">#[sqlx::test(fixtures(&quot;staff&quot;, &quot;products&quot;))]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> who_may_do_what(pool: PgPool) {
+    <span class="k">let</span> price = <span class="k">Some</span>(r#<span class="s">&quot;{&quot;</span>price<span class="s">&quot;:&quot;</span>155<span class="s">&quot;}&quot;</span>#);
+    <span class="k">let</span> cappuccino = <span class="s">&quot;/v1/products/4801000000016&quot;</span>;
+    <span class="k">let</span> session = |token: String| <span class="k">Some</span>((<span class="s">&quot;cookie&quot;</span>, <span class="m">format!</span>(<span class="s">&quot;{SESSION_COOKIE}={token}&quot;</span>)));
+
+    <span class="k">let</span> ben = session(
+        auth::sign_in(&amp;pool, <span class="s">&quot;ben&quot;</span>, <span class="s">&quot;correct horse battery&quot;</span>)
+            .await
+            .unwrap(),
+    );
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;GET&quot;</span>, cappuccino, <span class="k">None</span>, ben.clone()).await.0,
+        StatusCode::OK
+    );
+    <span class="k">let</span> (status, body) = send(&amp;pool, <span class="s">&quot;PUT&quot;</span>, &amp;<span class="m">format!</span>(<span class="s">&quot;{cappuccino}/price&quot;</span>), price, ben).await;
+    <span class="k">let</span> detail = problem(&amp;body)[<span class="s">&quot;detail&quot;</span>].clone();
+    <span class="m">assert_eq!</span>(
+        (status, detail.as_str()),
+        (StatusCode::FORBIDDEN, <span class="k">Some</span>(<span class="s">&quot;this needs a manager or above&quot;</span>))
+    );
+
+    <span class="k">let</span> till = auth::new_till_token(&amp;pool, <span class="s">&quot;Counter 1&quot;</span>).await.unwrap();
+    <span class="k">let</span> bearer = <span class="k">Some</span>((<span class="s">&quot;authorization&quot;</span>, <span class="m">format!</span>(<span class="s">&quot;Bearer {till}&quot;</span>)));
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;GET&quot;</span>, cappuccino, <span class="k">None</span>, bearer.clone()).await.0,
+        StatusCode::OK
+    );
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;PUT&quot;</span>, &amp;<span class="m">format!</span>(<span class="s">&quot;{cappuccino}/price&quot;</span>), price, bearer)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    <span class="k">let</span> forged = <span class="k">Some</span>((<span class="s">&quot;authorization&quot;</span>, <span class="s">&quot;Bearer 00000000&quot;</span>.to_string()));
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;GET&quot;</span>, cappuccino, <span class="k">None</span>, forged).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    <span class="m">assert!</span>(auth::sign_in(&amp;pool, <span class="s">&quot;ben&quot;</span>, <span class="s">&quot;wrong password&quot;</span>).await.is_err());
+    <span class="m">assert!</span>(
+        auth::sign_in(&amp;pool, <span class="s">&quot;nobody&quot;</span>, <span class="s">&quot;correct horse battery&quot;</span>)
+            .await
+            .is_err()
+    );
+}</code></pre>
+<h2 class="sec" id="s6-3"><span class="n">6.3</span>End to end, over a real port</h2>
+<p>The router tests call the app directly, with no network. That skips the layers that are easiest to get wrong between a browser and a handler: real HTTP parsing, real connections, and cookies kept and sent back by a client. The end-to-end tests run the real server, on a port the operating system picks (asking for port 0 gets a free one), in the same process as the test:</p>
+<p class="code-title"><span>crates/back-office/tests/end_to_end.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Starts the back office on a free port (port 0 asks the system for one) and returns its base URL.</span>
+<span class="c">/// The server runs on a background task and stops when the test&#x27;s runtime does.</span>
+async <span class="k">fn</span> spawn(pool: PgPool) -&gt; String {
+    <span class="k">let</span> listener = tokio::net::TcpListener::bind(<span class="s">&quot;127.0.0.1:0&quot;</span>).await.unwrap();
+    <span class="k">let</span> address = listener.local_addr().unwrap();
+    tokio::spawn(axum::serve(listener, app(AppState { pool })).into_future());
+    <span class="m">format!</span>(<span class="s">&quot;http://{address}/v1&quot;</span>)
+}
+
+<span class="c">/// A client that keeps cookies, like a browser.</span>
+<span class="k">fn</span> browser() -&gt; reqwest::Client {
+    reqwest::Client::builder()
+        .cookie_store(<span class="k">true</span>)
+        .build()
+        .unwrap()
+}</code></pre>
+<p>The client is <code>reqwest</code> with a cookie store, so it behaves like a browser: it keeps the session cookie from sign-in and sends it back. The first test is a manager's whole visit; the second sends twenty tills' requests at once, each over its own connection, to show the pool and the server handle concurrent readers:</p>
+<p class="code-title"><span>crates/back-office/tests/end_to_end.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[sqlx::test(fixtures(path = &quot;../src/fixtures&quot;, scripts(&quot;staff&quot;, &quot;products&quot;)))]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> a_manager_signs_in_changes_a_price_and_signs_out(pool: PgPool) {
+    <span class="k">let</span> base = spawn(pool.clone()).await;
+    <span class="k">let</span> ana = browser();
+
+    <span class="k">let</span> signed_in = ana
+        .post(<span class="m">format!</span>(<span class="s">&quot;{base}/sign-in&quot;</span>))
+        .json(&amp;<span class="m">json!</span>({ <span class="s">&quot;username&quot;</span>: <span class="s">&quot;ana&quot;</span>, <span class="s">&quot;password&quot;</span>: <span class="s">&quot;correct horse battery&quot;</span> }))
+        .send()
+        .await
+        .unwrap();
+    <span class="m">assert_eq!</span>(signed_in.status(), StatusCode::NO_CONTENT);
+    <span class="k">let</span> cookie = signed_in.headers()[<span class="s">&quot;set-cookie&quot;</span>]
+        .to_str()
+        .unwrap()
+        .to_string();
+    <span class="m">assert!</span>(
+        cookie.contains(<span class="s">&quot;HttpOnly&quot;</span>) &amp;&amp; cookie.contains(<span class="s">&quot;SameSite=Lax&quot;</span>),
+        <span class="s">&quot;{cookie}&quot;</span>
+    );
+
+    <span class="k">let</span> changed = ana
+        .put(<span class="m">format!</span>(<span class="s">&quot;{base}/products/4801000000016/price&quot;</span>))
+        .json(&amp;<span class="m">json!</span>({ <span class="s">&quot;price&quot;</span>: <span class="s">&quot;155&quot;</span> }))
+        .send()
+        .await
+        .unwrap();
+    <span class="m">assert_eq!</span>(changed.status(), StatusCode::OK);
+    <span class="m">assert_eq!</span>(changed.json::&lt;Value&gt;().await.unwrap()[<span class="s">&quot;price&quot;</span>], <span class="s">&quot;155.00&quot;</span>);
+
+    ana.post(<span class="m">format!</span>(<span class="s">&quot;{base}/sign-out&quot;</span>)).send().await.unwrap();
+    <span class="k">let</span> after = ana.get(<span class="m">format!</span>(<span class="s">&quot;{base}/me&quot;</span>)).send().await.unwrap();
+    <span class="m">assert_eq!</span>(after.status(), StatusCode::UNAUTHORIZED); <span class="c">// the cookie and the session are both gone</span>
+
+    <span class="k">let</span> sessions: i64 = sqlx::query_scalar(<span class="s">&quot;SELECT count(*) FROM sessions&quot;</span>)
+        .fetch_one(&amp;pool)
+        .await
+        .unwrap();
+    <span class="m">assert_eq!</span>(sessions, 0);
+}
+
+<span class="m">#[sqlx::test(fixtures(path = &quot;../src/fixtures&quot;, scripts(&quot;staff&quot;, &quot;products&quot;)))]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> many_tills_read_the_catalogue_at_once(pool: PgPool) {
+    <span class="k">let</span> base = spawn(pool.clone()).await;
+    <span class="k">let</span> <span class="k">mut</span> tokens = Vec::new();
+    <span class="k">for</span> n <span class="k">in</span> 1..=20 {
+        tokens.push(
+            back_office::auth::new_till_token(&amp;pool, &amp;<span class="m">format!</span>(<span class="s">&quot;Counter {n}&quot;</span>))
+                .await
+                .unwrap(),
+        );
+    }
+    <span class="k">let</span> client = reqwest::Client::new();
+    <span class="k">let</span> requests = tokens.iter().map(|token| {
+        client
+            .get(<span class="m">format!</span>(<span class="s">&quot;{base}/products&quot;</span>))
+            .bearer_auth(token)
+            .send()
+    });
+    <span class="c">// Twenty requests in flight together, over twenty connections.</span>
+    <span class="k">for</span> response <span class="k">in</span> futures_util::future::join_all(requests).await {
+        <span class="k">let</span> products: Vec&lt;Value&gt; = response.unwrap().json().await.unwrap();
+        <span class="m">assert_eq!</span>(products.len(), 6);
+    }
+}</code></pre>
+<p>These live in <code>tests/</code>, as an integration test crate: they can use only the back office's public API, exactly like a separate program would.</p>
+
+<h2 class="sec" id="s6-4"><span class="n">6.4</span>All of them, locally</h2>
+<pre class="output"><code>$ SQLX_OFFLINE=true DATABASE_URL=postgres://workshop:workshop@127.0.0.1/postgres cargo test -p back-office -- --include-ignored 2&gt;&amp;1 | grep -E &quot;^test |Running|^test result: ok. [1-9]&quot; | sed -E &#x27;s/ \(.*\)$//&#x27;
+     Running unittests src/lib.rs
+test catalogue::tests::amounts_go_over_the_wire_without_separators ... ok
+test catalogue::tests::every_problem_is_reported_at_once ... ok
+test auth::tests::roles_are_ordered_and_tills_only_read ... ok
+test tests::refusals_before_the_database_have_the_same_shape ... ok
+test tests::products_round_trip_through_the_database ... ok
+test tests::a_search_for_a_wildcard_finds_only_that_character ... ok
+test auth::tests::passwords_are_salted_and_verified ... ok
+test tests::who_may_do_what ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.74s
+     Running unittests src/main.rs
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/end_to_end.rs
+test many_tills_read_the_catalogue_at_once ... ok
+test a_manager_signs_in_changes_a_price_and_signs_out ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s</code></pre>
+<p>Ten tests in under two seconds of test time, each database test on its own throwaway database. <code>SQLX_OFFLINE=true</code> builds from the saved query checks (<a href="#chapter-03-database">Chapter 3</a>), while <code>DATABASE_URL</code> tells <code>#[sqlx::test]</code> which server to create its databases on.</p>
+
+<h2 class="sec" id="s6-5"><span class="n">6.5</span>In CI, with a real Postgres</h2>
+<p>Book 2's workflow runs the workspace's tests on three systems with no database, so there the database tests are skipped, and say why. A second workflow runs the back office's tests on Linux with a Postgres <span class="term">service container</span>: GitHub starts the database image beside the job, waits for its health check, and throws it away afterwards.</p>
+<p class="code-title"><span>.github/workflows/back-office.yml</span><span>from the repository</span></p>
+<pre><code>test:
+  runs-on: ubuntu-24.04
+  # A Postgres for this job only, started before the steps and thrown away after.
+  services:
+    postgres:
+      image: postgres:16
+      env:
+        POSTGRES_USER: workshop
+        POSTGRES_PASSWORD: workshop
+        POSTGRES_DB: back_office
+      ports: [&quot;5432:5432&quot;]
+      options: &gt;-
+        --health-cmd &quot;pg_isready -U workshop&quot;
+        --health-interval 5s --health-timeout 5s --health-retries 10
+  env:
+    DATABASE_URL: postgres://workshop:workshop@localhost:5432/back_office
+  steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: rust
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: sqlx-cli
+
+    - name: Migrate the database
+      working-directory: rust/crates/back-office
+      run: sqlx migrate run
+
+    - name: The saved query checks (.sqlx) match the code
+      working-directory: rust/crates/back-office
+      run: cargo sqlx prepare --check -- --all-targets
+
+    - name: Every test, including the ones that need Postgres
+      working-directory: rust
+      env:
+        SQLX_OFFLINE: &quot;true&quot; # build from .sqlx; the tests still use DATABASE_URL when they run
+      run: cargo test -p back-office -- --include-ignored</code></pre>
+<p>Before the tests, <code>cargo sqlx prepare --check</code> compares the committed <code>.sqlx</code> folder with what the queries need now. If someone changed a query and forgot to run <code>prepare</code>, the build on a machine without a database would fail; this step fails first, with a clearer message.</p>
+<p>The workflow's first run, on the commit that added it, passed on the first try in three minutes: about 13 seconds to start the Postgres container, a minute to restore the Rust cache, a second to migrate, 28 seconds for the <code>.sqlx</code> check (it compiles the crate against the live database), and 22 seconds to build and run all ten tests. The run is on the repository's Actions tab, under "Back office".</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Test each thing at the narrowest level that can catch its bugs, start from known data, and run the whole set, database included, on every change.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 6 · Fixtures, end to end, CI</p>
+<p><strong>You'll</strong> add fixtures, end-to-end tests and the CI workflow. <strong>Time:</strong> about 40 minutes. The finished code is <code>rust/book3/ch06/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write the fixtures</strong> in <code>src/fixtures/</code>, making the staff hash with <code>auth::hash_password</code>.</li>
+  <li><strong>Move a test onto fixtures</strong> with <code>#[sqlx::test(fixtures("staff", "products"))]</code>.</li>
+  <li><strong>Add <code>tests/end_to_end.rs</code></strong> with <code>reqwest</code> (features <code>json</code>, <code>cookies</code>) and <code>futures-util</code> as dev-dependencies.</li>
+  <li><strong>Run everything</strong>: <code>SQLX_OFFLINE=true DATABASE_URL=… cargo test -p back-office -- --include-ignored</code>.</li>
+  <li><strong>Add the workflow</strong>, push, and read the run. Then change a query without re-running <code>prepare</code>, push to a branch, and watch the check fail.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) A test that sends every route without credentials and expects 401 from all of them. (2) A test that runs two price changes for the same product at once and checks the history has two consistent rows. (3) Measure the tests' coverage with <code>cargo llvm-cov</code>.</p>
+
+<h2 class="sec" id="s6-6"><span class="n">6.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 6.2 · Common mistakes testing a web service</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Every test end to end</td><td>slow, flaky suites that nobody runs</td><td>most tests narrow, a few broad</td></tr>
+<tr><td>Tests sharing one database</td><td>results depend on order; parallel runs collide</td><td>a database per test</td></tr>
+<tr><td>A fixed port in tests</td><td>two test runs, or a running server, collide</td><td>bind port 0 and read the address back</td></tr>
+<tr><td>Mocking the database for SQL logic</td><td>tests pass, queries fail in production</td><td>a real Postgres, in a container in CI</td></tr>
+<tr><td>Database tests that fail without a database</td><td>contributors can't run <code>cargo test</code></td><td>skip them, saying why; run them where the database is</td></tr>
+<tr><td>Forgetting <code>prepare</code> after a query change</td><td>offline builds break later, somewhere else</td><td><code>cargo sqlx prepare --check</code> in CI</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum6">
+  <h2 id="sum6">Summary</h2>
+  <ul>
+    <li>Unit, router, router-with-database and end-to-end tests each catch different bugs; most should be narrow.</li>
+    <li><code>#[sqlx::test]</code> fixtures load a known shop into each fresh database.</li>
+    <li>End-to-end tests run the real server on a free port, with a cookie-keeping client, and can test concurrency.</li>
+    <li>A CI service container gives the tests a real Postgres; <code>prepare --check</code> keeps <code>.sqlx</code> honest.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Fixture</dt><dd>Known data loaded before a test runs.</dd>
+    <dt>End-to-end test</dt><dd>A test that drives the whole system through its real interface, here HTTP over TCP.</dd>
+    <dt>Integration test crate</dt><dd>A test in <code>tests/</code>, compiled separately and limited to the crate's public API.</dd>
+    <dt>Service container</dt><dd>A container CI starts beside a job, such as a database, and removes afterwards.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>At which level would you test that the session cookie is <code>HttpOnly</code>, and why? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>End to end (or at least through the router with a database): the attribute is only visible in a real sign-in response's <code>set-cookie</code> header, which needs a staff member in the database.</p></details>
+    </li>
+    <li>
+      <p>Why bind the test server to port 0? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The operating system then picks a free port, so parallel tests and a server already running on 3000 don't collide; the test reads the actual address back from the listener.</p></details>
+    </li>
+    <li>
+      <p>Why does the staff fixture contain a hash rather than a password? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The database stores only hashes; the fixture must contain what the code would have stored, so that signing in with the test password works exactly as in production.</p></details>
+    </li>
+    <li>
+      <p>What does <code>cargo sqlx prepare --check</code> catch that the tests wouldn't? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A <code>.sqlx</code> cache that no longer matches the queries. The CI tests have a database and would pass, but builds without one (other jobs, contributors) would fail.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://docs.rs/sqlx/latest/sqlx/attr.test.html">#[sqlx::test]</a>: fixtures, migrations and pool options.</li>
+    <li>GitHub Docs: <a href="https://docs.github.com/en/actions/use-cases-and-examples/using-containerized-services/creating-postgresql-service-containers">PostgreSQL service containers</a>.</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 29 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 33 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
-<p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-H">H</a> · <a href="#gloss-L">L</a> · <a href="#gloss-M">M</a> · <a href="#gloss-O">O</a> · <a href="#gloss-P">P</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-U">U</a></p>
+<p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-H">H</a> · <a href="#gloss-I">I</a> · <a href="#gloss-L">L</a> · <a href="#gloss-M">M</a> · <a href="#gloss-O">O</a> · <a href="#gloss-P">P</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-U">U</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
 <dl class="terms"><dt>Application state</dt><dd>Values shared by every handler, such as a database pool. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Argon2id</dt><dd>A password-hashing function designed to make guessing slow and memory-hungry. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Authentication</dt><dd>Establishing who is making a request. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Authorisation</dt><dd>Deciding whether that caller may do what it asks. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Axum</dt><dd>A web framework from the Tokio project, built on hyper and Tower. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-B"><span class="n"></span>B</h2>
@@ -2306,11 +2648,13 @@ test tests::who_may_do_what ... ok</code></pre>
 <h2 class="sec" id="gloss-C"><span class="n"></span>C</h2>
 <dl class="terms"><dt>Compile-time checked query</dt><dd>A query whose SQL and types are verified against a database while the program compiles. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>Connection pool</dt><dd>A set of open database connections lent to queries as needed. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>CSRF</dt><dd>Cross-site request forgery: another site making a signed-in browser send a request. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd></dl>
 <h2 class="sec" id="gloss-E"><span class="n"></span>E</h2>
-<dl class="terms"><dt>Extractor</dt><dd>A type that builds a handler argument from the request. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd></dl>
+<dl class="terms"><dt>End-to-end test</dt><dd>A test that drives the whole system through its real interface, here HTTP over TCP. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd><dt>Extractor</dt><dd>A type that builds a handler argument from the request. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd></dl>
 <h2 class="sec" id="gloss-F"><span class="n"></span>F</h2>
-<dl class="terms"><dt>Fallback</dt><dd>The handler a router uses for requests that match no route. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd></dl>
+<dl class="terms"><dt>Fallback</dt><dd>The handler a router uses for requests that match no route. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Fixture</dt><dd>Known data loaded before a test runs. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd></dl>
 <h2 class="sec" id="gloss-H"><span class="n"></span>H</h2>
 <dl class="terms"><dt>Handler</dt><dd>The function that answers one kind of request. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>hyper</dt><dd>Rust's low-level HTTP library, implementing HTTP/1 and HTTP/2. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd></dl>
+<h2 class="sec" id="gloss-I"><span class="n"></span>I</h2>
+<dl class="terms"><dt>Integration test crate</dt><dd>A test in <code>tests/</code>, compiled separately and limited to the crate's public API. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd></dl>
 <h2 class="sec" id="gloss-L"><span class="n"></span>L</h2>
 <dl class="terms"><dt>Lazy pool</dt><dd>A connection pool that connects only when a query first needs it. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd></dl>
 <h2 class="sec" id="gloss-M"><span class="n"></span>M</h2>
@@ -2322,7 +2666,7 @@ test tests::who_may_do_what ... ok</code></pre>
 <h2 class="sec" id="gloss-R"><span class="n"></span>R</h2>
 <dl class="terms"><dt>Rejection</dt><dd>Axum's response when an extractor can't build its value from the request. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Request line</dt><dd>The first line of an HTTP request: method, target and version. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Resource</dt><dd>A thing an API exposes, such as products, addressed by paths. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Route</dt><dd>A path pattern and the handlers for its methods. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Router</dt><dd>The part of a framework that sends each request to the handler for its method and path. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Row lock</dt><dd>A lock on one row, taken by <code>SELECT … FOR UPDATE</code> and held until the transaction ends. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
-<dl class="terms"><dt>Salt</dt><dd>Random data hashed with each password, so equal passwords hash differently. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Session</dt><dd>A server-side record that a browser has signed in, identified by a token in a cookie. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Status code</dt><dd>The number in a response's first line that says how the request went: 200 OK, 404 Not Found, and so on. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd></dl>
+<dl class="terms"><dt>Salt</dt><dd>Random data hashed with each password, so equal passwords hash differently. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Service container</dt><dd>A container CI starts beside a job, such as a database, and removes afterwards. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd><dt>Session</dt><dd>A server-side record that a browser has signed in, identified by a token in a cookie. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Status code</dt><dd>The number in a response's first line that says how the request went: 200 OK, 404 Not Found, and so on. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-U"><span class="n"></span>U</h2>
 <dl class="terms"><dt>Unique violation</dt><dd>The database error for inserting a duplicate key (SQLSTATE 23505 in Postgres). <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
 </article>
@@ -2343,6 +2687,8 @@ test tests::who_may_do_what ... ok</code></pre>
 <ol class="answers"><li><p class="q">Why does a database error become a 500 with "please try again" and nothing more?</p><p>The client can't fix it, and the details (SQL, constraint names, hosts) would tell an attacker about the system. They're logged on the server, where they're useful.</p></li><li><p class="q">Which part of the code answers a POST with a form body, and how does it end up as problem details?</p><p>The <code>AppJson</code> extractor, through Axum's <code>Json</code>: it rejects with <code>MissingJsonContentType</code>, which our <code>From&lt;JsonRejection&gt;</code> turns into <code>ApiError::UnsupportedMediaType</code>, a 415.</p></li><li><p class="q">The back office adds an optional <code>discountable</code> field to products. Does that need <code>/v2</code>?</p><p>No: old clients ignore a field they don't know, and sending it is optional. A new version is needed only for changes that break existing clients.</p></li><li><p class="q">Why could the test build an app with a pool that never connects?</p><p>Every request in it fails before reaching the database (routing, extraction, validation), and <code>connect_lazy</code> only connects on first use.</p></li></ol>
 <h2 class="sec" id="ans5"><span class="n">5</span><a href="#chapter-05-auth">Sign-in, sessions and tokens</a></h2>
 <ol class="answers"><li><p class="q">Why Argon2id for passwords but SHA-256 for tokens?</p><p>Passwords are guessable, so each guess must be made expensive. Tokens are 256 random bits, so there's nothing to guess, and a fast hash is enough to stop a leaked table being replayed.</p></li><li><p class="q">Why does sign-in verify a dummy hash when the username doesn't exist?</p><p>Verifying an Argon2 hash takes noticeable time. Without the dummy, an unknown username would be answered faster than a wrong password, revealing which usernames exist.</p></li><li><p class="q">A till's laptop is stolen. What do you do, and what keeps working?</p><p>Revoke that till's token (set <code>revoked_at</code>); its next request gets 401. The other tills' tokens and every staff member's sign-in are unaffected.</p></li><li><p class="q">A new handler <code>DELETE /v1/products/{barcode}</code> is added without a <code>Caller</code> argument. What happens, and how would you catch it?</p><p>Anyone could delete products. A test that calls every route without credentials and expects 401 catches it; so would wrapping the protected routes in a layer that requires authentication for all of them.</p></li></ol>
+<h2 class="sec" id="ans6"><span class="n">6</span><a href="#chapter-06-testing">Testing a web service</a></h2>
+<ol class="answers"><li><p class="q">At which level would you test that the session cookie is <code>HttpOnly</code>, and why?</p><p>End to end (or at least through the router with a database): the attribute is only visible in a real sign-in response's <code>set-cookie</code> header, which needs a staff member in the database.</p></li><li><p class="q">Why bind the test server to port 0?</p><p>The operating system then picks a free port, so parallel tests and a server already running on 3000 don't collide; the test reads the actual address back from the listener.</p></li><li><p class="q">Why does the staff fixture contain a hash rather than a password?</p><p>The database stores only hashes; the fixture must contain what the code would have stored, so that signing in with the test password works exactly as in production.</p></li><li><p class="q">What does <code>cargo sqlx prepare --check</code> catch that the tests wouldn't?</p><p>A <code>.sqlx</code> cache that no longer matches the queries. The CI tests have a database and would pass, but builds without one (other jobs, contributors) would fail.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
