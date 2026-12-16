@@ -312,6 +312,11 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
 - Ch. 17 (icons, signing): Tauri CLI 2.13 as an npm dev-dependency in `ui/` (`ui/node_modules/.bin/tauri`);
   `icons/source.svg` → `tauri icon` (desktop files kept; copper outline added after the first icon vanished on dark).
   Signing described from Tauri's v2 docs, read from the tauri-docs GitHub repo (v2.tauri.app not reachable).
+- Ch. 18 (installers): `bundle.active` on, targets all; deb/rpm/AppImage built and the deb installed in the
+  container (`rust/book2/ch18/inspect.sh` saves the outputs; not part of --check). Found: Rust tauri was 2.11.6
+  while npm @tauri-apps/api was 2.13 (resolver 3 held Rust back for `rust-version` 1.85); pos-till now declares
+  1.92 and uses tauri 2.13.1. Before-commands no longer use `--prefix ui` (the CLI runs them in `ui/`).
+  Disk: rust/target can reach 50+ GB from per-chapter builds; `rm -rf rust/target` and rerun if space runs out.
 
 ### How a Rust Workshop chapter is built
 
