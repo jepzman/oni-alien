@@ -307,6 +307,9 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
 - Ch. 15 (e-journal, 2026-12-16; owner: "finish part 4"): `0004_journal.sql` (append-only by triggers),
   `journal.rs` (SHA-256 hash chain, length-prefixed fields; `verify`), written in the same transaction as each
   invoice, void and Z reading; Z readings print the head hash. Retention/export wait for CPA question 14.
+- Ch. 16 (registration): described, not done; quotes `pos-core`'s `PosRegistration`/`SoftwareProvider` (new
+  `registration` anchor) and lists what a real deployment still needs. **Part IV complete (2026-12-16).** Next:
+  Part V (17–21), appendices A–C.
 
 ### How a Rust Workshop chapter is built
 

@@ -122,6 +122,7 @@ pub struct Seller {
     pub vat_status: VatStatus,
 }
 
+// ANCHOR: registration
 /// The POS machine's registration. Printed on every invoice it issues.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PosRegistration {
@@ -143,6 +144,7 @@ pub struct SoftwareProvider {
     pub accreditation_no: String,
     pub accreditation_date: Date,
 }
+// ANCHOR_END: registration
 
 // ---------------------------------------------------------------------------------------------------------------
 // What was sold, to whom
