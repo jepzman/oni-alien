@@ -17,6 +17,7 @@ const COMMANDS: &[&str] = &[
     "verify_journal",
     "check_update",
     "install_update",
+    "crash_notice",
 ];
 
 fn main() {

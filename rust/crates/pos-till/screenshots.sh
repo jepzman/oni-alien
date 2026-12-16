@@ -26,7 +26,7 @@ with_till() {
     tap() { xdotool mousemove $1 $2 click 1; sleep 0.6; }
     key_in() { xdotool type --delay 15 "$1"; xdotool key Return; sleep 0.8; }
     eval "$1"
-    kill $pid
+    kill $pid 2>/dev/null || true  # it may have stopped by itself (chapter 20)
   ' "$app" "$steps"
 }
 
@@ -227,6 +227,20 @@ db.commit()' "$XDG_DATA_HOME/dev.rustworkshop.till/till.db"
       xdotool mousemove 0 0; sleep 1
       shot '$out/ch19-update-ready.png'"
     kill $server; sleep 1; rm -rf "$XDG_DATA_HOME" "$site"
+    ;;
+  ch20)
+    # A deliberate crash just after a sale (debug builds only), then the restart that reports it.
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    export XDG_DATA_HOME="$(mktemp -d)" TILL_CLOCK="2026-12-15 10:40"
+    TILL_PANIC_AFTER_SALE=1 with_till "$ws/target/debug/pos-till" "
+      tap 100 170; tap 776 547; sleep 2"
+    with_till "$ws/target/debug/pos-till" "
+      xdotool mousemove 0 0; sleep 0.5
+      shot '$out/ch20-crash-notice.png'"
+    logs="$XDG_DATA_HOME/dev.rustworkshop.till/logs"
+    sed -E 's/^\[[0-9-]+\]\[[0-9:.]+\]/[…]/; s#'"$XDG_DATA_HOME"'#~/.local/share#' "$logs/till.log" > "$out/ch20-till-log.txt"
+    sed -n '1,8p' "$logs"/crash-*.seen > "$out/ch20-crash-report.txt"
+    sleep 1; rm -rf "$XDG_DATA_HOME"
     ;;
   *) echo "unknown scenario $scenario" >&2; exit 2 ;;
 esac

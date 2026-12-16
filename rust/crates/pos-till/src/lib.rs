@@ -4,7 +4,9 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
 
+pub mod diagnostics;
 pub mod hardware;
 pub mod journal;
 pub mod readings;
@@ -54,6 +56,7 @@ pub enum ErrorKind {
 
 impl CommandError {
     fn storage(error: sqlx::Error) -> CommandError {
+        log::error!("database: {error}");
         CommandError {
             kind: ErrorKind::Storage,
             message: format!("the till's database failed: {error}"),
@@ -188,6 +191,14 @@ async fn checkout(
         till.lock().expect("till state poisoned").restore(&invoice); // the cart comes back for a retry
         return Err(CommandError::storage(error));
     } // saved before we say "done"
+    log::info!("{}", diagnostics::sale_line(&invoice));
+    if cfg!(debug_assertions) && std::env::var_os("TILL_PANIC_AFTER_SALE").is_some() {
+        // Chapter 20's demonstration: a crash just after a sale was saved. Debug builds only.
+        panic!(
+            "TILL_PANIC_AFTER_SALE is set: stopping after invoice {}",
+            invoice.number_text()
+        );
+    }
     let (number, receipt, drawer) = (
         invoice.number_text(),
         view.receipt.clone(),
@@ -213,10 +224,13 @@ fn print_receipt(app: &AppHandle, invoice_number: String, receipt: &str, open_dr
         .print(&escpos::receipt(receipt, open_drawer));
     let event = match result {
         Ok(()) => PrinterEvent::Printed { invoice_number },
-        Err(error) => PrinterEvent::Failed {
-            invoice_number,
-            reason: error.to_string(),
-        },
+        Err(error) => {
+            log::warn!("invoice {invoice_number} not printed: {error}");
+            PrinterEvent::Failed {
+                invoice_number,
+                reason: error.to_string(),
+            }
+        }
     };
     let _ = app.emit("printer", event);
 }
@@ -270,7 +284,9 @@ async fn void_invoice(
         .map_err(|refused| CommandError {
             kind: ErrorKind::VoidRefused,
             message: refused.to_string(),
-        })
+        })?;
+    log::info!("invoice {n:010} voided"); // the reason stays in the database: it may name a customer
+    Ok(())
 }
 // ANCHOR_END: void_command
 
@@ -313,6 +329,12 @@ async fn z_reading(
         .z_reading(&now().to_string(), settings.receipt_width)
         .await
         .map_err(CommandError::storage)?;
+    log::info!(
+        "Z reading {} taken: {} sale(s), net {}",
+        reading.z_counter,
+        reading.sales,
+        reading.net
+    );
     Ok(ReadingView {
         title: format!("Z reading {}", reading.z_counter),
         text,
@@ -463,6 +485,17 @@ async fn install_update(
 }
 // ANCHOR_END: update
 
+// ANCHOR: crash_command
+/// Where crash reports go: the app's log folder.
+struct LogDir(std::path::PathBuf);
+
+/// The newest crash report the cashier hasn't seen, if any: shown once, on the next start.
+#[tauri::command]
+fn crash_notice(dir: State<'_, LogDir>) -> Option<String> {
+    diagnostics::take_crash_notice(&dir.0).map(|report| report.display().to_string())
+}
+// ANCHOR_END: crash_command
+
 // ANCHOR: hardware_info
 /// What the till is connected to, for its header.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -493,7 +526,27 @@ fn hardware_info(
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        // ANCHOR: logging
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .clear_targets()
+                .targets([
+                    Target::new(TargetKind::Stdout),
+                    Target::new(TargetKind::LogDir {
+                        file_name: Some("till".into()),
+                    }),
+                ])
+                .level(log::LevelFilter::Info)
+                .max_file_size(1_000_000) // about 1 MB, then a new file
+                .rotation_strategy(RotationStrategy::KeepSome(10))
+                .build(),
+        )
+        // ANCHOR_END: logging
         .setup(|app| {
+            let version = app.package_info().version.to_string();
+            let log_dir = app.path().app_log_dir()?;
+            diagnostics::install_panic_hook(log_dir.clone(), version.clone(), || now().to_string());
+            app.manage(LogDir(log_dir));
             // The database lives in the app's own data folder, named after its identifier.
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -509,6 +562,7 @@ pub fn run() {
             // Settings live in the config folder; the printer they name becomes managed state too.
             let settings = Settings::load(&app.path().app_config_dir()?.join("settings.json"));
             app.manage(Mutex::new(settings.printer()));
+            log::info!("till {version} started; {}", settings.printer().describe());
             app.manage(settings);
             Ok(())
         })
@@ -527,6 +581,7 @@ pub fn run() {
             verify_journal,
             check_update,
             install_update,
+            crash_notice,
             hardware_info
         ])
         .run(tauri::generate_context!())

@@ -26,6 +26,7 @@ export const removeLine = (index: number) => invoke<CartView>("remove_line", { i
 export const clearCart = () => invoke<CartView>("clear_cart");
 export const checkout = (buyer: BuyerInput) => invoke<CheckoutView>("checkout", { buyer });
 export const daySummary = () => invoke<DaySummary>("day_summary");
+export const crashNotice = () => invoke<string | null>("crash_notice");
 export const checkUpdate = () => invoke<UpdateInfo>("check_update");
 export const installUpdate = () => invoke<void>("install_update");
 export const verifyJournal = () => invoke<JournalCheck>("verify_journal");

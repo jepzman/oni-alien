@@ -321,6 +321,10 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   installs only with an empty cart and a closed day (`Store::day_closed`). The pubkey in tauri.conf.json is a
   **demonstration key whose private half was discarded**: the owner must generate their own pair for real releases
   (secret `TAURI_SIGNING_PRIVATE_KEY`). Signature test uses a fixture signed once with the demo key.
+- Ch. 20 (logs, crashes): tauri-plugin-log (stdout + `logs/till.log`, 1 MB, keep 10); `diagnostics.rs`
+  (privacy-safe `sale_line`, panic hook that writes `crash-*.txt` and exits, notice shown once); debug-only
+  `TILL_PANIC_AFTER_SALE`. `screenshots.sh ch20` also writes out/ch20-till-log.txt and ch20-crash-report.txt
+  (copied by hand from the output folder).
 
 ### How a Rust Workshop chapter is built
 

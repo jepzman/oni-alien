@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import {
-    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity, checkUpdate, installUpdate, verifyJournal, voidInvoice, xReading, zReading,
+    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity, checkUpdate, crashNotice, installUpdate, verifyJournal, voidInvoice, xReading, zReading,
     type BuyerInput, type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type JournalCheck, type PrinterEvent, type ProductView, type ReadingView, type UpdateInfo,
   } from "./lib/api";
 
@@ -19,6 +19,7 @@
   let report = $state<ReadingView | null>(null); // an X or Z reading on screen
   let journal = $state<JournalCheck | null>(null);
   let update = $state<UpdateInfo | null>(null);
+  let crashReport = $state<string | null>(null); // the last crash's report file, shown once
 
   // ANCHOR: update
   async function lookForUpdate() {
@@ -71,6 +72,7 @@
     cart = await clearCart();
     today = await daySummary(); // from the database: survives a restart
     hardware = await hardwareInfo();
+    crashReport = await crashNotice();
     scanBox.focus();
   });
   onDestroy(() => stopListening?.());
@@ -130,6 +132,13 @@
         </span>
       {/if}
     </h1>
+    {#if crashReport}
+      <p class="crash" role="alert">
+        The till stopped unexpectedly last time. Sales saved before then are safe.
+        A report for the developer is in <code>{crashReport}</code>.
+        <button class="light" onclick={() => (crashReport = null)}>OK</button>
+      </p>
+    {/if}
     <form class="scan" onsubmit={submitScan}>
       <label for="scan">Scan or type a barcode</label>
       <input id="scan" bind:this={scanBox} bind:value={typed} autocomplete="off" inputmode="numeric" />
@@ -275,6 +284,9 @@
   .voided { margin: 10px 0 0; font-size: 13px; color: #f0b48a; }
   /* min-height: 0 lets the receipt shrink and scroll inside the panel, so the buttons below it stay on screen */
   .readings { display: flex; gap: 10px; margin-top: 16px; }
+  .crash { margin: 0 0 12px; padding: 10px 12px; border-radius: 6px; background: #fbeadc; color: #8a3208; font-size: 14px; }
+  .crash code { word-break: break-all; font-size: 12px; }
+  .crash .light { display: block; margin-top: 8px; padding: 6px 14px; }
   .update { margin: 12px 0 0; padding: 10px 12px; border-radius: 6px; background: #fff4c2; color: #5a4a00; }
   .update em { display: block; margin-top: 4px; }
   .update .clear { display: block; margin-top: 8px; padding: 8px 14px; }
