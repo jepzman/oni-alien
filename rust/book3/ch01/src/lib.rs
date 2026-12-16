@@ -13,10 +13,18 @@ pub struct RequestLine<'a> {
 pub fn parse_request_line(line: &str) -> Option<RequestLine<'_>> {
     let mut parts = line.trim_end_matches("\r\n").split(' ');
     let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() || !version.starts_with("HTTP/") || method.is_empty() || !target.starts_with('/') {
+    if parts.next().is_some()
+        || !version.starts_with("HTTP/")
+        || method.is_empty()
+        || !target.starts_with('/')
+    {
         return None;
     }
-    Some(RequestLine { method, target, version })
+    Some(RequestLine {
+        method,
+        target,
+        version,
+    })
 }
 // ANCHOR_END: request
 
@@ -48,7 +56,11 @@ mod tests {
     fn request_lines_are_split_or_refused() {
         assert_eq!(
             parse_request_line("GET /products?page=2 HTTP/1.1\r\n"),
-            Some(RequestLine { method: "GET", target: "/products?page=2", version: "HTTP/1.1" })
+            Some(RequestLine {
+                method: "GET",
+                target: "/products?page=2",
+                version: "HTTP/1.1"
+            })
         );
         assert_eq!(parse_request_line("GET /products"), None); // no version
         assert_eq!(parse_request_line("hello there friend"), None);

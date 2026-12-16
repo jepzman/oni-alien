@@ -23,8 +23,18 @@ async fn main() -> std::io::Result<()> {
                 Some(r) if r.method == "GET" && r.target == "/" => {
                     response(200, "OK", "application/json", HELLO_JSON)
                 }
-                Some(_) => response(404, "Not Found", "text/plain; charset=utf-8", "no such page\n"),
-                None => response(400, "Bad Request", "text/plain; charset=utf-8", "not HTTP\n"),
+                Some(_) => response(
+                    404,
+                    "Not Found",
+                    "text/plain; charset=utf-8",
+                    "no such page\n",
+                ),
+                None => response(
+                    400,
+                    "Bad Request",
+                    "text/plain; charset=utf-8",
+                    "not HTTP\n",
+                ),
             };
             let _ = write.write_all(&reply).await;
         });
