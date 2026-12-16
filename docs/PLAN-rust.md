@@ -383,6 +383,18 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   added). `auth::session_cookie`, `auth::session` now pub. Home route `SsrMode::Async` (out-of-order streaming
   shows only fallbacks without JS). `[lints.rust] unexpected_cfgs` allows `target_os = "qnx"` (from #[server]).
   Sessions' `DROP DATABASE … WITH (FORCE)`: a failed run leaves its server holding the database.
+- Ch. 12 (forms, routing, state): `web/` split into mod.rs (shell, routes `/`, `/products/new`,
+  `/products/:barcode`, all `SsrMode::Async`), session.rs (`Session` in context: ServerAction<SignIn>, `me`
+  resource, `signed_in` memo; `SignedIn` wrapper provides `Me`), pages.rs (Catalogue with links, ProductPage +
+  PriceForm with `parse_price` preview, NewProductPage with `validate` in a memo, navigate on success). Server fns
+  `find_product` (endpoint `product`; `fn product` would generate a struct `Product`), `set_price`, `add_product`
+  (require Manager). **Bug found:** `generate_route_list(App)` renders the app with no request; the session's
+  resource then ran `who_am_i`, and `expect_context::<AppState>` panicked in a background task (at server start,
+  and intermittently in any test that builds `app()`). Server fns now use `use_context` (`state()`). Web-app tests
+  moved to `tests/web_app.rs` (real server, reqwest with `form` feature). Buttons are disabled only for visible
+  problems (SSR renders empty forms; `required` covers empties), so forms post without JS; leptos_axum redirects a
+  plain form post back to the referring page. Session `rust/book3/ch12/session/forms.sh` + `drive.cjs` (two
+  screenshots).
 
 ### How a Rust Workshop chapter is built
 

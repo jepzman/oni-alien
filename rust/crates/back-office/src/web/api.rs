@@ -13,6 +13,14 @@ pub struct Me {
     pub role: String,
 }
 
+impl Me {
+    /// Managers and the owner may change the catalogue (chapter 5's rule). The page uses this to decide what to
+    /// show; the server functions check the real rule again.
+    pub fn may_edit(&self) -> bool {
+        matches!(self.role.as_str(), "manager" | "owner")
+    }
+}
+
 /// The message to show a person, without the framework's "error running server function" wrapping.
 pub fn reason(error: ServerFnError) -> String {
     match error {
@@ -32,12 +40,21 @@ fn refused(error: crate::errors::ApiError) -> ServerFnError {
     ServerFnError::new(error.detail())
 }
 
+/// Server side only: the server's state, which server.rs provides for every request. `use_context`, not
+/// `expect_context`: when Axum's router is built, Leptos renders the app once, with no request, to list its routes,
+/// and the resources that rendering starts call server functions with no state to find (chapter 12).
+#[cfg(feature = "ssr")]
+fn state() -> Result<crate::AppState, ServerFnError> {
+    use_context::<crate::AppState>().ok_or_else(|| ServerFnError::new("not in a request"))
+}
+
 /// Server side only: the request's caller, through the same extractor the JSON API uses (chapter 5).
 #[cfg(feature = "ssr")]
 async fn caller() -> Result<(crate::AppState, crate::auth::Caller), ServerFnError> {
     use axum::extract::FromRequestParts;
-    let state = expect_context::<crate::AppState>(); // provided for every request in server.rs
-    let mut parts = expect_context::<axum::http::request::Parts>(); // the request's headers, from leptos_axum
+    let state = state()?;
+    let mut parts = use_context::<axum::http::request::Parts>() // the request's headers, from leptos_axum
+        .ok_or_else(|| ServerFnError::new("not in a request"))?;
     let caller = crate::auth::Caller::from_request_parts(&mut parts, &state)
         .await
         .map_err(refused)?;
@@ -74,7 +91,7 @@ pub async fn products(search: String) -> Result<Vec<Product>, ServerFnError> {
 #[server(endpoint = "sign-in")]
 pub async fn sign_in(username: String, password: String) -> Result<Me, ServerFnError> {
     use axum::http::{HeaderValue, header::SET_COOKIE};
-    let state = expect_context::<crate::AppState>();
+    let state = state()?;
     let token = crate::auth::sign_in(&state.pool, &username, &password)
         .await
         .map_err(refused)?;
@@ -94,3 +111,53 @@ pub async fn sign_in(username: String, password: String) -> Result<Me, ServerFnE
     }
 }
 // ANCHOR_END: functions
+
+// ANCHOR: product_functions
+/// One product, for its page.
+#[server(endpoint = "product")]
+pub async fn find_product(barcode: String) -> Result<Product, ServerFnError> {
+    let (state, _caller) = caller().await?;
+    let found = crate::db::get(&state.pool, &barcode)
+        .await
+        .map_err(|e| refused(e.into()))?;
+    found.ok_or_else(|| refused(crate::catalogue::Refused::NoSuchProduct(barcode).into()))
+}
+
+/// Changes a price. The browser checked it already; the server checks it again, and checks who is asking.
+#[server(endpoint = "set-price")]
+pub async fn set_price(barcode: String, price: String) -> Result<Product, ServerFnError> {
+    let (state, caller) = caller().await?;
+    caller
+        .require(crate::auth::Role::Manager)
+        .map_err(refused)?;
+    crate::db::set_price(&state.pool, &barcode, &price)
+        .await
+        .map_err(|e| refused(e.into()))
+}
+
+/// Adds a product, through the same `validate` the API uses (and the page runs as the manager types).
+#[server(endpoint = "add-product")]
+pub async fn add_product(
+    barcode: String,
+    name: String,
+    price: String,
+    vat: String,
+) -> Result<Product, ServerFnError> {
+    use crate::catalogue::{NewProduct, validate};
+    let (state, caller) = caller().await?;
+    caller
+        .require(crate::auth::Role::Manager)
+        .map_err(refused)?;
+    let vat = vat.chars().next().unwrap_or(' ');
+    let valid = validate(NewProduct {
+        barcode,
+        name,
+        price,
+        vat,
+    })
+    .map_err(|r| refused(r.into()))?;
+    crate::db::insert(&state.pool, valid)
+        .await
+        .map_err(|e| refused(e.into()))
+}
+// ANCHOR_END: product_functions

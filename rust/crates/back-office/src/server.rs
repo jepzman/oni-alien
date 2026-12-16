@@ -489,46 +489,4 @@ mod tests {
         );
     }
     // ANCHOR_END: auth_test
-
-    // ANCHOR: server_fn_test
-    /// A server function is an ordinary POST endpoint: form-encoded arguments in, JSON out, through the same
-    /// router, extractor and status codes as the API.
-    #[sqlx::test(fixtures("products"))]
-    #[ignore = "needs Postgres: set DATABASE_URL and pass --include-ignored"]
-    async fn server_functions_answer_like_the_api(pool: PgPool) {
-        let call = |cookie: Option<(&'static str, String)>| {
-            let mut request = Request::post("/api/products")
-                .header("content-type", "application/x-www-form-urlencoded");
-            if let Some((name, value)) = cookie {
-                request = request.header(name, value);
-            }
-            let state = AppState {
-                pool: pool.clone(),
-                metrics: None,
-            };
-            async move {
-                let response = app(state)
-                    .oneshot(request.body(Body::from("search=coffee")).unwrap())
-                    .await
-                    .unwrap();
-                let status = response.status();
-                let body = response.into_body().collect().await.unwrap().to_bytes();
-                (status, String::from_utf8(body.to_vec()).unwrap())
-            }
-        };
-        let (status, body) = call(None).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert!(body.contains("sign in, or send a till token"), "{body}");
-
-        let cookie = signed_in(&pool, "ana", Role::Manager).await;
-        let (status, body) = call(cookie).await;
-        assert_eq!(status, StatusCode::OK);
-        let names: Vec<String> = serde_json::from_str::<Vec<Product>>(&body)
-            .unwrap()
-            .into_iter()
-            .map(|p| p.name)
-            .collect();
-        assert_eq!(names, ["Iced coffee 16 oz", "Ground coffee 250 g"]);
-    }
-    // ANCHOR_END: server_fn_test
 }
