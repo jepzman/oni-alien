@@ -1,0 +1,172 @@
+<!-- The Rust Workshop · Book 3 · Rust on the Web · Chapter 1. Body only.
+     Code: rust/book3/ch01 (lib + three servers in src/bin) · outputs: rust/book3/ch01/session/*.sh, run with curl and nc -->
+<header class="opener">
+  <p class="eyebrow">Part I · The server</p>
+  <p class="chno">1</p>
+  <h1>HTTP in Rust: Tokio, hyper and Axum</h1>
+  <p class="promise">The shop's back office will be a web service: the tills send it their sales, the owner reads reports from it, the accountant downloads the books. Before any framework, this chapter shows what a web server actually does by writing one by hand on a Tokio socket, bytes in and bytes out. Then it writes the same server with hyper, which handles HTTP properly, and with Axum, which the rest of the book uses. Each is run and sent real requests, so you can see exactly what each layer adds.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Read an HTTP/1.1 request and response byte by byte.</li><li>Accept connections with Tokio and handle each in its own task.</li><li>Say what hyper does that a hand-written server doesn't.</li><li>Write an Axum router and handler.</li><li>Choose the right layer for a job.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li>Book 1, especially <a href="../ground-up/18-async.html">chapter 18</a> (async and Tokio). <code>curl</code> and <code>nc</code> to send requests.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>30 minutes: one answer, three servers</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch01</code>: a small library and three servers</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Book 2's till works alone: its sales, readings and journal live in one SQLite file on one laptop. That's right for the counter and wrong for the business. Kape't Tinapay has two branches now, and the owner wants to see yesterday's sales from home, change a price once for every till, and hand the accountant the quarter's books without driving to the shop. That needs a server, and the server needs HTTP.</p>
+
+<h2 class="sec" id="s1-1"><span class="n">1.1</span>What a web server does</h2>
+<p>HTTP/1.1 is text over a TCP connection. The client sends a <span class="term">request</span>: a request line, headers, a blank line, and optionally a body. The server sends back a <span class="term">response</span>: a status line, headers, a blank line, and a body. Lines end with a carriage return and a line feed, <code>\r\n</code>.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 1.1 · The parts of a request and a response</caption>
+<thead><tr><th>Part</th><th>Request</th><th>Response</th></tr></thead>
+<tbody>
+<tr><td>First line</td><td><code>GET /products?page=2 HTTP/1.1</code>: method, target, version</td><td><code>HTTP/1.1 200 OK</code>: version, status code, reason</td></tr>
+<tr><td>Headers</td><td><code>Host: …</code>, <code>Accept: …</code>, <code>Authorization: …</code></td><td><code>content-type: …</code>, <code>content-length: …</code></td></tr>
+<tr><td>Blank line</td><td colspan="2">ends the headers</td></tr>
+<tr><td>Body</td><td>for <code>POST</code> and <code>PUT</code>: the data sent</td><td>the page, the JSON, the file</td></tr>
+</tbody>
+</table>
+</div>
+<p>That's small enough to write by hand. The chapter's library has the two pieces a server needs, splitting the first line of a request and building a whole response:</p>
+{{listing rust/book3/ch01/src/lib.rs#request}}
+{{listing rust/book3/ch01/src/lib.rs#response}}
+<p><code>content-length</code> is the body's length in <em>bytes</em>, which is where the first bug in a hand-written server usually hides: <code>"₱150"</code> is four characters and six bytes. The tests pin both pieces down:</p>
+{{listing rust/book3/ch01/src/lib.rs#tests}}
+{{output ch01-cargo-test lines=8}}
+
+<h2 class="sec" id="s1-2"><span class="n">1.2</span>By hand, on a Tokio socket</h2>
+<p>A server listens on a TCP port, accepts connections, and for each one reads a request and writes a response. With Tokio (Book 1, <a href="../ground-up/18-async.html">chapter 18</a>), each connection gets its own task, so a slow client doesn't hold up the others:</p>
+{{listing rust/book3/ch01/src/bin/by-hand.rs#by_hand}}
+<p>It works. Here it is answering two requests: one typed out byte for byte and sent with <code>nc</code>, so you can see the raw text going over the wire, and one from <code>curl</code> for a page that doesn't exist:</p>
+{{output ch01-by-hand}}
+<p>And it's nowhere near a real web server. It closes the connection after every response, where HTTP/1.1 keeps connections open for the next request. It ignores request bodies, so it can't receive a till's sales. It has no limit on header size or reading time, so a client that sends one byte a minute holds a task forever. It doesn't speak HTTP/2, chunked encoding or TLS. Each of these is a well-understood problem with a well-tested solution, and the solutions are what the next two layers are for.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>For learning only</p>
+<p>Never put a hand-written HTTP parser on the internet. Parsing untrusted input is exactly where security bugs live, and HTTP has decades of edge cases.</p>
+</div>
+
+<h2 class="sec" id="s1-3"><span class="n">1.3</span>With hyper</h2>
+<p><span class="term">hyper</span> is Rust's HTTP library: it implements HTTP/1 and HTTP/2 correctly, quickly and defensively, and leaves everything else to you. The accept loop stays; the reading, parsing and writing go, replaced by one function from a typed <code>Request</code> to a typed <code>Response</code>:</p>
+{{listing rust/book3/ch01/src/bin/with-hyper.rs#hyper}}
+<p>Methods, paths, status codes and headers are now types (<code>Method::GET</code>, <code>StatusCode::NOT_FOUND</code>) instead of strings, and hyper fills in what HTTP requires, such as the <code>date</code> header and the body's length. Connections stay open between requests, and bodies, including streamed ones, are handled.</p>
+
+<h2 class="sec" id="s1-4"><span class="n">1.4</span>With Axum</h2>
+<p>hyper leaves one big job to you: deciding which code handles which request. <span class="term">Axum</span>, from the Tokio project, adds exactly that, a <span class="term">router</span> from paths and methods to <span class="term">handlers</span>, plus a way to pull typed data out of requests (<a href="#ch2">Chapter 2</a>). It runs on hyper and Tokio underneath:</p>
+{{listing rust/book3/ch01/src/bin/with-axum.rs#axum}}
+<p>The handler is an ordinary <code>async fn</code>. It returns a tuple of headers and a body, which Axum turns into a response through the <code>IntoResponse</code> trait; there's no response builder in sight. The 404 for unknown paths is Axum's, not ours. Both servers, asked the same questions:</p>
+{{output ch01-three-servers}}
+<p>The two successful answers are identical apart from the port they came from, and both carry the <code>date</code> header the hand-written server forgot. The last request shows Axum's default for an unknown path: a 404 with an empty body. <a href="#ch4">Chapter 4</a> gives the back office better error responses.</p>
+<aside class="side"><b>Tower</b>Axum handlers and middleware are Tower services, the same <code>Service</code> trait hyper uses. That's why timeouts, compression, tracing and request limits come as ready-made layers from <code>tower-http</code> (<a href="#ch7">Chapter 7</a>), and work with any Tower-based server.</aside>
+
+<h2 class="sec" id="s1-5"><span class="n">1.5</span>Which layer, when</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 1.2 · Three layers for HTTP in Rust</caption>
+<thead><tr><th>Layer</th><th>You write</th><th>Use it for</th></tr></thead>
+<tbody>
+<tr><td>A Tokio socket</td><td>everything: parsing, framing, limits</td><td>learning, and protocols that aren't HTTP</td></tr>
+<tr><td>hyper</td><td>one function per request, and your own dispatching</td><td>proxies, HTTP clients, libraries other frameworks build on</td></tr>
+<tr><td>Axum (or another framework)</td><td>routes and handlers</td><td>applications: APIs and web apps, like the back office</td></tr>
+</tbody>
+</table>
+</div>
+<p>Axum isn't the only framework. Actix Web is older and very fast, with its own runtime conventions; Rocket aims for the most convenience; Poem and Salvo are smaller alternatives. The back office uses Axum because it's maintained by the Tokio team, it's built on the same <code>Service</code> trait as the rest of the ecosystem, and its handlers are plain async functions with no macros needed.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">HTTP is text on a socket, simple enough to write by hand and hard enough that you shouldn't. Use hyper for HTTP itself, and a framework such as Axum for an application.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 1 · One answer, three servers</p>
+<p><strong>You'll</strong> build and run all three servers and talk to them. <strong>Time:</strong> about 30 minutes. The code is <code>rust/book3/ch01</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Build</strong>: <code>cargo build -p book3-ch01</code>, from <code>rust/</code>.</li>
+  <li><strong>Run the hand-written server</strong> (<code>cargo run -p book3-ch01 --bin by-hand</code>) and, in another terminal, send it a request with <code>printf … | nc</code> as above. Try a request with the version missing.</li>
+  <li><strong>Run the hyper and Axum servers</strong> and compare their answers with <code>curl -si</code>. Which headers differ?</li>
+  <li><strong>Break the hand-written one</strong>: connect with <code>nc 127.0.0.1 3001</code> and don't send anything. What happens to that task? What would a thousand such connections do?</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Make the hand-written server keep the connection open for a second request. (2) Add a route <code>/health</code> to the Axum server that returns <code>ok</code>. (3) Send the Axum server a request with <code>curl --http2-prior-knowledge</code> and see what happens.</p>
+
+<h2 class="sec" id="s1-6"><span class="n">1.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 1.3 · Common mistakes with HTTP servers</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td><code>content-length</code> in characters</td><td>clients cut off or wait for bytes that never come</td><td>count bytes</td></tr>
+<tr><td>Handling connections one at a time</td><td>one slow client blocks everyone</td><td>a task per connection</td></tr>
+<tr><td>No read timeouts or size limits</td><td>slow or huge requests exhaust the server</td><td>a real HTTP library, and limits (Chapter 7)</td></tr>
+<tr><td>Writing your own HTTP parser for production</td><td>security bugs in untrusted-input handling</td><td>hyper</td></tr>
+<tr><td>Blocking code in a handler</td><td>the runtime's threads stall (Book 1, ch. 18)</td><td><code>spawn_blocking</code>, or async libraries</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum1">
+  <h2 id="sum1">Summary</h2>
+  <ul>
+    <li>An HTTP/1.1 exchange is a request line, headers, a blank line and a body, answered by a status line, headers, a blank line and a body.</li>
+    <li>A Tokio server accepts connections in a loop and handles each in its own task.</li>
+    <li>hyper implements HTTP correctly and defensively, and turns requests and responses into types.</li>
+    <li>Axum adds routing and extraction on top of hyper and Tokio; handlers are async functions returning anything that implements <code>IntoResponse</code>.</li>
+    <li>The back office uses Axum.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Request line</dt><dd>The first line of an HTTP request: method, target and version.</dd>
+    <dt>Status code</dt><dd>The number in a response's first line that says how the request went: 200 OK, 404 Not Found, and so on.</dd>
+    <dt>hyper</dt><dd>Rust's low-level HTTP library, implementing HTTP/1 and HTTP/2.</dd>
+    <dt>Axum</dt><dd>A web framework from the Tokio project, built on hyper and Tower.</dd>
+    <dt>Router</dt><dd>The part of a framework that sends each request to the handler for its method and path.</dd>
+    <dt>Handler</dt><dd>The function that answers one kind of request.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does <code>"₱150"</code> need a <code>content-length</code> of 6? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The header counts bytes, and in UTF-8 the peso sign is three bytes; "150" is three more.</p></details>
+    </li>
+    <li>
+      <p>Why does the hand-written server spawn a task for each connection? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>So that one connection waiting on a slow client doesn't stop the loop from accepting and serving others.</p></details>
+    </li>
+    <li>
+      <p>Name three things hyper handles that the hand-written server doesn't. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Any three of: keeping connections open for further requests, request bodies (including chunked ones), HTTP/2, the required <code>date</code> header, correct framing and defensive parsing of malformed input.</p></details>
+    </li>
+    <li>
+      <p>A team needs a reverse proxy that rewrites one header. Axum or hyper? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>hyper (or a proxy built on it): there's no routing to speak of, just requests passed through with one change, and hyper gives full control of each request and response.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>MDN: <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Overview">An overview of HTTP</a>.</li>
+    <li><a href="https://hyper.rs/">hyper</a> and <a href="https://docs.rs/axum">Axum's documentation</a>.</li>
+    <li>RFC 9112, <a href="https://www.rfc-editor.org/rfc/rfc9112">HTTP/1.1</a>, for the exact rules.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Rust on the Web</a></div>
+  <div><span>Next</span><a href="#ch2">2 · Routing, extractors and JSON</a></div>
+</nav>

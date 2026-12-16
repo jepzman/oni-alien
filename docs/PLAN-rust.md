@@ -329,6 +329,11 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `till-v*` tags). Green on run 49759207052 after fixing two Windows-only test failures (CRLF on the signed fixture,
   the `http://tauri.localhost` origin) and empty signing secrets on macOS. Note: open PR jepzman/oni-alien#73 has
   `main` as its head, so pushes also start pull_request runs. Appendices A–C written. **Book 2 complete (2026-12-16).**
+- **2026-12-16: Book 3 started** (owner: "start book 3 after appendix, write first chapter"). Outline in
+  `content/rust/web/book.py` (24 chapters, four parts, as §Book 3). Cover `.book--rust3` (verdigris). Ch. 1 (HTTP):
+  chapter crate `rust/book3/ch01` (lib with request-line parser and response builder; servers in `src/bin/`, not
+  examples, because rust_outputs runs examples to completion); sessions start a server in the background, use curl
+  and nc, and kill it. `--check` ignores HTTP `date:` headers. Next: ch. 2, where the back office becomes one app.
 
 ### How a Rust Workshop chapter is built
 
