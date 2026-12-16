@@ -60,7 +60,7 @@ def run(cmd, cwd):
 
 
 @contextmanager
-def snapshot_workspace(snapshot):
+def snapshot_workspace(snapshot, app="pos-till"):
     """A temporary rust/ workspace whose crates/pos-till is `snapshot` (Book 2's till as one chapter left it), and
     whose other till crates are the chapter's copies in crates/ next to it, when it has them. Everything else is
     linked to the real workspace, and builds share its target/ folder."""
@@ -77,7 +77,7 @@ def snapshot_workspace(snapshot):
         (ws / "crates").mkdir()
         others = snapshot.parent / "crates"  # the chapter's copies of the till's other crates, from chapter 9
         for crate in (RUST / "crates").iterdir():
-            if crate.name == "pos-till":
+            if crate.name == app:
                 continue
             if (others / crate.name).is_dir():
                 shutil.copytree(others / crate.name, ws / "crates" / crate.name, copy_function=shutil.copy)
@@ -85,13 +85,14 @@ def snapshot_workspace(snapshot):
                     (ws / "crates" / crate.name / "fonts").symlink_to(crate / "fonts")
             else:
                 (ws / "crates" / crate.name).symlink_to(crate)
-        till, live = ws / "crates" / "pos-till", RUST / "crates" / "pos-till"
+        till, live = ws / "crates" / app, RUST / "crates" / app
         # Copies get the current time as their modification time (shutil.copy, not copy2): cargo decides what to
         # rebuild by comparing times, and builds of every chapter share target/, so an old time could make it reuse
         # another chapter's build.
         shutil.copytree(snapshot, till, copy_function=shutil.copy)
-        (till / "icons").symlink_to(live / "icons")
-        (till / "ui" / "node_modules").symlink_to(live / "ui" / "node_modules")
+        for shared in ("icons", "ui/node_modules"):  # the till's: too big to copy per chapter
+            if (live / shared).exists():
+                (till / shared).symlink_to(live / shared)
         yield ws
 
 
@@ -137,7 +138,8 @@ def outputs():
             if not (ch / "Cargo.toml").exists():  # Book 2's chapters grow one app: sessions only
                 scripts = sorted((ch / "session").glob("*.sh"))
                 if scripts and (ch / "snapshot").is_dir():
-                    with snapshot_workspace(ch / "snapshot") as ws:
+                    app = {"book2": "pos-till", "book3": "back-office"}[folder]  # rust_snapshot.MAIN
+                    with snapshot_workspace(ch / "snapshot", app) as ws:
                         texts = [session(sh, ws) for sh in scripts]
                 else:
                     texts = [session(sh) for sh in scripts]

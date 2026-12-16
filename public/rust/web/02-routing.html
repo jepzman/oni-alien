@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Routing, extractors and JSON · Rust on the Web</title>
+<meta name="description" content="The back office&#x27;s first API: routes, path and query extractors, JSON in and out, and shared state.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=a44f5b230c">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 3</a> · <a href="index.html">Rust on the Web</a></span><span>Part I · Chapter 2</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part I · The server</p>
+  <p class="chno">2</p>
+  <h1>Routing, extractors and JSON</h1>
+  <p class="promise">The back office starts here, as one app that the rest of the book grows: <code>rust/crates/back-office</code>. Its first job is the product catalogue, the list the tills sell from. This chapter builds the API for it: routes for listing, searching, fetching, adding and repricing products, extractors that turn each request into typed values, JSON in and out with serde, and state shared safely between requests. The catalogue lives in memory for now; <a href="index.html#ch3">Chapter 3</a> moves it into Postgres.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Lay out an API as an Axum router of paths, methods and handlers.</li><li>Take path segments, query strings and JSON bodies with extractors.</li><li>Share state between handlers with <code>State</code>, <code>Arc</code> and <code>RwLock</code>.</li><li>Choose status codes for success and refusal.</li><li>Test a router without a network.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="01-http.html">Chapter 1</a>. Book 1's chapters on <a href="../ground-up/16-cli.html">serde</a> and <a href="../ground-up/17-threads.html">threads and locks</a>.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes: the product API</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch02/snapshot</code>: the back office at the end of this chapter</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Every till in Book 2 had its own copy of the catalogue, seeded from the same sample. When the price of a cappuccino changes, someone has to change it on every till. The back office will hold the one true catalogue, and the tills will fetch it. First, an API to hold it.</p>
+
+<h2 class="sec" id="s2-1"><span class="n">2.1</span>The API, as a router</h2>
+<p>An API is a set of resources and what you can do with each. The catalogue's resource is <em>products</em>:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 2.1 · The product API</caption>
+<thead><tr><th>Method and path</th><th>Does</th><th>Answers</th></tr></thead>
+<tbody>
+<tr><td><code>GET /products?q=coffee&amp;page=1</code></td><td>lists products, optionally searched, a page of 20 at a time</td><td>200 and a JSON array</td></tr>
+<tr><td><code>GET /products/{barcode}</code></td><td>fetches one product</td><td>200 and the product, or 404</td></tr>
+<tr><td><code>POST /products</code></td><td>adds a product from a JSON body</td><td>201 and the product, 409 if it exists, 422 if it's invalid</td></tr>
+<tr><td><code>PUT /products/{barcode}/price</code></td><td>changes a product's price</td><td>200 and the product, 404, or 422</td></tr>
+</tbody>
+</table>
+</div>
+<p>In Axum, that table is the router. Each route is a path, with <code>{barcode}</code> marking a segment that varies, and a method router saying which handler answers which method:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The whole API: every route, and the handler for each.</span>
+<span class="k">pub</span> <span class="k">fn</span> app(state: AppState) -&gt; Router {
+    Router::new()
+        .route(<span class="s">&quot;/products&quot;</span>, get(list_products).post(add_product))
+        .route(<span class="s">&quot;/products/{barcode}&quot;</span>, get(get_product))
+        .route(<span class="s">&quot;/products/{barcode}/price&quot;</span>, put(set_price))
+        .with_state(state)
+}</code></pre>
+<p class="code-title"><span>crates/back-office/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">use</span> std::sync::{Arc, RwLock};
+
+<span class="k">use</span> back_office::catalogue::Catalogue;
+<span class="k">use</span> back_office::{AppState, app};
+
+<span class="m">#[tokio::main]</span>
+async <span class="k">fn</span> main() -&gt; std::io::Result&lt;()&gt; {
+    <span class="k">let</span> address = std::env::var(<span class="s">&quot;BACK_OFFICE_ADDR&quot;</span>).unwrap_or_else(|_| <span class="s">&quot;127.0.0.1:3000&quot;</span>.into());
+    <span class="k">let</span> state = AppState {
+        catalogue: Arc::new(RwLock::new(Catalogue::sample())),
+    };
+    <span class="k">let</span> listener = tokio::net::TcpListener::bind(&amp;address).await?;
+    <span class="m">println!</span>(<span class="s">&quot;back office listening on http://{address}&quot;</span>);
+    axum::serve(listener, app(state)).await
+}</code></pre>
+<p>A request whose path matches no route gets a 404; one whose path matches but whose method doesn't (a <code>DELETE /products</code>) gets a 405 Method Not Allowed. The router decides both before any of our code runs.</p>
+
+<h2 class="sec" id="s2-2"><span class="n">2.2</span>Extractors</h2>
+<p>A handler states what it needs from the request in its arguments, and Axum supplies them. Each argument type is an <span class="term">extractor</span>: a type that knows how to build itself from a request.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 2.2 · The extractors the back office uses</caption>
+<thead><tr><th>Extractor</th><th>Takes</th><th>If it can't</th></tr></thead>
+<tbody>
+<tr><td><code>Path&lt;String&gt;</code></td><td>the <code>{barcode}</code> segment</td><td>400</td></tr>
+<tr><td><code>Query&lt;ListQuery&gt;</code></td><td>the query string, deserialized by serde</td><td>400</td></tr>
+<tr><td><code>Json&lt;NewProduct&gt;</code></td><td>the body, parsed as JSON into the type</td><td>415 without a JSON content type, 400 for broken JSON, 422 for JSON of the wrong shape</td></tr>
+<tr><td><code>State&lt;AppState&gt;</code></td><td>the shared application state</td><td>can't fail: checked when the app is built</td></tr>
+</tbody>
+</table>
+</div>
+<p>The listing handler takes the state and an optional search and page, with serde filling in the page's default:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// `?q=coffee&amp;page=2`: both optional.</span>
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> ListQuery {
+    q: Option&lt;String&gt;,
+    <span class="m">#[serde(default = &quot;first_page&quot;)]</span>
+    page: usize,
+}
+
+<span class="k">fn</span> first_page() -&gt; usize {
+    1
+}
+
+async <span class="k">fn</span> list_products(
+    State(state): State&lt;AppState&gt;,
+    Query(query): Query&lt;ListQuery&gt;,
+) -&gt; Json&lt;Vec&lt;Product&gt;&gt; {
+    <span class="k">let</span> catalogue = state.catalogue.read().expect(<span class="s">&quot;catalogue lock poisoned&quot;</span>);
+    Json(catalogue.list(query.q.as_deref(), query.page, 20))
+}</code></pre>
+<p>Fetching one product returns <code>Result&lt;Json&lt;Product&gt;, StatusCode&gt;</code>: both sides implement <code>IntoResponse</code>, so a missing product becomes a bare 404 with no more code than <code>ok_or</code>.</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust">async <span class="k">fn</span> get_product(
+    State(state): State&lt;AppState&gt;,
+    Path(barcode): Path&lt;String&gt;,
+) -&gt; Result&lt;Json&lt;Product&gt;, StatusCode&gt; {
+    <span class="k">let</span> catalogue = state.catalogue.read().expect(<span class="s">&quot;catalogue lock poisoned&quot;</span>);
+    catalogue
+        .get(&amp;barcode)
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}</code></pre>
+<p>Axum checks the order of extractors at compile time in one respect: an extractor that consumes the body, such as <code>Json</code>, must be the last argument, because the body can only be read once.</p>
+
+<h2 class="sec" id="s2-3"><span class="n">2.3</span>JSON, and money in it</h2>
+<p>The API's types are plain structs with serde's derives. One decision matters more than the rest:</p>
+<p class="code-title"><span>crates/back-office/src/catalogue.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A product as the API sends it. Money goes over the wire as text (&quot;150.00&quot;), never as a float.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Product {
+    <span class="k">pub</span> barcode: String,
+    <span class="k">pub</span> name: String,
+    <span class="k">pub</span> price: String,
+    <span class="c">/// &quot;V&quot; VATable, &quot;E&quot; VAT-exempt, &quot;Z&quot; zero-rated, as on the invoice.</span>
+    <span class="k">pub</span> vat: char,
+}
+
+<span class="c">/// What a client sends to add a product.</span>
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> NewProduct {
+    <span class="k">pub</span> barcode: String,
+    <span class="k">pub</span> name: String,
+    <span class="k">pub</span> price: String,
+    <span class="k">pub</span> vat: char,
+}</code></pre>
+<p>Prices travel as strings, <code>"150.00"</code>, never as JSON numbers. A JSON number is read as a 64-bit float by most clients, including every browser, and Book 1 (<a href="../ground-up/21-money.html">chapter 21</a>) showed what floats do to pesos. Inside the server, prices are <code>pos-core</code>'s <code>Money</code>, parsed and checked on the way in and formatted on the way out. The way out had one surprise: <code>Money</code> displays as <code>1,150.00</code>, with a separator for people, which a program reading the JSON shouldn't have to strip. The API writes amounts with a function of its own:</p>
+<p class="code-title"><span>crates/back-office/src/catalogue.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> amounts_go_over_the_wire_without_separators() {
+    <span class="m">assert_eq!</span>(api_amount(Money::centavos(115_000)), <span class="s">&quot;1150.00&quot;</span>);
+    <span class="m">assert_eq!</span>(api_amount(Money::centavos(5)), <span class="s">&quot;0.05&quot;</span>);
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> every_field_is_checked_before_anything_changes() {
+    <span class="k">let</span> <span class="k">mut</span> c = Catalogue::sample();
+    <span class="k">let</span> new = |barcode: &amp;str, price: &amp;str, vat| NewProduct {
+        barcode: barcode.into(),
+        name: <span class="s">&quot;Polvoron&quot;</span>.into(),
+        price: price.into(),
+        vat,
+    };
+    <span class="m">assert_eq!</span>(
+        c.add(new(<span class="s">&quot;48010&quot;</span>, <span class="s">&quot;12&quot;</span>, &#x27;V&#x27;)),
+        <span class="k">Err</span>(Refused::NotABarcode(<span class="s">&quot;48010&quot;</span>.into()))
+    );
+    <span class="m">assert_eq!</span>(
+        c.add(new(<span class="s">&quot;4801000000085&quot;</span>, <span class="s">&quot;12.345&quot;</span>, &#x27;V&#x27;)),
+        <span class="k">Err</span>(Refused::BadPrice(<span class="s">&quot;12.345&quot;</span>.into()))
+    );
+    <span class="m">assert_eq!</span>(
+        c.add(new(<span class="s">&quot;4801000000085&quot;</span>, <span class="s">&quot;12&quot;</span>, &#x27;X&#x27;)),
+        <span class="k">Err</span>(Refused::BadVat(&#x27;X&#x27;))
+    );
+    <span class="m">assert_eq!</span>(c.list(<span class="k">None</span>, 1, 100).len(), 6); <span class="c">// nothing was added</span>
+    <span class="m">assert!</span>(c.add(new(<span class="s">&quot;4801000000085&quot;</span>, <span class="s">&quot;12&quot;</span>, &#x27;V&#x27;)).is_ok());
+    <span class="m">assert_eq!</span>(c.list(<span class="k">Some</span>(<span class="s">&quot;polv&quot;</span>), 1, 100).len(), 1);
+}</code></pre>
+<p>The second test shows the catalogue's own rule: every field is checked before anything changes, so a refused product leaves the catalogue as it was (the same rule as <a href="../desktop/12-invoice.html">Book 2's checkout</a>).</p>
+
+<h2 class="sec" id="s2-4"><span class="n">2.4</span>Shared state</h2>
+<p>Every handler needs the same catalogue, and Axum runs handlers on many threads at once. The state is therefore an <code>Arc</code>, so every request can hold it, around an <code>RwLock</code>, so many requests can read at once while a change waits for them:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// What every handler shares. `Arc` because Axum clones the state for each request; `RwLock` because many requests</span>
+<span class="c">/// read the catalogue at once and few change it.</span>
+<span class="m">#[derive(Clone)]</span>
+<span class="k">pub</span> <span class="k">struct</span> AppState {
+    <span class="k">pub</span> catalogue: Arc&lt;RwLock&lt;Catalogue&gt;&gt;,
+}</code></pre>
+<p>The lock is a standard library <code>RwLock</code>, not Tokio's, and that's deliberate: no handler holds it across an <code>.await</code>, so it's never held while a task is suspended. The rule from Book 2's <a href="../desktop/05-state-and-events.html">chapter 5</a> applies here too: take the lock, do the quick work, release it before anything slow. In <a href="index.html#ch3">Chapter 3</a> the database does the locking, and the <code>RwLock</code> goes.</p>
+<p>Adding a product and changing a price take the write lock, and turn the catalogue's refusals into status codes:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Adds a product: 201 Created with the product, or a status and a short reason.</span>
+async <span class="k">fn</span> add_product(
+    State(state): State&lt;AppState&gt;,
+    Json(new): Json&lt;NewProduct&gt;,
+) -&gt; Result&lt;(StatusCode, Json&lt;Product&gt;), (StatusCode, String)&gt; {
+    <span class="k">let</span> <span class="k">mut</span> catalogue = state.catalogue.write().expect(<span class="s">&quot;catalogue lock poisoned&quot;</span>);
+    catalogue
+        .add(new)
+        .map(|p| (StatusCode::CREATED, Json(p)))
+        .map_err(refusal)
+}
+
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> NewPrice {
+    price: String,
+}
+
+async <span class="k">fn</span> set_price(
+    State(state): State&lt;AppState&gt;,
+    Path(barcode): Path&lt;String&gt;,
+    Json(body): Json&lt;NewPrice&gt;,
+) -&gt; Result&lt;Json&lt;Product&gt;, (StatusCode, String)&gt; {
+    <span class="k">let</span> <span class="k">mut</span> catalogue = state.catalogue.write().expect(<span class="s">&quot;catalogue lock poisoned&quot;</span>);
+    catalogue
+        .set_price(&amp;barcode, &amp;body.price)
+        .map(Json)
+        .map_err(refusal)
+}
+
+<span class="c">/// A refusal as a status code and a line of text. Chapter 4 replaces this with structured errors.</span>
+<span class="k">fn</span> refusal(r: Refused) -&gt; (StatusCode, String) {
+    <span class="k">match</span> r {
+        Refused::NoSuchProduct(b) =&gt; (StatusCode::NOT_FOUND, <span class="m">format!</span>(<span class="s">&quot;no product {b}&quot;</span>)),
+        Refused::AlreadyExists(b) =&gt; (StatusCode::CONFLICT, <span class="m">format!</span>(<span class="s">&quot;product {b} already exists&quot;</span>)),
+        other =&gt; (StatusCode::UNPROCESSABLE_ENTITY, <span class="m">format!</span>(<span class="s">&quot;{other:?}&quot;</span>)),
+    }
+}</code></pre>
+<h2 class="sec" id="s2-5"><span class="n">2.5</span>Trying it</h2>
+<p>The back office, started and asked with <code>curl</code> (<code>jq -c</code> prints each product on a line):</p>
+<pre class="output"><code>$ curl -s &#x27;http://127.0.0.1:3000/products?q=coffee&#x27; | jq -c &#x27;.[]&#x27;
+{&quot;barcode&quot;:&quot;4801000000023&quot;,&quot;name&quot;:&quot;Iced coffee 16 oz&quot;,&quot;price&quot;:&quot;165.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+{&quot;barcode&quot;:&quot;4801000000061&quot;,&quot;name&quot;:&quot;Ground coffee 250 g&quot;,&quot;price&quot;:&quot;395.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+$ curl -s http://127.0.0.1:3000/products/4801000000030
+{&quot;barcode&quot;:&quot;4801000000030&quot;,&quot;name&quot;:&quot;Ensaymada, ube&quot;,&quot;price&quot;:&quot;85.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+$ curl -si -X POST http://127.0.0.1:3000/products -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;barcode&quot;:&quot;4801000000078&quot;,&quot;name&quot;:&quot;Sagada beans 1 kg&quot;,&quot;price&quot;:&quot;1150&quot;,&quot;vat&quot;:&quot;V&quot;}&#x27;
+HTTP/1.1 201 Created
+content-type: application/json
+content-length: 82
+date: Wed, 16 Dec 2026 11:19:29 GMT
+
+{&quot;barcode&quot;:&quot;4801000000078&quot;,&quot;name&quot;:&quot;Sagada beans 1 kg&quot;,&quot;price&quot;:&quot;1150.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+$ curl -si -X PUT http://127.0.0.1:3000/products/4801000000016/price -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;price&quot;:&quot;155&quot;}&#x27;
+HTTP/1.1 200 OK
+content-type: application/json
+content-length: 80
+date: Wed, 16 Dec 2026 11:19:29 GMT
+
+{&quot;barcode&quot;:&quot;4801000000016&quot;,&quot;name&quot;:&quot;Cappuccino 12 oz&quot;,&quot;price&quot;:&quot;155.00&quot;,&quot;vat&quot;:&quot;V&quot;}</code></pre>
+<p>The Sagada beans were created with 201 and their price came back as <code>"1150.00"</code>, and the cappuccino's new price is in the answer to the <code>PUT</code>. Now the refusals, ours and Axum's:</p>
+<pre class="output"><code>$ curl -si http://127.0.0.1:3000/products/4809999999999
+HTTP/1.1 404 Not Found
+content-length: 0
+date: Wed, 16 Dec 2026 11:22:34 GMT
+$ curl -s -w &#x27;\n%{http_code}\n&#x27; -X POST http://127.0.0.1:3000/products -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;barcode&quot;:&quot;4802000000051&quot;,&quot;name&quot;:&quot;Saba&quot;,&quot;price&quot;:&quot;80&quot;,&quot;vat&quot;:&quot;E&quot;}&#x27;
+product 4802000000051 already exists
+409
+$ curl -s -w &#x27;\n%{http_code}\n&#x27; -X POST http://127.0.0.1:3000/products -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;barcode&quot;:&quot;4801000000085&quot;,&quot;name&quot;:&quot;Polvoron&quot;,&quot;price&quot;:&quot;12.345&quot;,&quot;vat&quot;:&quot;V&quot;}&#x27;
+BadPrice(&quot;12.345&quot;)
+422
+$ curl -s -w &#x27;\n%{http_code}\n&#x27; -X POST http://127.0.0.1:3000/products -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;barcode&quot;:&quot;4801000000085&quot;,&quot;name&quot;:&quot;Polvoron&quot;}&#x27;
+Failed to deserialize the JSON body into the target type: missing field `price` at line 1 column 45
+422
+$ curl -s -w &#x27;\n%{http_code}\n&#x27; -X POST http://127.0.0.1:3000/products -d &#x27;barcode=4801000000085&#x27;
+Expected request with `Content-Type: application/json`
+415</code></pre>
+<p>The first three are ours: an unknown product, an existing one, an invalid price. The last two never reached our code. A body without a <code>price</code> field was refused by the <code>Json</code> extractor with 422 and serde's message; a form-encoded body was refused with 415 because it wasn't JSON. Those messages are honest, but they're plain text, written for developers, in a different shape from ours. <a href="index.html#ch4">Chapter 4</a> gives every error the same JSON shape.</p>
+
+<h2 class="sec" id="s2-6"><span class="n">2.6</span>Testing the router without a network</h2>
+<p>An Axum <code>Router</code> is a Tower service, so a test can call it directly with a request and read the response, with no port and no <code>curl</code>. <code>tower</code>'s <code>oneshot</code> does exactly that:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Sends one request to the router directly, with no network, and returns the status and body.</span>
+async <span class="k">fn</span> send(method: &amp;str, uri: &amp;str, json: Option&lt;&amp;str&gt;) -&gt; (StatusCode, String) {
+    <span class="k">let</span> state = AppState {
+        catalogue: Arc::new(RwLock::new(Catalogue::sample())),
+    };
+    <span class="k">let</span> <span class="k">mut</span> request = Request::builder().method(method).uri(uri);
+    <span class="k">if</span> json.is_some() {
+        request = request.header(<span class="s">&quot;content-type&quot;</span>, <span class="s">&quot;application/json&quot;</span>);
+    }
+    <span class="k">let</span> request = request
+        .body(Body::from(json.unwrap_or(<span class="s">&quot;&quot;</span>).to_string()))
+        .unwrap();
+    <span class="k">let</span> response = app(state).oneshot(request).await.unwrap();
+    <span class="k">let</span> status = response.status();
+    <span class="k">let</span> body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+<span class="m">#[tokio::test]</span>
+async <span class="k">fn</span> routes_answer_with_the_right_status() {
+    <span class="m">assert_eq!</span>(
+        send(<span class="s">&quot;GET&quot;</span>, <span class="s">&quot;/products?q=COFFEE&quot;</span>, <span class="k">None</span>).await.0,
+        StatusCode::OK
+    );
+    <span class="m">assert_eq!</span>(
+        send(<span class="s">&quot;GET&quot;</span>, <span class="s">&quot;/products/0000000000000&quot;</span>, <span class="k">None</span>).await.0,
+        StatusCode::NOT_FOUND
+    );
+    <span class="k">let</span> banana = r#<span class="s">&quot;{&quot;</span>barcode<span class="s">&quot;:&quot;</span>4802000000051<span class="s">&quot;,&quot;</span>name<span class="s">&quot;:&quot;</span>Saba<span class="s">&quot;,&quot;</span>price<span class="s">&quot;:&quot;</span>80<span class="s">&quot;,&quot;</span>vat<span class="s">&quot;:&quot;</span>E<span class="s">&quot;}&quot;</span>#;
+    <span class="m">assert_eq!</span>(
+        send(<span class="s">&quot;POST&quot;</span>, <span class="s">&quot;/products&quot;</span>, <span class="k">Some</span>(banana)).await.0,
+        StatusCode::CONFLICT
+    );
+    <span class="k">let</span> (status, body) = send(
+        <span class="s">&quot;PUT&quot;</span>,
+        <span class="s">&quot;/products/4801000000016/price&quot;</span>,
+        <span class="k">Some</span>(r#<span class="s">&quot;{&quot;</span>price<span class="s">&quot;:&quot;</span>155<span class="s">&quot;}&quot;</span>#),
+    )
+    .await;
+    <span class="m">assert_eq!</span>(
+        (status, body.contains(r#<span class="s">&quot;&quot;</span>price<span class="s">&quot;:&quot;</span>155.00<span class="s">&quot;&quot;</span>#)),
+        (StatusCode::OK, <span class="k">true</span>)
+    );
+}</code></pre>
+<pre class="output"><code>$ cargo test -p back-office 2&gt;/dev/null | grep -E &quot;^test |^test result: ok. [1-9]&quot; | sort
+test catalogue::tests::amounts_go_over_the_wire_without_separators ... ok
+test catalogue::tests::every_field_is_checked_before_anything_changes ... ok
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test tests::routes_answer_with_the_right_status ... ok</code></pre>
+<p><a href="index.html#ch6">Chapter 6</a> builds on this for the whole service, including a real database.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">The router is the API's table of contents; extractors turn each request into typed values before your code runs; and money crosses the wire as text.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 2 · The product API</p>
+<p><strong>You'll</strong> create the back office and its product API. <strong>Time:</strong> about 40 minutes. The finished code is <code>rust/book3/ch02/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Create <code>crates/back-office</code></strong> with Axum, Tokio, serde and <code>pos-core</code>.</li>
+  <li><strong>Write <code>catalogue.rs</code></strong>: the types, the sample products, the queries and the checked changes, with the tests.</li>
+  <li><strong>Write the router and handlers</strong> in <code>lib.rs</code>, and <code>main.rs</code>.</li>
+  <li><strong>Run it</strong> (<code>cargo run -p back-office</code>) and repeat the session's requests.</li>
+  <li><strong>Add the router test</strong> with <code>tower</code>'s <code>oneshot</code>.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) <code>DELETE /products/{barcode}</code>, refusing products that have sales (you'll need Chapter 3 for that rule). (2) A <code>per_page</code> query parameter with a maximum of 100. (3) Return <code>404</code> with a JSON body instead of an empty one.</p>
+
+<h2 class="sec" id="s2-7"><span class="n">2.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 2.3 · Common mistakes with Axum routes and JSON</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Money as JSON numbers</td><td>clients read floats; centavos drift</td><td>strings, parsed into <code>Money</code></td></tr>
+<tr><td><code>Json</code> before another extractor</td><td>a compile error: the body extractor must come last</td><td>put <code>Json</code> last</td></tr>
+<tr><td>Holding a <code>std</code> lock across <code>.await</code></td><td>other requests stall, or the future isn't <code>Send</code></td><td>release it first, or use the database (Chapter 3)</td></tr>
+<tr><td>200 for everything</td><td>clients can't tell success from refusal</td><td>201, 404, 409, 422 where they fit</td></tr>
+<tr><td>Changing state before checking every field</td><td>half-applied changes</td><td>validate, then change</td></tr>
+<tr><td>Testing only with <code>curl</code></td><td>no regression tests</td><td>call the router with <code>oneshot</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum2">
+  <h2 id="sum2">Summary</h2>
+  <ul>
+    <li>An Axum router maps paths and methods to handlers; unknown paths get 404 and wrong methods 405.</li>
+    <li>Extractors (<code>Path</code>, <code>Query</code>, <code>Json</code>, <code>State</code>) build typed arguments from the request, and refuse bad requests with the right status.</li>
+    <li>Prices cross the wire as strings and become <code>Money</code> inside; the API's format has no thousands separator.</li>
+    <li>Shared state is <code>Arc&lt;RwLock&lt;…&gt;&gt;</code> for now, never held across an <code>.await</code>.</li>
+    <li>A router is a Tower service, so tests can call it directly.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Resource</dt><dd>A thing an API exposes, such as products, addressed by paths.</dd>
+    <dt>Route</dt><dd>A path pattern and the handlers for its methods.</dd>
+    <dt>Extractor</dt><dd>A type that builds a handler argument from the request.</dd>
+    <dt>Application state</dt><dd>Values shared by every handler, such as a database pool.</dd>
+    <dt>oneshot</dt><dd>Tower's way to send one request to a service and await its response, used in tests.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why are prices strings in the JSON? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Most JSON parsers, including browsers', read numbers as 64-bit floats, which can't hold every amount in centavos exactly. A string is parsed by the server into <code>Money</code>.</p></details>
+    </li>
+    <li>
+      <p>A request posts <code>{"barcode":"4801000000085","name":"Polvoron"}</code>. Which code refuses it, and with what status? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Axum's <code>Json</code> extractor, before the handler runs: serde can't build a <code>NewProduct</code> without <code>price</code> and <code>vat</code>, so it answers 422.</p></details>
+    </li>
+    <li>
+      <p>Why <code>RwLock</code> rather than <code>Mutex</code> for the catalogue? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Most requests only read the catalogue; an <code>RwLock</code> lets them read at the same time, and only a change waits for exclusive access.</p></details>
+    </li>
+    <li>
+      <p>Why does the API write <code>1150.00</code> when receipts print <code>1,150.00</code>? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>The API's reader is a program, which should be able to parse the amount without knowing about separators; the receipt's reader is a person, for whom the separator helps.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://docs.rs/axum/latest/axum/extract/index.html">axum::extract</a>: every extractor, and how to write your own.</li>
+    <li>RFC 9110, <a href="https://www.rfc-editor.org/rfc/rfc9110#name-status-codes">HTTP status codes</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="01-http.html">1 · HTTP in Rust: Tokio, hyper and Axum</a></div>
+  <div><span>Next</span><a href="index.html#ch3">3 · A database layer</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

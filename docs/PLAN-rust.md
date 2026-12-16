@@ -334,6 +334,10 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   chapter crate `rust/book3/ch01` (lib with request-line parser and response builder; servers in `src/bin/`, not
   examples, because rust_outputs runs examples to completion); sessions start a server in the background, use curl
   and nc, and kill it. `--check` ignores HTTP `date:` headers. Next: ch. 2, where the back office becomes one app.
+- Ch. 2 (routing): the back office is `rust/crates/back-office` (Axum 0.8; in-memory `Catalogue` behind
+  `Arc<RwLock>` until ch. 3), snapshotted per chapter like the till: `rust_snapshot.py book3-chNN` (MAIN map:
+  book2 → pos-till, book3 → back-office). Sessions start the server from `${CARGO_TARGET_DIR:-target}` (snapshot
+  workspaces build into the shared target). API amounts are written without separators (`api_amount`).
 
 ### How a Rust Workshop chapter is built
 
