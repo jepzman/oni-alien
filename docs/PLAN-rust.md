@@ -353,6 +353,12 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   all tests; green first run). Ch. 7 (tracing): `telemetry.rs` (tracing-subscriber text/JSON, Prometheus metrics by
   route pattern via `route_layer`), tower-http request ids and trace spans, `/health`, `/metrics`.
   **Stopped after Book 3 ch. 7 (end of Part I) on the owner's request (2026-12-16).** Next: Part II (ch. 8, Wasm).
+- **2026-12-16: Part II started** (owner: "Resume book 3", then "Stop before part 3": write chapters 8–13 only).
+  Ch. 8 (Wasm): chapter crate `rust/book3/ch08` (`cdylib` + `rlib` on `pos-core`, `extern "C"` exports, a `shop.log`
+  import compiled only on wasm32), `js/run.mjs` loads it in Node with the bare `WebAssembly` API. Needs
+  `rustup target add wasm32-unknown-unknown` and `cargo install wasm-tools` (1.264). Workspace profile `wasm-small`
+  (opt-level "s": "z" measured larger, 42 KB vs 31 KB). The native test reads `Cargo.toml` (tests run on Windows
+  and macOS in till.yml, so no `/etc/...` paths).
 
 ### How a Rust Workshop chapter is built
 
