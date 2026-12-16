@@ -111,7 +111,7 @@ pub async fn insert(pool: &PgPool, p: ValidProduct) -> Result<Product, Failure> 
 // ANCHOR: set_price
 /// Changes a price and records the change, in one transaction: both happen, or neither does.
 pub async fn set_price(pool: &PgPool, barcode: &str, price: &str) -> Result<Product, Failure> {
-    let price = parse_price(price)?;
+    let price = parse_price(price).map_err(|e| Refused::Invalid(vec![e]))?;
     let mut tx = pool.begin().await?;
     // FOR UPDATE locks the row until commit, so two changes to one price can't interleave.
     let old = sqlx::query_scalar!(

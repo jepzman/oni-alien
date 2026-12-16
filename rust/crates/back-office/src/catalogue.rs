@@ -1,6 +1,8 @@
 //! The catalogue's types and rules: what the API sends and receives, and the checks every change must pass.
 //! The products themselves live in Postgres (chapter 3, db.rs).
 use pos_core::Money;
+
+pub use crate::errors::FieldError;
 use serde::{Deserialize, Serialize};
 
 // ANCHOR: types
@@ -36,15 +38,13 @@ pub fn api_amount(m: Money) -> String {
     )
 }
 
-/// Why the back office refused a change. Chapter 4 turns these into proper HTTP error responses.
+/// Why the back office refused a change.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
-    NotABarcode(String),
-    NoName,
-    BadPrice(String),
-    BadVat(char),
-    AlreadyExists(String),
     NoSuchProduct(String),
+    AlreadyExists(String),
+    /// Every field that failed, not just the first: a client fixes them all in one go.
+    Invalid(Vec<FieldError>),
 }
 
 // ANCHOR: valid
@@ -57,33 +57,61 @@ pub struct ValidProduct {
     pub vat: char,
 }
 
-/// Checks every field of a new product, before anything is written.
+/// Checks every field of a new product, collecting every problem, before anything is written.
 pub fn validate(new: NewProduct) -> Result<ValidProduct, Refused> {
+    let mut errors = Vec::new();
+    let mut problem = |field, message: &str| {
+        errors.push(FieldError {
+            field,
+            message: message.to_string(),
+        })
+    };
     let barcode = new.barcode.trim().to_string();
     if barcode.len() != 13 || !barcode.chars().all(|c| c.is_ascii_digit()) {
-        return Err(Refused::NotABarcode(barcode));
+        problem("barcode", "must be 13 digits");
     }
     let name = new.name.trim().to_string();
     if name.is_empty() {
-        return Err(Refused::NoName);
+        problem("name", "must not be empty");
+    } else if name.chars().count() > 80 {
+        problem(
+            "name",
+            "must be at most 80 characters, to fit a receipt line",
+        );
     }
-    let price = parse_price(&new.price)?;
+    let price = parse_price(&new.price);
+    if let Err(e) = &price {
+        problem("price", &e.message);
+    }
     if !matches!(new.vat, 'V' | 'E' | 'Z') {
-        return Err(Refused::BadVat(new.vat));
+        problem(
+            "vat",
+            "must be V (VATable), E (VAT-exempt) or Z (zero-rated)",
+        );
     }
-    Ok(ValidProduct {
-        barcode,
-        name,
-        price,
-        vat: new.vat,
-    })
+    match price {
+        Ok(price) if errors.is_empty() => Ok(ValidProduct {
+            barcode,
+            name,
+            price,
+            vat: new.vat,
+        }),
+        _ => Err(Refused::Invalid(errors)),
+    }
 }
 
 /// A price from the API: pesos and centavos as text, never negative.
-pub fn parse_price(text: &str) -> Result<Money, Refused> {
+pub fn parse_price(text: &str) -> Result<Money, FieldError> {
     match Money::parse(text) {
         Ok(price) if price >= Money::ZERO => Ok(price),
-        _ => Err(Refused::BadPrice(text.to_string())),
+        Ok(_) => Err(FieldError {
+            field: "price",
+            message: "must not be negative".into(),
+        }),
+        Err(_) => Err(FieldError {
+            field: "price",
+            message: format!("{text:?} is not an amount like 150 or 150.50"),
+        }),
     }
 }
 // ANCHOR_END: valid
@@ -110,30 +138,28 @@ mod tests {
     }
 
     #[test]
-    fn every_field_is_checked() {
-        let new = |barcode: &str, price: &str, vat| NewProduct {
+    fn every_problem_is_reported_at_once() {
+        let new = |barcode: &str, name: &str, price: &str, vat| NewProduct {
             barcode: barcode.into(),
-            name: " Polvoron ".into(),
+            name: name.into(),
             price: price.into(),
             vat,
         };
+        let fields = |r: Result<ValidProduct, Refused>| match r {
+            Err(Refused::Invalid(errors)) => {
+                errors.into_iter().map(|e| e.field).collect::<Vec<_>>()
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        };
         assert_eq!(
-            validate(new("48010", "12", 'V')),
-            Err(Refused::NotABarcode("48010".into()))
+            fields(validate(new("48010", " ", "12.345", 'X'))),
+            ["barcode", "name", "price", "vat"]
         );
         assert_eq!(
-            validate(new("4801000000085", "12.345", 'V')),
-            Err(Refused::BadPrice("12.345".into()))
+            fields(validate(new("4801000000085", "Polvoron", "-12", 'V'))),
+            ["price"]
         );
-        assert_eq!(
-            validate(new("4801000000085", "-12", 'V')),
-            Err(Refused::BadPrice("-12".into()))
-        );
-        assert_eq!(
-            validate(new("4801000000085", "12", 'X')),
-            Err(Refused::BadVat('X'))
-        );
-        let ok = validate(new("4801000000085", "12", 'V')).unwrap();
+        let ok = validate(new("4801000000085", " Polvoron ", "12", 'V')).unwrap();
         assert_eq!((ok.name.as_str(), ok.price), ("Polvoron", Money::pesos(12)));
     }
     // ANCHOR_END: tests

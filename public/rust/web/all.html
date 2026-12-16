@@ -278,7 +278,7 @@ $ curl -si http://127.0.0.1:3003/menu
 HTTP/1.1 404 Not Found
 content-length: 0
 date: Wed, 16 Dec 2026 09:12:38 GMT</code></pre>
-<p>The two successful answers are identical apart from the port they came from, and both carry the <code>date</code> header the hand-written server forgot. The last request shows Axum's default for an unknown path: a 404 with an empty body. <a href="index.html#ch4">Chapter 4</a> gives the back office better error responses.</p>
+<p>The two successful answers are identical apart from the port they came from, and both carry the <code>date</code> header the hand-written server forgot. The last request shows Axum's default for an unknown path: a 404 with an empty body. <a href="#chapter-04-errors">Chapter 4</a> gives the back office better error responses.</p>
 <aside class="side"><b>Tower</b>Axum handlers and middleware are Tower services, the same <code>Service</code> trait hyper uses. That's why timeouts, compression, tracing and request limits come as ready-made layers from <code>tower-http</code> (<a href="index.html#ch7">Chapter 7</a>), and work with any Tower-based server.</aside>
 
 <h2 class="sec" id="s1-5"><span class="n">1.5</span>Which layer, when</h2>
@@ -640,7 +640,7 @@ Failed to deserialize the JSON body into the target type: missing field `price` 
 $ curl -s -w &#x27;\n%{http_code}\n&#x27; -X POST http://127.0.0.1:3000/products -d &#x27;barcode=4801000000085&#x27;
 Expected request with `Content-Type: application/json`
 415</code></pre>
-<p>The first three are ours: an unknown product, an existing one, an invalid price. The last two never reached our code. A body without a <code>price</code> field was refused by the <code>Json</code> extractor with 422 and serde's message; a form-encoded body was refused with 415 because it wasn't JSON. Those messages are honest, but they're plain text, written for developers, in a different shape from ours. <a href="index.html#ch4">Chapter 4</a> gives every error the same JSON shape.</p>
+<p>The first three are ours: an unknown product, an existing one, an invalid price. The last two never reached our code. A body without a <code>price</code> field was refused by the <code>Json</code> extractor with 422 and serde's message; a form-encoded body was refused with 415 because it wasn't JSON. Those messages are honest, but they're plain text, written for developers, in a different shape from ours. <a href="#chapter-04-errors">Chapter 4</a> gives every error the same JSON shape.</p>
 
 <h2 class="sec" id="s2-6"><span class="n">2.6</span>Testing the router without a network</h2>
 <p>An Axum <code>Router</code> is a Tower service, so a test can call it directly with a request and read the response, with no port and no <code>curl</code>. <code>tower</code>'s <code>oneshot</code> does exactly that:</p>
@@ -1258,28 +1258,497 @@ test tests::products_round_trip_through_the_database ... ignored, needs Postgres
 
 
 </article>
+<article class="sheet chapter" id="chapter-04-errors">
+<header class="opener">
+  <p class="eyebrow">Part I · The server</p>
+  <p class="chno">4</p>
+  <h1>Errors, validation and API design</h1>
+  <p class="promise">So far the back office has answered failures in three different shapes: our plain-text lines, Axum's plain-text rejections, and empty 404s. A client program can't handle that reliably. This chapter gives every failure one JSON shape, the "problem details" of RFC 9457, through one error type that implements <code>IntoResponse</code>. Validation now reports every bad field at once. Axum's own rejections are reshaped to match, internal errors say nothing internal, and the API moves under <code>/v1</code> so it can change later without breaking the tills.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Write one error type that becomes the right HTTP response.</li><li>Return RFC 9457 problem details with field-level validation errors.</li><li>Replace Axum's rejection responses with your own.</li><li>Use <code>?</code> in handlers by converting every lower-level error.</li><li>Version an API and give unknown paths a proper answer.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-03-database">Chapter 3</a>. Book 1's <a href="../ground-up/09-errors.html">chapter 9</a> (errors and <code>From</code>).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes: one error shape</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch04/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">The tills will be the back office's main clients (<a href="../desktop/index.html">Book 2</a>'s Rust code, extended in Book 4), and the owner's browser the second. Both are programs. A program can't read "BadPrice(\"12.345\")"; it can read a status code, a type it recognises, and a list of fields to highlight.</p>
+
+<h2 class="sec" id="s4-1"><span class="n">4.1</span>One shape for every failure</h2>
+<p>RFC 9457 defines a small JSON object for HTTP errors, served as <code>application/problem+json</code>: a <code>type</code> that identifies the kind of problem, a human <code>title</code>, the <code>status</code>, and a <code>detail</code> about this occurrence. Extra fields are allowed; the back office adds <code>errors</code>, a list of fields that failed validation. One enum covers every failure the API can report, and its <code>IntoResponse</code> builds the response:</p>
+<p class="code-title"><span>crates/back-office/src/errors.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// One field that failed validation, by name, with a message a person can act on.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Eq, Serialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> FieldError {
+    <span class="k">pub</span> field: &amp;&#x27;<span class="k">static</span> str,
+    <span class="k">pub</span> message: String,
+}
+
+<span class="c">/// Everything the API can answer with instead of what was asked for.</span>
+<span class="m">#[derive(Debug)]</span>
+<span class="k">pub</span> <span class="k">enum</span> ApiError {
+    NotFound(String),
+    Conflict(String),
+    Invalid(Vec&lt;FieldError&gt;),
+    BadRequest(String),
+    UnsupportedMediaType,
+    Internal,
+}
+
+<span class="c">/// The body of every error response: RFC 9457 problem details, plus `errors` for validation.</span>
+<span class="m">#[derive(Serialize)]</span>
+<span class="k">struct</span> Problem {
+    <span class="m">#[serde(rename = &quot;type&quot;)]</span>
+    kind: &amp;&#x27;<span class="k">static</span> str,
+    title: &amp;&#x27;<span class="k">static</span> str,
+    status: u16,
+    detail: String,
+    <span class="m">#[serde(skip_serializing_if = &quot;Vec::is_empty&quot;)]</span>
+    errors: Vec&lt;FieldError&gt;,
+}
+
+<span class="k">impl</span> IntoResponse <span class="k">for</span> ApiError {
+    <span class="k">fn</span> into_response(<span class="k">self</span>) -&gt; Response {
+        <span class="k">use</span> ApiError::*;
+        <span class="k">let</span> (status, kind, title, detail, errors) = <span class="k">match</span> <span class="k">self</span> {
+            NotFound(detail) =&gt; (
+                StatusCode::NOT_FOUND,
+                <span class="s">&quot;/problems/not-found&quot;</span>,
+                <span class="s">&quot;Not found&quot;</span>,
+                detail,
+                <span class="m">vec!</span>[],
+            ),
+            Conflict(detail) =&gt; (
+                StatusCode::CONFLICT,
+                <span class="s">&quot;/problems/conflict&quot;</span>,
+                <span class="s">&quot;Already exists&quot;</span>,
+                detail,
+                <span class="m">vec!</span>[],
+            ),
+            Invalid(errors) =&gt; {
+                <span class="k">let</span> detail = <span class="m">format!</span>(<span class="s">&quot;{} field(s) need attention&quot;</span>, errors.len());
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    <span class="s">&quot;/problems/invalid&quot;</span>,
+                    <span class="s">&quot;Invalid request&quot;</span>,
+                    detail,
+                    errors,
+                )
+            }
+            BadRequest(detail) =&gt; (
+                StatusCode::BAD_REQUEST,
+                <span class="s">&quot;/problems/bad-request&quot;</span>,
+                <span class="s">&quot;Malformed request&quot;</span>,
+                detail,
+                <span class="m">vec!</span>[],
+            ),
+            UnsupportedMediaType =&gt; {
+                <span class="k">let</span> detail = <span class="s">&quot;send JSON, with content-type: application/json&quot;</span>.to_string();
+                (
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    <span class="s">&quot;/problems/unsupported-media-type&quot;</span>,
+                    <span class="s">&quot;Not JSON&quot;</span>,
+                    detail,
+                    <span class="m">vec!</span>[],
+                )
+            }
+            <span class="c">// The details stay in the server&#x27;s log; the client learns only that it wasn&#x27;t their fault.</span>
+            Internal =&gt; (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                <span class="s">&quot;/problems/internal&quot;</span>,
+                <span class="s">&quot;Server error&quot;</span>,
+                <span class="s">&quot;please try again&quot;</span>.into(),
+                <span class="m">vec!</span>[],
+            ),
+        };
+        <span class="k">let</span> body = Problem {
+            kind,
+            title,
+            status: status.as_u16(),
+            detail,
+            errors,
+        };
+        (
+            status,
+            [(header::CONTENT_TYPE, <span class="s">&quot;application/problem+json&quot;</span>)],
+            axum::Json(body),
+        )
+            .into_response()
+    }
+}</code></pre>
+<p>Look at <code>Internal</code>. A database error says nothing about the database to the client: not the SQL, not the constraint, not the server's address. Those details go to the server's log, where the people who can fix it will look, and the client hears only that the fault was on the server's side. Error messages are an easy place to leak how a system is built.</p>
+
+<h2 class="sec" id="s4-2"><span class="n">4.2</span>Every problem at once</h2>
+<p>Chapter 2's validation stopped at the first bad field. A form with four mistakes then takes four round trips to fix. Validation now collects every problem, each with the field's name and a message a person can act on:</p>
+<p class="code-title"><span>crates/back-office/src/catalogue.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A product that passed every check, ready for the database: the price is `Money` now, not text.</span>
+<span class="m">#[derive(Debug, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> ValidProduct {
+    <span class="k">pub</span> barcode: String,
+    <span class="k">pub</span> name: String,
+    <span class="k">pub</span> price: Money,
+    <span class="k">pub</span> vat: char,
+}
+
+<span class="c">/// Checks every field of a new product, collecting every problem, before anything is written.</span>
+<span class="k">pub</span> <span class="k">fn</span> validate(new: NewProduct) -&gt; Result&lt;ValidProduct, Refused&gt; {
+    <span class="k">let</span> <span class="k">mut</span> errors = Vec::new();
+    <span class="k">let</span> <span class="k">mut</span> problem = |field, message: &amp;str| {
+        errors.push(FieldError {
+            field,
+            message: message.to_string(),
+        })
+    };
+    <span class="k">let</span> barcode = new.barcode.trim().to_string();
+    <span class="k">if</span> barcode.len() != 13 || !barcode.chars().all(|c| c.is_ascii_digit()) {
+        problem(<span class="s">&quot;barcode&quot;</span>, <span class="s">&quot;must be 13 digits&quot;</span>);
+    }
+    <span class="k">let</span> name = new.name.trim().to_string();
+    <span class="k">if</span> name.is_empty() {
+        problem(<span class="s">&quot;name&quot;</span>, <span class="s">&quot;must not be empty&quot;</span>);
+    } <span class="k">else</span> <span class="k">if</span> name.chars().count() &gt; 80 {
+        problem(
+            <span class="s">&quot;name&quot;</span>,
+            <span class="s">&quot;must be at most 80 characters, to fit a receipt line&quot;</span>,
+        );
+    }
+    <span class="k">let</span> price = parse_price(&amp;new.price);
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Err</span>(e) = &amp;price {
+        problem(<span class="s">&quot;price&quot;</span>, &amp;e.message);
+    }
+    <span class="k">if</span> !<span class="m">matches!</span>(new.vat, &#x27;V&#x27; | &#x27;E&#x27; | &#x27;Z&#x27;) {
+        problem(
+            <span class="s">&quot;vat&quot;</span>,
+            <span class="s">&quot;must be V (VATable), E (VAT-exempt) or Z (zero-rated)&quot;</span>,
+        );
+    }
+    <span class="k">match</span> price {
+        <span class="k">Ok</span>(price) <span class="k">if</span> errors.is_empty() =&gt; <span class="k">Ok</span>(ValidProduct {
+            barcode,
+            name,
+            price,
+            vat: new.vat,
+        }),
+        _ =&gt; <span class="k">Err</span>(Refused::Invalid(errors)),
+    }
+}
+
+<span class="c">/// A price from the API: pesos and centavos as text, never negative.</span>
+<span class="k">pub</span> <span class="k">fn</span> parse_price(text: &amp;str) -&gt; Result&lt;Money, FieldError&gt; {
+    <span class="k">match</span> Money::parse(text) {
+        <span class="k">Ok</span>(price) <span class="k">if</span> price &gt;= Money::ZERO =&gt; <span class="k">Ok</span>(price),
+        <span class="k">Ok</span>(_) =&gt; <span class="k">Err</span>(FieldError {
+            field: <span class="s">&quot;price&quot;</span>,
+            message: <span class="s">&quot;must not be negative&quot;</span>.into(),
+        }),
+        <span class="k">Err</span>(_) =&gt; <span class="k">Err</span>(FieldError {
+            field: <span class="s">&quot;price&quot;</span>,
+            message: <span class="m">format!</span>(<span class="s">&quot;{text:?} is not an amount like 150 or 150.50&quot;</span>),
+        }),
+    }
+}</code></pre>
+<p>The name also gained a limit, 80 characters, because a product's name is printed on receipts (Book 2, <a href="../desktop/12-invoice.html">chapter 12</a>): validation is where a business rule like that belongs, close to the data it protects.</p>
+
+<h2 class="sec" id="s4-3"><span class="n">4.3</span><code>?</code> all the way down</h2>
+<p>With <code>From</code> conversions from the database layer's <code>Failure</code> and the catalogue's <code>Refused</code> into <code>ApiError</code>, every handler can use <code>?</code>, and each line of a handler says only what it does (Book 1, <a href="../ground-up/09-errors.html">chapter 9</a>):</p>
+<p class="code-title"><span>crates/back-office/src/errors.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">impl</span> From&lt;Failure&gt; <span class="k">for</span> ApiError {
+    <span class="k">fn</span> from(failure: Failure) -&gt; ApiError {
+        <span class="k">match</span> failure {
+            Failure::Refused(r) =&gt; r.into(),
+            Failure::Database(e) =&gt; {
+                <span class="m">eprintln!</span>(<span class="s">&quot;database error: {e}&quot;</span>); <span class="c">// chapter 7 turns this into a traced, structured log</span>
+                ApiError::Internal
+            }
+        }
+    }
+}
+
+<span class="k">impl</span> From&lt;Refused&gt; <span class="k">for</span> ApiError {
+    <span class="k">fn</span> from(refused: Refused) -&gt; ApiError {
+        <span class="k">match</span> refused {
+            Refused::NoSuchProduct(b) =&gt; ApiError::NotFound(<span class="m">format!</span>(<span class="s">&quot;there is no product {b}&quot;</span>)),
+            Refused::AlreadyExists(b) =&gt; ApiError::Conflict(<span class="m">format!</span>(<span class="s">&quot;product {b} already exists&quot;</span>)),
+            Refused::Invalid(errors) =&gt; ApiError::Invalid(errors),
+        }
+    }
+}</code></pre>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">type</span> Answer&lt;T&gt; = Result&lt;T, ApiError&gt;;
+
+async <span class="k">fn</span> list_products(
+    State(state): State&lt;AppState&gt;,
+    Query(query): Query&lt;ListQuery&gt;,
+) -&gt; Answer&lt;Json&lt;Vec&lt;Product&gt;&gt;&gt; {
+    <span class="k">Ok</span>(Json(
+        db::list(&amp;state.pool, query.q.as_deref(), query.page, 20).await?,
+    ))
+}
+
+async <span class="k">fn</span> get_product(
+    State(state): State&lt;AppState&gt;,
+    Path(barcode): Path&lt;String&gt;,
+) -&gt; Answer&lt;Json&lt;Product&gt;&gt; {
+    <span class="k">let</span> product = db::get(&amp;state.pool, &amp;barcode).await?;
+    product
+        .map(Json)
+        .ok_or_else(|| Refused::NoSuchProduct(barcode).into())
+}
+
+async <span class="k">fn</span> add_product(
+    State(state): State&lt;AppState&gt;,
+    AppJson(new): AppJson&lt;NewProduct&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;Product&gt;)&gt; {
+    <span class="k">let</span> valid = validate(new)?;
+    <span class="k">Ok</span>((
+        StatusCode::CREATED,
+        Json(db::insert(&amp;state.pool, valid).await?),
+    ))
+}
+
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> NewPrice {
+    price: String,
+}
+
+async <span class="k">fn</span> set_price(
+    State(state): State&lt;AppState&gt;,
+    Path(barcode): Path&lt;String&gt;,
+    AppJson(body): AppJson&lt;NewPrice&gt;,
+) -&gt; Answer&lt;Json&lt;Product&gt;&gt; {
+    <span class="k">Ok</span>(Json(
+        db::set_price(&amp;state.pool, &amp;barcode, &amp;body.price).await?,
+    ))
+}</code></pre>
+<h2 class="sec" id="s4-4"><span class="n">4.4</span>Axum's rejections, reshaped</h2>
+<p>Requests that fail inside an extractor never reach a handler: Axum answers them with its own plain-text rejections, which is what Chapter 2's last two requests showed. Axum's <code>FromRequest</code> derive makes a wrapper around <code>Json</code> whose rejection is our <code>ApiError</code>, so those failures get the same shape. Handlers take <code>AppJson&lt;T&gt;</code> instead of <code>Json&lt;T&gt;</code>:</p>
+<p class="code-title"><span>crates/back-office/src/errors.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Axum&#x27;s `Json`, with its rejections reshaped into problem details. Handlers take `AppJson&lt;T&gt;` instead.</span>
+<span class="m">#[derive(FromRequest)]</span>
+<span class="m">#[from_request(via(axum::Json), rejection(ApiError))]</span>
+<span class="k">pub</span> <span class="k">struct</span> AppJson&lt;T&gt;(<span class="k">pub</span> T);
+
+<span class="k">impl</span> From&lt;JsonRejection&gt; <span class="k">for</span> ApiError {
+    <span class="k">fn</span> from(rejection: JsonRejection) -&gt; ApiError {
+        <span class="k">match</span> rejection {
+            JsonRejection::MissingJsonContentType(_) =&gt; ApiError::UnsupportedMediaType,
+            <span class="c">// A body of the wrong shape: serde&#x27;s message names the field, which is what a client needs.</span>
+            JsonRejection::JsonDataError(e) =&gt; ApiError::Invalid(<span class="m">vec!</span>[FieldError {
+                field: <span class="s">&quot;body&quot;</span>,
+                message: e.body_text(),
+            }]),
+            other =&gt; ApiError::BadRequest(other.body_text()),
+        }
+    }
+}</code></pre>
+<h2 class="sec" id="s4-5"><span class="n">4.5</span>Versions and unknown paths</h2>
+<p>The tills will be installed in shops and updated at the end of a day (Book 2, <a href="../desktop/19-auto-update.html">chapter 19</a>), so for a while old and new tills will call the same back office. Putting the API under <code>/v1</code> leaves room for a <code>/v2</code> beside it when a change can't be made compatibly, with <code>/v1</code> kept until the last old till is updated. Anything outside the API's routes gets a problem-details 404 from a fallback:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The whole API, under `/v1`: every route and its handler, and a JSON 404 for any other path.</span>
+<span class="k">pub</span> <span class="k">fn</span> app(state: AppState) -&gt; Router {
+    <span class="k">let</span> v1 = Router::new()
+        .route(<span class="s">&quot;/products&quot;</span>, get(list_products).post(add_product))
+        .route(<span class="s">&quot;/products/{barcode}&quot;</span>, get(get_product))
+        .route(<span class="s">&quot;/products/{barcode}/price&quot;</span>, put(set_price));
+    Router::new()
+        .nest(<span class="s">&quot;/v1&quot;</span>, v1)
+        .fallback(|| async { ApiError::NotFound(<span class="s">&quot;no such endpoint&quot;</span>.into()) })
+        .with_state(state)
+}</code></pre>
+<p>Most changes don't need a new version: adding an optional field or a new endpoint breaks no client. Removing or renaming a field, changing a type, or changing what a status means does. Prices as strings (<a href="#chapter-02-routing">Chapter 2</a>) were partly this: a choice that would be painful to change later.</p>
+
+<h2 class="sec" id="s4-6"><span class="n">4.6</span>Trying it</h2>
+<p>The same mistakes as before, sent to the new back office:</p>
+<pre class="output"><code>$ curl -si -X POST http://127.0.0.1:3000/v1/products -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;barcode&quot;:&quot;48010&quot;,&quot;name&quot;:&quot; &quot;,&quot;price&quot;:&quot;12.345&quot;,&quot;vat&quot;:&quot;X&quot;}&#x27;
+HTTP/1.1 422 Unprocessable Entity
+content-type: application/problem+json
+content-length: 371
+date: Wed, 16 Dec 2026 11:52:07 GMT
+
+{&quot;type&quot;:&quot;/problems/invalid&quot;,&quot;title&quot;:&quot;Invalid request&quot;,&quot;status&quot;:422,&quot;detail&quot;:&quot;4 field(s) need attention&quot;,&quot;errors&quot;:[{&quot;field&quot;:&quot;barcode&quot;,&quot;message&quot;:&quot;must be 13 digits&quot;},{&quot;field&quot;:&quot;name&quot;,&quot;message&quot;:&quot;must not be empty&quot;},{&quot;field&quot;:&quot;price&quot;,&quot;message&quot;:&quot;\&quot;12.345\&quot; is not an amount like 150 or 150.50&quot;},{&quot;field&quot;:&quot;vat&quot;,&quot;message&quot;:&quot;must be V (VATable), E (VAT-exempt) or Z (zero-rated)&quot;}]}
+$ curl -s -X POST http://127.0.0.1:3000/v1/products -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;barcode&quot;:&quot;4801000000085&quot;,&quot;name&quot;:&quot;Polvoron&quot;}&#x27; | jq -c .
+{&quot;type&quot;:&quot;/problems/invalid&quot;,&quot;title&quot;:&quot;Invalid request&quot;,&quot;status&quot;:422,&quot;detail&quot;:&quot;1 field(s) need attention&quot;,&quot;errors&quot;:[{&quot;field&quot;:&quot;body&quot;,&quot;message&quot;:&quot;Failed to deserialize the JSON body into the target type: missing field `price` at line 1 column 45&quot;}]}
+$ curl -s -X POST http://127.0.0.1:3000/v1/products -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;barcode&quot; &quot;4801000000085&quot;}&#x27; | jq -c .
+{&quot;type&quot;:&quot;/problems/bad-request&quot;,&quot;title&quot;:&quot;Malformed request&quot;,&quot;status&quot;:400,&quot;detail&quot;:&quot;Failed to parse the request body as JSON: expected `:` at line 1 column 12&quot;}
+$ curl -s -X POST http://127.0.0.1:3000/v1/products -d &#x27;barcode=4801000000085&#x27; | jq -c .
+{&quot;type&quot;:&quot;/problems/unsupported-media-type&quot;,&quot;title&quot;:&quot;Not JSON&quot;,&quot;status&quot;:415,&quot;detail&quot;:&quot;send JSON, with content-type: application/json&quot;}
+$ curl -s -X POST http://127.0.0.1:3000/v1/products -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;barcode&quot;:&quot;4802000000051&quot;,&quot;name&quot;:&quot;Saba&quot;,&quot;price&quot;:&quot;80&quot;,&quot;vat&quot;:&quot;E&quot;}&#x27; | jq -c .
+{&quot;type&quot;:&quot;/problems/conflict&quot;,&quot;title&quot;:&quot;Already exists&quot;,&quot;status&quot;:409,&quot;detail&quot;:&quot;product 4802000000051 already exists&quot;}
+$ curl -s http://127.0.0.1:3000/v1/products/4809999999999 | jq -c .
+{&quot;type&quot;:&quot;/problems/not-found&quot;,&quot;title&quot;:&quot;Not found&quot;,&quot;status&quot;:404,&quot;detail&quot;:&quot;there is no product 4809999999999&quot;}
+$ curl -s http://127.0.0.1:3000/products | jq -c .
+{&quot;type&quot;:&quot;/problems/not-found&quot;,&quot;title&quot;:&quot;Not found&quot;,&quot;status&quot;:404,&quot;detail&quot;:&quot;no such endpoint&quot;}
+$ curl -s http://127.0.0.1:3000/v1/products/4801000000016 | jq -c .
+{&quot;barcode&quot;:&quot;4801000000016&quot;,&quot;name&quot;:&quot;Cappuccino 12 oz&quot;,&quot;price&quot;:&quot;150.00&quot;,&quot;vat&quot;:&quot;V&quot;}</code></pre>
+<p>Every failure is now JSON with a <code>type</code> a program can match on. The first answer lists all four bad fields. The ones Axum caught (a missing field, broken JSON, a form body) have the same shape as ours, and so does a path outside the API.</p>
+<p>The test sends the requests that fail before the database, so it needs no database: its pool is created with <code>connect_lazy</code>, which connects only when first used, and here it never is.</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Requests refused before the database is reached, so a pool that never connects will do.</span>
+<span class="m">#[tokio::test]</span>
+async <span class="k">fn</span> every_error_has_the_same_shape() {
+    <span class="k">let</span> pool = PgPool::connect_lazy(<span class="s">&quot;postgres://nobody@localhost/never-used&quot;</span>).unwrap();
+    <span class="k">let</span> problem = |body: &amp;str| serde_json::from_str::&lt;serde_json::Value&gt;(body).unwrap();
+
+    <span class="k">let</span> (status, body) = send(&amp;pool, <span class="s">&quot;GET&quot;</span>, <span class="s">&quot;/products&quot;</span>, <span class="k">None</span>).await; <span class="c">// no /v1</span>
+    <span class="m">assert_eq!</span>(
+        (status, problem(&amp;body)[<span class="s">&quot;type&quot;</span>].as_str()),
+        (StatusCode::NOT_FOUND, <span class="k">Some</span>(<span class="s">&quot;/problems/not-found&quot;</span>))
+    );
+
+    <span class="k">let</span> bad = r#<span class="s">&quot;{&quot;</span>barcode<span class="s">&quot;:&quot;</span>48010<span class="s">&quot;,&quot;</span>name<span class="s">&quot;:&quot;</span> <span class="s">&quot;,&quot;</span>price<span class="s">&quot;:&quot;</span>12.345<span class="s">&quot;,&quot;</span>vat<span class="s">&quot;:&quot;</span>X<span class="s">&quot;}&quot;</span>#;
+    <span class="k">let</span> (status, body) = send(&amp;pool, <span class="s">&quot;POST&quot;</span>, <span class="s">&quot;/v1/products&quot;</span>, <span class="k">Some</span>(bad)).await;
+    <span class="k">let</span> fields: Vec&lt;_&gt; = problem(&amp;body)[<span class="s">&quot;errors&quot;</span>]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e[<span class="s">&quot;field&quot;</span>].clone())
+        .collect();
+    <span class="m">assert_eq!</span>(
+        (status, fields.len()),
+        (StatusCode::UNPROCESSABLE_ENTITY, 4)
+    );
+
+    <span class="k">let</span> (status, body) =
+        send(&amp;pool, <span class="s">&quot;POST&quot;</span>, <span class="s">&quot;/v1/products&quot;</span>, <span class="k">Some</span>(r#<span class="s">&quot;{&quot;</span>barcode<span class="s">&quot; &quot;</span>4801<span class="s">&quot;}&quot;</span>#)).await;
+    <span class="m">assert_eq!</span>(
+        (status, problem(&amp;body)[<span class="s">&quot;status&quot;</span>].as_u64()),
+        (StatusCode::BAD_REQUEST, <span class="k">Some</span>(400))
+    );
+}</code></pre>
+<pre class="output"><code>$ cargo test -p back-office 2&gt;/dev/null | grep -E &quot;^test |^test result: ok. [1-9]&quot; | sort
+test catalogue::tests::amounts_go_over_the_wire_without_separators ... ok
+test catalogue::tests::every_problem_is_reported_at_once ... ok
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test tests::a_search_for_a_wildcard_finds_only_that_character ... ignored, needs Postgres: set DATABASE_URL and pass --include-ignored
+test tests::every_error_has_the_same_shape ... ok
+test tests::products_round_trip_through_the_database ... ignored, needs Postgres: set DATABASE_URL and pass --include-ignored</code></pre>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">An API's errors are part of its design: one shape, the right status, every problem at once, and nothing about the server's insides.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 4 · One error shape</p>
+<p><strong>You'll</strong> make every failure a problem-details response. <strong>Time:</strong> about 40 minutes. The finished code is <code>rust/book3/ch04/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add <code>errors.rs</code></strong>: <code>FieldError</code>, <code>ApiError</code> and its <code>IntoResponse</code>; enable Axum's <code>macros</code> feature for <code>AppJson</code>.</li>
+  <li><strong>Make validation collect</strong> every problem, and reduce <code>Refused</code> to three cases.</li>
+  <li><strong>Rewrite the handlers</strong> with <code>?</code> and <code>AppJson</code>; nest the routes under <code>/v1</code> and add the fallback.</li>
+  <li><strong>Add the test</strong> with a lazy pool, and run the session's requests by hand.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Make the problem <code>type</code> URIs real: serve a short page for each at <code>/problems/…</code>. (2) Turn a Postgres <code>CHECK</code> violation into a 422 naming the column. (3) Add a request size limit with <code>tower-http</code>'s <code>RequestBodyLimitLayer</code>, and see which problem a huge body gets.</p>
+
+<h2 class="sec" id="s4-7"><span class="n">4.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 4.1 · Common mistakes with API errors</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Database errors in the response</td><td>schema, queries and addresses leak</td><td>a generic 500 to the client, details in the log</td></tr>
+<tr><td>Stopping at the first invalid field</td><td>clients fix one mistake per round trip</td><td>collect every problem</td></tr>
+<tr><td>Errors in several shapes</td><td>clients parse each differently, or not at all</td><td>one type, one <code>IntoResponse</code></td></tr>
+<tr><td>Leaving Axum's rejections as they are</td><td>plain-text errors among JSON ones</td><td>a <code>FromRequest</code> wrapper with your rejection</td></tr>
+<tr><td>Breaking changes without a new version</td><td>tills in the field stop working</td><td>add compatibly, or add <code>/v2</code> beside <code>/v1</code></td></tr>
+<tr><td>200 with <code>{"error": …}</code></td><td>clients and proxies think it worked</td><td>the right status code</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum4">
+  <h2 id="sum4">Summary</h2>
+  <ul>
+    <li><code>ApiError</code> covers every failure and renders it as RFC 9457 problem details with the right status.</li>
+    <li>Validation reports every bad field, by name, with a message a person can act on.</li>
+    <li><code>From</code> conversions let handlers use <code>?</code>; internal errors are logged, not shown.</li>
+    <li>A <code>FromRequest</code> wrapper gives Axum's rejections the same shape.</li>
+    <li>The API lives under <code>/v1</code>; unknown paths get a problem-details 404.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Problem details</dt><dd>RFC 9457's JSON format for HTTP errors, served as <code>application/problem+json</code>.</dd>
+    <dt>Rejection</dt><dd>Axum's response when an extractor can't build its value from the request.</dd>
+    <dt>Fallback</dt><dd>The handler a router uses for requests that match no route.</dd>
+    <dt>Breaking change</dt><dd>A change to an API that makes existing clients fail.</dd>
+    <dt>Lazy pool</dt><dd>A connection pool that connects only when a query first needs it.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does a database error become a 500 with "please try again" and nothing more? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The client can't fix it, and the details (SQL, constraint names, hosts) would tell an attacker about the system. They're logged on the server, where they're useful.</p></details>
+    </li>
+    <li>
+      <p>Which part of the code answers a POST with a form body, and how does it end up as problem details? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The <code>AppJson</code> extractor, through Axum's <code>Json</code>: it rejects with <code>MissingJsonContentType</code>, which our <code>From&lt;JsonRejection&gt;</code> turns into <code>ApiError::UnsupportedMediaType</code>, a 415.</p></details>
+    </li>
+    <li>
+      <p>The back office adds an optional <code>discountable</code> field to products. Does that need <code>/v2</code>? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>No: old clients ignore a field they don't know, and sending it is optional. A new version is needed only for changes that break existing clients.</p></details>
+    </li>
+    <li>
+      <p>Why could the test build an app with a pool that never connects? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Every request in it fails before reaching the database (routing, extraction, validation), and <code>connect_lazy</code> only connects on first use.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>RFC 9457, <a href="https://www.rfc-editor.org/rfc/rfc9457">Problem Details for HTTP APIs</a>.</li>
+    <li><a href="https://docs.rs/axum/latest/axum/extract/index.html#customizing-extractor-responses">Customizing extractor responses</a> in Axum's documentation.</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 17 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 22 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
-<p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-C">C</a> · <a href="#gloss-E">E</a> · <a href="#gloss-H">H</a> · <a href="#gloss-M">M</a> · <a href="#gloss-O">O</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-U">U</a></p>
+<p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-H">H</a> · <a href="#gloss-L">L</a> · <a href="#gloss-M">M</a> · <a href="#gloss-O">O</a> · <a href="#gloss-P">P</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-U">U</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
 <dl class="terms"><dt>Application state</dt><dd>Values shared by every handler, such as a database pool. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Axum</dt><dd>A web framework from the Tokio project, built on hyper and Tower. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd></dl>
+<h2 class="sec" id="gloss-B"><span class="n"></span>B</h2>
+<dl class="terms"><dt>Breaking change</dt><dd>A change to an API that makes existing clients fail. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd></dl>
 <h2 class="sec" id="gloss-C"><span class="n"></span>C</h2>
 <dl class="terms"><dt>Compile-time checked query</dt><dd>A query whose SQL and types are verified against a database while the program compiles. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>Connection pool</dt><dd>A set of open database connections lent to queries as needed. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-E"><span class="n"></span>E</h2>
 <dl class="terms"><dt>Extractor</dt><dd>A type that builds a handler argument from the request. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd></dl>
+<h2 class="sec" id="gloss-F"><span class="n"></span>F</h2>
+<dl class="terms"><dt>Fallback</dt><dd>The handler a router uses for requests that match no route. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd></dl>
 <h2 class="sec" id="gloss-H"><span class="n"></span>H</h2>
 <dl class="terms"><dt>Handler</dt><dd>The function that answers one kind of request. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>hyper</dt><dd>Rust's low-level HTTP library, implementing HTTP/1 and HTTP/2. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd></dl>
+<h2 class="sec" id="gloss-L"><span class="n"></span>L</h2>
+<dl class="terms"><dt>Lazy pool</dt><dd>A connection pool that connects only when a query first needs it. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd></dl>
 <h2 class="sec" id="gloss-M"><span class="n"></span>M</h2>
 <dl class="terms"><dt>Migration</dt><dd>A versioned change to the database's schema, applied once and recorded. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-O"><span class="n"></span>O</h2>
 <dl class="terms"><dt>Offline mode (sqlx)</dt><dd>Building with saved query checks from <code>.sqlx/</code> instead of a live database. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>oneshot</dt><dd>Tower's way to send one request to a service and await its response, used in tests. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd></dl>
+<h2 class="sec" id="gloss-P"><span class="n"></span>P</h2>
+<dl class="terms"><dt>Problem details</dt><dd>RFC 9457's JSON format for HTTP errors, served as <code>application/problem+json</code>. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd></dl>
 <h2 class="sec" id="gloss-R"><span class="n"></span>R</h2>
-<dl class="terms"><dt>Request line</dt><dd>The first line of an HTTP request: method, target and version. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Resource</dt><dd>A thing an API exposes, such as products, addressed by paths. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Route</dt><dd>A path pattern and the handlers for its methods. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Router</dt><dd>The part of a framework that sends each request to the handler for its method and path. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Row lock</dt><dd>A lock on one row, taken by <code>SELECT … FOR UPDATE</code> and held until the transaction ends. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
+<dl class="terms"><dt>Rejection</dt><dd>Axum's response when an extractor can't build its value from the request. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Request line</dt><dd>The first line of an HTTP request: method, target and version. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Resource</dt><dd>A thing an API exposes, such as products, addressed by paths. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Route</dt><dd>A path pattern and the handlers for its methods. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Router</dt><dd>The part of a framework that sends each request to the handler for its method and path. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Row lock</dt><dd>A lock on one row, taken by <code>SELECT … FOR UPDATE</code> and held until the transaction ends. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
 <dl class="terms"><dt>Status code</dt><dd>The number in a response's first line that says how the request went: 200 OK, 404 Not Found, and so on. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-U"><span class="n"></span>U</h2>
@@ -1298,6 +1767,8 @@ test tests::products_round_trip_through_the_database ... ignored, needs Postgres
 <ol class="answers"><li><p class="q">Why are prices strings in the JSON?</p><p>Most JSON parsers, including browsers', read numbers as 64-bit floats, which can't hold every amount in centavos exactly. A string is parsed by the server into <code>Money</code>.</p></li><li><p class="q">A request posts <code>{"barcode":"4801000000085","name":"Polvoron"}</code>. Which code refuses it, and with what status?</p><p>Axum's <code>Json</code> extractor, before the handler runs: serde can't build a <code>NewProduct</code> without <code>price</code> and <code>vat</code>, so it answers 422.</p></li><li><p class="q">Why <code>RwLock</code> rather than <code>Mutex</code> for the catalogue?</p><p>Most requests only read the catalogue; an <code>RwLock</code> lets them read at the same time, and only a change waits for exclusive access.</p></li><li><p class="q">Why does the API write <code>1150.00</code> when receipts print <code>1,150.00</code>?</p><p>The API's reader is a program, which should be able to parse the amount without knowing about separators; the receipt's reader is a person, for whom the separator helps.</p></li></ol>
 <h2 class="sec" id="ans3"><span class="n">3</span><a href="#chapter-03-database">A database layer</a></h2>
 <ol class="answers"><li><p class="q">Why does the state no longer need <code>Arc&lt;RwLock&lt;…&gt;&gt;</code>?</p><p>A <code>PgPool</code> is already cheap to clone and safe to share between threads, and the data's consistency is now Postgres's job, with locking per row inside transactions.</p></li><li><p class="q">Why does <code>insert</code> not look up the barcode first?</p><p>Two requests could both look and find nothing before either inserts. The primary key can't be raced: the second insert fails with a unique violation, which becomes the 409.</p></li><li><p class="q">How does a build in CI, with no database, check the queries?</p><p>From the <code>.sqlx</code> folder that <code>cargo sqlx prepare</code> wrote and that was committed: the macros use the saved results when <code>DATABASE_URL</code> isn't set.</p></li><li><p class="q">What would go wrong without <code>FOR UPDATE</code> in <code>set_price</code>?</p><p>Two changes at once could both read the same old price, so the history would record two changes from the same old price, and one of them would be wrong about what it replaced.</p></li><li><p class="q">Why repeat the API's checks as <code>CHECK</code> constraints?</p><p>The API gives good messages to its own clients; the constraints protect the data from every other way in, such as manual SQL, scripts and future services.</p></li></ol>
+<h2 class="sec" id="ans4"><span class="n">4</span><a href="#chapter-04-errors">Errors, validation and API design</a></h2>
+<ol class="answers"><li><p class="q">Why does a database error become a 500 with "please try again" and nothing more?</p><p>The client can't fix it, and the details (SQL, constraint names, hosts) would tell an attacker about the system. They're logged on the server, where they're useful.</p></li><li><p class="q">Which part of the code answers a POST with a form body, and how does it end up as problem details?</p><p>The <code>AppJson</code> extractor, through Axum's <code>Json</code>: it rejects with <code>MissingJsonContentType</code>, which our <code>From&lt;JsonRejection&gt;</code> turns into <code>ApiError::UnsupportedMediaType</code>, a 415.</p></li><li><p class="q">The back office adds an optional <code>discountable</code> field to products. Does that need <code>/v2</code>?</p><p>No: old clients ignore a field they don't know, and sending it is optional. A new version is needed only for changes that break existing clients.</p></li><li><p class="q">Why could the test build an app with a pool that never connects?</p><p>Every request in it fails before reaching the database (routing, extraction, validation), and <code>connect_lazy</code> only connects on first use.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
