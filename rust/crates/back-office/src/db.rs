@@ -45,6 +45,7 @@ fn like_pattern(search: &str) -> String {
 }
 
 /// Products whose name contains `search` (any case), in barcode order, one page at a time.
+#[tracing::instrument(skip(pool), err(Debug))]
 pub async fn list(
     pool: &PgPool,
     search: Option<&str>,
@@ -71,6 +72,7 @@ pub async fn list(
 }
 // ANCHOR_END: list
 
+#[tracing::instrument(skip(pool), err(Debug))]
 pub async fn get(pool: &PgPool, barcode: &str) -> Result<Option<Product>, Failure> {
     let row = sqlx::query!(
         "SELECT barcode, name, price_centavos, vat FROM products WHERE barcode = $1",
@@ -84,6 +86,7 @@ pub async fn get(pool: &PgPool, barcode: &str) -> Result<Option<Product>, Failur
 // ANCHOR: insert
 /// Adds a checked product. Uniqueness is the database's job: two clients adding the same barcode at once can't
 /// both succeed, which a "look first, then insert" check in Rust couldn't promise.
+#[tracing::instrument(skip(pool), err(Debug))]
 pub async fn insert(pool: &PgPool, p: ValidProduct) -> Result<Product, Failure> {
     let inserted = sqlx::query!(
         r#"INSERT INTO products (barcode, name, price_centavos, vat) VALUES ($1, $2, $3, $4)
@@ -110,6 +113,7 @@ pub async fn insert(pool: &PgPool, p: ValidProduct) -> Result<Product, Failure> 
 
 // ANCHOR: set_price
 /// Changes a price and records the change, in one transaction: both happen, or neither does.
+#[tracing::instrument(skip(pool), err(Debug))]
 pub async fn set_price(pool: &PgPool, barcode: &str, price: &str) -> Result<Product, Failure> {
     let price = parse_price(price).map_err(|e| Refused::Invalid(vec![e]))?;
     let mut tx = pool.begin().await?;

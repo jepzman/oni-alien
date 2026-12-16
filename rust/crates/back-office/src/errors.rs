@@ -135,7 +135,7 @@ impl From<Failure> for ApiError {
         match failure {
             Failure::Refused(r) => r.into(),
             Failure::Database(e) => {
-                eprintln!("database error: {e}"); // chapter 7 turns this into a traced, structured log
+                tracing::error!(error = %e, "database error"); // in the request's span, so its id is on the line
                 ApiError::Internal
             }
         }

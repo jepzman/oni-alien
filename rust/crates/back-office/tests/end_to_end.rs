@@ -11,7 +11,16 @@ use sqlx::PgPool;
 async fn spawn(pool: PgPool) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(axum::serve(listener, app(AppState { pool })).into_future());
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(AppState {
+                pool,
+                metrics: None,
+            }),
+        )
+        .into_future(),
+    );
     format!("http://{address}/v1")
 }
 

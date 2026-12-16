@@ -157,8 +157,10 @@ pub async fn sign_in(pool: &PgPool, username: &str, password: &str) -> Result<St
         .map_or(DUMMY.as_str(), |s| s.password_hash.as_str());
     let matches = password_matches(password, stored);
     let Some(staff) = staff.filter(|_| matches) else {
+        tracing::warn!(username, "sign-in refused"); // never the password, not even a wrong one
         return Err(ApiError::Unauthorized("wrong username or password".into()));
     };
+    tracing::info!(username, "signed in");
     let token = new_token();
     sqlx::query!(
         "INSERT INTO sessions (token_hash, staff_id, expires_at) VALUES ($1, $2, now() + interval '8 hours')",

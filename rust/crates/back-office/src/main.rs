@@ -7,6 +7,7 @@ use back_office::{AppState, app, db};
 ///   back-office new-till-token <till name>                      (prints the token once)
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    back_office::telemetry::init_logging();
     let database = std::env::var("DATABASE_URL")
         .map_err(|_| "set DATABASE_URL, e.g. postgres://user:pass@localhost/back_office")?;
     let pool = db::open(&database).await?; // connects, migrates, seeds an empty catalogue
@@ -28,8 +29,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let address =
                 std::env::var("BACK_OFFICE_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into());
             let listener = tokio::net::TcpListener::bind(&address).await?;
-            println!("back office listening on http://{address}");
-            axum::serve(listener, app(AppState { pool })).await?;
+            tracing::info!(%address, version = env!("CARGO_PKG_VERSION"), "back office listening");
+            let metrics = Some(back_office::telemetry::init_metrics());
+            axum::serve(listener, app(AppState { pool, metrics })).await?;
         }
         _ => {
             return Err(

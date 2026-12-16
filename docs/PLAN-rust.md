@@ -348,6 +348,11 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   validation collects every field; API under `/v1` with a JSON fallback. Ch. 5 (auth): migration 0002 (staff,
   sessions, till_tokens), `auth.rs` (Argon2id passwords, SHA-256-hashed random tokens, `Caller` extractor, roles),
   `back-office add-staff` / `new-till-token` commands. Sessions mask random tokens with sed.
+- Ch. 6 (testing): fixtures in `src/fixtures/` (staff hash for "correct horse battery"), `tests/end_to_end.rs`
+  (real port, reqwest with cookies), `.github/workflows/back-office.yml` (Postgres service, `prepare --check`,
+  all tests; green first run). Ch. 7 (tracing): `telemetry.rs` (tracing-subscriber text/JSON, Prometheus metrics by
+  route pattern via `route_layer`), tower-http request ids and trace spans, `/health`, `/metrics`.
+  **Stopped after Book 3 ch. 7 (end of Part I) on the owner's request (2026-12-16).** Next: Part II (ch. 8, Wasm).
 
 ### How a Rust Workshop chapter is built
 

@@ -3,6 +3,7 @@ pub mod auth;
 pub mod catalogue;
 pub mod db;
 pub mod errors;
+pub mod telemetry;
 
 use auth::{Caller, Role, SESSION_COOKIE};
 use axum::extract::{Path, Query, State};
@@ -14,6 +15,8 @@ use catalogue::{NewProduct, Product, Refused, validate};
 use errors::{ApiError, AppJson};
 use serde::Deserialize;
 use sqlx::PgPool;
+use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
 
 // ANCHOR: state
 /// What every handler shares: a pool of database connections. The pool is already shared and thread-safe, so the
@@ -21,6 +24,8 @@ use sqlx::PgPool;
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
+    /// Renders `/metrics`; None in tests, which don't install the process-wide recorder.
+    pub metrics: Option<metrics_exporter_prometheus::PrometheusHandle>,
 }
 // ANCHOR_END: state
 
@@ -33,12 +38,59 @@ pub fn app(state: AppState) -> Router {
         .route("/products/{barcode}/price", put(set_price))
         .route("/sign-in", post(sign_in))
         .route("/sign-out", post(sign_out))
-        .route("/me", get(me));
+        .route("/me", get(me))
+        // After routing, so the middleware can see which route matched (chapter 7).
+        .route_layer(axum::middleware::from_fn(telemetry::record));
     Router::new()
         .nest("/v1", v1)
+        .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .fallback(|| async { ApiError::NotFound("no such endpoint".into()) })
+        .layer(
+            // ANCHOR: layers
+            // Every request gets an id (kept from an `x-request-id` header if the caller sent one, so a request
+            // can be followed from a till to the server), a span holding it, and a log line when it's answered.
+            tower::ServiceBuilder::new()
+                .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+                .layer(
+                    TraceLayer::new_for_http()
+                        .make_span_with(|request: &axum::http::Request<_>| {
+                            let id = request
+                                .headers()
+                                .get("x-request-id")
+                                .and_then(|v| v.to_str().ok());
+                            let (method, path) = (request.method(), request.uri().path());
+                            tracing::info_span!("request", id = id.unwrap_or("-"), %method, path)
+                        })
+                        .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
+                )
+                .layer(PropagateRequestIdLayer::x_request_id()),
+            // ANCHOR_END: layers
+        )
         .with_state(state)
 }
+
+// ANCHOR: health
+/// For a load balancer or monitor: 200 if the database answers, 503 if not.
+async fn health(State(state): State<AppState>) -> StatusCode {
+    match sqlx::query("SELECT 1").execute(&state.pool).await {
+        Ok(_) => StatusCode::OK,
+        Err(error) => {
+            tracing::error!(%error, "health check: the database didn't answer");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+/// Metrics in Prometheus's text format, for a scraper on the internal network (chapter 21 keeps it off the internet).
+async fn metrics(State(state): State<AppState>) -> Result<String, ApiError> {
+    state
+        .metrics
+        .as_ref()
+        .map(|m| m.render())
+        .ok_or_else(|| ApiError::NotFound("metrics are off".into()))
+}
+// ANCHOR_END: health
 // ANCHOR_END: router
 
 /// `?q=coffee&page=2`: both optional.
@@ -184,10 +236,13 @@ mod tests {
         let request = request
             .body(Body::from(json.unwrap_or("").to_string()))
             .unwrap();
-        let response = app(AppState { pool: pool.clone() })
-            .oneshot(request)
-            .await
-            .unwrap();
+        let response = app(AppState {
+            pool: pool.clone(),
+            metrics: None,
+        })
+        .oneshot(request)
+        .await
+        .unwrap();
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8(body.to_vec()).unwrap())
@@ -229,6 +284,28 @@ mod tests {
         );
     }
     // ANCHOR_END: problem_test
+
+    // ANCHOR: request_id_test
+    #[tokio::test]
+    async fn every_answer_carries_the_request_id() {
+        let pool = PgPool::connect_lazy("postgres://nobody@localhost/never-used").unwrap();
+        let state = AppState {
+            pool,
+            metrics: None,
+        };
+        let from_a_till = Request::get("/v1/me")
+            .header("x-request-id", "till-1-sale-1025")
+            .body(Body::empty())
+            .unwrap();
+        let response = app(state.clone()).oneshot(from_a_till).await.unwrap();
+        assert_eq!(response.headers()["x-request-id"], "till-1-sale-1025"); // kept, so logs on both sides match
+        let anonymous = app(state)
+            .oneshot(Request::get("/v1/me").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(anonymous.headers()["x-request-id"].len(), 36); // a new UUID
+    }
+    // ANCHOR_END: request_id_test
 
     // ANCHOR: test
     /// Each `#[sqlx::test]` gets a fresh, empty database with the migrations applied, and drops it afterwards.
