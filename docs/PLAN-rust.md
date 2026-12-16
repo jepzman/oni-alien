@@ -308,8 +308,10 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `journal.rs` (SHA-256 hash chain, length-prefixed fields; `verify`), written in the same transaction as each
   invoice, void and Z reading; Z readings print the head hash. Retention/export wait for CPA question 14.
 - Ch. 16 (registration): described, not done; quotes `pos-core`'s `PosRegistration`/`SoftwareProvider` (new
-  `registration` anchor) and lists what a real deployment still needs. **Part IV complete (2026-12-16).** Next:
-  Part V (17–21), appendices A–C.
+  `registration` anchor) and lists what a real deployment still needs. **Part IV complete (2026-12-16).**
+- Ch. 17 (icons, signing): Tauri CLI 2.13 as an npm dev-dependency in `ui/` (`ui/node_modules/.bin/tauri`);
+  `icons/source.svg` → `tauri icon` (desktop files kept; copper outline added after the first icon vanished on dark).
+  Signing described from Tauri's v2 docs, read from the tauri-docs GitHub repo (v2.tauri.app not reachable).
 
 ### How a Rust Workshop chapter is built
 
