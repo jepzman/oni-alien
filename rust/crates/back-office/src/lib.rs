@@ -330,26 +330,27 @@ mod tests {
     // ANCHOR_END: test
 
     // ANCHOR: auth_test
-    #[sqlx::test]
+    /// The fixtures (src/fixtures/*.sql) load staff and products into the fresh database before the test.
+    #[sqlx::test(fixtures("staff", "products"))]
     #[ignore = "needs Postgres: set DATABASE_URL and pass --include-ignored"]
     async fn who_may_do_what(pool: PgPool) {
         let price = Some(r#"{"price":"155"}"#);
         let cappuccino = "/v1/products/4801000000016";
-        sqlx::query!(
-            "INSERT INTO products VALUES ('4801000000016', 'Cappuccino 12 oz', 15000, 'V')"
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        let session = |token: String| Some(("cookie", format!("{SESSION_COOKIE}={token}")));
 
-        let ben = signed_in(&pool, "ben", Role::Cashier).await;
+        let ben = session(
+            auth::sign_in(&pool, "ben", "correct horse battery")
+                .await
+                .unwrap(),
+        );
         assert_eq!(
             send(&pool, "GET", cappuccino, None, ben.clone()).await.0,
             StatusCode::OK
         );
         let (status, body) = send(&pool, "PUT", &format!("{cappuccino}/price"), price, ben).await;
+        let detail = problem(&body)["detail"].clone();
         assert_eq!(
-            (status, problem(&body)["detail"].as_str()),
+            (status, detail.as_str()),
             (StatusCode::FORBIDDEN, Some("this needs a manager or above"))
         );
 
