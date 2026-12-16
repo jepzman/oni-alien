@@ -16,7 +16,7 @@ several invoice rules are still marked "to verify" in the reference.
 | `pos-till-egui` | the same till screen in egui (Book 2, ch. 9). Not a default member |
 | `pos-till-slint` | the same till screen in Slint (Book 2, ch. 10), under Slint's royalty-free licence. Not a default member |
 | `back-office` | Book 3's server and web app: Axum, Postgres (sqlx), sign-in, telemetry (feature `ssr`, the default); from ch. 10 a Leptos web app in `src/web/`; from ch. 11 full-stack: `cargo leptos build` (in `crates/back-office`) builds the server with `ssr` and the library for wasm32 with `hydrate` into `target/site`; run the server with `BACK_OFFICE_SITE` pointing there. Pages, server functions (`/api/*`) and `/pkg` are served by the same Axum app as the API |
-| `book3/ch01`, `ch08`, `ch09` | Book 3's chapter crates: one HTTP answer three ways (ch. 1); `pos-core` in a WebAssembly module with no glue, loaded by `js/run.mjs` (ch. 8; `--target wasm32-unknown-unknown`, `--profile wasm-small`); the price breakdown through wasm-bindgen, tests in Node, and a price page built with `trunk` (ch. 9) |
+| `book3/ch01`, `ch08`, `ch09`, `ch13` | Book 3's chapter crates: one HTTP answer three ways (ch. 1); `pos-core` in a WebAssembly module with no glue, loaded by `js/run.mjs` (ch. 8; `--target wasm32-unknown-unknown`, `--profile wasm-small`); the price breakdown through wasm-bindgen, tests in Node, and a price page built with `trunk` (ch. 9); `pos-core`'s price rules as a module for a TypeScript page built with Vite in `web/` (ch. 13; `npm ci` there, glue generated into `web/pkg`) |
 | `book2/chNN` | Book 2's per-chapter copies of the till (`snapshot/`, `crates/`) and terminal sessions |
 
 ```bash

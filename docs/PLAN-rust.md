@@ -395,6 +395,13 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   problems (SSR renders empty forms; `required` covers empties), so forms post without JS; leptos_axum redirects a
   plain form post back to the referring page. Session `rust/book3/ch12/session/forms.sh` + `drive.cjs` (two
   screenshots).
+- Ch. 13 (keep JS): chapter crate `rust/book3/ch13` (wasm-bindgen exports `priceProblem`, `priceBreakdown` with a
+  `getter_with_clone` struct) and `web/` (TypeScript 7.0.2 + Vite 8.4.4, `package-lock.json` committed;
+  `node_modules/` and `pkg/` ignored; build to `rust/target/book3-ch13-dist` without hashes). Built with `--release`,
+  not `wasm-small`: `strip = true` removes the `target_features` section wasm-bindgen reads (it warns). Session runs
+  `npm ci`, `tsc`, an expected-failure `tsc -p broken`, `vite build`, and Playwright. Size table in the chapter
+  (measured: ch. 12's hydrate module 886 KB / 335 KB gz). **Part II complete (2026-12-16); stopped before Part III
+  on the owner's request.**
 
 ### How a Rust Workshop chapter is built
 
