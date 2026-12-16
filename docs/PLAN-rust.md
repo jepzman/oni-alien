@@ -338,6 +338,12 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `Arc<RwLock>` until ch. 3), snapshotted per chapter like the till: `rust_snapshot.py book3-chNN` (MAIN map:
   book2 → pos-till, book3 → back-office). Sessions start the server from `${CARGO_TARGET_DIR:-target}` (snapshot
   workspaces build into the shared target). API amounts are written without separators (`api_amount`).
+- Ch. 3 (database): Postgres 16 (apt) with role `workshop`/`workshop` (CREATEDB needed by `#[sqlx::test]`),
+  sqlx-cli 0.9.1 (`cargo install sqlx-cli --no-default-features --features postgres,rustls`). back-office uses
+  `query!` macros; **after any query change run `cargo sqlx prepare -- --all-targets` in crates/back-office** (with
+  DATABASE_URL pointing at a migrated database) and commit `.sqlx/`. DB tests are `#[ignore]`d; run them with
+  `SQLX_OFFLINE=true DATABASE_URL=… cargo test -p back-office -- --include-ignored`. **`rust_outputs.py` now needs
+  the local Postgres running** (`pg_ctlcluster 16 main start`) for Book 3's sessions.
 
 ### How a Rust Workshop chapter is built
 

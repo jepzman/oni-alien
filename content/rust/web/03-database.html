@@ -1,0 +1,161 @@
+<!-- The Rust Workshop · Book 3 · Rust on the Web · Chapter 3. Body only.
+     Code: rust/book3/ch03/snapshot · outputs: rust/book3/ch03/session/*.sh (need a local Postgres; see Appendix C) -->
+<header class="opener">
+  <p class="eyebrow">Part I · The server</p>
+  <p class="chno">3</p>
+  <h1>A database layer</h1>
+  <p class="promise">Chapter 2's catalogue lived in memory and vanished on every restart. This chapter moves it into Postgres, through sqlx. A connection pool replaces the lock. Migrations run when the server starts. Queries are checked against the real schema when the code compiles, and also when there's no database around. The database enforces uniqueness and the rules, and a price change and its history row are saved in one transaction. Tests get a fresh database each.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Connect an Axum app to Postgres with a sqlx pool.</li><li>Write migrations and run them at start-up.</li><li>Use <code>query!</code> macros checked at compile time, online and offline.</li><li>Let constraints, not Rust, settle races such as duplicate inserts.</li><li>Make a change and its record atomic with a transaction and a row lock.</li><li>Test against a throwaway database with <code>#[sqlx::test]</code>.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch2">Chapter 2</a>. Book 1's <a href="../ground-up/19-database.html">chapter 19</a> (sqlx with SQLite). A Postgres server (Appendix C).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>45 minutes: the catalogue in Postgres</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch03/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Book 1 and Book 2 used SQLite: one file, one program. The back office is different. It's one server that many clients use at once, it keeps the shop's records for years, and it must keep running while it's being backed up. That's Postgres's job.</p>
+
+<h2 class="sec" id="s3-1"><span class="n">3.1</span>The schema, as a migration</h2>
+<p>The catalogue becomes a table, created by a migration that sqlx runs once per database:</p>
+{{listing rust/crates/back-office/migrations/0001_products.sql@book3-ch03}}
+<p>The <code>CHECK</code> constraints repeat the API's validation, deliberately. The API checks first, to give a good error message; the database checks last, for every client, including a <code>psql</code> session at midnight and a future service that forgets. Prices are <code>BIGINT</code> centavos, as in every book of the series, and every price change will be kept in <code>price_changes</code>: "who changed the price of the cappuccino?" is a question the owner will ask (<a href="#ch19">Chapter 19</a>).</p>
+
+<h2 class="sec" id="s3-2"><span class="n">3.2</span>A pool, not a lock</h2>
+<p>A <span class="term">connection pool</span> keeps a set of open database connections and lends one to each query. It's already shared and thread-safe, so the application state shrinks to the pool, and Chapter 2's <code>Arc&lt;RwLock&lt;…&gt;&gt;</code> goes: Postgres does the locking now, per row, far better than one lock around everything.</p>
+{{listing rust/crates/back-office/src/lib.rs#state@book3-ch03}}
+<p>Opening the database connects, runs any migrations not yet applied (they're compiled into the binary by <code>migrate!</code>), and seeds an empty catalogue with the sample products, all before the server accepts its first request:</p>
+{{listing rust/crates/back-office/src/db.rs#open@book3-ch03}}
+{{listing rust/crates/back-office/src/main.rs#main@book3-ch03}}
+
+<h2 class="sec" id="s3-3"><span class="n">3.3</span>Queries checked at compile time</h2>
+<p>Book 1 used sqlx's plain <code>query</code> functions, whose SQL is a string the compiler never looks inside. This book uses the <code>query!</code> macros, which send each query to a real database <em>while the code compiles</em>, and check that the SQL is valid, that the parameters have the right types, and what types the result columns have. The result is an anonymous struct with one typed field per column:</p>
+{{listing rust/crates/back-office/src/db.rs#list@book3-ch03}}
+<p>Misspell a column, pass a string where the query needs a number, or forget that a column can be <code>NULL</code>, and the build fails with the database's own message. The <code>$1</code>, <code>$2</code> parameters are sent separately from the SQL, so no input can change the query's meaning (no SQL injection). One thing parameters don't cover: inside a <code>LIKE</code> pattern, <code>%</code> and <code>_</code> are wildcards, so a search for "50%" would match "500 g". <code>like_pattern</code> escapes them.</p>
+<p>Compiling against a database has an obvious problem: CI, and a reader's laptop, may have none. <code>cargo sqlx prepare</code> (from <code>sqlx-cli</code>) runs the checks once and saves the results in a <code>.sqlx/</code> folder, committed with the code. Without <code>DATABASE_URL</code>, the macros use those saved checks. Without either, the build stops and says what to do:</p>
+{{output ch03-offline}}
+<p>Every query change therefore needs a new <code>cargo sqlx prepare -- --all-targets</code> (the <code>--all-targets</code> includes the queries in tests), and CI catches a stale <code>.sqlx</code> because the saved checks won't match the queries.</p>
+<aside class="side"><b>Online or offline?</b>With <code>DATABASE_URL</code> set while compiling, the macros check online, against whatever that URL points to. Pointing it at an empty database fails the build. <code>SQLX_OFFLINE=true</code> forces the saved checks, which is how the tests below are built while still using a database at run time.</aside>
+
+<h2 class="sec" id="s3-4"><span class="n">3.4</span>Let the database settle races</h2>
+<p>Chapter 2 refused a duplicate barcode by looking it up first. With many clients, that's a race: two requests both look, both find nothing, and both insert. The database's primary key can't be raced, so the insert just tries, and a unique violation becomes the 409:</p>
+{{listing rust/crates/back-office/src/db.rs#insert@book3-ch03}}
+
+<h2 class="sec" id="s3-5"><span class="n">3.5</span>A transaction for a change and its record</h2>
+<p>Changing a price is two writes: the product, and a row in <code>price_changes</code>. Both must happen or neither, and two changes to the same price at once mustn't interleave. A transaction does the first; <code>SELECT … FOR UPDATE</code> does the second, locking that one row until the transaction ends:</p>
+{{listing rust/crates/back-office/src/db.rs#set_price@book3-ch03}}
+<p>As in Book 2's till (<a href="../desktop/13-serial-numbers.html">chapter 13</a>), any way out before <code>commit</code> rolls back, because the transaction is dropped. The handlers now just call the database layer and turn its answers into statuses, with a database failure becoming a 500 and a line on the server's console (<a href="#ch7">Chapter 7</a> makes that a proper log):</p>
+{{listing rust/crates/back-office/src/lib.rs#handlers@book3-ch03}}
+
+<h2 class="sec" id="s3-6"><span class="n">3.6</span>Trying it</h2>
+<p>A fresh database, the back office started on it, two price changes and one refused, then the database itself, asked with <code>psql</code>:</p>
+{{output ch03-database}}
+<p>The history table has both changes, with old and new prices; the refused <code>-5</code> left no trace; and <code>_sqlx_migrations</code> records which migrations ran, which is how sqlx knows not to run them again.</p>
+
+<h2 class="sec" id="s3-7"><span class="n">3.7</span>A fresh database for every test</h2>
+<p><code>#[sqlx::test]</code> gives each test its own new database, with the migrations applied, and drops it afterwards, so tests can't see each other's data and can run in parallel. It needs a Postgres server and a role allowed to create databases. Tests that need a server shouldn't fail on a machine without one, so they're marked <code>#[ignore]</code> with the reason, and run with <code>--include-ignored</code>:</p>
+{{listing rust/crates/back-office/src/lib.rs#test@book3-ch03}}
+{{output ch03-tests}}
+<p>The second run is what CI sees for now: the validation tests pass and the database tests are skipped, saying why. <a href="#ch6">Chapter 6</a> runs them in CI too, with a Postgres service, and <a href="#ch24">Chapter 24</a> makes that part of every deploy.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Check queries when the code compiles, let constraints settle what Rust can't see, and put every change and its record in one transaction.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 3 · The catalogue in Postgres</p>
+<p><strong>You'll</strong> move the catalogue into Postgres. <strong>Time:</strong> about 45 minutes. The finished code is <code>rust/book3/ch03/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Start Postgres</strong> and create a role that can create databases, and a database (Appendix C). Install <code>sqlx-cli</code>.</li>
+  <li><strong>Write the migration</strong>, and run it: <code>DATABASE_URL=… sqlx migrate run</code> in <code>crates/back-office</code>.</li>
+  <li><strong>Write <code>db.rs</code></strong>; slim <code>catalogue.rs</code> down to types and validation; change the state to a pool.</li>
+  <li><strong>Build with <code>DATABASE_URL</code> set</strong>, then <code>cargo sqlx prepare -- --all-targets</code>, and build again without it.</li>
+  <li><strong>Write the database tests</strong> and run them with <code>SQLX_OFFLINE=true DATABASE_URL=… cargo test -p back-office -- --include-ignored</code>.</li>
+  <li><strong>Break it on purpose</strong>: misspell a column in a query and build; then insert a negative price with <code>psql</code> and read the constraint's error.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) <code>GET /products/{barcode}/price-history</code>. (2) A second migration adding a <code>discountable</code> column with a default, and seeing what <code>prepare</code> changes. (3) Make the search use a trigram index (<code>pg_trgm</code>) and compare query plans with <code>EXPLAIN</code>.</p>
+
+<h2 class="sec" id="s3-8"><span class="n">3.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 3.1 · Common mistakes with sqlx and Postgres</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Check-then-insert for uniqueness</td><td>two requests both pass the check</td><td>a unique constraint; map the violation to 409</td></tr>
+<tr><td>Forgetting <code>cargo sqlx prepare</code> after changing a query</td><td>offline builds fail, or CI uses stale checks</td><td>prepare with every query change; commit <code>.sqlx</code></td></tr>
+<tr><td><code>DATABASE_URL</code> pointing at an empty database while compiling</td><td>every query "doesn't exist"</td><td>a migrated database, or <code>SQLX_OFFLINE=true</code></td></tr>
+<tr><td>User text in a <code>LIKE</code> pattern unescaped</td><td>wildcards in searches</td><td>escape <code>%</code>, <code>_</code> and <code>\</code></td></tr>
+<tr><td>Two related writes outside a transaction</td><td>a price changed with no history row, after a crash</td><td>one transaction</td></tr>
+<tr><td>Tests sharing one database</td><td>order-dependent, flaky tests</td><td><code>#[sqlx::test]</code>: a database per test</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum3">
+  <h2 id="sum3">Summary</h2>
+  <ul>
+    <li>The back office's state is a Postgres pool; migrations run at start-up and are recorded in <code>_sqlx_migrations</code>.</li>
+    <li><code>query!</code> checks SQL and types at compile time, against a database or the committed <code>.sqlx</code> checks.</li>
+    <li>Constraints in the schema are the last line of validation and settle races such as duplicate barcodes.</li>
+    <li>A price change and its history row are one transaction, with the row locked by <code>FOR UPDATE</code>.</li>
+    <li><code>#[sqlx::test]</code> gives every test a fresh database; tests that need one are skipped without it.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Connection pool</dt><dd>A set of open database connections lent to queries as needed.</dd>
+    <dt>Migration</dt><dd>A versioned change to the database's schema, applied once and recorded.</dd>
+    <dt>Compile-time checked query</dt><dd>A query whose SQL and types are verified against a database while the program compiles.</dd>
+    <dt>Offline mode (sqlx)</dt><dd>Building with saved query checks from <code>.sqlx/</code> instead of a live database.</dd>
+    <dt>Row lock</dt><dd>A lock on one row, taken by <code>SELECT … FOR UPDATE</code> and held until the transaction ends.</dd>
+    <dt>Unique violation</dt><dd>The database error for inserting a duplicate key (SQLSTATE 23505 in Postgres).</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the state no longer need <code>Arc&lt;RwLock&lt;…&gt;&gt;</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A <code>PgPool</code> is already cheap to clone and safe to share between threads, and the data's consistency is now Postgres's job, with locking per row inside transactions.</p></details>
+    </li>
+    <li>
+      <p>Why does <code>insert</code> not look up the barcode first? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Two requests could both look and find nothing before either inserts. The primary key can't be raced: the second insert fails with a unique violation, which becomes the 409.</p></details>
+    </li>
+    <li>
+      <p>How does a build in CI, with no database, check the queries? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>From the <code>.sqlx</code> folder that <code>cargo sqlx prepare</code> wrote and that was committed: the macros use the saved results when <code>DATABASE_URL</code> isn't set.</p></details>
+    </li>
+    <li>
+      <p>What would go wrong without <code>FOR UPDATE</code> in <code>set_price</code>? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Two changes at once could both read the same old price, so the history would record two changes from the same old price, and one of them would be wrong about what it replaced.</p></details>
+    </li>
+    <li>
+      <p>Why repeat the API's checks as <code>CHECK</code> constraints? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>The API gives good messages to its own clients; the constraints protect the data from every other way in, such as manual SQL, scripts and future services.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://docs.rs/sqlx/latest/sqlx/macro.query.html">sqlx::query!</a> and the offline mode it describes.</li>
+    <li>The PostgreSQL manual: <a href="https://www.postgresql.org/docs/current/explicit-locking.html">explicit locking</a> and <a href="https://www.postgresql.org/docs/current/ddl-constraints.html">constraints</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch2">2 · Routing, extractors and JSON</a></div>
+  <div><span>Next</span><a href="#ch4">4 · Errors, validation and API design</a></div>
+</nav>

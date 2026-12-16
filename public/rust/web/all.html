@@ -382,7 +382,7 @@ date: Wed, 16 Dec 2026 09:12:38 GMT</code></pre>
   <p class="eyebrow">Part I · The server</p>
   <p class="chno">2</p>
   <h1>Routing, extractors and JSON</h1>
-  <p class="promise">The back office starts here, as one app that the rest of the book grows: <code>rust/crates/back-office</code>. Its first job is the product catalogue, the list the tills sell from. This chapter builds the API for it: routes for listing, searching, fetching, adding and repricing products, extractors that turn each request into typed values, JSON in and out with serde, and state shared safely between requests. The catalogue lives in memory for now; <a href="index.html#ch3">Chapter 3</a> moves it into Postgres.</p>
+  <p class="promise">The back office starts here, as one app that the rest of the book grows: <code>rust/crates/back-office</code>. Its first job is the product catalogue, the list the tills sell from. This chapter builds the API for it: routes for listing, searching, fetching, adding and repricing products, extractors that turn each request into typed values, JSON in and out with serde, and state shared safely between requests. The catalogue lives in memory for now; <a href="#chapter-03-database">Chapter 3</a> moves it into Postgres.</p>
 </header>
 
 <section class="chapter-card" aria-label="About this chapter">
@@ -562,7 +562,7 @@ async <span class="k">fn</span> list_products(
 <span class="k">pub</span> <span class="k">struct</span> AppState {
     <span class="k">pub</span> catalogue: Arc&lt;RwLock&lt;Catalogue&gt;&gt;,
 }</code></pre>
-<p>The lock is a standard library <code>RwLock</code>, not Tokio's, and that's deliberate: no handler holds it across an <code>.await</code>, so it's never held while a task is suspended. The rule from Book 2's <a href="../desktop/05-state-and-events.html">chapter 5</a> applies here too: take the lock, do the quick work, release it before anything slow. In <a href="index.html#ch3">Chapter 3</a> the database does the locking, and the <code>RwLock</code> goes.</p>
+<p>The lock is a standard library <code>RwLock</code>, not Tokio's, and that's deliberate: no handler holds it across an <code>.await</code>, so it's never held while a task is suspended. The rule from Book 2's <a href="../desktop/05-state-and-events.html">chapter 5</a> applies here too: take the lock, do the quick work, release it before anything slow. In <a href="#chapter-03-database">Chapter 3</a> the database does the locking, and the <code>RwLock</code> goes.</p>
 <p>Adding a product and changing a price take the write lock, and turn the catalogue's refusals into status codes:</p>
 <p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
 <pre><code class="lang-rust"><span class="c">/// Adds a product: 201 Created with the product, or a status and a short reason.</span>
@@ -780,26 +780,510 @@ test tests::routes_answer_with_the_right_status ... ok</code></pre>
 
 
 </article>
+<article class="sheet chapter" id="chapter-03-database">
+<header class="opener">
+  <p class="eyebrow">Part I · The server</p>
+  <p class="chno">3</p>
+  <h1>A database layer</h1>
+  <p class="promise">Chapter 2's catalogue lived in memory and vanished on every restart. This chapter moves it into Postgres, through sqlx. A connection pool replaces the lock. Migrations run when the server starts. Queries are checked against the real schema when the code compiles, and also when there's no database around. The database enforces uniqueness and the rules, and a price change and its history row are saved in one transaction. Tests get a fresh database each.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Connect an Axum app to Postgres with a sqlx pool.</li><li>Write migrations and run them at start-up.</li><li>Use <code>query!</code> macros checked at compile time, online and offline.</li><li>Let constraints, not Rust, settle races such as duplicate inserts.</li><li>Make a change and its record atomic with a transaction and a row lock.</li><li>Test against a throwaway database with <code>#[sqlx::test]</code>.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-02-routing">Chapter 2</a>. Book 1's <a href="../ground-up/19-database.html">chapter 19</a> (sqlx with SQLite). A Postgres server (Appendix C).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>45 minutes: the catalogue in Postgres</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch03/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Book 1 and Book 2 used SQLite: one file, one program. The back office is different. It's one server that many clients use at once, it keeps the shop's records for years, and it must keep running while it's being backed up. That's Postgres's job.</p>
+
+<h2 class="sec" id="s3-1"><span class="n">3.1</span>The schema, as a migration</h2>
+<p>The catalogue becomes a table, created by a migration that sqlx runs once per database:</p>
+<p class="code-title"><span>crates/back-office/migrations/0001_products.sql</span><span>from the repository</span></p>
+<pre><code>-- Book 3, chapter 3 · the catalogue, in Postgres. Money in centavos, as everywhere in the series.
+-- The checks repeat the API&#x27;s validation on purpose: the database is the last line, for every client.
+CREATE TABLE products (
+    barcode        TEXT        PRIMARY KEY CHECK (barcode ~ &#x27;^[0-9]{13}$&#x27;),
+    name           TEXT        NOT NULL CHECK (length(trim(name)) &gt; 0),
+    price_centavos BIGINT      NOT NULL CHECK (price_centavos &gt;= 0),
+    vat            TEXT        NOT NULL CHECK (vat IN (&#x27;V&#x27;, &#x27;E&#x27;, &#x27;Z&#x27;)),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Every price change is kept, with the old and new price, in the same transaction as the change itself.
+CREATE TABLE price_changes (
+    id           BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    barcode      TEXT        NOT NULL REFERENCES products (barcode),
+    old_centavos BIGINT      NOT NULL,
+    new_centavos BIGINT      NOT NULL,
+    changed_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);</code></pre>
+<p>The <code>CHECK</code> constraints repeat the API's validation, deliberately. The API checks first, to give a good error message; the database checks last, for every client, including a <code>psql</code> session at midnight and a future service that forgets. Prices are <code>BIGINT</code> centavos, as in every book of the series, and every price change will be kept in <code>price_changes</code>: "who changed the price of the cappuccino?" is a question the owner will ask (<a href="index.html#ch19">Chapter 19</a>).</p>
+
+<h2 class="sec" id="s3-2"><span class="n">3.2</span>A pool, not a lock</h2>
+<p>A <span class="term">connection pool</span> keeps a set of open database connections and lends one to each query. It's already shared and thread-safe, so the application state shrinks to the pool, and Chapter 2's <code>Arc&lt;RwLock&lt;…&gt;&gt;</code> goes: Postgres does the locking now, per row, far better than one lock around everything.</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// What every handler shares: a pool of database connections. The pool is already shared and thread-safe, so the</span>
+<span class="c">/// state needs no `Arc` or lock of its own (chapter 2&#x27;s `RwLock` is gone).</span>
+<span class="m">#[derive(Clone)]</span>
+<span class="k">pub</span> <span class="k">struct</span> AppState {
+    <span class="k">pub</span> pool: PgPool,
+}</code></pre>
+<p>Opening the database connects, runs any migrations not yet applied (they're compiled into the binary by <code>migrate!</code>), and seeds an empty catalogue with the sample products, all before the server accepts its first request:</p>
+<p class="code-title"><span>crates/back-office/src/db.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Connects, runs the migrations that haven&#x27;t run yet, and fills an empty catalogue with the sample products.</span>
+<span class="k">pub</span> async <span class="k">fn</span> open(url: &amp;str) -&gt; Result&lt;PgPool, sqlx::Error&gt; {
+    <span class="k">let</span> pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(10)
+        .connect(url)
+        .await?;
+    sqlx::<span class="m">migrate!</span>(<span class="s">&quot;./migrations&quot;</span>).run(&amp;pool).await?;
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">let</span> count = sqlx::<span class="m">query_scalar!</span>(r#<span class="s">&quot;SELECT count(*) AS &quot;</span><span class="m">count!</span><span class="s">&quot; FROM products&quot;</span>#)
+        .fetch_one(&amp;<span class="k">mut</span> *tx)
+        .await?;
+    <span class="k">if</span> count == 0 {
+        <span class="k">for</span> (barcode, name, price, vat) <span class="k">in</span> SAMPLE {
+            <span class="k">let</span> price = Money::parse(price).expect(<span class="s">&quot;sample prices are valid&quot;</span>);
+            sqlx::<span class="m">query!</span>(
+                <span class="s">&quot;INSERT INTO products (barcode, name, price_centavos, vat) VALUES ($1, $2, $3, $4)&quot;</span>,
+                barcode,
+                name,
+                price.as_centavos(),
+                vat.to_string(),
+            )
+            .execute(&amp;<span class="k">mut</span> *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    <span class="k">Ok</span>(pool)
+}</code></pre>
+<p class="code-title"><span>crates/back-office/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">use</span> back_office::{AppState, app, db};
+
+<span class="m">#[tokio::main]</span>
+async <span class="k">fn</span> main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    <span class="k">let</span> address = std::env::var(<span class="s">&quot;BACK_OFFICE_ADDR&quot;</span>).unwrap_or_else(|_| <span class="s">&quot;127.0.0.1:3000&quot;</span>.into());
+    <span class="k">let</span> database = std::env::var(<span class="s">&quot;DATABASE_URL&quot;</span>)
+        .map_err(|_| <span class="s">&quot;set DATABASE_URL, e.g. postgres://user:pass@localhost/back_office&quot;</span>)?;
+    <span class="k">let</span> pool = db::open(&amp;database).await?; <span class="c">// connects, migrates, seeds an empty catalogue</span>
+    <span class="k">let</span> listener = tokio::net::TcpListener::bind(&amp;address).await?;
+    <span class="m">println!</span>(<span class="s">&quot;back office listening on http://{address}&quot;</span>);
+    axum::serve(listener, app(AppState { pool })).await?;
+    <span class="k">Ok</span>(())
+}</code></pre>
+<h2 class="sec" id="s3-3"><span class="n">3.3</span>Queries checked at compile time</h2>
+<p>Book 1 used sqlx's plain <code>query</code> functions, whose SQL is a string the compiler never looks inside. This book uses the <code>query!</code> macros, which send each query to a real database <em>while the code compiles</em>, and check that the SQL is valid, that the parameters have the right types, and what types the result columns have. The result is an anonymous struct with one typed field per column:</p>
+<p class="code-title"><span>crates/back-office/src/db.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Escapes `%`, `_` and `\` so a search for &quot;50%&quot; means fifty percent, not &quot;50 followed by anything&quot;.</span>
+<span class="k">fn</span> like_pattern(search: &amp;str) -&gt; String {
+    <span class="k">let</span> escaped = search
+        .replace(&#x27;\\&#x27;, <span class="s">&quot;\\\\&quot;</span>)
+        .replace(&#x27;%&#x27;, <span class="s">&quot;\\%&quot;</span>)
+        .replace(&#x27;_&#x27;, <span class="s">&quot;\\_&quot;</span>);
+    <span class="m">format!</span>(<span class="s">&quot;%{escaped}%&quot;</span>)
+}
+
+<span class="c">/// Products whose name contains `search` (any case), in barcode order, one page at a time.</span>
+<span class="k">pub</span> async <span class="k">fn</span> list(
+    pool: &amp;PgPool,
+    search: Option&lt;&amp;str&gt;,
+    page: i64,
+    per_page: i64,
+) -&gt; Result&lt;Vec&lt;Product&gt;, Failure&gt; {
+    <span class="k">let</span> pattern = search.map(like_pattern);
+    <span class="k">let</span> rows = sqlx::<span class="m">query!</span>(
+        r#<span class="s">&quot;SELECT barcode, name, price_centavos, vat
+           FROM products
+           WHERE $1::text IS NULL OR name ILIKE $1
+           ORDER BY barcode
+           LIMIT $2 OFFSET $3&quot;</span>#,
+        pattern,
+        per_page,
+        (page.max(1) - 1) * per_page,
+    )
+    .fetch_all(pool)
+    .await?;
+    <span class="k">Ok</span>(rows
+        .into_iter()
+        .map(|r| product(r.barcode, r.name, r.price_centavos, r.vat))
+        .collect())
+}</code></pre>
+<p>Misspell a column, pass a string where the query needs a number, or forget that a column can be <code>NULL</code>, and the build fails with the database's own message. The <code>$1</code>, <code>$2</code> parameters are sent separately from the SQL, so no input can change the query's meaning (no SQL injection). One thing parameters don't cover: inside a <code>LIKE</code> pattern, <code>%</code> and <code>_</code> are wildcards, so a search for "50%" would match "500 g". <code>like_pattern</code> escapes them.</p>
+<p>Compiling against a database has an obvious problem: CI, and a reader's laptop, may have none. <code>cargo sqlx prepare</code> (from <code>sqlx-cli</code>) runs the checks once and saves the results in a <code>.sqlx/</code> folder, committed with the code. Without <code>DATABASE_URL</code>, the macros use those saved checks. Without either, the build stops and says what to do:</p>
+<pre class="output"><code>$ cargo build --quiet -p back-office 2&gt;&amp;1 | grep -m1 -A3 &#x27;^error&#x27;
+error: set `DATABASE_URL` to use query macros online, or run `cargo sqlx prepare` to update the query cache
+  --&gt; crates/back-office/src/db.rs:55:16
+   |
+55 |       let rows = sqlx::query!(</code></pre>
+<p>Every query change therefore needs a new <code>cargo sqlx prepare -- --all-targets</code> (the <code>--all-targets</code> includes the queries in tests), and CI catches a stale <code>.sqlx</code> because the saved checks won't match the queries.</p>
+<aside class="side"><b>Online or offline?</b>With <code>DATABASE_URL</code> set while compiling, the macros check online, against whatever that URL points to. Pointing it at an empty database fails the build. <code>SQLX_OFFLINE=true</code> forces the saved checks, which is how the tests below are built while still using a database at run time.</aside>
+
+<h2 class="sec" id="s3-4"><span class="n">3.4</span>Let the database settle races</h2>
+<p>Chapter 2 refused a duplicate barcode by looking it up first. With many clients, that's a race: two requests both look, both find nothing, and both insert. The database's primary key can't be raced, so the insert just tries, and a unique violation becomes the 409:</p>
+<p class="code-title"><span>crates/back-office/src/db.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Adds a checked product. Uniqueness is the database&#x27;s job: two clients adding the same barcode at once can&#x27;t</span>
+<span class="c">/// both succeed, which a &quot;look first, then insert&quot; check in Rust couldn&#x27;t promise.</span>
+<span class="k">pub</span> async <span class="k">fn</span> insert(pool: &amp;PgPool, p: ValidProduct) -&gt; Result&lt;Product, Failure&gt; {
+    <span class="k">let</span> inserted = sqlx::<span class="m">query!</span>(
+        r#<span class="s">&quot;INSERT INTO products (barcode, name, price_centavos, vat) VALUES ($1, $2, $3, $4)
+           RETURNING barcode, name, price_centavos, vat&quot;</span>#,
+        p.barcode,
+        p.name,
+        p.price.as_centavos(),
+        p.vat.to_string(),
+    )
+    .fetch_one(pool)
+    .await;
+    <span class="k">match</span> inserted {
+        <span class="k">Ok</span>(r) =&gt; <span class="k">Ok</span>(product(r.barcode, r.name, r.price_centavos, r.vat)),
+        <span class="k">Err</span>(e)
+            <span class="k">if</span> e.as_database_error()
+                .is_some_and(|d| d.is_unique_violation()) =&gt;
+        {
+            <span class="k">Err</span>(Refused::AlreadyExists(p.barcode).into())
+        }
+        <span class="k">Err</span>(e) =&gt; <span class="k">Err</span>(e.into()),
+    }
+}</code></pre>
+<h2 class="sec" id="s3-5"><span class="n">3.5</span>A transaction for a change and its record</h2>
+<p>Changing a price is two writes: the product, and a row in <code>price_changes</code>. Both must happen or neither, and two changes to the same price at once mustn't interleave. A transaction does the first; <code>SELECT … FOR UPDATE</code> does the second, locking that one row until the transaction ends:</p>
+<p class="code-title"><span>crates/back-office/src/db.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Changes a price and records the change, in one transaction: both happen, or neither does.</span>
+<span class="k">pub</span> async <span class="k">fn</span> set_price(pool: &amp;PgPool, barcode: &amp;str, price: &amp;str) -&gt; Result&lt;Product, Failure&gt; {
+    <span class="k">let</span> price = parse_price(price)?;
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="c">// FOR UPDATE locks the row until commit, so two changes to one price can&#x27;t interleave.</span>
+    <span class="k">let</span> old = sqlx::<span class="m">query_scalar!</span>(
+        <span class="s">&quot;SELECT price_centavos FROM products WHERE barcode = $1 FOR UPDATE&quot;</span>,
+        barcode
+    )
+    .fetch_optional(&amp;<span class="k">mut</span> *tx)
+    .await?
+    .ok_or_else(|| Refused::NoSuchProduct(barcode.to_string()))?;
+    <span class="k">let</span> r = sqlx::<span class="m">query!</span>(
+        r#<span class="s">&quot;UPDATE products SET price_centavos = $2 WHERE barcode = $1
+           RETURNING barcode, name, price_centavos, vat&quot;</span>#,
+        barcode,
+        price.as_centavos(),
+    )
+    .fetch_one(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO price_changes (barcode, old_centavos, new_centavos) VALUES ($1, $2, $3)&quot;</span>,
+        barcode,
+        old,
+        price.as_centavos(),
+    )
+    .execute(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    tx.commit().await?; <span class="c">// dropped without commit (an error above), the transaction rolls back</span>
+    <span class="k">Ok</span>(product(r.barcode, r.name, r.price_centavos, r.vat))
+}</code></pre>
+<p>As in Book 2's till (<a href="../desktop/13-serial-numbers.html">chapter 13</a>), any way out before <code>commit</code> rolls back, because the transaction is dropped. The handlers now just call the database layer and turn its answers into statuses, with a database failure becoming a 500 and a line on the server's console (<a href="index.html#ch7">Chapter 7</a> makes that a proper log):</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">type</span> Answer&lt;T&gt; = Result&lt;T, (StatusCode, String)&gt;;
+
+async <span class="k">fn</span> list_products(
+    State(state): State&lt;AppState&gt;,
+    Query(query): Query&lt;ListQuery&gt;,
+) -&gt; Answer&lt;Json&lt;Vec&lt;Product&gt;&gt;&gt; {
+    db::list(&amp;state.pool, query.q.as_deref(), query.page, 20)
+        .await
+        .map(Json)
+        .map_err(failure)
+}
+
+async <span class="k">fn</span> get_product(
+    State(state): State&lt;AppState&gt;,
+    Path(barcode): Path&lt;String&gt;,
+) -&gt; Answer&lt;Json&lt;Product&gt;&gt; {
+    <span class="k">match</span> db::get(&amp;state.pool, &amp;barcode).await.map_err(failure)? {
+        <span class="k">Some</span>(product) =&gt; <span class="k">Ok</span>(Json(product)),
+        <span class="k">None</span> =&gt; <span class="k">Err</span>(failure(Refused::NoSuchProduct(barcode).into())),
+    }
+}
+
+async <span class="k">fn</span> add_product(
+    State(state): State&lt;AppState&gt;,
+    Json(new): Json&lt;NewProduct&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;Product&gt;)&gt; {
+    <span class="k">let</span> valid = validate(new).map_err(|r| failure(r.into()))?;
+    <span class="k">let</span> product = db::insert(&amp;state.pool, valid).await.map_err(failure)?;
+    <span class="k">Ok</span>((StatusCode::CREATED, Json(product)))
+}
+
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> NewPrice {
+    price: String,
+}
+
+async <span class="k">fn</span> set_price(
+    State(state): State&lt;AppState&gt;,
+    Path(barcode): Path&lt;String&gt;,
+    Json(body): Json&lt;NewPrice&gt;,
+) -&gt; Answer&lt;Json&lt;Product&gt;&gt; {
+    db::set_price(&amp;state.pool, &amp;barcode, &amp;body.price)
+        .await
+        .map(Json)
+        .map_err(failure)
+}
+
+<span class="c">/// A refusal or a failure as a status code and a line of text. Chapter 4 replaces this with structured errors.</span>
+<span class="k">fn</span> failure(f: Failure) -&gt; (StatusCode, String) {
+    <span class="k">match</span> f {
+        Failure::Refused(Refused::NoSuchProduct(b)) =&gt; {
+            (StatusCode::NOT_FOUND, <span class="m">format!</span>(<span class="s">&quot;no product {b}&quot;</span>))
+        }
+        Failure::Refused(Refused::AlreadyExists(b)) =&gt; {
+            (StatusCode::CONFLICT, <span class="m">format!</span>(<span class="s">&quot;product {b} already exists&quot;</span>))
+        }
+        Failure::Refused(other) =&gt; (StatusCode::UNPROCESSABLE_ENTITY, <span class="m">format!</span>(<span class="s">&quot;{other:?}&quot;</span>)),
+        Failure::Database(e) =&gt; {
+            <span class="m">eprintln!</span>(<span class="s">&quot;database error: {e}&quot;</span>); <span class="c">// chapter 7 makes this a proper log line</span>
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                <span class="s">&quot;the database failed&quot;</span>.into(),
+            )
+        }
+    }
+}</code></pre>
+<h2 class="sec" id="s3-6"><span class="n">3.6</span>Trying it</h2>
+<p>A fresh database, the back office started on it, two price changes and one refused, then the database itself, asked with <code>psql</code>:</p>
+<pre class="output"><code>$ curl -s &#x27;http://127.0.0.1:3000/products?q=coffee&#x27; | jq -c &#x27;.[]&#x27;
+{&quot;barcode&quot;:&quot;4801000000023&quot;,&quot;name&quot;:&quot;Iced coffee 16 oz&quot;,&quot;price&quot;:&quot;165.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+{&quot;barcode&quot;:&quot;4801000000061&quot;,&quot;name&quot;:&quot;Ground coffee 250 g&quot;,&quot;price&quot;:&quot;395.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+$ curl -s -X PUT http://127.0.0.1:3000/products/4801000000016/price -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;price&quot;:&quot;155&quot;}&#x27;
+{&quot;barcode&quot;:&quot;4801000000016&quot;,&quot;name&quot;:&quot;Cappuccino 12 oz&quot;,&quot;price&quot;:&quot;155.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+$ curl -s -X PUT http://127.0.0.1:3000/products/4801000000016/price -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;price&quot;:&quot;160&quot;}&#x27;
+{&quot;barcode&quot;:&quot;4801000000016&quot;,&quot;name&quot;:&quot;Cappuccino 12 oz&quot;,&quot;price&quot;:&quot;160.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+$ curl -s -w &#x27;\n%{http_code}\n&#x27; -X PUT http://127.0.0.1:3000/products/4801000000016/price -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;price&quot;:&quot;-5&quot;}&#x27;
+BadPrice(&quot;-5&quot;)
+422
+$ PGPASSWORD=workshop psql -h 127.0.0.1 -U workshop -d back_office_ch03 -c &#x27;SELECT barcode, old_centavos, new_centavos FROM price_changes ORDER BY id&#x27;
+    barcode    | old_centavos | new_centavos 
+---------------+--------------+--------------
+ 4801000000016 |        15000 |        15500
+ 4801000000016 |        15500 |        16000
+(2 rows)
+$ PGPASSWORD=workshop psql -h 127.0.0.1 -U workshop -d back_office_ch03 -c &#x27;SELECT version, description, success FROM _sqlx_migrations&#x27;
+ version | description | success 
+---------+-------------+---------
+       1 | products    | t
+(1 row)</code></pre>
+<p>The history table has both changes, with old and new prices; the refused <code>-5</code> left no trace; and <code>_sqlx_migrations</code> records which migrations ran, which is how sqlx knows not to run them again.</p>
+
+<h2 class="sec" id="s3-7"><span class="n">3.7</span>A fresh database for every test</h2>
+<p><code>#[sqlx::test]</code> gives each test its own new database, with the migrations applied, and drops it afterwards, so tests can't see each other's data and can run in parallel. It needs a Postgres server and a role allowed to create databases. Tests that need a server shouldn't fail on a machine without one, so they're marked <code>#[ignore]</code> with the reason, and run with <code>--include-ignored</code>:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Each `#[sqlx::test]` gets a fresh, empty database with the migrations applied, and drops it afterwards.</span>
+<span class="c">/// They need a Postgres server: DATABASE_URL, for a role that may create databases. Run them with</span>
+<span class="c">/// `cargo test -p back-office -- --include-ignored`.</span>
+<span class="m">#[sqlx::test]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> products_round_trip_through_the_database(pool: PgPool) {
+    <span class="k">let</span> sagada =
+        r#<span class="s">&quot;{&quot;</span>barcode<span class="s">&quot;:&quot;</span>4801000000078<span class="s">&quot;,&quot;</span>name<span class="s">&quot;:&quot;</span>Sagada beans 1 kg<span class="s">&quot;,&quot;</span>price<span class="s">&quot;:&quot;</span>1150<span class="s">&quot;,&quot;</span>vat<span class="s">&quot;:&quot;</span>V<span class="s">&quot;}&quot;</span>#;
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;POST&quot;</span>, <span class="s">&quot;/products&quot;</span>, <span class="k">Some</span>(sagada)).await.0,
+        StatusCode::CREATED
+    );
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;POST&quot;</span>, <span class="s">&quot;/products&quot;</span>, <span class="k">Some</span>(sagada)).await.0,
+        StatusCode::CONFLICT
+    );
+    <span class="k">let</span> (status, body) = send(&amp;pool, <span class="s">&quot;GET&quot;</span>, <span class="s">&quot;/products/4801000000078&quot;</span>, <span class="k">None</span>).await;
+    <span class="m">assert_eq!</span>(
+        (status, body.contains(r#<span class="s">&quot;&quot;</span>price<span class="s">&quot;:&quot;</span>1150.00<span class="s">&quot;&quot;</span>#)),
+        (StatusCode::OK, <span class="k">true</span>)
+    );
+
+    <span class="k">let</span> price = <span class="k">Some</span>(r#<span class="s">&quot;{&quot;</span>price<span class="s">&quot;:&quot;</span>1199.50<span class="s">&quot;}&quot;</span>#);
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;PUT&quot;</span>, <span class="s">&quot;/products/4801000000078/price&quot;</span>, price)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    <span class="k">let</span> history = sqlx::<span class="m">query!</span>(<span class="s">&quot;SELECT old_centavos, new_centavos FROM price_changes&quot;</span>)
+        .fetch_all(&amp;pool)
+        .await
+        .unwrap();
+    <span class="m">assert_eq!</span>(
+        (history[0].old_centavos, history[0].new_centavos),
+        (115_000, 119_950)
+    );
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;PUT&quot;</span>, <span class="s">&quot;/products/4809999999999/price&quot;</span>, price)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+<span class="m">#[sqlx::test]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> a_search_for_a_wildcard_finds_only_that_character(pool: PgPool) {
+    <span class="k">for</span> (barcode, name) <span class="k">in</span> [
+        (<span class="s">&quot;4801000000085&quot;</span>, <span class="s">&quot;Polvoron 50% off&quot;</span>),
+        (<span class="s">&quot;4801000000092&quot;</span>, <span class="s">&quot;Polvoron 500 g&quot;</span>),
+    ] {
+        <span class="k">let</span> json =
+            <span class="m">format!</span>(r#<span class="s">&quot;{{&quot;</span>barcode<span class="s">&quot;:&quot;</span>{barcode}<span class="s">&quot;,&quot;</span>name<span class="s">&quot;:&quot;</span>{name}<span class="s">&quot;,&quot;</span>price<span class="s">&quot;:&quot;</span>12<span class="s">&quot;,&quot;</span>vat<span class="s">&quot;:&quot;</span>V<span class="s">&quot;}}&quot;</span>#);
+        <span class="m">assert_eq!</span>(
+            send(&amp;pool, <span class="s">&quot;POST&quot;</span>, <span class="s">&quot;/products&quot;</span>, <span class="k">Some</span>(&amp;json)).await.0,
+            StatusCode::CREATED
+        );
+    }
+    <span class="k">let</span> (_, body) = send(&amp;pool, <span class="s">&quot;GET&quot;</span>, <span class="s">&quot;/products?q=50%25&quot;</span>, <span class="k">None</span>).await; <span class="c">// %25 is &quot;%&quot; in a URL</span>
+    <span class="m">assert!</span>(
+        body.contains(<span class="s">&quot;50% off&quot;</span>) &amp;&amp; !body.contains(<span class="s">&quot;500 g&quot;</span>),
+        <span class="s">&quot;{body}&quot;</span>
+    );
+}</code></pre>
+<pre class="output"><code>$ SQLX_OFFLINE=true DATABASE_URL=postgres://workshop:workshop@127.0.0.1/postgres cargo test -p back-office -- --include-ignored 2&gt;/dev/null | grep -E &quot;^test |^test result: ok. [1-9]&quot; | sort
+test catalogue::tests::amounts_go_over_the_wire_without_separators ... ok
+test catalogue::tests::every_field_is_checked ... ok
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+test tests::a_search_for_a_wildcard_finds_only_that_character ... ok
+test tests::products_round_trip_through_the_database ... ok
+$ cargo test -p back-office 2&gt;/dev/null | grep -E &quot;ignored|^test result: ok. [1-9]&quot; | sort
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test tests::a_search_for_a_wildcard_finds_only_that_character ... ignored, needs Postgres: set DATABASE_URL and pass --include-ignored
+test tests::products_round_trip_through_the_database ... ignored, needs Postgres: set DATABASE_URL and pass --include-ignored</code></pre>
+<p>The second run is what CI sees for now: the validation tests pass and the database tests are skipped, saying why. <a href="index.html#ch6">Chapter 6</a> runs them in CI too, with a Postgres service, and <a href="index.html#ch24">Chapter 24</a> makes that part of every deploy.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Check queries when the code compiles, let constraints settle what Rust can't see, and put every change and its record in one transaction.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 3 · The catalogue in Postgres</p>
+<p><strong>You'll</strong> move the catalogue into Postgres. <strong>Time:</strong> about 45 minutes. The finished code is <code>rust/book3/ch03/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Start Postgres</strong> and create a role that can create databases, and a database (Appendix C). Install <code>sqlx-cli</code>.</li>
+  <li><strong>Write the migration</strong>, and run it: <code>DATABASE_URL=… sqlx migrate run</code> in <code>crates/back-office</code>.</li>
+  <li><strong>Write <code>db.rs</code></strong>; slim <code>catalogue.rs</code> down to types and validation; change the state to a pool.</li>
+  <li><strong>Build with <code>DATABASE_URL</code> set</strong>, then <code>cargo sqlx prepare -- --all-targets</code>, and build again without it.</li>
+  <li><strong>Write the database tests</strong> and run them with <code>SQLX_OFFLINE=true DATABASE_URL=… cargo test -p back-office -- --include-ignored</code>.</li>
+  <li><strong>Break it on purpose</strong>: misspell a column in a query and build; then insert a negative price with <code>psql</code> and read the constraint's error.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) <code>GET /products/{barcode}/price-history</code>. (2) A second migration adding a <code>discountable</code> column with a default, and seeing what <code>prepare</code> changes. (3) Make the search use a trigram index (<code>pg_trgm</code>) and compare query plans with <code>EXPLAIN</code>.</p>
+
+<h2 class="sec" id="s3-8"><span class="n">3.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 3.1 · Common mistakes with sqlx and Postgres</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Check-then-insert for uniqueness</td><td>two requests both pass the check</td><td>a unique constraint; map the violation to 409</td></tr>
+<tr><td>Forgetting <code>cargo sqlx prepare</code> after changing a query</td><td>offline builds fail, or CI uses stale checks</td><td>prepare with every query change; commit <code>.sqlx</code></td></tr>
+<tr><td><code>DATABASE_URL</code> pointing at an empty database while compiling</td><td>every query "doesn't exist"</td><td>a migrated database, or <code>SQLX_OFFLINE=true</code></td></tr>
+<tr><td>User text in a <code>LIKE</code> pattern unescaped</td><td>wildcards in searches</td><td>escape <code>%</code>, <code>_</code> and <code>\</code></td></tr>
+<tr><td>Two related writes outside a transaction</td><td>a price changed with no history row, after a crash</td><td>one transaction</td></tr>
+<tr><td>Tests sharing one database</td><td>order-dependent, flaky tests</td><td><code>#[sqlx::test]</code>: a database per test</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum3">
+  <h2 id="sum3">Summary</h2>
+  <ul>
+    <li>The back office's state is a Postgres pool; migrations run at start-up and are recorded in <code>_sqlx_migrations</code>.</li>
+    <li><code>query!</code> checks SQL and types at compile time, against a database or the committed <code>.sqlx</code> checks.</li>
+    <li>Constraints in the schema are the last line of validation and settle races such as duplicate barcodes.</li>
+    <li>A price change and its history row are one transaction, with the row locked by <code>FOR UPDATE</code>.</li>
+    <li><code>#[sqlx::test]</code> gives every test a fresh database; tests that need one are skipped without it.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Connection pool</dt><dd>A set of open database connections lent to queries as needed.</dd>
+    <dt>Migration</dt><dd>A versioned change to the database's schema, applied once and recorded.</dd>
+    <dt>Compile-time checked query</dt><dd>A query whose SQL and types are verified against a database while the program compiles.</dd>
+    <dt>Offline mode (sqlx)</dt><dd>Building with saved query checks from <code>.sqlx/</code> instead of a live database.</dd>
+    <dt>Row lock</dt><dd>A lock on one row, taken by <code>SELECT … FOR UPDATE</code> and held until the transaction ends.</dd>
+    <dt>Unique violation</dt><dd>The database error for inserting a duplicate key (SQLSTATE 23505 in Postgres).</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the state no longer need <code>Arc&lt;RwLock&lt;…&gt;&gt;</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A <code>PgPool</code> is already cheap to clone and safe to share between threads, and the data's consistency is now Postgres's job, with locking per row inside transactions.</p></details>
+    </li>
+    <li>
+      <p>Why does <code>insert</code> not look up the barcode first? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Two requests could both look and find nothing before either inserts. The primary key can't be raced: the second insert fails with a unique violation, which becomes the 409.</p></details>
+    </li>
+    <li>
+      <p>How does a build in CI, with no database, check the queries? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>From the <code>.sqlx</code> folder that <code>cargo sqlx prepare</code> wrote and that was committed: the macros use the saved results when <code>DATABASE_URL</code> isn't set.</p></details>
+    </li>
+    <li>
+      <p>What would go wrong without <code>FOR UPDATE</code> in <code>set_price</code>? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Two changes at once could both read the same old price, so the history would record two changes from the same old price, and one of them would be wrong about what it replaced.</p></details>
+    </li>
+    <li>
+      <p>Why repeat the API's checks as <code>CHECK</code> constraints? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>The API gives good messages to its own clients; the constraints protect the data from every other way in, such as manual SQL, scripts and future services.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://docs.rs/sqlx/latest/sqlx/macro.query.html">sqlx::query!</a> and the offline mode it describes.</li>
+    <li>The PostgreSQL manual: <a href="https://www.postgresql.org/docs/current/explicit-locking.html">explicit locking</a> and <a href="https://www.postgresql.org/docs/current/ddl-constraints.html">constraints</a>.</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 11 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 17 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
-<p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-E">E</a> · <a href="#gloss-H">H</a> · <a href="#gloss-O">O</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a></p>
+<p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-C">C</a> · <a href="#gloss-E">E</a> · <a href="#gloss-H">H</a> · <a href="#gloss-M">M</a> · <a href="#gloss-O">O</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-U">U</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
 <dl class="terms"><dt>Application state</dt><dd>Values shared by every handler, such as a database pool. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Axum</dt><dd>A web framework from the Tokio project, built on hyper and Tower. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd></dl>
+<h2 class="sec" id="gloss-C"><span class="n"></span>C</h2>
+<dl class="terms"><dt>Compile-time checked query</dt><dd>A query whose SQL and types are verified against a database while the program compiles. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>Connection pool</dt><dd>A set of open database connections lent to queries as needed. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-E"><span class="n"></span>E</h2>
 <dl class="terms"><dt>Extractor</dt><dd>A type that builds a handler argument from the request. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd></dl>
 <h2 class="sec" id="gloss-H"><span class="n"></span>H</h2>
 <dl class="terms"><dt>Handler</dt><dd>The function that answers one kind of request. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>hyper</dt><dd>Rust's low-level HTTP library, implementing HTTP/1 and HTTP/2. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd></dl>
+<h2 class="sec" id="gloss-M"><span class="n"></span>M</h2>
+<dl class="terms"><dt>Migration</dt><dd>A versioned change to the database's schema, applied once and recorded. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-O"><span class="n"></span>O</h2>
-<dl class="terms"><dt>oneshot</dt><dd>Tower's way to send one request to a service and await its response, used in tests. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd></dl>
+<dl class="terms"><dt>Offline mode (sqlx)</dt><dd>Building with saved query checks from <code>.sqlx/</code> instead of a live database. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>oneshot</dt><dd>Tower's way to send one request to a service and await its response, used in tests. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd></dl>
 <h2 class="sec" id="gloss-R"><span class="n"></span>R</h2>
-<dl class="terms"><dt>Request line</dt><dd>The first line of an HTTP request: method, target and version. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Resource</dt><dd>A thing an API exposes, such as products, addressed by paths. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Route</dt><dd>A path pattern and the handlers for its methods. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Router</dt><dd>The part of a framework that sends each request to the handler for its method and path. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd></dl>
+<dl class="terms"><dt>Request line</dt><dd>The first line of an HTTP request: method, target and version. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Resource</dt><dd>A thing an API exposes, such as products, addressed by paths. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Route</dt><dd>A path pattern and the handlers for its methods. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Router</dt><dd>The part of a framework that sends each request to the handler for its method and path. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Row lock</dt><dd>A lock on one row, taken by <code>SELECT … FOR UPDATE</code> and held until the transaction ends. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
 <dl class="terms"><dt>Status code</dt><dd>The number in a response's first line that says how the request went: 200 OK, 404 Not Found, and so on. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd></dl>
+<h2 class="sec" id="gloss-U"><span class="n"></span>U</h2>
+<dl class="terms"><dt>Unique violation</dt><dd>The database error for inserting a duplicate key (SQLSTATE 23505 in Postgres). <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
 </article>
 <article class="sheet chapter" id="appendix-e-answers">
 <header class="opener">
@@ -812,6 +1296,8 @@ test tests::routes_answer_with_the_right_status ... ok</code></pre>
 <ol class="answers"><li><p class="q">Why does <code>"₱150"</code> need a <code>content-length</code> of 6?</p><p>The header counts bytes, and in UTF-8 the peso sign is three bytes; "150" is three more.</p></li><li><p class="q">Why does the hand-written server spawn a task for each connection?</p><p>So that one connection waiting on a slow client doesn't stop the loop from accepting and serving others.</p></li><li><p class="q">Name three things hyper handles that the hand-written server doesn't.</p><p>Any three of: keeping connections open for further requests, request bodies (including chunked ones), HTTP/2, the required <code>date</code> header, correct framing and defensive parsing of malformed input.</p></li><li><p class="q">A team needs a reverse proxy that rewrites one header. Axum or hyper?</p><p>hyper (or a proxy built on it): there's no routing to speak of, just requests passed through with one change, and hyper gives full control of each request and response.</p></li></ol>
 <h2 class="sec" id="ans2"><span class="n">2</span><a href="#chapter-02-routing">Routing, extractors and JSON</a></h2>
 <ol class="answers"><li><p class="q">Why are prices strings in the JSON?</p><p>Most JSON parsers, including browsers', read numbers as 64-bit floats, which can't hold every amount in centavos exactly. A string is parsed by the server into <code>Money</code>.</p></li><li><p class="q">A request posts <code>{"barcode":"4801000000085","name":"Polvoron"}</code>. Which code refuses it, and with what status?</p><p>Axum's <code>Json</code> extractor, before the handler runs: serde can't build a <code>NewProduct</code> without <code>price</code> and <code>vat</code>, so it answers 422.</p></li><li><p class="q">Why <code>RwLock</code> rather than <code>Mutex</code> for the catalogue?</p><p>Most requests only read the catalogue; an <code>RwLock</code> lets them read at the same time, and only a change waits for exclusive access.</p></li><li><p class="q">Why does the API write <code>1150.00</code> when receipts print <code>1,150.00</code>?</p><p>The API's reader is a program, which should be able to parse the amount without knowing about separators; the receipt's reader is a person, for whom the separator helps.</p></li></ol>
+<h2 class="sec" id="ans3"><span class="n">3</span><a href="#chapter-03-database">A database layer</a></h2>
+<ol class="answers"><li><p class="q">Why does the state no longer need <code>Arc&lt;RwLock&lt;…&gt;&gt;</code>?</p><p>A <code>PgPool</code> is already cheap to clone and safe to share between threads, and the data's consistency is now Postgres's job, with locking per row inside transactions.</p></li><li><p class="q">Why does <code>insert</code> not look up the barcode first?</p><p>Two requests could both look and find nothing before either inserts. The primary key can't be raced: the second insert fails with a unique violation, which becomes the 409.</p></li><li><p class="q">How does a build in CI, with no database, check the queries?</p><p>From the <code>.sqlx</code> folder that <code>cargo sqlx prepare</code> wrote and that was committed: the macros use the saved results when <code>DATABASE_URL</code> isn't set.</p></li><li><p class="q">What would go wrong without <code>FOR UPDATE</code> in <code>set_price</code>?</p><p>Two changes at once could both read the same old price, so the history would record two changes from the same old price, and one of them would be wrong about what it replaced.</p></li><li><p class="q">Why repeat the API's checks as <code>CHECK</code> constraints?</p><p>The API gives good messages to its own clients; the constraints protect the data from every other way in, such as manual SQL, scripts and future services.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
