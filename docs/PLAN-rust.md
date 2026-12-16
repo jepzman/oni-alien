@@ -325,6 +325,10 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   (privacy-safe `sale_line`, panic hook that writes `crash-*.txt` and exits, notice shown once); debug-only
   `TILL_PANIC_AFTER_SALE`. `screenshots.sh ch20` also writes out/ch20-till-log.txt and ch20-crash-report.txt
   (copied by hand from the output folder).
+- Ch. 21 (CI): `.github/workflows/till.yml` (test matrix of three OSs, then installers; draft release on
+  `till-v*` tags). Green on run 49759207052 after fixing two Windows-only test failures (CRLF on the signed fixture,
+  the `http://tauri.localhost` origin) and empty signing secrets on macOS. Note: open PR jepzman/oni-alien#73 has
+  `main` as its head, so pushes also start pull_request runs. Appendices A–C written. **Book 2 complete (2026-12-16).**
 
 ### How a Rust Workshop chapter is built
 

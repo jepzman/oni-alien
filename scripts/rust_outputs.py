@@ -33,12 +33,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST = ROOT / "rust"
-BOOKS = {"book1": "ground-up", "book2": "desktop"}  # rust/<folder> → content/rust/<key>
+BOOKS = {"book1": "ground-up", "book2": "desktop", "book3": "web"}  # rust/<folder> → content/rust/<key>
 
 
 # Parts of cargo's and the runtime's output that change on every run: timings, the thread id in a panic, and the
-# hashed name of a build script's folder in target/.
-NOISE = re.compile(r"(in|took) [0-9]+(\.[0-9]+)?m?s\b|thread '[^']+' \(\d+\)|(?<=/build/)[\w-]+-[0-9a-f]{16}(?=/)")
+# hashed name of a build script's folder in target/, and the date header of an HTTP response.
+NOISE = re.compile(r"(in|took) [0-9]+(\.[0-9]+)?m?s\b|thread '[^']+' \(\d+\)|(?<=/build/)[\w-]+-[0-9a-f]{16}(?=/)|[Dd]ate: \w{3}, \d{2} \w{3} \d{4} [\d:]{8} GMT")
 
 
 def quiet(text):
