@@ -15,7 +15,7 @@ several invoice rules are still marked "to verify" in the reference.
 | `pos-till` | the till as a Tauri desktop app: Svelte page in `ui/`, SQLite, ESC/POS printer (Book 2, Part II). Not a default member: `npm ci && npm run build` in `ui/` first, then `-p pos-till` |
 | `pos-till-egui` | the same till screen in egui (Book 2, ch. 9). Not a default member |
 | `pos-till-slint` | the same till screen in Slint (Book 2, ch. 10), under Slint's royalty-free licence. Not a default member |
-| `book3/ch01`, `book3/ch08` | Book 3's chapter crates: one HTTP answer three ways (ch. 1); `pos-core` in a WebAssembly module with no glue, loaded by `js/run.mjs` (ch. 8; `--target wasm32-unknown-unknown`, `--profile wasm-small`) |
+| `book3/ch01`, `ch08`, `ch09` | Book 3's chapter crates: one HTTP answer three ways (ch. 1); `pos-core` in a WebAssembly module with no glue, loaded by `js/run.mjs` (ch. 8; `--target wasm32-unknown-unknown`, `--profile wasm-small`); the price breakdown through wasm-bindgen, tests in Node, and a price page built with `trunk` (ch. 9) |
 | `book2/chNN` | Book 2's per-chapter copies of the till (`snapshot/`, `crates/`) and terminal sessions |
 
 ```bash

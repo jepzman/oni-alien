@@ -359,6 +359,13 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `rustup target add wasm32-unknown-unknown` and `cargo install wasm-tools` (1.264). Workspace profile `wasm-small`
   (opt-level "s": "z" measured larger, 42 KB vs 31 KB). The native test reads `Cargo.toml` (tests run on Windows
   and macOS in till.yml, so no `/etc/...` paths).
+- Ch. 9 (wasm-bindgen): chapter crate `rust/book3/ch09` (wasm-bindgen pinned `=0.2.130` to match
+  `cargo install wasm-bindgen-cli --version 0.2.130`; trunk 0.22.2, which downloads wasm-opt on first build).
+  `wasm-bindgen --target web` (the repo's root package.json is `"type": "module"`, so `--target nodejs`'s CommonJS
+  fails under `rust/target`). `tests/in_node.rs` is `#![cfg(target_arch = "wasm32")]`, run with
+  `wasm-bindgen-test-runner`. `session/page.sh` serves trunk's output (`Trunk.toml` writes to
+  `rust/target/book3-ch09-dist`, no file hashes) and drives it with Playwright: **run rust_outputs with
+  `CHROMIUM_PATH=/opt/pw-browsers/chromium`** here (the repo's node_modules Playwright wants another build).
 
 ### How a Rust Workshop chapter is built
 
