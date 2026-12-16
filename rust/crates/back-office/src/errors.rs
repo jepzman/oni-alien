@@ -22,6 +22,10 @@ pub struct FieldError {
 pub enum ApiError {
     NotFound(String),
     Conflict(String),
+    /// No valid credentials: sign in, or send a till token.
+    Unauthorized(String),
+    /// Valid credentials, but not allowed to do this.
+    Forbidden(String),
     Invalid(Vec<FieldError>),
     BadRequest(String),
     UnsupportedMediaType,
@@ -48,6 +52,20 @@ impl IntoResponse for ApiError {
                 StatusCode::NOT_FOUND,
                 "/problems/not-found",
                 "Not found",
+                detail,
+                vec![],
+            ),
+            Unauthorized(detail) => (
+                StatusCode::UNAUTHORIZED,
+                "/problems/unauthorized",
+                "Not signed in",
+                detail,
+                vec![],
+            ),
+            Forbidden(detail) => (
+                StatusCode::FORBIDDEN,
+                "/problems/forbidden",
+                "Not allowed",
                 detail,
                 vec![],
             ),

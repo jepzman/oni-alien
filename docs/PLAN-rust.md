@@ -344,6 +344,10 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   DATABASE_URL pointing at a migrated database) and commit `.sqlx/`. DB tests are `#[ignore]`d; run them with
   `SQLX_OFFLINE=true DATABASE_URL=… cargo test -p back-office -- --include-ignored`. **`rust_outputs.py` now needs
   the local Postgres running** (`pg_ctlcluster 16 main start`) for Book 3's sessions.
+- Ch. 4 (errors): `errors.rs` (`ApiError` → RFC 9457 problem details; `AppJson` reshapes Axum's rejections);
+  validation collects every field; API under `/v1` with a JSON fallback. Ch. 5 (auth): migration 0002 (staff,
+  sessions, till_tokens), `auth.rs` (Argon2id passwords, SHA-256-hashed random tokens, `Caller` extractor, roles),
+  `back-office add-staff` / `new-till-token` commands. Sessions mask random tokens with sed.
 
 ### How a Rust Workshop chapter is built
 

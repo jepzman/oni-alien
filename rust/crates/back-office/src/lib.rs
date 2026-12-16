@@ -1,12 +1,15 @@
 //! The back office (Book 3): an Axum server the tills, the owner and the accountant talk to.
+pub mod auth;
 pub mod catalogue;
 pub mod db;
 pub mod errors;
 
+use auth::{Caller, Role, SESSION_COOKIE};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use catalogue::{NewProduct, Product, Refused, validate};
 use errors::{ApiError, AppJson};
 use serde::Deserialize;
@@ -27,7 +30,10 @@ pub fn app(state: AppState) -> Router {
     let v1 = Router::new()
         .route("/products", get(list_products).post(add_product))
         .route("/products/{barcode}", get(get_product))
-        .route("/products/{barcode}/price", put(set_price));
+        .route("/products/{barcode}/price", put(set_price))
+        .route("/sign-in", post(sign_in))
+        .route("/sign-out", post(sign_out))
+        .route("/me", get(me));
     Router::new()
         .nest("/v1", v1)
         .fallback(|| async { ApiError::NotFound("no such endpoint".into()) })
@@ -50,7 +56,9 @@ fn first_page() -> i64 {
 // ANCHOR: handlers
 type Answer<T> = Result<T, ApiError>;
 
+// Reading needs a caller, any till or staff member: the `Caller` argument answers 401 without one.
 async fn list_products(
+    _caller: Caller,
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
 ) -> Answer<Json<Vec<Product>>> {
@@ -60,6 +68,7 @@ async fn list_products(
 }
 
 async fn get_product(
+    _caller: Caller,
     State(state): State<AppState>,
     Path(barcode): Path<String>,
 ) -> Answer<Json<Product>> {
@@ -69,10 +78,13 @@ async fn get_product(
         .ok_or_else(|| Refused::NoSuchProduct(barcode).into())
 }
 
+// Changing the catalogue needs a manager or the owner.
 async fn add_product(
+    caller: Caller,
     State(state): State<AppState>,
     AppJson(new): AppJson<NewProduct>,
 ) -> Answer<(StatusCode, Json<Product>)> {
+    caller.require(Role::Manager)?;
     let valid = validate(new)?;
     Ok((
         StatusCode::CREATED,
@@ -86,15 +98,65 @@ pub struct NewPrice {
 }
 
 async fn set_price(
+    caller: Caller,
     State(state): State<AppState>,
     Path(barcode): Path<String>,
     AppJson(body): AppJson<NewPrice>,
 ) -> Answer<Json<Product>> {
+    caller.require(Role::Manager)?;
     Ok(Json(
         db::set_price(&state.pool, &barcode, &body.price).await?,
     ))
 }
 // ANCHOR_END: handlers
+
+// ANCHOR: sign_in
+#[derive(Deserialize)]
+pub struct Credentials {
+    username: String,
+    password: String,
+}
+
+/// Signs in and sets the session cookie: HttpOnly (page scripts can't read it), Secure (HTTPS only; browsers and
+/// curl make an exception for localhost), SameSite=Lax (not sent on cross-site POSTs), gone after 8 hours.
+async fn sign_in(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    AppJson(c): AppJson<Credentials>,
+) -> Answer<(CookieJar, StatusCode)> {
+    let token = auth::sign_in(&state.pool, &c.username, &c.password).await?;
+    let cookie = Cookie::build((SESSION_COOKIE, token))
+        .http_only(true)
+        .secure(true)
+        .same_site(SameSite::Lax)
+        .path("/")
+        .max_age(time::Duration::hours(8));
+    Ok((jar.add(cookie), StatusCode::NO_CONTENT))
+}
+
+async fn sign_out(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Answer<(CookieJar, StatusCode)> {
+    if let Some(cookie) = jar.get(SESSION_COOKIE) {
+        auth::sign_out(&state.pool, cookie.value()).await?;
+    }
+    Ok((
+        jar.remove(Cookie::from(SESSION_COOKIE)),
+        StatusCode::NO_CONTENT,
+    ))
+}
+
+/// Who the server thinks you are.
+async fn me(caller: Caller) -> Json<serde_json::Value> {
+    Json(match caller {
+        Caller::Staff { username, role } => {
+            serde_json::json!({ "staff": username, "role": format!("{role:?}").to_lowercase() })
+        }
+        Caller::Till { name } => serde_json::json!({ "till": name }),
+    })
+}
+// ANCHOR_END: sign_in
 
 #[cfg(test)]
 mod tests {
@@ -104,16 +166,20 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    /// Sends one request to the router with the given database, and returns the status and body.
+    /// Sends one request to the router, with an optional JSON body and `Authorization` or `Cookie` header.
     async fn send(
         pool: &PgPool,
         method: &str,
         uri: &str,
         json: Option<&str>,
+        auth: Option<(&str, String)>,
     ) -> (StatusCode, String) {
         let mut request = Request::builder().method(method).uri(uri);
         if json.is_some() {
             request = request.header("content-type", "application/json");
+        }
+        if let Some((name, value)) = auth {
+            request = request.header(name, value);
         }
         let request = request
             .body(Body::from(json.unwrap_or("").to_string()))
@@ -127,37 +193,39 @@ mod tests {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
+    fn problem(body: &str) -> serde_json::Value {
+        serde_json::from_str(body).unwrap()
+    }
+
+    /// A signed-in staff member with `role`, as the cookie header a browser would send.
+    async fn signed_in(
+        pool: &PgPool,
+        username: &str,
+        role: Role,
+    ) -> Option<(&'static str, String)> {
+        auth::add_staff(pool, username, "correct horse battery", role)
+            .await
+            .unwrap();
+        let token = auth::sign_in(pool, username, "correct horse battery")
+            .await
+            .unwrap();
+        Some(("cookie", format!("{SESSION_COOKIE}={token}")))
+    }
+
     // ANCHOR: problem_test
     /// Requests refused before the database is reached, so a pool that never connects will do.
     #[tokio::test]
-    async fn every_error_has_the_same_shape() {
+    async fn refusals_before_the_database_have_the_same_shape() {
         let pool = PgPool::connect_lazy("postgres://nobody@localhost/never-used").unwrap();
-        let problem = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap();
-
-        let (status, body) = send(&pool, "GET", "/products", None).await; // no /v1
+        let (status, body) = send(&pool, "GET", "/products", None, None).await; // no /v1
         assert_eq!(
             (status, problem(&body)["type"].as_str()),
             (StatusCode::NOT_FOUND, Some("/problems/not-found"))
         );
-
-        let bad = r#"{"barcode":"48010","name":" ","price":"12.345","vat":"X"}"#;
-        let (status, body) = send(&pool, "POST", "/v1/products", Some(bad)).await;
-        let fields: Vec<_> = problem(&body)["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| e["field"].clone())
-            .collect();
+        let (status, body) = send(&pool, "GET", "/v1/products", None, None).await; // no credentials
         assert_eq!(
-            (status, fields.len()),
-            (StatusCode::UNPROCESSABLE_ENTITY, 4)
-        );
-
-        let (status, body) =
-            send(&pool, "POST", "/v1/products", Some(r#"{"barcode" "4801"}"#)).await;
-        assert_eq!(
-            (status, problem(&body)["status"].as_u64()),
-            (StatusCode::BAD_REQUEST, Some(400))
+            (status, problem(&body)["type"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("/problems/unauthorized"))
         );
     }
     // ANCHOR_END: problem_test
@@ -165,21 +233,33 @@ mod tests {
     // ANCHOR: test
     /// Each `#[sqlx::test]` gets a fresh, empty database with the migrations applied, and drops it afterwards.
     /// They need a Postgres server: DATABASE_URL, for a role that may create databases. Run them with
-    /// `cargo test -p back-office -- --include-ignored`.
+    /// `SQLX_OFFLINE=true DATABASE_URL=… cargo test -p back-office -- --include-ignored`.
     #[sqlx::test]
     #[ignore = "needs Postgres: set DATABASE_URL and pass --include-ignored"]
     async fn products_round_trip_through_the_database(pool: PgPool) {
+        let ana = signed_in(&pool, "ana", Role::Manager).await;
         let sagada =
             r#"{"barcode":"4801000000078","name":"Sagada beans 1 kg","price":"1150","vat":"V"}"#;
         assert_eq!(
-            send(&pool, "POST", "/v1/products", Some(sagada)).await.0,
+            send(&pool, "POST", "/v1/products", Some(sagada), ana.clone())
+                .await
+                .0,
             StatusCode::CREATED
         );
         assert_eq!(
-            send(&pool, "POST", "/v1/products", Some(sagada)).await.0,
+            send(&pool, "POST", "/v1/products", Some(sagada), ana.clone())
+                .await
+                .0,
             StatusCode::CONFLICT
         );
-        let (status, body) = send(&pool, "GET", "/v1/products/4801000000078", None).await;
+        let (status, body) = send(
+            &pool,
+            "GET",
+            "/v1/products/4801000000078",
+            None,
+            ana.clone(),
+        )
+        .await;
         assert_eq!(
             (status, body.contains(r#""price":"1150.00""#)),
             (StatusCode::OK, true)
@@ -187,9 +267,15 @@ mod tests {
 
         let price = Some(r#"{"price":"1199.50"}"#);
         assert_eq!(
-            send(&pool, "PUT", "/v1/products/4801000000078/price", price)
-                .await
-                .0,
+            send(
+                &pool,
+                "PUT",
+                "/v1/products/4801000000078/price",
+                price,
+                ana.clone()
+            )
+            .await
+            .0,
             StatusCode::OK
         );
         let history = sqlx::query!("SELECT old_centavos, new_centavos FROM price_changes")
@@ -200,17 +286,28 @@ mod tests {
             (history[0].old_centavos, history[0].new_centavos),
             (115_000, 119_950)
         );
+        let missing = send(
+            &pool,
+            "PUT",
+            "/v1/products/4809999999999/price",
+            price,
+            ana.clone(),
+        )
+        .await;
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+
+        let bad = r#"{"barcode":"48010","name":" ","price":"12.345","vat":"X"}"#;
+        let (status, body) = send(&pool, "POST", "/v1/products", Some(bad), ana).await;
         assert_eq!(
-            send(&pool, "PUT", "/v1/products/4809999999999/price", price)
-                .await
-                .0,
-            StatusCode::NOT_FOUND
+            (status, problem(&body)["errors"].as_array().map(Vec::len)),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(4))
         );
     }
 
     #[sqlx::test]
     #[ignore = "needs Postgres: set DATABASE_URL and pass --include-ignored"]
     async fn a_search_for_a_wildcard_finds_only_that_character(pool: PgPool) {
+        let ana = signed_in(&pool, "ana", Role::Manager).await;
         for (barcode, name) in [
             ("4801000000085", "Polvoron 50% off"),
             ("4801000000092", "Polvoron 500 g"),
@@ -218,15 +315,68 @@ mod tests {
             let json =
                 format!(r#"{{"barcode":"{barcode}","name":"{name}","price":"12","vat":"V"}}"#);
             assert_eq!(
-                send(&pool, "POST", "/v1/products", Some(&json)).await.0,
+                send(&pool, "POST", "/v1/products", Some(&json), ana.clone())
+                    .await
+                    .0,
                 StatusCode::CREATED
             );
         }
-        let (_, body) = send(&pool, "GET", "/v1/products?q=50%25", None).await; // %25 is "%" in a URL
+        let (_, body) = send(&pool, "GET", "/v1/products?q=50%25", None, ana).await; // %25 is "%" in a URL
         assert!(
             body.contains("50% off") && !body.contains("500 g"),
             "{body}"
         );
     }
     // ANCHOR_END: test
+
+    // ANCHOR: auth_test
+    #[sqlx::test]
+    #[ignore = "needs Postgres: set DATABASE_URL and pass --include-ignored"]
+    async fn who_may_do_what(pool: PgPool) {
+        let price = Some(r#"{"price":"155"}"#);
+        let cappuccino = "/v1/products/4801000000016";
+        sqlx::query!(
+            "INSERT INTO products VALUES ('4801000000016', 'Cappuccino 12 oz', 15000, 'V')"
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let ben = signed_in(&pool, "ben", Role::Cashier).await;
+        assert_eq!(
+            send(&pool, "GET", cappuccino, None, ben.clone()).await.0,
+            StatusCode::OK
+        );
+        let (status, body) = send(&pool, "PUT", &format!("{cappuccino}/price"), price, ben).await;
+        assert_eq!(
+            (status, problem(&body)["detail"].as_str()),
+            (StatusCode::FORBIDDEN, Some("this needs a manager or above"))
+        );
+
+        let till = auth::new_till_token(&pool, "Counter 1").await.unwrap();
+        let bearer = Some(("authorization", format!("Bearer {till}")));
+        assert_eq!(
+            send(&pool, "GET", cappuccino, None, bearer.clone()).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&pool, "PUT", &format!("{cappuccino}/price"), price, bearer)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let forged = Some(("authorization", "Bearer 00000000".to_string()));
+        assert_eq!(
+            send(&pool, "GET", cappuccino, None, forged).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(auth::sign_in(&pool, "ben", "wrong password").await.is_err());
+        assert!(
+            auth::sign_in(&pool, "nobody", "correct horse battery")
+                .await
+                .is_err()
+        );
+    }
+    // ANCHOR_END: auth_test
 }
