@@ -187,3 +187,35 @@ pub async fn open(url: &str) -> Result<PgPool, sqlx::Error> {
     Ok(pool)
 }
 // ANCHOR_END: open
+
+// ANCHOR: check
+/// For a server that connects with a role that can't change the schema (chapter 21): connects without
+/// migrating, and refuses to start if the database is behind this binary's migrations, so a deploy that forgot
+/// `back-office migrate` fails at once instead of at the first query that needs a new table.
+pub async fn connect_migrated(url: &str) -> Result<PgPool, Box<dyn std::error::Error>> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(10)
+        .connect(url)
+        .await?;
+    let expected = sqlx::migrate!("./migrations")
+        .iter()
+        .map(|m| m.version)
+        .max()
+        .unwrap_or(0);
+    let applied: Option<i64> =
+        sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| {
+                format!("can't read the migrations table ({e}): run `back-office migrate` first")
+            })?;
+    if applied.unwrap_or(0) < expected {
+        return Err(format!(
+            "the database is at migration {}, this server needs {expected}: run `back-office migrate` first",
+            applied.unwrap_or(0)
+        )
+        .into());
+    }
+    Ok(pool)
+}
+// ANCHOR_END: check

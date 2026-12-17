@@ -464,6 +464,17 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   its CA, so sessions build `workshop/rust-builder:1.97` from `book3/ch20/session/agent-proxy.Dockerfile` (CA +
   HTTPS_PROXY) and pass `--build-arg BUILDER=… --network host`. Debian apt mirrors aren't allowed, hence distroless.
   musl: `rustup target add x86_64-unknown-linux-musl`, `apt-get install musl-tools`.
+- Ch. 21 (deploying): `deploy/roles.sql` (`-v database=…`; owner and app roles, default privileges SELECT/INSERT
+  and sequence USAGE), migration 0009 (UPDATE on products, stock, closed_periods; DELETE on sessions, only where
+  the role exists), `back-office migrate` and `BACK_OFFICE_MIGRATE=false` → `db::connect_migrated` (refuses to start
+  behind the migrations). `deploy/back-office.service` (sandboxed; `systemd-analyze security --offline` 1.3),
+  `deploy/compose.yaml` + `initdb/00-roles.sh` + `Caddyfile` (`/metrics` 404 from outside). Edge:
+  `rust/book3/ch21/edge` (own `[workspace]`, worker 0.9, worker-build 0.9.0 installed with cargo, wrangler 4.175
+  via npm; `wrangler.jsonc` in its folder, or wrangler finds the repo root's site config; wasm 369 KB). Session
+  gotchas: lines starting `cd ` are directory changes (split `cd x && y`); `pkill -f '[w]rangler dev'` (the plain
+  pattern kills its own shell); `DROP OWNED BY` in every database before `DROP ROLE`; disk filled again (Docker
+  build cache ~21 GB + rust/target 29 GB). I dropped the dev database `back_office` by mistake once and recreated
+  it with `createdb` + `sqlx migrate run`.
 
 ### How a Rust Workshop chapter is built
 

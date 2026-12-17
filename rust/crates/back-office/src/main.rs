@@ -4,7 +4,8 @@ use back_office::auth::{self, Role};
 #[cfg(feature = "ssr")]
 use back_office::{AppState, app, db};
 
-/// `back-office` serves the API. Two commands set it up, since there's no sign-up page:
+/// `back-office` serves the API. `back-office migrate` brings the database up to date (chapter 21). Two commands
+/// set it up, since there's no sign-up page:
 ///   back-office add-staff <username> <cashier|manager|owner>   (password in BACK_OFFICE_PASSWORD)
 ///   back-office new-till-token <till name>                      (prints the token once)
 #[cfg(feature = "ssr")]
@@ -13,9 +14,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     back_office::telemetry::init_logging();
     let database = std::env::var("DATABASE_URL")
         .map_err(|_| "set DATABASE_URL, e.g. postgres://user:pass@localhost/back_office")?;
-    let pool = db::open(&database).await?; // connects, migrates, seeds an empty catalogue
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Chapter 21: in production the server connects as a role that can't change the schema, and the owner runs
+    // `back-office migrate` before each deploy. BACK_OFFICE_MIGRATE=false makes the server only check.
+    let migrate = std::env::var("BACK_OFFICE_MIGRATE").map_or(true, |v| v != "false");
+    let pool = if migrate || args.first().is_some_and(|a| a == "migrate") {
+        db::open(&database).await? // connects, migrates, seeds an empty catalogue
+    } else {
+        db::connect_migrated(&database).await?
+    };
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["migrate"] => println!("the database is up to date"),
         ["add-staff", username, role] => {
             let role = Role::parse(role).ok_or("the role is cashier, manager or owner")?;
             // From the environment, not the command line: arguments show up in `ps` and in shell history.
@@ -48,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {
             return Err(
-                "usage: back-office [add-staff <username> <role> | new-till-token <name>]".into(),
+                "usage: back-office [migrate | add-staff <username> <role> | new-till-token <name>]".into(),
             );
         }
     }
