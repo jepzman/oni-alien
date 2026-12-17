@@ -27,9 +27,12 @@ pub fn Catalogue() -> impl IntoView {
         <section class="catalogue">
             <div class="toolbar">
                 <label>"Search " <input type="search" bind:value=search placeholder="part of a name" /></label>
-                <Show when=move || may_edit>
-                    <A href="/products/new">"New product"</A>
-                </Show>
+                <span>
+                    <A href="/reports">"Reports"</A>
+                    <Show when=move || may_edit>
+                        " · " <A href="/products/new">"New product"</A>
+                    </Show>
+                </span>
             </div>
             <Transition fallback=|| view! { <p>"Loading…"</p> }>
                 {move || Suspend::new(async move {

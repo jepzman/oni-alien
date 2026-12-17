@@ -427,6 +427,15 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   posting.rs inside the sale's or refund's transaction (separate "cost of sales" entries; returns at the sale's own
   cost); `count` → 5020. Only products with a `stock` row are tracked (cappuccinos aren't). `Posted.cost_entry`.
   Routes `/v1/stock`, `/v1/stock/receipts`, `/v1/stock/counts` (manager).
+- Ch. 17 (closing): migration 0006 (`closed_periods`, append-only; trigger refuses entries dated in a closed month);
+  `ledger::post_in` checks first and answers 409. `src/reports.rs`: types compiled in both builds, functions behind
+  `ssr` (`sums` = debits − credits per account, optionally without `source = 'closing'`; trial balance; income
+  statement 4/5/6 sections with one sign flip, contras fall out negative; balance sheet with "Earnings not yet
+  closed"; `close` in order, December posts the closing entry to 3100; `latest_month`). Routes
+  `/v1/reports/{trial-balance,income-statement,balance-sheet}`, `/v1/periods`, `/v1/periods/{month}/close` (owner).
+  Web: server fn `statements` (type `MonthStatements`, the struct-name clash again), `src/web/reports.rs` at
+  `/reports` with a GET month form, linked from the catalogue. Session builds with cargo-leptos (release server for
+  everything) and saves `img/ch17-reports.png`. Disk filled up mid-chapter (target 53 GB): `rm -rf rust/target`.
 
 ### How a Rust Workshop chapter is built
 

@@ -161,3 +161,43 @@ pub async fn add_product(
         .map_err(|e| refused(e.into()))
 }
 // ANCHOR_END: product_functions
+
+// ANCHOR: statements_function
+/// A month's income statement and its closing balance sheet, for the reports page (chapter 17). Not called
+/// `Statements`: `#[server] fn statements` generates a struct of that name (chapter 11).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonthStatements {
+    /// The month shown: the one asked for, or the latest with entries when none was.
+    pub month: String,
+    pub income: crate::reports::IncomeStatement,
+    pub balance: crate::reports::BalanceSheet,
+}
+
+#[server(endpoint = "statements")]
+pub async fn statements(month: String) -> Result<MonthStatements, ServerFnError> {
+    let (state, caller) = caller().await?;
+    caller
+        .require(crate::auth::Role::Manager)
+        .map_err(refused)?;
+    let month = match month.trim() {
+        "" => crate::reports::latest_month(&state.pool)
+            .await
+            .map_err(|e| refused(e.into()))?
+            .ok_or_else(|| ServerFnError::new("the books have no entries yet"))?,
+        given => given.to_string(),
+    };
+    let (first, last) = crate::reports::month(&month)
+        .ok_or_else(|| ServerFnError::new(format!("{month:?} is not a month like 2026-12")))?;
+    let income = crate::reports::income_statement(&state.pool, first, last)
+        .await
+        .map_err(|e| refused(e.into()))?;
+    let balance = crate::reports::balance_sheet(&state.pool, last)
+        .await
+        .map_err(|e| refused(e.into()))?;
+    Ok(MonthStatements {
+        month,
+        income,
+        balance,
+    })
+}
+// ANCHOR_END: statements_function

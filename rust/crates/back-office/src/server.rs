@@ -2,7 +2,7 @@
 //! chapter 11 the web app's pages and server functions. Compiled only with the `ssr` feature (the default); the
 //! browser build of the crate leaves it out.
 use crate::auth::{self, Caller, Role, SESSION_COOKIE};
-use crate::{catalogue, db, errors, inventory, ledger, posting, telemetry};
+use crate::{catalogue, db, errors, inventory, ledger, posting, reports, telemetry};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
@@ -55,6 +55,12 @@ pub fn app(state: AppState) -> Router {
         .route("/stock", get(stock_levels))
         .route("/stock/receipts", post(receive_stock))
         .route("/stock/counts", post(count_stock))
+        // Statements and closing (chapter 17).
+        .route("/reports/trial-balance", get(trial_balance))
+        .route("/reports/income-statement", get(income_statement))
+        .route("/reports/balance-sheet", get(balance_sheet))
+        .route("/periods", get(closed_periods))
+        .route("/periods/{month}/close", post(close_period))
         // After routing, so the middleware can see which route matched (chapter 7).
         .route_layer(axum::middleware::from_fn(telemetry::record));
     Router::new()
@@ -429,6 +435,70 @@ async fn count_stock(
     )
 }
 // ANCHOR_END: stock_handlers
+
+// ANCHOR: report_handlers
+fn required(date: Option<pos_core::Date>, field: &'static str) -> Result<pos_core::Date, ApiError> {
+    date.ok_or_else(|| {
+        ApiError::Invalid(vec![catalogue::FieldError {
+            field,
+            message: "is required, like 2026-12-31".into(),
+        }])
+    })
+}
+
+async fn trial_balance(
+    caller: Caller,
+    State(state): State<AppState>,
+    Query(period): Query<Period>,
+) -> Answer<Json<reports::TrialBalance>> {
+    caller.require(Role::Manager)?;
+    let as_of = required(Period::date(&period.as_of, "as_of")?, "as_of")?;
+    Ok(Json(reports::trial_balance(&state.pool, as_of).await?))
+}
+
+async fn income_statement(
+    caller: Caller,
+    State(state): State<AppState>,
+    Query(period): Query<Period>,
+) -> Answer<Json<reports::IncomeStatement>> {
+    caller.require(Role::Manager)?;
+    let from = required(Period::date(&period.from, "from")?, "from")?;
+    let to = required(Period::date(&period.to, "to")?, "to")?;
+    Ok(Json(
+        reports::income_statement(&state.pool, from, to).await?,
+    ))
+}
+
+async fn balance_sheet(
+    caller: Caller,
+    State(state): State<AppState>,
+    Query(period): Query<Period>,
+) -> Answer<Json<reports::BalanceSheet>> {
+    caller.require(Role::Manager)?;
+    let as_of = required(Period::date(&period.as_of, "as_of")?, "as_of")?;
+    Ok(Json(reports::balance_sheet(&state.pool, as_of).await?))
+}
+
+async fn closed_periods(
+    caller: Caller,
+    State(state): State<AppState>,
+) -> Answer<Json<Vec<reports::ClosedPeriod>>> {
+    caller.require(Role::Manager)?;
+    Ok(Json(reports::closed(&state.pool).await?))
+}
+
+/// Closing is final, so only the owner closes a month.
+async fn close_period(
+    caller: Caller,
+    State(state): State<AppState>,
+    Path(month): Path<String>,
+) -> Answer<(StatusCode, Json<reports::ClosedPeriod>)> {
+    caller.require(Role::Owner)?;
+    let closed = reports::close(&state.pool, &month, &caller.name()).await?;
+    tracing::info!(month = %closed.month, by = %caller.name(), "period closed");
+    Ok((StatusCode::CREATED, Json(closed)))
+}
+// ANCHOR_END: report_handlers
 
 // ANCHOR: sign_in
 #[derive(Deserialize)]

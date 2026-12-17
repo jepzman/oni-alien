@@ -176,6 +176,20 @@ pub async fn post_in(
     if !unknown.is_empty() {
         return Err(Refused::Invalid(unknown).into());
     }
+    // Chapter 17: a closed month takes no entries. The database refuses too; this says so in words.
+    if let Some(month) = sqlx::query_scalar!(
+        r#"SELECT to_char(month, 'YYYY-MM') AS "month!" FROM closed_periods
+           WHERE month = date_trunc('month', $1::text::date)::date"#,
+        date_text(entry.date),
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        return Err(Refused::Conflict(format!(
+            "{month} is closed: date the entry in an open period"
+        ))
+        .into());
+    }
     let id = sqlx::query_scalar!(
         "INSERT INTO journal_entries (entry_date, memo, source, reverses, posted_by)
          VALUES ($1::text::date, $2, $3, $4, $5) RETURNING id",

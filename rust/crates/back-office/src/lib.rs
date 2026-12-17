@@ -7,6 +7,7 @@
 
 // ANCHOR: modules
 pub mod catalogue;
+pub mod reports;
 pub mod web;
 
 #[cfg(feature = "ssr")]

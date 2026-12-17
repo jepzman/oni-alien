@@ -3,6 +3,7 @@
 //! server.rs serves them.
 pub mod api;
 mod pages;
+mod reports;
 mod session;
 
 use leptos::prelude::*;
@@ -10,6 +11,7 @@ use leptos_router::components::{A, Route, Router, Routes};
 use leptos_router::{SsrMode, path};
 
 use pages::{Catalogue, NewProductPage, ProductPage};
+use reports::ReportsPage;
 use session::{Session, SignedIn};
 
 // ANCHOR: shell
@@ -55,6 +57,8 @@ pub fn App() -> impl IntoView {
                         view=|| view! { <SignedIn><NewProductPage /></SignedIn> } />
                     <Route path=path!("/products/:barcode") ssr=SsrMode::Async
                         view=|| view! { <SignedIn><ProductPage /></SignedIn> } />
+                    <Route path=path!("/reports") ssr=SsrMode::Async
+                        view=|| view! { <SignedIn><ReportsPage /></SignedIn> } />
                 </Routes>
             </main>
         </Router>
