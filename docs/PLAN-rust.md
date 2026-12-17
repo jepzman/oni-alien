@@ -420,6 +420,13 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `/v1/refunds` (tills only), `/v1/cash-counts`, `/v1/card-settlements` (manager). `Refused::{Missing, Conflict}`.
   Session note: the back office logs to stdout, so `new-till-token … | tail -n 1` for the token; a failed session
   leaves its server on :3000 (`pkill -f 'debug/back-office$'`).
+- Ch. 16 (inventory): migration 0005 (account 5020 Inventory shrinkage; `stock` with quantity, total value and last
+  unit cost, quantity may go negative; append-only `stock_movements` with their entries). `src/inventory.rs`:
+  `Stock::cost_out` = value × q ÷ on hand (last unit takes the rest; beyond stock at last unit cost); `receive`
+  (Dr 1200 net, Dr 1300 input VAT per line, Cr 2010 or 1020); `issue_for_sale` / `return_for_refund` called from
+  posting.rs inside the sale's or refund's transaction (separate "cost of sales" entries; returns at the sale's own
+  cost); `count` → 5020. Only products with a `stock` row are tracked (cappuccinos aren't). `Posted.cost_entry`.
+  Routes `/v1/stock`, `/v1/stock/receipts`, `/v1/stock/counts` (manager).
 
 ### How a Rust Workshop chapter is built
 

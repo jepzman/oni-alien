@@ -2,7 +2,7 @@
 //! chapter 11 the web app's pages and server functions. Compiled only with the `ssr` feature (the default); the
 //! browser build of the crate leaves it out.
 use crate::auth::{self, Caller, Role, SESSION_COOKIE};
-use crate::{catalogue, db, errors, ledger, posting, telemetry};
+use crate::{catalogue, db, errors, inventory, ledger, posting, telemetry};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
@@ -51,6 +51,10 @@ pub fn app(state: AppState) -> Router {
         .route("/refunds", post(post_refund))
         .route("/cash-counts", post(post_cash_count))
         .route("/card-settlements", post(post_settlement))
+        // Inventory (chapter 16): managers receive and count stock.
+        .route("/stock", get(stock_levels))
+        .route("/stock/receipts", post(receive_stock))
+        .route("/stock/counts", post(count_stock))
         // After routing, so the middleware can see which route matched (chapter 7).
         .route_layer(axum::middleware::from_fn(telemetry::record));
     Router::new()
@@ -387,6 +391,44 @@ async fn post_settlement(
     Ok((StatusCode::CREATED, Json(entry)))
 }
 // ANCHOR_END: posting_handlers
+
+// ANCHOR: stock_handlers
+async fn stock_levels(
+    caller: Caller,
+    State(state): State<AppState>,
+) -> Answer<Json<Vec<inventory::Level>>> {
+    caller.require(Role::Manager)?;
+    Ok(Json(inventory::levels(&state.pool).await?))
+}
+
+async fn receive_stock(
+    caller: Caller,
+    State(state): State<AppState>,
+    AppJson(receipt): AppJson<inventory::Receipt>,
+) -> Answer<(StatusCode, Json<ledger::Entry>)> {
+    caller.require(Role::Manager)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(inventory::receive(&state.pool, receipt, &caller.name()).await?),
+    ))
+}
+
+/// 201 with the correcting entry, or 204 when the count matched the books.
+async fn count_stock(
+    caller: Caller,
+    State(state): State<AppState>,
+    AppJson(count): AppJson<inventory::Count>,
+) -> Answer<axum::response::Response> {
+    use axum::response::IntoResponse;
+    caller.require(Role::Manager)?;
+    Ok(
+        match inventory::count(&state.pool, count, &caller.name()).await? {
+            Some(entry) => (StatusCode::CREATED, Json(entry)).into_response(),
+            None => StatusCode::NO_CONTENT.into_response(),
+        },
+    )
+}
+// ANCHOR_END: stock_handlers
 
 // ANCHOR: sign_in
 #[derive(Deserialize)]

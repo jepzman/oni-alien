@@ -80,6 +80,9 @@ pub struct Posted {
     pub number: u64,
     pub entry: i64,
     pub amount: String,
+    /// The cost of sales (or of returns) entry, when tracked stock moved (chapter 16).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_entry: Option<i64>,
     #[serde(skip)]
     pub new: bool,
 }
@@ -271,6 +274,7 @@ pub async fn post_sale(pool: &PgPool, till: &str, sale: Sale) -> Result<Posted, 
             number: sale.invoice,
             entry: earlier.entry_id,
             amount,
+            cost_entry: None,
             new: false,
         });
     }
@@ -297,12 +301,16 @@ pub async fn post_sale(pool: &PgPool, till: &str, sale: Sale) -> Result<Posted, 
     )
     .execute(&mut *tx)
     .await?;
+    // Chapter 16: the cost of what was sold leaves inventory, in the same transaction.
+    let cost_entry =
+        crate::inventory::issue_for_sale(&mut tx, till, sale.invoice, at.date, &sale.lines).await?;
     tx.commit().await?;
     Ok(Posted {
         till: till.into(),
         number: sale.invoice,
         entry: entry_id,
         amount: api_amount(b.amount_due),
+        cost_entry,
         new: true,
     })
 }
@@ -329,7 +337,8 @@ pub async fn post_refund(pool: &PgPool, till: &str, refund: Refund) -> Result<Po
             return Err(Refused::Conflict(format!("{till} already sent a different credit memo {memo_no:010}")).into());
         }
         let amount = api_amount(Money::centavos(earlier.amount_centavos));
-        return Ok(Posted { till: till.into(), number: refund.memo, entry: earlier.entry_id, amount, new: false });
+        let (number, entry) = (refund.memo, earlier.entry_id);
+        return Ok(Posted { till: till.into(), number, entry, amount, cost_entry: None, new: false });
     }
     let sold = sqlx::query_scalar!(
         "SELECT document FROM till_sales WHERE till = $1 AND invoice_no = $2",
@@ -436,12 +445,23 @@ pub async fn post_refund(pool: &PgPool, till: &str, refund: Refund) -> Result<Po
     )
     .execute(&mut *tx)
     .await?;
+    // Chapter 16: returned goods go back into stock at the cost they left at.
+    let cost_entry = crate::inventory::return_for_refund(
+        &mut tx,
+        till,
+        refund.invoice,
+        refund.memo,
+        at.date,
+        &refund.lines,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Posted {
         till: till.into(),
         number: refund.memo,
         entry: entry_id,
         amount: api_amount(b.amount_due),
+        cost_entry,
         new: true,
     })
 }

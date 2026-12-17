@@ -50,6 +50,7 @@ check against the BIR's own text (bir.gov.ph) before a chapter states it as fact
 | The back office's chart of accounts (20 accounts, codes by kind; SC/PWD discounts and sales returns as contra income) | `back-office/migrations/0003_ledger.sql` (Book 3 ch. 14) | **to verify** (question 9) |
 | Tills' sales posted with Book 1's sale entry; refunds as credit memos through Sales returns (Dr returns and output VAT, Cr discount and cash) | `back-office/src/posting.rs` (Book 3 ch. 15) | refund documents and VAT on returns **to verify** (question 12) |
 | Drawer differences to Cash short and over; card payouts clear the receivable, fees to an expense | same | standard practice; VAT on acquirer fees not handled (to verify) |
+| Inventory at weighted average cost (perpetual); input VAT on VATable purchases claimed separately, worked out per supplier-invoice line | `back-office/src/inventory.rs` (Book 3 ch. 16) | method is the accountant's choice (PAS 2 allows WAC and FIFO); input VAT details **to verify** |
 | The database refuses unbalanced entries and any change to posted ones | deferred constraint trigger and append-only triggers, same migration | design choice |
 
 ## 2b. X and Z readings (built 2026-12-15: `rust/crates/pos-till/src/readings.rs`, `store.rs`)

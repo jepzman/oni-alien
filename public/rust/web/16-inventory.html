@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Inventory and cost of goods sold · Rust on the Web</title>
+<meta name="description" content="Stock in and out, and the weighted average cost that turns sales into cost of goods sold.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=a44f5b230c">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 3</a> · <a href="index.html">Rust on the Web</a></span><span>Part III · Chapter 16</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · The books</p>
+  <p class="chno">16</p>
+  <h1>Inventory and cost of goods sold</h1>
+  <p class="promise">A sale of ground coffee for ₱395 isn't ₱395 of profit: the shop paid for that bag. This chapter tracks the goods Kape't Tinapay buys and resells. Deliveries come in at their cost, net of the VAT the shop can claim back. Each sale takes out the cost of what left the shelf, at weighted average cost, and a refund puts it back. Counts correct the books when the shelf disagrees. Every movement of cost has its journal entry in the same transaction, so the inventory account and the stock's value are always the same number.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain perpetual inventory and weighted average cost.</li><li>Keep a stock's value rather than a rounded unit cost, so rounding never piles up.</li><li>Post receipts with input VAT, cost of goods sold for sales, returns and count adjustments.</li><li>Extend chapter 15's postings without changing what they post.</li><li>Reconcile the inventory account with the stock.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="15-posting.html">Chapter 15</a>. Some idea of what a supplier's invoice shows.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>60 minutes: stock at average cost</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch16/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">After chapter 15 the books know every peso of sales, but nothing about what the sales cost. The income statement of <a href="index.html#ch17">chapter 17</a> would show sales and no cost of goods sold, which flatters a shop enormously. And the shelf is the shop's biggest asset after cash: Ana needs to know what's there, and what it's worth.</p>
+
+<h2 class="sec" id="s16-1"><span class="n">16.1</span>What's tracked, and how</h2>
+<p>Kape't Tinapay sells two kinds of things. Some it buys and resells as they are: Benguet ground coffee in 250 g bags, Sagada beans, lakatan bananas. Others it makes on the premises: a cappuccino is milk, coffee, a cup and some labour. This chapter tracks the first kind, product by product. The second kind would be costed through its ingredients, which needs recipes; the book leaves that out, and so the cappuccinos on the session's sales cost nothing here.</p>
+<p>The method is <span class="term">perpetual inventory</span>: every movement is recorded when it happens, so the stock is always known, rather than counted once a year and worked backwards. When the same product was bought at different prices, each unit out needs a cost. <span class="term">Weighted average cost</span> (WAC) uses the average of what's on hand: two deliveries of 12 bags, one at ₱250 net and one at ₱283.33, make 24 bags at ₱266.67. Philippine practice allows it (so does FIFO, first in, first out), and it's simple to keep exactly.</p>
+<div class="box box-warn">
+<p class="label">To verify</p>
+<p>Which costing method the shop uses is a choice for its accountant, to be applied consistently. The treatment of input VAT below (claimed on VATable purchases, worked out per line of the supplier's invoice) follows the standard rules; the details for the shop's suppliers are for the CPA to confirm.</p>
+</div>
+
+<h2 class="sec" id="s16-2"><span class="n">16.2</span>Average cost without rounding drift</h2>
+<p>Twelve bags for ₱3,000 net come to ₱250 each, but twelve for ₱3,400 come to ₱283.3333…, which no number of centavos can hold. Store a rounded unit cost and sell the twelve one at a time, and the costs taken out add up to ₱3,399.96 or ₱3,400.04: four centavos the books can't explain. The fix is to keep the <em>total value</em> and the quantity, and take out value × sold ÷ on hand each time. The last unit out then takes exactly what's left:</p>
+<p class="code-title"><span>crates/back-office/src/inventory.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A product&#x27;s stock: how many, what they cost in total, and the unit cost of the last receipt.</span>
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Stock {
+    <span class="k">pub</span> quantity: i64,
+    <span class="k">pub</span> value: Money,
+    <span class="k">pub</span> last_unit_cost: Money,
+}
+
+<span class="k">impl</span> Stock {
+    <span class="c">/// The cost of taking `quantity` out, at weighted average cost: value × quantity ÷ on hand. Because the</span>
+    <span class="c">/// value is kept whole, the last unit out takes exactly what&#x27;s left, and rounding never piles up.</span>
+    <span class="c">/// Units beyond what&#x27;s on hand (sold before they were received) are costed at the last receipt&#x27;s unit cost.</span>
+    <span class="k">pub</span> <span class="k">fn</span> cost_out(&amp;<span class="k">self</span>, quantity: i64) -&gt; Money {
+        <span class="k">if</span> quantity &lt;= <span class="k">self</span>.quantity {
+            <span class="k">return</span> <span class="k">self</span>.value.mul_ratio(quantity, <span class="k">self</span>.quantity);
+        }
+        <span class="k">let</span> on_hand = <span class="k">self</span>.quantity.max(0);
+        <span class="k">let</span> from_stock = <span class="k">if</span> on_hand &gt; 0 { <span class="k">self</span>.value } <span class="k">else</span> { Money::ZERO };
+        from_stock + <span class="k">self</span>.last_unit_cost.mul_ratio(quantity - on_hand, 1)
+    }
+
+    <span class="c">/// The average cost of one unit now, for reports and for counting stock in.</span>
+    <span class="k">pub</span> <span class="k">fn</span> unit_cost(&amp;<span class="k">self</span>) -&gt; Money {
+        <span class="k">if</span> <span class="k">self</span>.quantity &gt; 0 {
+            <span class="k">self</span>.value.mul_ratio(1, <span class="k">self</span>.quantity)
+        } <span class="k">else</span> {
+            <span class="k">self</span>.last_unit_cost
+        }
+    }
+
+    <span class="k">pub</span> <span class="k">fn</span> take(&amp;<span class="k">mut</span> <span class="k">self</span>, quantity: i64, cost: Money) {
+        <span class="k">self</span>.quantity -= quantity;
+        <span class="k">self</span>.value -= cost;
+    }
+
+    <span class="k">pub</span> <span class="k">fn</span> add(&amp;<span class="k">mut</span> <span class="k">self</span>, quantity: i64, cost: Money) {
+        <span class="k">self</span>.quantity += quantity;
+        <span class="k">self</span>.value += cost;
+    }
+}</code></pre>
+<p class="code-title"><span>crates/back-office/src/inventory.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> the_last_unit_takes_what_is_left() {
+    <span class="c">// 12 bags for 3,950.00 net: 329.1666… each, which no amount of centavos can hold.</span>
+    <span class="k">let</span> <span class="k">mut</span> s = Stock {
+        quantity: 0,
+        value: Money::ZERO,
+        last_unit_cost: Money::ZERO,
+    };
+    s.add(12, Money::pesos(3_950));
+    <span class="k">let</span> <span class="k">mut</span> costs = Vec::new();
+    <span class="k">for</span> _ <span class="k">in</span> 0..12 {
+        <span class="k">let</span> c = s.cost_out(1);
+        s.take(1, c);
+        costs.push(c);
+    }
+    <span class="m">assert_eq!</span>(costs.iter().copied().sum::&lt;Money&gt;(), Money::pesos(3_950));
+    <span class="m">assert_eq!</span>((s.quantity, s.value), (0, Money::ZERO));
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> receipts_at_a_new_price_move_the_average() {
+    <span class="k">let</span> <span class="k">mut</span> s = Stock {
+        quantity: 0,
+        value: Money::ZERO,
+        last_unit_cost: Money::ZERO,
+    };
+    s.add(10, Money::pesos(3_000)); <span class="c">// 300 each</span>
+    s.add(10, Money::pesos(3_400)); <span class="c">// 340 each</span>
+    <span class="m">assert_eq!</span>(s.unit_cost(), Money::pesos(320));
+    <span class="m">assert_eq!</span>(s.cost_out(5), Money::pesos(1_600));
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> selling_more_than_is_on_hand_uses_the_last_cost() {
+    <span class="k">let</span> s = Stock {
+        quantity: 2,
+        value: Money::pesos(600),
+        last_unit_cost: Money::pesos(340),
+    };
+    <span class="m">assert_eq!</span>(s.cost_out(3), Money::pesos(940));
+}</code></pre>
+<p>A till can sell what nobody has entered as received yet: the delivery came in the morning, and Ana enters it in the afternoon. The sale has happened and its invoice is printed, so the posting can't refuse it. The units beyond what's on hand are costed at the last receipt's unit cost, and the quantity goes below zero until the receipt catches up. A negative quantity on the stock report is then a prompt to enter the delivery, not an error.</p>
+<p class="code-title"><span>crates/back-office/migrations/0005_inventory.sql</span><span>from the repository</span></p>
+<pre><code>-- What&#x27;s on hand of each tracked product, and what it cost: the average cost is value / quantity. Keeping the total
+-- value rather than a rounded unit cost means nothing is lost to rounding: the last unit out takes what&#x27;s left.
+-- Quantity can go below zero when the tills sell what wasn&#x27;t received yet; last_unit_cost prices those units.
+CREATE TABLE stock (
+    barcode                  TEXT   PRIMARY KEY REFERENCES products (barcode),
+    quantity                 BIGINT NOT NULL,
+    value_centavos           BIGINT NOT NULL,
+    last_unit_cost_centavos  BIGINT NOT NULL CHECK (last_unit_cost_centavos &gt;= 0)
+);
+
+-- Every change to the stock, with the cost that moved: in (+) from receipts and returns, out (-) to sales and counts.
+CREATE TABLE stock_movements (
+    id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    barcode        TEXT   NOT NULL REFERENCES products (barcode),
+    moved_on       DATE   NOT NULL,
+    kind           TEXT   NOT NULL CHECK (kind IN (&#x27;receipt&#x27;, &#x27;sale&#x27;, &#x27;return&#x27;, &#x27;count&#x27;)),
+    quantity       BIGINT NOT NULL CHECK (quantity &lt;&gt; 0),
+    value_centavos BIGINT NOT NULL,
+    reference      TEXT   NOT NULL,                       -- the supplier&#x27;s invoice, the till&#x27;s invoice or memo
+    entry_id       BIGINT REFERENCES journal_entries (id), -- the entry that moved the cost in the books
+    CHECK (sign(quantity) = sign(value_centavos) OR value_centavos = 0)
+);
+CREATE INDEX stock_movements_by_product ON stock_movements (barcode, id);
+
+CREATE TRIGGER stock_movements_append_only BEFORE UPDATE OR DELETE ON stock_movements
+    FOR EACH ROW EXECUTE FUNCTION refuse_ledger_change();</code></pre>
+<h2 class="sec" id="s16-3"><span class="n">16.3</span>Receiving stock</h2>
+<p>A delivery comes with the supplier's invoice. For VATable goods, the price includes 12% VAT, which the shop can claim against the VAT it collects. That's <span class="term">input VAT</span>, an asset until the quarterly return (<a href="index.html#ch18">chapter 18</a>) uses it. So the goods go into inventory at their cost net of VAT, and the VAT into its own account. Bananas, VAT-exempt, carry none. Paid later, the other side is accounts payable; paid already, the bank:</p>
+<p class="code-title"><span>crates/back-office/src/inventory.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Stock in from a supplier: Dr inventory (the cost net of VAT), Dr input VAT, Cr accounts payable or the bank.</span>
+<span class="k">pub</span> async <span class="k">fn</span> receive(
+    pool: &amp;PgPool,
+    receipt: Receipt,
+    posted_by: &amp;str,
+) -&gt; Result&lt;ledger::Entry, Failure&gt; {
+    <span class="k">let</span> date = parse_date(&amp;receipt.date)
+        .ok_or_else(|| invalid(<span class="s">&quot;date&quot;</span>, <span class="m">format!</span>(<span class="s">&quot;{:?} is not a date&quot;</span>, receipt.date)))?;
+    <span class="k">let</span> credit_account = <span class="k">match</span> receipt.paid.as_str() {
+        <span class="s">&quot;credit&quot;</span> =&gt; <span class="s">&quot;2010&quot;</span>,
+        <span class="s">&quot;bank&quot;</span> =&gt; <span class="s">&quot;1020&quot;</span>,
+        other =&gt; <span class="k">return</span> <span class="k">Err</span>(invalid(<span class="s">&quot;paid&quot;</span>, <span class="m">format!</span>(<span class="s">&quot;{other:?} is not credit or bank&quot;</span>))),
+    };
+    <span class="k">if</span> receipt.lines.is_empty() {
+        <span class="k">return</span> <span class="k">Err</span>(invalid(
+            <span class="s">&quot;lines&quot;</span>,
+            <span class="s">&quot;a delivery needs at least one line&quot;</span>.into(),
+        ));
+    }
+    <span class="k">let</span> rules = TaxRules::philippines_2026();
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">let</span> <span class="k">mut</span> lines = Vec::new(); <span class="c">// (barcode, quantity, cost net of VAT)</span>
+    <span class="k">let</span> (<span class="k">mut</span> net_total, <span class="k">mut</span> vat_total) = (Money::ZERO, Money::ZERO);
+    <span class="k">for</span> (i, l) <span class="k">in</span> receipt.lines.iter().enumerate() {
+        <span class="k">let</span> n = i + 1;
+        <span class="k">let</span> cost = Money::parse(&amp;l.cost).ok().filter(|c| *c &gt; Money::ZERO);
+        <span class="k">let</span> (<span class="k">Some</span>(cost), <span class="k">true</span>) = (cost, l.quantity &gt; 0) <span class="k">else</span> {
+            <span class="k">return</span> <span class="k">Err</span>(invalid(
+                <span class="s">&quot;lines&quot;</span>,
+                <span class="m">format!</span>(<span class="s">&quot;line {n} needs a quantity and a cost above zero&quot;</span>),
+            ));
+        };
+        <span class="k">let</span> input_vat = <span class="k">match</span> l.vat.as_str() {
+            <span class="s">&quot;V&quot;</span> =&gt; rules.vat_in(cost),
+            <span class="s">&quot;E&quot;</span> =&gt; Money::ZERO,
+            other =&gt; {
+                <span class="k">return</span> <span class="k">Err</span>(invalid(
+                    <span class="s">&quot;lines&quot;</span>,
+                    <span class="m">format!</span>(<span class="s">&quot;line {n}: {other:?} is not V or E&quot;</span>),
+                ));
+            }
+        };
+        <span class="k">let</span> known =
+            sqlx::<span class="m">query_scalar!</span>(<span class="s">&quot;SELECT barcode FROM products WHERE barcode = $1&quot;</span>, l.barcode)
+                .fetch_optional(&amp;<span class="k">mut</span> *tx)
+                .await?;
+        <span class="k">if</span> known.is_none() {
+            <span class="k">return</span> <span class="k">Err</span>(Refused::NoSuchProduct(l.barcode.clone()).into());
+        }
+        net_total += cost - input_vat;
+        vat_total += input_vat;
+        lines.push((l.barcode.clone(), l.quantity, cost - input_vat));
+    }
+    <span class="k">let</span> <span class="k">mut</span> entry_lines = <span class="m">vec!</span>[(<span class="s">&quot;1200&quot;</span>.to_string(), net_total, Money::ZERO)];
+    <span class="k">if</span> !vat_total.is_zero() {
+        entry_lines.push((<span class="s">&quot;1300&quot;</span>.into(), vat_total, Money::ZERO));
+    }
+    entry_lines.push((credit_account.into(), Money::ZERO, net_total + vat_total));
+    <span class="k">let</span> reference = <span class="m">format!</span>(<span class="s">&quot;{} {}&quot;</span>, receipt.supplier.trim(), receipt.reference.trim());
+    <span class="k">let</span> entry = ValidEntry {
+        date,
+        memo: <span class="m">format!</span>(<span class="s">&quot;Stock received: {reference}&quot;</span>),
+        lines: entry_lines,
+    };
+    <span class="k">let</span> entry_id = ledger::post_in(&amp;<span class="k">mut</span> tx, &amp;entry, <span class="s">&quot;stock receipt&quot;</span>, <span class="k">None</span>, posted_by).await?;
+    <span class="k">for</span> (barcode, quantity, cost) <span class="k">in</span> lines {
+        <span class="k">let</span> <span class="k">mut</span> stock = stock_for_update(&amp;<span class="k">mut</span> tx, &amp;barcode).await?.unwrap_or(Stock {
+            quantity: 0,
+            value: Money::ZERO,
+            last_unit_cost: Money::ZERO,
+        });
+        stock.add(quantity, cost);
+        stock.last_unit_cost = cost.mul_ratio(1, quantity);
+        record(
+            &amp;<span class="k">mut</span> tx, &amp;barcode, date, <span class="s">&quot;receipt&quot;</span>, quantity, cost, &amp;reference, entry_id, stock,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    <span class="k">Ok</span>(ledger::get(pool, entry_id).await?.expect(<span class="s">&quot;just posted&quot;</span>))
+}</code></pre>
+<h2 class="sec" id="s16-4"><span class="n">16.4</span>Sales, returns and counts</h2>
+<p>Each sale's cost leaves inventory for <span class="term">cost of goods sold</span> (COGS), an expense, in the same transaction as the sale. The till sends nothing new: chapter 15's <code>post_sale</code> calls <code>issue_for_sale</code> after posting the sale, and the sale's own entry is unchanged. A return puts the goods back at the cost they went out at <em>on that sale</em>, found from the sale's movements, not at today's average, so that a refund exactly undoes what its sale did to the books:</p>
+<p class="code-title"><span>crates/back-office/src/inventory.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The cost of a till&#x27;s sale, inside the sale&#x27;s own transaction (chapter 15&#x27;s `post_sale` calls this). Each tracked</span>
+<span class="c">/// product leaves stock at its average cost; the total is one entry, Dr cost of goods sold, Cr inventory.</span>
+<span class="c">/// Products that aren&#x27;t tracked (a cappuccino) cost nothing here.</span>
+<span class="k">pub</span> async <span class="k">fn</span> issue_for_sale(
+    tx: &amp;<span class="k">mut</span> Transaction&lt;&#x27;_, Postgres&gt;,
+    till: &amp;str,
+    invoice: u64,
+    date: Date,
+    lines: &amp;[SaleLine],
+) -&gt; Result&lt;Option&lt;i64&gt;, Failure&gt; {
+    <span class="k">let</span> reference = <span class="m">format!</span>(<span class="s">&quot;{till} invoice {invoice:010}&quot;</span>);
+    <span class="c">// One movement per product, even if the sale has it on two lines.</span>
+    <span class="k">let</span> <span class="k">mut</span> sold = std::collections::BTreeMap::&lt;&amp;str, i64&gt;::new();
+    <span class="k">for</span> line <span class="k">in</span> lines {
+        *sold.entry(&amp;line.barcode).or_default() += i64::from(line.quantity);
+    }
+    <span class="k">let</span> <span class="k">mut</span> moves = Vec::new();
+    <span class="k">for</span> (barcode, quantity) <span class="k">in</span> sold {
+        <span class="k">let</span> <span class="k">Some</span>(<span class="k">mut</span> stock) = stock_for_update(tx, barcode).await? <span class="k">else</span> {
+            continue;
+        };
+        <span class="k">let</span> cost = stock.cost_out(quantity);
+        stock.take(quantity, cost);
+        moves.push((barcode.to_string(), quantity, cost, stock));
+    }
+    <span class="k">let</span> total: Money = moves.iter().map(|m| m.2).sum();
+    <span class="k">if</span> total.is_zero() {
+        <span class="k">return</span> <span class="k">Ok</span>(<span class="k">None</span>);
+    }
+    <span class="k">let</span> entry = ValidEntry {
+        date,
+        memo: <span class="m">format!</span>(<span class="s">&quot;Cost of sales: {reference}&quot;</span>),
+        lines: <span class="m">vec!</span>[
+            (<span class="s">&quot;5010&quot;</span>.into(), total, Money::ZERO),
+            (<span class="s">&quot;1200&quot;</span>.into(), Money::ZERO, total),
+        ],
+    };
+    <span class="k">let</span> entry_id =
+        ledger::post_in(tx, &amp;entry, <span class="s">&quot;cost of sales&quot;</span>, <span class="k">None</span>, &amp;<span class="m">format!</span>(<span class="s">&quot;till {till}&quot;</span>)).await?;
+    <span class="k">for</span> (barcode, quantity, cost, after) <span class="k">in</span> moves {
+        record(
+            tx, &amp;barcode, date, <span class="s">&quot;sale&quot;</span>, -quantity, -cost, &amp;reference, entry_id, after,
+        )
+        .await?;
+    }
+    <span class="k">Ok</span>(<span class="k">Some</span>(entry_id))
+}
+
+<span class="c">/// Returned goods go back into stock at the cost they went out at on their sale, not today&#x27;s average: the</span>
+<span class="c">/// refund undoes exactly what the sale did to the books.</span>
+<span class="k">pub</span> async <span class="k">fn</span> return_for_refund(
+    tx: &amp;<span class="k">mut</span> Transaction&lt;&#x27;_, Postgres&gt;,
+    till: &amp;str,
+    invoice: u64,
+    memo: u64,
+    date: Date,
+    lines: &amp;[RefundLine],
+) -&gt; Result&lt;Option&lt;i64&gt;, Failure&gt; {
+    <span class="k">let</span> sold_ref = <span class="m">format!</span>(<span class="s">&quot;{till} invoice {invoice:010}&quot;</span>);
+    <span class="k">let</span> <span class="k">mut</span> back = std::collections::BTreeMap::&lt;&amp;str, i64&gt;::new();
+    <span class="k">for</span> line <span class="k">in</span> lines {
+        *back.entry(&amp;line.barcode).or_default() += i64::from(line.quantity);
+    }
+    <span class="k">let</span> <span class="k">mut</span> moves = Vec::new();
+    <span class="k">for</span> (barcode, quantity) <span class="k">in</span> back {
+        <span class="k">let</span> <span class="k">Some</span>(<span class="k">mut</span> stock) = stock_for_update(tx, barcode).await? <span class="k">else</span> {
+            continue;
+        };
+        <span class="k">let</span> out = sqlx::<span class="m">query!</span>(
+            r#<span class="s">&quot;SELECT -sum(quantity)::bigint AS &quot;</span><span class="m">quantity!</span><span class="s">&quot;, -sum(value_centavos)::bigint AS &quot;</span><span class="m">value!</span><span class="s">&quot;
+               FROM stock_movements WHERE barcode = $1 AND reference = $2 AND kind = &#x27;sale&#x27;&quot;</span>#,
+            barcode,
+            sold_ref,
+        )
+        .fetch_one(&amp;<span class="k">mut</span> **tx)
+        .await?;
+        <span class="k">if</span> out.quantity &lt;= 0 {
+            continue; <span class="c">// not tracked when it was sold</span>
+        }
+        <span class="k">let</span> cost = Money::centavos(out.value).mul_ratio(quantity, out.quantity);
+        stock.add(quantity, cost);
+        moves.push((barcode.to_string(), quantity, cost, stock));
+    }
+    <span class="k">let</span> total: Money = moves.iter().map(|m| m.2).sum();
+    <span class="k">if</span> total.is_zero() {
+        <span class="k">return</span> <span class="k">Ok</span>(<span class="k">None</span>);
+    }
+    <span class="k">let</span> reference = <span class="m">format!</span>(<span class="s">&quot;{till} credit memo {memo:010}&quot;</span>);
+    <span class="k">let</span> entry = ValidEntry {
+        date,
+        memo: <span class="m">format!</span>(<span class="s">&quot;Returned to stock: {reference}&quot;</span>),
+        lines: <span class="m">vec!</span>[
+            (<span class="s">&quot;1200&quot;</span>.into(), total, Money::ZERO),
+            (<span class="s">&quot;5010&quot;</span>.into(), Money::ZERO, total),
+        ],
+    };
+    <span class="k">let</span> entry_id =
+        ledger::post_in(tx, &amp;entry, <span class="s">&quot;cost of returns&quot;</span>, <span class="k">None</span>, &amp;<span class="m">format!</span>(<span class="s">&quot;till {till}&quot;</span>)).await?;
+    <span class="k">for</span> (barcode, quantity, cost, after) <span class="k">in</span> moves {
+        record(
+            tx, &amp;barcode, date, <span class="s">&quot;return&quot;</span>, quantity, cost, &amp;reference, entry_id, after,
+        )
+        .await?;
+    }
+    <span class="k">Ok</span>(<span class="k">Some</span>(entry_id))
+}</code></pre>
+<p>Shelves disagree with books: goods spoil, break, are stolen or miscounted. A <span class="term">stock count</span> records what's really there; the difference goes to <span class="term">inventory shrinkage</span>, an expense, at average cost, so the loss shows instead of vanishing into cost of goods sold:</p>
+<p class="code-title"><span>crates/back-office/src/inventory.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A count that differs from the books: missing units leave at average cost to inventory shrinkage, found ones</span>
+<span class="c">/// come in at average cost from it.</span>
+<span class="k">pub</span> async <span class="k">fn</span> count(
+    pool: &amp;PgPool,
+    c: Count,
+    counted_by: &amp;str,
+) -&gt; Result&lt;Option&lt;ledger::Entry&gt;, Failure&gt; {
+    <span class="k">let</span> date = parse_date(&amp;c.date)
+        .ok_or_else(|| invalid(<span class="s">&quot;date&quot;</span>, <span class="m">format!</span>(<span class="s">&quot;{:?} is not a date&quot;</span>, c.date)))?;
+    <span class="k">if</span> c.counted &lt; 0 {
+        <span class="k">return</span> <span class="k">Err</span>(invalid(<span class="s">&quot;counted&quot;</span>, <span class="s">&quot;a count can&#x27;t be negative&quot;</span>.into()));
+    }
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">let</span> <span class="k">mut</span> stock = stock_for_update(&amp;<span class="k">mut</span> tx, &amp;c.barcode)
+        .await?
+        .ok_or_else(|| Refused::Missing(<span class="m">format!</span>(<span class="s">&quot;{} isn&#x27;t a tracked product&quot;</span>, c.barcode)))?;
+    <span class="k">let</span> difference = c.counted - stock.quantity;
+    <span class="k">if</span> difference == 0 {
+        <span class="k">return</span> <span class="k">Ok</span>(<span class="k">None</span>);
+    }
+    <span class="k">let</span> (cost, lines) = <span class="k">if</span> difference &lt; 0 {
+        <span class="k">let</span> cost = stock.cost_out(-difference);
+        stock.take(-difference, cost);
+        (
+            -cost,
+            <span class="m">vec!</span>[
+                (<span class="s">&quot;5020&quot;</span>.to_string(), cost, Money::ZERO),
+                (<span class="s">&quot;1200&quot;</span>.to_string(), Money::ZERO, cost),
+            ],
+        )
+    } <span class="k">else</span> {
+        <span class="k">let</span> cost = stock.unit_cost().mul_ratio(difference, 1);
+        stock.add(difference, cost);
+        (
+            cost,
+            <span class="m">vec!</span>[
+                (<span class="s">&quot;1200&quot;</span>.to_string(), cost, Money::ZERO),
+                (<span class="s">&quot;5020&quot;</span>.to_string(), Money::ZERO, cost),
+            ],
+        )
+    };
+    <span class="k">let</span> reference = <span class="m">format!</span>(<span class="s">&quot;count by {counted_by}&quot;</span>);
+    <span class="k">let</span> entry = ValidEntry {
+        date,
+        memo: <span class="m">format!</span>(<span class="s">&quot;Stock count: {}, {difference:+} units&quot;</span>, c.barcode),
+        lines,
+    };
+    <span class="k">let</span> entry_id = ledger::post_in(&amp;<span class="k">mut</span> tx, &amp;entry, <span class="s">&quot;stock count&quot;</span>, <span class="k">None</span>, counted_by).await?;
+    record(
+        &amp;<span class="k">mut</span> tx, &amp;c.barcode, date, <span class="s">&quot;count&quot;</span>, difference, cost, &amp;reference, entry_id, stock,
+    )
+    .await?;
+    tx.commit().await?;
+    ledger::get(pool, entry_id).await
+}</code></pre>
+<p>Managers receive and count stock through three routes:</p>
+<p class="code-title"><span>crates/back-office/src/server.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust">async <span class="k">fn</span> stock_levels(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+) -&gt; Answer&lt;Json&lt;Vec&lt;inventory::Level&gt;&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">Ok</span>(Json(inventory::levels(&amp;state.pool).await?))
+}
+
+async <span class="k">fn</span> receive_stock(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    AppJson(receipt): AppJson&lt;inventory::Receipt&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;ledger::Entry&gt;)&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">Ok</span>((
+        StatusCode::CREATED,
+        Json(inventory::receive(&amp;state.pool, receipt, &amp;caller.name()).await?),
+    ))
+}
+
+<span class="c">/// 201 with the correcting entry, or 204 when the count matched the books.</span>
+async <span class="k">fn</span> count_stock(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    AppJson(count): AppJson&lt;inventory::Count&gt;,
+) -&gt; Answer&lt;axum::response::Response&gt; {
+    <span class="k">use</span> axum::response::IntoResponse;
+    caller.require(Role::Manager)?;
+    <span class="k">Ok</span>(
+        <span class="k">match</span> inventory::count(&amp;state.pool, count, &amp;caller.name()).await? {
+            <span class="k">Some</span>(entry) =&gt; (StatusCode::CREATED, Json(entry)).into_response(),
+            <span class="k">None</span> =&gt; StatusCode::NO_CONTENT.into_response(),
+        },
+    )
+}</code></pre>
+<h2 class="sec" id="s16-5"><span class="n">16.5</span>The stock and the books agree</h2>
+<p>The test that matters most for inventory isn't about one function. It's that, whatever happens, the inventory account in the ledger equals the value of the stock. Both are written in the same transactions, so they can't drift. The test checks it after receipts at two prices, a sale, a refund and a count:</p>
+<p class="code-title"><span>crates/back-office/src/inventory.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Whatever happens to the stock, the inventory account equals the stock&#x27;s value.</span>
+<span class="m">#[sqlx::test(fixtures(path = &quot;fixtures&quot;, scripts(&quot;products&quot;)))]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> the_inventory_account_always_equals_the_stock(pool: PgPool) {
+    <span class="k">use</span> <span class="k">crate</span>::posting::{Refund, RefundLine, Sale, SaleLine, post_refund, post_sale};
+    <span class="k">let</span> receipt = |reference: &amp;str, cost: &amp;str| Receipt {
+        date: <span class="s">&quot;2026-12-01&quot;</span>.into(),
+        supplier: <span class="s">&quot;Benguet Growers&quot;</span>.into(),
+        reference: reference.into(),
+        paid: <span class="s">&quot;credit&quot;</span>.into(),
+        lines: <span class="m">vec!</span>[ReceiptLine {
+            barcode: <span class="s">&quot;4801000000061&quot;</span>.into(),
+            quantity: 12,
+            cost: cost.into(),
+            vat: <span class="s">&quot;V&quot;</span>.into(),
+        }],
+    };
+    receive(&amp;pool, receipt(<span class="s">&quot;SI-1001&quot;</span>, <span class="s">&quot;3360&quot;</span>), <span class="s">&quot;ana&quot;</span>)
+        .await
+        .unwrap(); <span class="c">// 3,000 net + 360 VAT</span>
+    receive(&amp;pool, receipt(<span class="s">&quot;SI-1002&quot;</span>, <span class="s">&quot;3808&quot;</span>), <span class="s">&quot;ana&quot;</span>)
+        .await
+        .unwrap(); <span class="c">// 3,400 net + 408 VAT</span>
+    <span class="k">let</span> sale = Sale {
+        invoice: 1,
+        at: <span class="s">&quot;2026-12-02 10:00&quot;</span>.into(),
+        lines: <span class="m">vec!</span>[SaleLine {
+            barcode: <span class="s">&quot;4801000000061&quot;</span>.into(),
+            quantity: 3,
+            unit_price: <span class="s">&quot;395&quot;</span>.into(),
+            vat: <span class="s">&quot;V&quot;</span>.into(),
+            discountable: <span class="k">false</span>,
+        }],
+        discount: <span class="k">None</span>,
+        buyer: <span class="k">None</span>,
+        paid_with: <span class="s">&quot;cash&quot;</span>.into(),
+        amount_due: <span class="s">&quot;1185&quot;</span>.into(),
+    };
+    <span class="k">let</span> posted = post_sale(&amp;pool, <span class="s">&quot;Counter 1&quot;</span>, sale).await.unwrap();
+    <span class="m">assert!</span>(posted.cost_entry.is_some());
+    <span class="k">let</span> refund = Refund {
+        memo: 1,
+        invoice: 1,
+        at: <span class="s">&quot;2026-12-02 11:00&quot;</span>.into(),
+        lines: <span class="m">vec!</span>[RefundLine {
+            barcode: <span class="s">&quot;4801000000061&quot;</span>.into(),
+            quantity: 1,
+        }],
+        paid_with: <span class="s">&quot;cash&quot;</span>.into(),
+        amount: <span class="s">&quot;395&quot;</span>.into(),
+    };
+    post_refund(&amp;pool, <span class="s">&quot;Counter 1&quot;</span>, refund).await.unwrap();
+    <span class="k">let</span> counted = Count {
+        date: <span class="s">&quot;2026-12-03&quot;</span>.into(),
+        barcode: <span class="s">&quot;4801000000061&quot;</span>.into(),
+        counted: 21,
+    };
+    count(&amp;pool, counted, <span class="s">&quot;ana&quot;</span>).await.unwrap();
+
+    <span class="k">let</span> level = &amp;levels(&amp;pool).await.unwrap()[0];
+    <span class="m">assert_eq!</span>(
+        (
+            level.quantity,
+            level.unit_cost.as_str(),
+            level.value.as_str()
+        ),
+        (21, <span class="s">&quot;266.67&quot;</span>, <span class="s">&quot;5600.00&quot;</span>)
+    );
+    <span class="k">let</span> inventory = ledger::balances(&amp;pool, <span class="k">None</span>).await.unwrap();
+    <span class="k">let</span> account = inventory.iter().find(|b| b.code == <span class="s">&quot;1200&quot;</span>).unwrap();
+    <span class="m">assert_eq!</span>(account.balance, level.value);
+}</code></pre>
+<p>The session runs a week at the shop. Nothing is tracked at first. Two deliveries of coffee arrive at different prices, a week apart, and bananas are bought at the market and paid from the bank. A customer buys two bags of coffee, a cappuccino and a kilo of bananas, then returns one bag. On Wednesday, Ana counts the bananas and finds a kilo missing:</p>
+<pre class="output"><code>$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/stock
+[]
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/stock/receipts -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-01&quot;,&quot;supplier&quot;:&quot;Benguet Growers&quot;,&quot;reference&quot;:&quot;SI-1001&quot;,&quot;paid&quot;:&quot;credit&quot;,&quot;lines&quot;:[{&quot;barcode&quot;:&quot;4801000000061&quot;,&quot;quantity&quot;:12,&quot;cost&quot;:&quot;3360.00&quot;,&quot;vat&quot;:&quot;V&quot;}]}&#x27; | entry
+Stock received: Benguet Growers SI-1001
+  1200 Inventory  3000.00  
+  1300 Input VAT  360.00  
+  2010 Accounts payable    3360.00
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/stock/receipts -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-01&quot;,&quot;supplier&quot;:&quot;Marikina Market&quot;,&quot;reference&quot;:&quot;OR-88&quot;,&quot;paid&quot;:&quot;bank&quot;,&quot;lines&quot;:[{&quot;barcode&quot;:&quot;4802000000051&quot;,&quot;quantity&quot;:20,&quot;cost&quot;:&quot;1800.00&quot;,&quot;vat&quot;:&quot;E&quot;}]}&#x27; | entry
+Stock received: Marikina Market OR-88
+  1200 Inventory  1800.00  
+  1020 Cash in bank    1800.00
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/stock/receipts -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-08&quot;,&quot;supplier&quot;:&quot;Benguet Growers&quot;,&quot;reference&quot;:&quot;SI-1044&quot;,&quot;paid&quot;:&quot;credit&quot;,&quot;lines&quot;:[{&quot;barcode&quot;:&quot;4801000000061&quot;,&quot;quantity&quot;:12,&quot;cost&quot;:&quot;3808.00&quot;,&quot;vat&quot;:&quot;V&quot;}]}&#x27; | entry
+Stock received: Benguet Growers SI-1044
+  1200 Inventory  3400.00  
+  1300 Input VAT  408.00  
+  2010 Accounts payable    3808.00
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/stock | jq -r &#x27;.[] | &quot;\(.barcode)  \(.name)  \(.quantity) × \(.unit_cost) = \(.value)&quot;&#x27;
+4801000000061  Ground coffee 250 g  24 × 266.67 = 6400.00
+4802000000051  Lakatan bananas, kg  20 × 90.00 = 1800.00
+$ curl -s http://127.0.0.1:3000/v1/sales -H &quot;authorization: Bearer $(cat till.token)&quot; -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;invoice&quot;:2001,&quot;at&quot;:&quot;2026-12-09 10:15&quot;,&quot;paid_with&quot;:&quot;cash&quot;,&quot;amount_due&quot;:&quot;1060.00&quot;,&quot;lines&quot;:[{&quot;barcode&quot;:&quot;4801000000061&quot;,&quot;quantity&quot;:2,&quot;unit_price&quot;:&quot;395.00&quot;,&quot;vat&quot;:&quot;V&quot;,&quot;discountable&quot;:false},{&quot;barcode&quot;:&quot;4801000000016&quot;,&quot;quantity&quot;:1,&quot;unit_price&quot;:&quot;150.00&quot;,&quot;vat&quot;:&quot;V&quot;,&quot;discountable&quot;:true},{&quot;barcode&quot;:&quot;4802000000051&quot;,&quot;quantity&quot;:1,&quot;unit_price&quot;:&quot;120.00&quot;,&quot;vat&quot;:&quot;E&quot;,&quot;discountable&quot;:true}]}&#x27; | jq -c
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;number&quot;:2001,&quot;entry&quot;:4,&quot;amount&quot;:&quot;1060.00&quot;,&quot;cost_entry&quot;:5}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/journal/5 | entry
+Cost of sales: Counter 1 invoice 0000002001
+  5010 Cost of goods sold  623.33  
+  1200 Inventory    623.33
+$ curl -s http://127.0.0.1:3000/v1/refunds -H &quot;authorization: Bearer $(cat till.token)&quot; -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;memo&quot;:1,&quot;invoice&quot;:2001,&quot;at&quot;:&quot;2026-12-09 14:00&quot;,&quot;paid_with&quot;:&quot;cash&quot;,&quot;amount&quot;:&quot;395.00&quot;,&quot;lines&quot;:[{&quot;barcode&quot;:&quot;4801000000061&quot;,&quot;quantity&quot;:1}]}&#x27; | jq -c
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;number&quot;:1,&quot;entry&quot;:6,&quot;amount&quot;:&quot;395.00&quot;,&quot;cost_entry&quot;:7}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/journal/7 | entry
+Returned to stock: Counter 1 credit memo 0000000001
+  1200 Inventory  266.67  
+  5010 Cost of goods sold    266.67
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/stock/counts -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-09&quot;,&quot;barcode&quot;:&quot;4802000000051&quot;,&quot;counted&quot;:18}&#x27; | entry
+Stock count: 4802000000051, -1 units
+  5020 Inventory shrinkage  90.00  
+  1200 Inventory    90.00
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/stock | jq -r &#x27;.[] | &quot;\(.barcode)  \(.name)  \(.quantity) × \(.unit_cost) = \(.value)&quot;&#x27;
+4801000000061  Ground coffee 250 g  23 × 266.67 = 6133.34
+4802000000051  Lakatan bananas, kg  18 × 90.00 = 1620.00
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/balances | jq -r &#x27;.[] | select(.code | test(&quot;^(1200|1300|2010|1020|5010|5020)$&quot;)) | &quot;\(.code)  \(.name)  \(.balance)&quot;&#x27;
+1020  Cash in bank  -1800.00
+1200  Inventory  7753.34
+1300  Input VAT  768.00
+2010  Accounts payable  7168.00
+5010  Cost of goods sold  356.66
+5020  Inventory shrinkage  90.00</code></pre>
+<p>Each delivery's entry splits the supplier's total into inventory and input VAT: ₱3,360 is ₱3,000 of coffee and ₱360 of VAT. The average after the second delivery is ₱6,400 ÷ 24 = ₱266.67. The sale's cost is two bags of coffee at that average plus a kilo of bananas at ₱90, ₱623.33; the cappuccino added nothing, as it isn't tracked. The refund put one bag back at ₱266.67. The count moved the missing kilo to shrinkage. At the end the two reports agree: the stock is worth ₱6,133.34 + ₱1,620.00 = ₱7,753.34, and so is the inventory account. Cash in bank is negative only because this database has no opening entry.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Keep each product's quantity and total value, take cost out at value × sold ÷ on hand, and move the cost in the books in the same transaction as the goods, so the inventory account always equals the stock.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 16 · Stock at average cost</p>
+<p><strong>You'll</strong> give the books their cost of goods sold. <strong>Time:</strong> about 60 minutes. The finished code is <code>rust/book3/ch16/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write the migration</strong>: the shrinkage account, <code>stock</code> and <code>stock_movements</code>.</li>
+  <li><strong>Write <code>Stock</code></strong> with <code>cost_out</code>, <code>take</code> and <code>add</code>, and test that twelve sales of one unit take out exactly what twelve cost.</li>
+  <li><strong>Write <code>receive</code></strong>, splitting input VAT from the cost.</li>
+  <li><strong>Write <code>issue_for_sale</code> and <code>return_for_refund</code></strong>, and call them from chapter 15's postings inside their transactions.</li>
+  <li><strong>Write <code>count</code></strong> and the routes, and check that the inventory account equals the stock after every step.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Pay a supplier: Dr accounts payable, Cr cash in bank, against an open delivery. (2) A low-stock report from the average daily sales of the last four weeks. (3) Cost the cappuccino from a recipe: 18 g of beans, 200 ml of milk, one cup.</p>
+
+<h2 class="sec" id="s16-6"><span class="n">16.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 16.1 · Common mistakes with inventory</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Storing a rounded unit cost</td><td>centavos lost or gained with every sale, forever</td><td>keep the total value; the last unit takes the rest</td></tr>
+<tr><td>Putting input VAT into the cost of goods</td><td>the VAT is never claimed, and margins look worse</td><td>input VAT in its own account</td></tr>
+<tr><td>Refusing a sale when stock is short</td><td>a printed invoice that isn't in the books</td><td>post it; cost the extra units at the last cost</td></tr>
+<tr><td>Returning goods at today's average</td><td>a refund that doesn't undo its sale</td><td>the cost they left at on that sale</td></tr>
+<tr><td>Adjusting stock to a count through COGS</td><td>losses hidden in the cost of sales</td><td>an inventory shrinkage account</td></tr>
+<tr><td>Updating stock and posting its entry separately</td><td>the inventory account and the stock drift apart</td><td>one transaction for both</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum16">
+  <h2 id="sum16">Summary</h2>
+  <ul>
+    <li>Goods bought for resale are tracked perpetually; goods made on the premises aren't, here.</li>
+    <li>Weighted average cost keeps each product's quantity and total value, and takes out value × sold ÷ on hand.</li>
+    <li>Receipts debit inventory net of VAT and input VAT; sales and refunds move cost between inventory and cost of goods sold, at the sale's own cost for returns.</li>
+    <li>Counts move differences to inventory shrinkage.</li>
+    <li>Every movement and its entry share a transaction, so the inventory account always equals the stock.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Perpetual inventory</dt><dd>Recording every movement of stock as it happens, so the stock is always known.</dd>
+    <dt>Weighted average cost</dt><dd>Costing each unit out at the average cost of the units on hand.</dd>
+    <dt>Cost of goods sold (COGS)</dt><dd>The cost of the goods sold in a period, an expense set against sales.</dd>
+    <dt>Input VAT</dt><dd>VAT paid on purchases, which a VAT-registered business can set against the VAT it collects.</dd>
+    <dt>Accounts payable</dt><dd>What the business owes its suppliers.</dd>
+    <dt>Inventory shrinkage</dt><dd>Stock lost to damage, theft or error, found by counting.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the stock table keep a total value rather than a unit cost? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Average unit costs are usually not a whole number of centavos. Kept as a total, each sale takes value × quantity ÷ on hand, and the last unit takes whatever is left, so the costs taken out always add up to what was paid.</p></details>
+    </li>
+    <li>
+      <p>The shop receives 10 bags at ₱300 net, sells 4, then receives 10 at ₱340. What's the average cost now? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>After the sale: 6 bags worth ₱1,800. After the receipt: 16 bags worth ₱5,200, ₱325 each.</p></details>
+    </li>
+    <li>
+      <p>Why does a return go back at its sale's cost rather than today's average? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>So the refund exactly undoes the sale in the books: the cost of goods sold goes down by what the sale added. Today's average would leave a difference that belongs to no event.</p></details>
+    </li>
+    <li>
+      <p>Ana wants shrinkage folded into cost of goods sold "to keep the report short". What would you tell her? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>That the report can still show one line, but the account should stay separate. Shrinkage is a loss she can act on (spoilage, theft, counting), and inside COGS it would look like a worse margin on what was sold.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PAS 2 / IAS 2, <em>Inventories</em>: the standard behind cost formulas such as weighted average and FIFO.</li>
+    <li><code>docs/pos-reference.md</code> for what's still to verify.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="15-posting.html">15 · Posting the till</a></div>
+  <div><span>Next</span><a href="index.html#ch17">17 · Closing a period</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
