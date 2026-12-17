@@ -10,6 +10,7 @@ async fn spawn(pool: PgPool) -> String {
     let state = AppState {
         pool,
         metrics: None,
+        site: "target/site".into(),
     };
     tokio::spawn(axum::serve(listener, app(state)).into_future());
     format!("http://{address}")

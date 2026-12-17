@@ -11,12 +11,12 @@ use tracing_subscriber::EnvFilter;
 // ANCHOR: init
 /// Logs to standard output: readable text by default, one JSON object per line with LOG_FORMAT=json (what log
 /// collectors read). RUST_LOG picks what's logged, e.g. `info` or `back_office=debug,tower_http=info`.
-pub fn init_logging() {
+pub fn init_logging(json: bool) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let logs = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false);
-    if std::env::var("LOG_FORMAT").as_deref() == Ok("json") {
+    if json {
         logs.json().flatten_event(true).init();
     } else {
         logs.init();

@@ -159,9 +159,9 @@ pub async fn set_price(
 
 // ANCHOR: open
 /// Connects, runs the migrations that haven't run yet, and fills an empty catalogue with the sample products.
-pub async fn open(url: &str) -> Result<PgPool, sqlx::Error> {
+pub async fn open(url: &str, pool_size: u32) -> Result<PgPool, sqlx::Error> {
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(pool_size)
         .connect(url)
         .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
@@ -192,9 +192,12 @@ pub async fn open(url: &str) -> Result<PgPool, sqlx::Error> {
 /// For a server that connects with a role that can't change the schema (chapter 21): connects without
 /// migrating, and refuses to start if the database is behind this binary's migrations, so a deploy that forgot
 /// `back-office migrate` fails at once instead of at the first query that needs a new table.
-pub async fn connect_migrated(url: &str) -> Result<PgPool, Box<dyn std::error::Error>> {
+pub async fn connect_migrated(
+    url: &str,
+    pool_size: u32,
+) -> Result<PgPool, Box<dyn std::error::Error>> {
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(pool_size)
         .connect(url)
         .await?;
     let expected = sqlx::migrate!("./migrations")

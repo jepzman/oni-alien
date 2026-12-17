@@ -238,6 +238,25 @@ pub async fn add_staff(
 }
 
 /// Creates a till's token and returns it. It's shown once: only its hash is kept.
+/// Rotation (chapter 22): revokes every token of `till_name` except the newest, once the till uses the newest.
+/// Returns how many were revoked. Revoked tokens are kept, marked, so the audit trail can still name them.
+pub async fn revoke_old_till_tokens(pool: &PgPool, till_name: &str) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.actor', 'command line', true)")
+        .execute(&mut *tx)
+        .await?;
+    let done = sqlx::query!(
+        "UPDATE till_tokens SET revoked_at = now()
+         WHERE till_name = $1 AND revoked_at IS NULL
+           AND created_at < (SELECT max(created_at) FROM till_tokens WHERE till_name = $1)",
+        till_name
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(done.rows_affected())
+}
+
 pub async fn new_till_token(pool: &PgPool, till_name: &str) -> Result<String, sqlx::Error> {
     let token = new_token();
     let mut tx = pool.begin().await?;

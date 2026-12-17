@@ -475,6 +475,14 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   pattern kills its own shell); `DROP OWNED BY` in every database before `DROP ROLE`; disk filled again (Docker
   build cache ~21 GB + rust/target 29 GB). I dropped the dev database `back_office` by mistake once and recreated
   it with `createdb` + `sqlx migrate run`.
+- Ch. 22 (config and secrets): `src/config.rs` (figment 0.10.19: defaults → `BACK_OFFICE_CONFIG` TOML →
+  `BACK_OFFICE_*` env → raw `DATABASE_URL`/`LOG_FORMAT` → `DATABASE_URL_FILE` or `$CREDENTIALS_DIRECTORY/database_url`;
+  `deny_unknown_fields`; `Secret` prints `[redacted]`; `describe` labels sources "built-in default"/"file …").
+  `back-office config`, `revoke-old-till-tokens`; `main` prints errors with Display and exits 1; `AppState.site`
+  replaces the env read in the router; pool size configurable. deploy/: Compose `secrets:` from `make-secrets.sh`
+  (folder 0700, files 0444: Compose bind-mounts keep host permissions, and owner-only files gave Postgres empty
+  passwords), `LoadCredential=` in the unit. figment's test `Jail` sets env for the whole process: never set
+  `DATABASE_URL` in it (raced the sqlx tests). Docker build cache hit 39 GB: `docker builder prune -af`.
 
 ### How a Rust Workshop chapter is built
 

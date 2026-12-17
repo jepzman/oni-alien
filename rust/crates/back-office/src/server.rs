@@ -29,6 +29,8 @@ pub struct AppState {
     pub pool: PgPool,
     /// Renders `/metrics`; None in tests, which don't install the process-wide recorder.
     pub metrics: Option<metrics_exporter_prometheus::PrometheusHandle>,
+    /// The site folder cargo-leptos wrote (chapter 11), from the configuration (chapter 22).
+    pub site: std::path::PathBuf,
 }
 // ANCHOR_END: state
 
@@ -131,9 +133,9 @@ async fn metrics(State(state): State<AppState>) -> Result<String, ApiError> {
 
 // ANCHOR: web_app
 /// Where cargo-leptos put the browser's files (`target/site/pkg`), and the names the pages use for them. The
-/// server may run from anywhere: BACK_OFFICE_SITE says where the site folder is.
-fn site() -> LeptosOptions {
-    let root = std::env::var("BACK_OFFICE_SITE").unwrap_or_else(|_| "target/site".into());
+/// server may run from anywhere: the configuration's `site` says where the site folder is.
+fn site(root: &std::path::Path) -> LeptosOptions {
+    let root = root.display().to_string();
     LeptosOptions::builder()
         .output_name("back-office")
         .site_root(root)
@@ -144,7 +146,7 @@ fn site() -> LeptosOptions {
 /// The web app: each page rendered to HTML, the server functions under `/api`, and the browser's files under
 /// `/pkg`. Server functions find the pool and the caller through the `AppState` put in their context.
 fn web_app(state: &AppState) -> Router {
-    let options = site();
+    let options = site(&state.site);
     let pkg = format!("{}/{}", options.site_root, options.site_pkg_dir);
     let context = {
         let state = state.clone();
@@ -713,6 +715,7 @@ mod tests {
         let response = app(AppState {
             pool: pool.clone(),
             metrics: None,
+            site: "target/site".into(),
         })
         .oneshot(request)
         .await
@@ -766,6 +769,7 @@ mod tests {
         let state = AppState {
             pool,
             metrics: None,
+            site: "target/site".into(),
         };
         let from_a_till = Request::get("/v1/me")
             .header("x-request-id", "till-1-sale-1025")

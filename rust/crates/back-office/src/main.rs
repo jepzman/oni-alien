@@ -4,24 +4,41 @@ use back_office::auth::{self, Role};
 #[cfg(feature = "ssr")]
 use back_office::{AppState, app, db};
 
-/// `back-office` serves the API. `back-office migrate` brings the database up to date (chapter 21). Two commands
-/// set it up, since there's no sign-up page:
+/// `back-office` serves the API, configured as `back-office config` shows (chapter 22). `back-office migrate` brings
+/// the database up to date (chapter 21). Two commands set it up, since there's no sign-up page:
 ///   back-office add-staff <username> <cashier|manager|owner>   (password in BACK_OFFICE_PASSWORD)
 ///   back-office new-till-token <till name>                      (prints the token once)
 #[cfg(feature = "ssr")]
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    back_office::telemetry::init_logging();
-    let database = std::env::var("DATABASE_URL")
-        .map_err(|_| "set DATABASE_URL, e.g. postgres://user:pass@localhost/back_office")?;
+async fn main() {
+    // Errors as sentences (Display), not as Rust structs (Debug), and a failing exit status (chapter 22).
+    if let Err(error) = run().await {
+        eprintln!("back-office: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(feature = "ssr")]
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    use back_office::config::{self, LogFormat};
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Chapter 22: what the server would run with, and where each setting came from; nothing is started.
+    if args == ["config"] {
+        config::describe()?
+            .iter()
+            .for_each(|line| println!("{line}"));
+        return Ok(());
+    }
+    let config = config::load()?;
+    back_office::telemetry::init_logging(config.log_format == LogFormat::Json);
+    tracing::info!(?config, "configuration"); // the database URL prints as [redacted]
+    let url = config.database_url.expose();
     // Chapter 21: in production the server connects as a role that can't change the schema, and the owner runs
     // `back-office migrate` before each deploy. BACK_OFFICE_MIGRATE=false makes the server only check.
-    let migrate = std::env::var("BACK_OFFICE_MIGRATE").map_or(true, |v| v != "false");
-    let pool = if migrate || args.first().is_some_and(|a| a == "migrate") {
-        db::open(&database).await? // connects, migrates, seeds an empty catalogue
+    let pool = if config.migrate || args.first().is_some_and(|a| a == "migrate") {
+        db::open(url, config.pool_size).await? // connects, migrates, seeds an empty catalogue
     } else {
-        db::connect_migrated(&database).await?
+        db::connect_migrated(url, config.pool_size).await?
     };
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["migrate"] => println!("the database is up to date"),
@@ -37,27 +54,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("added {username} ({role:?})");
         }
         ["new-till-token", name] => println!("{}", auth::new_till_token(&pool, name).await?),
+        // Chapter 22: after the till has its new token, the old ones stop working.
+        ["revoke-old-till-tokens", name] => {
+            let revoked = auth::revoke_old_till_tokens(&pool, name).await?;
+            println!("revoked {revoked} older token(s) of {name}");
+        }
         [] => {
-            let address =
-                std::env::var("BACK_OFFICE_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into());
-            let listener = tokio::net::TcpListener::bind(&address).await?;
+            let listener = tokio::net::TcpListener::bind(config.addr).await?;
+            let address = config.addr;
             tracing::info!(%address, version = env!("CARGO_PKG_VERSION"), "back office listening");
             let metrics = Some(back_office::telemetry::init_metrics());
-            axum::serve(
-                listener,
-                app(AppState {
-                    pool: pool.clone(),
-                    metrics,
-                }),
-            )
-            .with_graceful_shutdown(shutdown_signal())
-            .await?;
+            let state = AppState {
+                pool: pool.clone(),
+                metrics,
+                site: config.site.clone(),
+            };
+            axum::serve(listener, app(state))
+                .with_graceful_shutdown(shutdown_signal())
+                .await?;
             pool.close().await; // let Postgres know, rather than dropping the connections
             tracing::info!("back office stopped");
         }
         _ => {
             return Err(
-                "usage: back-office [migrate | add-staff <username> <role> | new-till-token <name>]".into(),
+                "usage: back-office [config | migrate | add-staff <username> <role> | \
+                        new-till-token <name> | revoke-old-till-tokens <name>]"
+                    .into(),
             );
         }
     }

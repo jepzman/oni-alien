@@ -17,6 +17,7 @@ async fn spawn(pool: PgPool) -> String {
             app(AppState {
                 pool,
                 metrics: None,
+                site: "target/site".into(),
             }),
         )
         .into_future(),
