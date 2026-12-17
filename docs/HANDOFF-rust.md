@@ -94,7 +94,9 @@ Screenshots (Book 2): `bash rust/crates/pos-till/screenshots.sh content/rust/des
   wasm-opt on first use), `cargo-leptos` (0.3.13), all `--locked`. Node 22 + npm (ch. 13 runs `npm ci`).
   Sessions drive pages with Playwright: **run `rust_outputs.py` with `CHROMIUM_PATH=/opt/pw-browsers/chromium`**
   here (the repo's own Playwright wants another Chromium build). Screenshots: `SHOTS=content/rust/web/img`.
-- `rust_outputs.py --check`: Book 3 reproduces exactly after Part III (2026-12-17); Book 2 after Part II. Book 1's
+- `rust_outputs.py --check`: Book 3 reproduces after Part IV (2026-12-17; needs dockerd and ~40 GB free for ch. 20–24's
+  image builds), except `ch08-wasm`, which lists installed targets: ch. 20 adds `x86_64-unknown-linux-musl`, and the
+  saved output is kept as a reader at ch. 8 sees it. Earlier: Book 2 after Part II. Book 1's
   `ch01-install-check` differs on a machine with the wasm32 target installed (`rustup component list --installed`
   adds `rust-std-wasm32-unknown-unknown`); the saved output is kept as a fresh install shows it.
 - Disk: `rust/target` grows past 50 GB; `rm -rf rust/target` is always safe.
