@@ -2,7 +2,7 @@
 //! chapter 11 the web app's pages and server functions. Compiled only with the `ssr` feature (the default); the
 //! browser build of the crate leaves it out.
 use crate::auth::{self, Caller, Role, SESSION_COOKIE};
-use crate::{catalogue, db, errors, ledger, telemetry};
+use crate::{catalogue, db, errors, ledger, posting, telemetry};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
@@ -46,6 +46,11 @@ pub fn app(state: AppState) -> Router {
         .route("/journal/{id}", get(get_entry))
         .route("/journal/{id}/reverse", post(reverse_entry))
         .route("/balances", get(balances))
+        // The tills' documents (chapter 15): sales and refunds from tills, counts and settlements from managers.
+        .route("/sales", post(post_sale))
+        .route("/refunds", post(post_refund))
+        .route("/cash-counts", post(post_cash_count))
+        .route("/card-settlements", post(post_settlement))
         // After routing, so the middleware can see which route matched (chapter 7).
         .route_layer(axum::middleware::from_fn(telemetry::record));
     Router::new()
@@ -306,6 +311,82 @@ async fn balances(
     Ok(Json(ledger::balances(&state.pool, as_of).await?))
 }
 // ANCHOR_END: ledger_handlers
+
+// ANCHOR: posting_handlers
+/// Only a till sends its own documents, under the name its token was issued for.
+fn till_name(caller: &Caller) -> Result<&str, ApiError> {
+    match caller {
+        Caller::Till { name } => Ok(name),
+        Caller::Staff { .. } => Err(ApiError::Forbidden(
+            "only a till sends its sales and refunds".into(),
+        )),
+    }
+}
+
+/// 201 when this request posted the document, 200 when it had been posted already.
+fn created(posted: posting::Posted) -> (StatusCode, Json<posting::Posted>) {
+    let status = if posted.new {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    (status, Json(posted))
+}
+
+async fn post_sale(
+    caller: Caller,
+    State(state): State<AppState>,
+    AppJson(sale): AppJson<posting::Sale>,
+) -> Answer<(StatusCode, Json<posting::Posted>)> {
+    let till = till_name(&caller)?;
+    let posted = posting::post_sale(&state.pool, till, sale).await?;
+    tracing::info!(
+        till,
+        invoice = posted.number,
+        entry = posted.entry,
+        new = posted.new,
+        "sale posted"
+    );
+    Ok(created(posted))
+}
+
+async fn post_refund(
+    caller: Caller,
+    State(state): State<AppState>,
+    AppJson(refund): AppJson<posting::Refund>,
+) -> Answer<(StatusCode, Json<posting::Posted>)> {
+    let till = till_name(&caller)?;
+    let posted = posting::post_refund(&state.pool, till, refund).await?;
+    tracing::info!(
+        till,
+        memo = posted.number,
+        entry = posted.entry,
+        new = posted.new,
+        "refund posted"
+    );
+    Ok(created(posted))
+}
+
+async fn post_cash_count(
+    caller: Caller,
+    State(state): State<AppState>,
+    AppJson(count): AppJson<posting::CashCount>,
+) -> Answer<(StatusCode, Json<posting::Counted>)> {
+    caller.require(Role::Manager)?;
+    let counted = posting::post_cash_count(&state.pool, count, &caller.name()).await?;
+    Ok((StatusCode::CREATED, Json(counted)))
+}
+
+async fn post_settlement(
+    caller: Caller,
+    State(state): State<AppState>,
+    AppJson(settlement): AppJson<posting::CardSettlement>,
+) -> Answer<(StatusCode, Json<ledger::Entry>)> {
+    caller.require(Role::Manager)?;
+    let entry = posting::post_settlement(&state.pool, settlement, &caller.name()).await?;
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+// ANCHOR_END: posting_handlers
 
 // ANCHOR: sign_in
 #[derive(Deserialize)]

@@ -59,6 +59,10 @@ pub enum Refused {
         entry: i64,
         by: i64,
     },
+    /// The tills' postings (chapter 15): something the request refers to doesn't exist.
+    Missing(String),
+    /// The tills' postings: the request clashes with what's already recorded.
+    Conflict(String),
 }
 
 // ANCHOR: valid

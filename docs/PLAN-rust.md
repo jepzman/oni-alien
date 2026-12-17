@@ -411,6 +411,15 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `Refused::{NoSuchEntry, AlreadyReversed}`; `Caller::name`; the owner refusal now reads "only the owner may do this"
   (was "this needs a owner or above"). Dates go to SQL as text (`$1::text::date`), no sqlx `time` feature.
   `build_handbooks.py` listings accept `-- ANCHOR:` (SQL).
+- Ch. 15 (posting the till): migration 0004 (`till_sales` keyed by (till, invoice_no) with the document as
+  normalized JSON text and its entry; `till_refunds` (credit memos, FK to the sale); `cash_counts`;
+  `card_settlements`; all append-only). `src/posting.rs`: `breakdown` rebuilds the `InvoiceDraft` and refuses a sale
+  whose amount due differs from pos-core's; `sale_lines` = Book 1's `sale_entry` with codes; `refund_lines` through
+  4100 Sales returns; refunds priced from the original sale and limited by earlier refunds; cash count expected =
+  float + cash sales − cash refunds → 6010; settlement refused above the 1100 balance. Routes `/v1/sales`,
+  `/v1/refunds` (tills only), `/v1/cash-counts`, `/v1/card-settlements` (manager). `Refused::{Missing, Conflict}`.
+  Session note: the back office logs to stdout, so `new-till-token … | tail -n 1` for the token; a failed session
+  leaves its server on :3000 (`pkill -f 'debug/back-office$'`).
 
 ### How a Rust Workshop chapter is built
 

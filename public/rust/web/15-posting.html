@@ -1,0 +1,878 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Posting the till · Rust on the Web</title>
+<meta name="description" content="Sales, refunds, discounts, cash over and short, and card settlements, posted from the tills&#x27; records.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=a44f5b230c">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 3</a> · <a href="index.html">Rust on the Web</a></span><span>Part III · Chapter 15</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · The books</p>
+  <p class="chno">15</p>
+  <h1>Posting the till</h1>
+  <p class="promise">Almost everything in a shop's books starts at the till. This chapter has the tills send the back office their documents: every sale as its invoice was printed, every refund, the cash counted at the end of the day, and the card acquirer's payouts. Each one becomes a journal entry. The back office works every sale out again with the same <code>pos-core</code> code the till used, and refuses any that doesn't come to the same centavo. A document sent twice is posted once. A refund can't return more than was sold. And the drawer's shortfall lands in its own account instead of disappearing.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Design an upload format for a till's documents, and make it idempotent.</li><li>Recompute a sale on the server with the till's own rules, and refuse disagreements.</li><li>Post sales with discounts, refunds through a returns account, cash over and short, and card settlements.</li><li>Write a document and its journal entry in one transaction.</li><li>Check a refund against its sale and the refunds before it.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="14-ledger.html">Chapter 14</a>. Book 1, <a href="../ground-up/22-vat.html">chapter 22</a> (VAT) and <a href="../ground-up/23-statutory-discounts.html">chapter 23</a> (discounts); Book 2, <a href="../desktop/13-serial-numbers.html">chapter 13</a> (invoice numbers).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>60 minutes: the tills' postings</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch15/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Book 2's till keeps its sales in SQLite on the counter's laptop, numbered, journaled and summed in Z readings. None of that reaches the shop's books on its own. Someone could type each day's totals into the ledger, and in many small shops someone does. But typing loses the detail the tax returns need (<a href="index.html#ch18">chapter 18</a>), and it's where mistakes happen. The tills already know every figure exactly, so they should send them.</p>
+
+<h2 class="sec" id="s15-1"><span class="n">15.1</span>What the till sends</h2>
+<p>A till sends each document once it's issued, authenticated by its token from <a href="05-auth.html">chapter 5</a>. The document carries what was printed: the invoice number, the time, each line's barcode, quantity, price and VAT code, the discount and the buyer if there were any, how it was paid, and the amount due.</p>
+<p class="code-title"><span>crates/back-office/src/posting.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A sale as a till sends it, after printing the invoice. Amounts are text, as everywhere in the API.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Sale {
+    <span class="k">pub</span> invoice: u64,
+    <span class="c">/// When it was rung up, in Philippine time: &quot;2026-12-15 09:42&quot;.</span>
+    <span class="k">pub</span> at: String,
+    <span class="k">pub</span> lines: Vec&lt;SaleLine&gt;,
+    <span class="m">#[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+    <span class="k">pub</span> discount: Option&lt;SaleDiscount&gt;,
+    <span class="m">#[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+    <span class="k">pub</span> buyer: Option&lt;SaleBuyer&gt;,
+    <span class="c">/// &quot;cash&quot;, &quot;card&quot; or &quot;e-wallet&quot;.</span>
+    <span class="k">pub</span> paid_with: String,
+    <span class="c">/// What the till charged, to be checked against the back office&#x27;s own sum.</span>
+    <span class="k">pub</span> amount_due: String,
+}
+
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> SaleLine {
+    <span class="k">pub</span> barcode: String,
+    <span class="k">pub</span> quantity: u32,
+    <span class="k">pub</span> unit_price: String,
+    <span class="c">/// &quot;V&quot;, &quot;E&quot; or &quot;Z&quot;, as printed on the invoice.</span>
+    <span class="k">pub</span> vat: String,
+    <span class="k">pub</span> discountable: bool,
+}
+
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> SaleDiscount {
+    <span class="c">/// &quot;senior&quot; or &quot;pwd&quot;.</span>
+    <span class="k">pub</span> kind: String,
+    <span class="k">pub</span> holder_name: String,
+    <span class="k">pub</span> id_no: String,
+}
+
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> SaleBuyer {
+    <span class="k">pub</span> name: String,
+    <span class="k">pub</span> address: String,
+    <span class="k">pub</span> tin: String,
+}
+
+<span class="c">/// A refund: a credit memo for some of the lines of one sale, by barcode and quantity.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Refund {
+    <span class="k">pub</span> memo: u64,
+    <span class="k">pub</span> invoice: u64,
+    <span class="k">pub</span> at: String,
+    <span class="k">pub</span> lines: Vec&lt;RefundLine&gt;,
+    <span class="k">pub</span> paid_with: String,
+    <span class="k">pub</span> amount: String,
+}
+
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> RefundLine {
+    <span class="k">pub</span> barcode: String,
+    <span class="k">pub</span> quantity: u32,
+}</code></pre>
+<p>The format deliberately sends the lines and not the totals: the back office can't check a total it's told, only one it can work out. How the till queues these uploads while the network is down, and sends them when it's back, is Book 4's subject. This chapter is the receiving side.</p>
+<p>Each document is stored as received, with the journal entry it became:</p>
+<p class="code-title"><span>crates/back-office/migrations/0004_till_postings.sql</span><span>from the repository</span></p>
+<pre><code>-- A sale, uploaded by the till that issued the invoice. (till, invoice number) is unique, which makes the upload
+-- idempotent: a till that sends a sale twice (after a lost answer, say) gets the first one back.
+CREATE TABLE till_sales (
+    till                TEXT   NOT NULL,
+    invoice_no          BIGINT NOT NULL CHECK (invoice_no &gt;= 1),
+    sold_on             DATE   NOT NULL,
+    paid_with           TEXT   NOT NULL CHECK (paid_with IN (&#x27;cash&#x27;, &#x27;card&#x27;, &#x27;e-wallet&#x27;)),
+    amount_due_centavos BIGINT NOT NULL CHECK (amount_due_centavos &gt;= 0),
+    buyer_tin           TEXT,                     -- for business buyers: chapter 18&#x27;s summary list of sales
+    buyer_name          TEXT,
+    document            TEXT   NOT NULL,          -- the sale as received, normalized JSON
+    entry_id            BIGINT NOT NULL UNIQUE REFERENCES journal_entries (id),
+    received_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (till, invoice_no)
+);</code></pre>
+<h2 class="sec" id="s15-2"><span class="n">15.2</span>One computation, checked twice</h2>
+<p>Book 1 made a rule: a sale is computed once, and the invoice, the Z reading and the ledger all read that one result, so they can't disagree. Across two machines, "once" means "with the same code". The back office rebuilds the till's draft from the lines and runs <code>pos-core</code>'s <code>breakdown</code> on it, the very function that printed the invoice, and compares the amounts due:</p>
+<p class="code-title"><span>crates/back-office/src/posting.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The sale as `pos-core` sees it: the same draft the till built, so the same breakdown, to the centavo.</span>
+<span class="k">fn</span> draft(sale: &amp;Sale) -&gt; Result&lt;InvoiceDraft, Refused&gt; {
+    <span class="k">let</span> <span class="k">mut</span> lines = Vec::new();
+    <span class="k">for</span> (i, l) <span class="k">in</span> sale.lines.iter().enumerate() {
+        <span class="k">let</span> treatment = <span class="k">match</span> l.vat.as_str() {
+            <span class="s">&quot;V&quot;</span> =&gt; TaxTreatment::Vatable,
+            <span class="s">&quot;E&quot;</span> =&gt; TaxTreatment::Exempt,
+            <span class="s">&quot;Z&quot;</span> =&gt; TaxTreatment::ZeroRated,
+            other =&gt; {
+                <span class="k">return</span> <span class="k">Err</span>(invalid(
+                    <span class="s">&quot;lines&quot;</span>,
+                    <span class="m">format!</span>(<span class="s">&quot;line {}: {other:?} is not V, E or Z&quot;</span>, i + 1),
+                ));
+            }
+        };
+        <span class="k">if</span> l.quantity == 0 {
+            <span class="k">return</span> <span class="k">Err</span>(invalid(
+                <span class="s">&quot;lines&quot;</span>,
+                <span class="m">format!</span>(<span class="s">&quot;line {}: the quantity must be at least 1&quot;</span>, i + 1),
+            ));
+        }
+        lines.push(Line {
+            description: l.barcode.clone(),
+            quantity: l.quantity,
+            unit_price: parse_amount(<span class="s">&quot;lines&quot;</span>, &amp;l.unit_price)?,
+            treatment,
+            discountable: l.discountable,
+        });
+    }
+    <span class="k">if</span> lines.is_empty() {
+        <span class="k">return</span> <span class="k">Err</span>(invalid(<span class="s">&quot;lines&quot;</span>, <span class="s">&quot;a sale needs at least one line&quot;</span>.into()));
+    }
+    <span class="k">let</span> discount = <span class="k">match</span> &amp;sale.discount {
+        <span class="k">None</span> =&gt; <span class="k">None</span>,
+        <span class="k">Some</span>(d) =&gt; <span class="k">Some</span>(Discount {
+            kind: <span class="k">match</span> d.kind.as_str() {
+                <span class="s">&quot;senior&quot;</span> =&gt; DiscountKind::SeniorCitizen,
+                <span class="s">&quot;pwd&quot;</span> =&gt; DiscountKind::Pwd,
+                other =&gt; {
+                    <span class="k">return</span> <span class="k">Err</span>(invalid(
+                        <span class="s">&quot;discount&quot;</span>,
+                        <span class="m">format!</span>(<span class="s">&quot;{other:?} is not senior or pwd&quot;</span>),
+                    ));
+                }
+            },
+            holder_name: d.holder_name.clone(),
+            id_no: d.id_no.clone(),
+            holder_tin: <span class="k">None</span>,
+        }),
+    };
+    <span class="k">let</span> buyer = pos_core::Buyer::Consumer; <span class="c">// the buyer&#x27;s details don&#x27;t change the amounts</span>
+    <span class="k">Ok</span>(InvoiceDraft {
+        at: parse_at(&amp;sale.at)?,
+        lines,
+        buyer,
+        discount,
+    })
+}
+
+<span class="c">/// Works the sale out again and refuses it if the till charged a different amount: the two must never disagree.</span>
+<span class="k">pub</span> <span class="k">fn</span> breakdown(sale: &amp;Sale) -&gt; Result&lt;Breakdown, Refused&gt; {
+    <span class="k">let</span> rules = TaxRules::philippines_2026();
+    <span class="k">let</span> b = draft(sale)?.breakdown(&amp;rules, VAT_STATUS);
+    <span class="k">let</span> charged = parse_amount(<span class="s">&quot;amount_due&quot;</span>, &amp;sale.amount_due)?;
+    <span class="k">if</span> charged != b.amount_due {
+        <span class="k">return</span> <span class="k">Err</span>(invalid(
+            <span class="s">&quot;amount_due&quot;</span>,
+            <span class="m">format!</span>(
+                <span class="s">&quot;the till charged {charged}, but the lines come to {}&quot;</span>,
+                b.amount_due
+            ),
+        ));
+    }
+    <span class="k">Ok</span>(b)
+}</code></pre>
+<p>If they differ, something is wrong: a till running an older version with different rules, a bug, a tampered upload. Posting either figure would make the books and the printed invoice disagree. So the back office refuses with a 422, and the till keeps the sale queued until someone looks. Because both sides run the same Rust crate, this almost never fires. That's the case for <code>pos-core</code> being shared, from Book 1 to here.</p>
+<p>The entry is Book 1's <code>sale_entry</code>, with the back office's account codes. Debit what was received and the discount given; credit the sales by VAT category, net of VAT, and the VAT owed. A refund turns it round, through <span class="term">sales returns</span>, a contra account, so the month's sales stay as they were and the returns show on their own line:</p>
+<p class="code-title"><span>crates/back-office/src/posting.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The entry for a sale: Book 1&#x27;s `sale_entry`, with the back office&#x27;s account codes. Debit what was received</span>
+<span class="c">/// and the discount given; credit the sales by VAT category, net of VAT, and the VAT owed.</span>
+<span class="k">pub</span> <span class="k">fn</span> sale_lines(b: &amp;Breakdown, paid_to: &amp;str) -&gt; Vec&lt;(String, Money, Money)&gt; {
+    <span class="k">let</span> candidates = [
+        (paid_to, b.amount_due, Money::ZERO),
+        (<span class="s">&quot;4090&quot;</span>, b.less_discount, Money::ZERO),
+        (<span class="s">&quot;4010&quot;</span>, Money::ZERO, b.vatable_sales),
+        (<span class="s">&quot;4020&quot;</span>, Money::ZERO, b.vat_exempt_sales),
+        (<span class="s">&quot;4030&quot;</span>, Money::ZERO, b.zero_rated_sales),
+        (<span class="s">&quot;2100&quot;</span>, Money::ZERO, b.vat_amount),
+    ];
+    candidates
+        .into_iter()
+        .filter(|(_, d, c)| !(d.is_zero() &amp;&amp; c.is_zero()))
+        .map(|(a, d, c)| (a.to_string(), d, c))
+        .collect()
+}
+
+<span class="c">/// The entry for a refund: the sale&#x27;s entry turned round, through the sales returns account, so the sales</span>
+<span class="c">/// themselves stay as they were and the returns show on their own.</span>
+<span class="k">pub</span> <span class="k">fn</span> refund_lines(b: &amp;Breakdown, paid_to: &amp;str) -&gt; Vec&lt;(String, Money, Money)&gt; {
+    <span class="k">let</span> returned = b.vatable_sales + b.vat_exempt_sales + b.zero_rated_sales;
+    <span class="k">let</span> candidates = [
+        (<span class="s">&quot;4100&quot;</span>, returned, Money::ZERO),
+        (<span class="s">&quot;2100&quot;</span>, b.vat_amount, Money::ZERO),
+        (<span class="s">&quot;4090&quot;</span>, Money::ZERO, b.less_discount),
+        (paid_to, Money::ZERO, b.amount_due),
+    ];
+    candidates
+        .into_iter()
+        .filter(|(_, d, c)| !(d.is_zero() &amp;&amp; c.is_zero()))
+        .map(|(a, d, c)| (a.to_string(), d, c))
+        .collect()
+}</code></pre>
+<p class="code-title"><span>crates/back-office/src/posting.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> the_back_office_agrees_with_the_till_or_refuses() {
+    <span class="m">assert_eq!</span>(
+        breakdown(&amp;sale(<span class="s">&quot;505&quot;</span>, <span class="k">false</span>)).unwrap().amount_due,
+        Money::pesos(505)
+    );
+    <span class="k">let</span> <span class="k">Err</span>(Refused::Invalid(e)) = breakdown(&amp;sale(<span class="s">&quot;500&quot;</span>, <span class="k">false</span>)) <span class="k">else</span> {
+        <span class="m">panic!</span>(<span class="s">&quot;should refuse&quot;</span>)
+    };
+    <span class="m">assert_eq!</span>(
+        e[0].message,
+        <span class="s">&quot;the till charged 500.00, but the lines come to 505.00&quot;</span>
+    );
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> sale_and_refund_entries_balance_with_a_discount() {
+    <span class="k">let</span> b = breakdown(&amp;sale(<span class="s">&quot;371&quot;</span>, <span class="k">true</span>)).unwrap();
+    <span class="k">for</span> lines <span class="k">in</span> [sale_lines(&amp;b, <span class="s">&quot;1010&quot;</span>), refund_lines(&amp;b, <span class="s">&quot;1010&quot;</span>)] {
+        <span class="k">let</span> debits: Money = lines.iter().map(|l| l.1).sum();
+        <span class="k">let</span> credits: Money = lines.iter().map(|l| l.2).sum();
+        <span class="m">assert_eq!</span>(debits, credits, <span class="s">&quot;{lines:?}&quot;</span>);
+    }
+}</code></pre>
+<h2 class="sec" id="s15-3"><span class="n">15.3</span>Posting once</h2>
+<p>Networks fail after a request arrives and before the answer does. The till can't tell that from a request that never arrived, so it sends the sale again. The upload must be <span class="term">idempotent</span>: sending it twice has the effect of sending it once. The till's name and the invoice number identify a sale, and Book 2 made sure an invoice number is never reused, so they make the key:</p>
+<p class="code-title"><span>crates/back-office/src/posting.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Posts a till&#x27;s sale, once. The same sale sent again gets the first posting back; a different sale under a used</span>
+<span class="c">/// invoice number is refused, because invoice numbers are never reused (Book 2, chapter 13).</span>
+<span class="k">pub</span> async <span class="k">fn</span> post_sale(pool: &amp;PgPool, till: &amp;str, sale: Sale) -&gt; Result&lt;Posted, Failure&gt; {
+    <span class="k">let</span> b = breakdown(&amp;sale)?;
+    <span class="k">let</span> account = paid_to(&amp;sale.paid_with)?;
+    <span class="k">let</span> document = serde_json::to_string(&amp;sale).expect(<span class="s">&quot;a Sale always serializes&quot;</span>);
+    <span class="k">let</span> invoice_no =
+        i64::try_from(sale.invoice).map_err(|_| invalid(<span class="s">&quot;invoice&quot;</span>, <span class="s">&quot;too large&quot;</span>.into()))?;
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">let</span> earlier = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;SELECT document, entry_id FROM till_sales WHERE till = $1 AND invoice_no = $2&quot;</span>,
+        till,
+        invoice_no
+    )
+    .fetch_optional(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(earlier) = earlier {
+        <span class="k">if</span> earlier.document != document {
+            <span class="k">return</span> <span class="k">Err</span>(Refused::Conflict(<span class="m">format!</span>(
+                <span class="s">&quot;{till} already sent a different invoice {:010}&quot;</span>,
+                sale.invoice
+            ))
+            .into());
+        }
+        <span class="k">let</span> amount = api_amount(b.amount_due);
+        <span class="k">return</span> <span class="k">Ok</span>(Posted {
+            till: till.into(),
+            number: sale.invoice,
+            entry: earlier.entry_id,
+            amount,
+            new: <span class="k">false</span>,
+        });
+    }
+    <span class="k">let</span> at = parse_at(&amp;sale.at)?;
+    <span class="k">let</span> entry = ValidEntry {
+        date: at.date,
+        memo: <span class="m">format!</span>(<span class="s">&quot;Sale: {till}, invoice {:010}&quot;</span>, sale.invoice),
+        lines: sale_lines(&amp;b, account),
+    };
+    <span class="k">let</span> entry_id = ledger::post_in(&amp;<span class="k">mut</span> tx, &amp;entry, <span class="s">&quot;sale&quot;</span>, <span class="k">None</span>, &amp;<span class="m">format!</span>(<span class="s">&quot;till {till}&quot;</span>)).await?;
+    sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO till_sales (till, invoice_no, sold_on, paid_with, amount_due_centavos, buyer_tin, buyer_name,
+                                 document, entry_id)
+         VALUES ($1, $2, $3::text::date, $4, $5, $6, $7, $8, $9)&quot;</span>,
+        till,
+        invoice_no,
+        date_text(at.date),
+        sale.paid_with,
+        b.amount_due.as_centavos(),
+        sale.buyer.as_ref().map(|b| b.tin.clone()),
+        sale.buyer.as_ref().map(|b| b.name.clone()),
+        document,
+        entry_id,
+    )
+    .execute(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    tx.commit().await?;
+    <span class="k">Ok</span>(Posted {
+        till: till.into(),
+        number: sale.invoice,
+        entry: entry_id,
+        amount: api_amount(b.amount_due),
+        new: <span class="k">true</span>,
+    })
+}</code></pre>
+<p>The same sale again gets the first posting back, with 200 instead of 201. A <em>different</em> sale under a used number is refused: that's a till whose numbering went wrong, which the BIR's rules on serial numbers treat seriously, and someone must look. The sale and its entry are written in one transaction through chapter 14's <code>post_in</code>, so there is never a sale without its entry or an entry without its sale.</p>
+
+<h2 class="sec" id="s15-4"><span class="n">15.4</span>Refunds</h2>
+<p>A refund is a <span class="term">credit memo</span>: a document with its own number that refers to the original invoice and lists what came back. The back office prices the returned lines from the original sale, including its discount, never from the refund's own figures, and checks the quantities against what was sold and what earlier refunds returned:</p>
+<p class="code-title"><span>crates/back-office/src/posting.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Posts a credit memo for lines of an earlier sale. Each line must have been on that sale, in at least the</span>
+<span class="c">/// quantity returned, counting earlier refunds; the amount is worked out from the sale&#x27;s own prices and discount.</span>
+<span class="k">pub</span> async <span class="k">fn</span> post_refund(pool: &amp;PgPool, till: &amp;str, refund: Refund) -&gt; Result&lt;Posted, Failure&gt; {
+    <span class="k">let</span> account = paid_to(&amp;refund.paid_with)?;
+    <span class="k">let</span> at = parse_at(&amp;refund.at)?;
+    <span class="k">let</span> document = serde_json::to_string(&amp;refund).expect(<span class="s">&quot;a Refund always serializes&quot;</span>);
+    <span class="k">let</span> (memo_no, invoice_no) = (refund.memo <span class="k">as</span> i64, refund.invoice <span class="k">as</span> i64);
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(earlier) = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;SELECT document, entry_id, amount_centavos FROM till_refunds WHERE till = $1 AND memo_no = $2&quot;</span>,
+        till,
+        memo_no
+    )
+    .fetch_optional(&amp;<span class="k">mut</span> *tx)
+    .await?
+    {
+        <span class="k">if</span> earlier.document != document {
+            <span class="k">return</span> <span class="k">Err</span>(Refused::Conflict(<span class="m">format!</span>(<span class="s">&quot;{till} already sent a different credit memo {memo_no:010}&quot;</span>)).into());
+        }
+        <span class="k">let</span> amount = api_amount(Money::centavos(earlier.amount_centavos));
+        <span class="k">return</span> <span class="k">Ok</span>(Posted { till: till.into(), number: refund.memo, entry: earlier.entry_id, amount, new: <span class="k">false</span> });
+    }
+    <span class="k">let</span> sold = sqlx::<span class="m">query_scalar!</span>(
+        <span class="s">&quot;SELECT document FROM till_sales WHERE till = $1 AND invoice_no = $2&quot;</span>,
+        till,
+        invoice_no
+    )
+    .fetch_optional(&amp;<span class="k">mut</span> *tx)
+    .await?
+    .ok_or_else(|| Refused::Missing(<span class="m">format!</span>(<span class="s">&quot;{till} has no invoice {invoice_no:010}&quot;</span>)))?;
+    <span class="k">let</span> sale: Sale = serde_json::from_str(&amp;sold).expect(<span class="s">&quot;stored sales are valid&quot;</span>);
+    <span class="k">let</span> earlier: Vec&lt;Refund&gt; = sqlx::<span class="m">query_scalar!</span>(
+        <span class="s">&quot;SELECT document FROM till_refunds WHERE till = $1 AND invoice_no = $2&quot;</span>,
+        till,
+        invoice_no
+    )
+    .fetch_all(&amp;<span class="k">mut</span> *tx)
+    .await?
+    .iter()
+    .map(|d| serde_json::from_str(d).expect(<span class="s">&quot;stored refunds are valid&quot;</span>))
+    .collect();
+    <span class="c">// The returned lines, priced as they were sold, under the sale&#x27;s discount.</span>
+    <span class="k">let</span> <span class="k">mut</span> returned = Vec::new();
+    <span class="k">for</span> line <span class="k">in</span> &amp;refund.lines {
+        <span class="k">let</span> sold_line = sale
+            .lines
+            .iter()
+            .find(|l| l.barcode == line.barcode)
+            .ok_or_else(|| {
+                invalid(
+                    <span class="s">&quot;lines&quot;</span>,
+                    <span class="m">format!</span>(<span class="s">&quot;{} wasn&#x27;t sold on invoice {invoice_no:010}&quot;</span>, line.barcode),
+                )
+            })?;
+        <span class="k">let</span> sold_qty: u32 = sale
+            .lines
+            .iter()
+            .filter(|l| l.barcode == line.barcode)
+            .map(|l| l.quantity)
+            .sum();
+        <span class="k">let</span> back_already: u32 = earlier
+            .iter()
+            .flat_map(|r| &amp;r.lines)
+            .filter(|l| l.barcode == line.barcode)
+            .map(|l| l.quantity)
+            .sum();
+        <span class="k">if</span> line.quantity == 0 || line.quantity &gt; sold_qty - back_already {
+            <span class="k">return</span> <span class="k">Err</span>(invalid(
+                <span class="s">&quot;lines&quot;</span>,
+                <span class="m">format!</span>(
+                    <span class="s">&quot;{}: {} sold, {} returned already, so at most {} can come back&quot;</span>,
+                    line.barcode,
+                    sold_qty,
+                    back_already,
+                    sold_qty - back_already
+                ),
+            )
+            .into());
+        }
+        returned.push(SaleLine {
+            quantity: line.quantity,
+            ..sold_line.clone()
+        });
+    }
+    <span class="k">let</span> as_sale = Sale {
+        lines: returned,
+        amount_due: refund.amount.clone(),
+        ..sale.clone()
+    };
+    <span class="k">let</span> b = breakdown(&amp;as_sale).map_err(|e| <span class="k">match</span> e {
+        Refused::Invalid(<span class="k">mut</span> errors) =&gt; {
+            <span class="k">for</span> e <span class="k">in</span> &amp;<span class="k">mut</span> errors {
+                e.message = e.message.replace(<span class="s">&quot;the till charged&quot;</span>, <span class="s">&quot;the till refunded&quot;</span>);
+                e.field = <span class="k">if</span> e.field == <span class="s">&quot;amount_due&quot;</span> {
+                    <span class="s">&quot;amount&quot;</span>
+                } <span class="k">else</span> {
+                    e.field
+                };
+            }
+            Refused::Invalid(errors)
+        }
+        other =&gt; other,
+    })?;
+    <span class="k">let</span> entry = ValidEntry {
+        date: at.date,
+        memo: <span class="m">format!</span>(
+            <span class="s">&quot;Refund: {till}, credit memo {:010} for invoice {:010}&quot;</span>,
+            refund.memo, refund.invoice
+        ),
+        lines: refund_lines(&amp;b, account),
+    };
+    <span class="k">let</span> entry_id =
+        ledger::post_in(&amp;<span class="k">mut</span> tx, &amp;entry, <span class="s">&quot;refund&quot;</span>, <span class="k">None</span>, &amp;<span class="m">format!</span>(<span class="s">&quot;till {till}&quot;</span>)).await?;
+    sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO till_refunds (till, memo_no, invoice_no, refunded_on, paid_with, amount_centavos, document, entry_id)
+         VALUES ($1, $2, $3, $4::text::date, $5, $6, $7, $8)&quot;</span>,
+        till,
+        memo_no,
+        invoice_no,
+        date_text(at.date),
+        refund.paid_with,
+        b.amount_due.as_centavos(),
+        document,
+        entry_id,
+    )
+    .execute(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    tx.commit().await?;
+    <span class="k">Ok</span>(Posted {
+        till: till.into(),
+        number: refund.memo,
+        entry: entry_id,
+        amount: api_amount(b.amount_due),
+        new: <span class="k">true</span>,
+    })
+}</code></pre>
+<div class="box box-warn">
+<p class="label">To verify</p>
+<p>How a POS must document a return (a credit memo with its own serial series, what it shows, and how it appears in the Z reading) is CPA question 12 in <code>docs/pos-reference.md</code>. So is whether the output VAT on a return is reduced as shown here. The posting is standard bookkeeping; the document's form is not yet confirmed.</p>
+</div>
+
+<h2 class="sec" id="s15-5"><span class="n">15.5</span>Cash over and short, and card settlements</h2>
+<p>At the end of the day someone counts the drawer. It should hold the float it started with, plus the cash sales, less the cash refunds. It rarely does to the centavo: change is miscounted, a coin rolls away. The difference goes to <span class="term">cash short and over</span>, an expense account, so the cash account matches what's really in the drawer and the shortfalls add up where the owner can see them:</p>
+<p class="code-title"><span>crates/back-office/src/posting.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A drawer counted at the end of the day, by a member of staff.</span>
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> CashCount {
+    <span class="k">pub</span> till: String,
+    <span class="k">pub</span> date: String,
+    <span class="c">/// The change float the drawer started with, which stays in it.</span>
+    <span class="k">pub</span> float: String,
+    <span class="k">pub</span> counted: String,
+}
+
+<span class="m">#[derive(Debug, Serialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Counted {
+    <span class="k">pub</span> till: String,
+    <span class="k">pub</span> date: String,
+    <span class="k">pub</span> expected: String,
+    <span class="k">pub</span> counted: String,
+    <span class="c">/// Counted minus expected: negative is short, positive is over.</span>
+    <span class="k">pub</span> difference: String,
+    <span class="m">#[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+    <span class="k">pub</span> entry: Option&lt;i64&gt;,
+}
+
+<span class="c">/// What the drawer should hold: the float, plus the day&#x27;s cash sales, less its cash refunds. A difference goes to</span>
+<span class="c">/// cash short and over, an expense account: short is a debit, over a credit.</span>
+<span class="k">pub</span> async <span class="k">fn</span> post_cash_count(
+    pool: &amp;PgPool,
+    count: CashCount,
+    counted_by: &amp;str,
+) -&gt; Result&lt;Counted, Failure&gt; {
+    <span class="k">let</span> date = parse_date(&amp;count.date)
+        .ok_or_else(|| invalid(<span class="s">&quot;date&quot;</span>, <span class="m">format!</span>(<span class="s">&quot;{:?} is not a date&quot;</span>, count.date)))?;
+    <span class="k">let</span> float = parse_amount(<span class="s">&quot;float&quot;</span>, &amp;count.float)?;
+    <span class="k">let</span> counted = parse_amount(<span class="s">&quot;counted&quot;</span>, &amp;count.counted)?;
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">let</span> net_cash = sqlx::<span class="m">query_scalar!</span>(
+        r#<span class="s">&quot;SELECT (coalesce((SELECT sum(amount_due_centavos) FROM till_sales
+                             WHERE till = $1 AND sold_on = $2::text::date AND paid_with = &#x27;cash&#x27;), 0)
+                 - coalesce((SELECT sum(amount_centavos) FROM till_refunds
+                             WHERE till = $1 AND refunded_on = $2::text::date AND paid_with = &#x27;cash&#x27;), 0)
+                )::bigint AS &quot;</span><span class="m">net!</span><span class="s">&quot;&quot;</span>#,
+        count.till,
+        date_text(date),
+    )
+    .fetch_one(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    <span class="k">let</span> expected = float + Money::centavos(net_cash);
+    <span class="k">let</span> difference = counted - expected;
+    <span class="k">let</span> entry = <span class="k">if</span> difference.is_zero() {
+        <span class="k">None</span>
+    } <span class="k">else</span> {
+        <span class="k">let</span> (debit, credit) = <span class="k">if</span> difference &lt; Money::ZERO {
+            (<span class="s">&quot;6010&quot;</span>, <span class="s">&quot;1010&quot;</span>)
+        } <span class="k">else</span> {
+            (<span class="s">&quot;1010&quot;</span>, <span class="s">&quot;6010&quot;</span>)
+        };
+        <span class="k">let</span> amount = <span class="k">if</span> difference &lt; Money::ZERO {
+            -difference
+        } <span class="k">else</span> {
+            difference
+        };
+        <span class="k">let</span> what = <span class="k">if</span> difference &lt; Money::ZERO {
+            <span class="s">&quot;short&quot;</span>
+        } <span class="k">else</span> {
+            <span class="s">&quot;over&quot;</span>
+        };
+        <span class="k">let</span> entry = ValidEntry {
+            date,
+            memo: <span class="m">format!</span>(<span class="s">&quot;Cash {what}: {}, counted by {counted_by}&quot;</span>, count.till),
+            lines: <span class="m">vec!</span>[
+                (debit.into(), amount, Money::ZERO),
+                (credit.into(), Money::ZERO, amount),
+            ],
+        };
+        <span class="k">Some</span>(ledger::post_in(&amp;<span class="k">mut</span> tx, &amp;entry, <span class="s">&quot;cash count&quot;</span>, <span class="k">None</span>, counted_by).await?)
+    };
+    <span class="k">let</span> inserted = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO cash_counts (till, count_date, float_centavos, expected_centavos, counted_centavos, counted_by,
+                                  entry_id)
+         VALUES ($1, $2::text::date, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING&quot;</span>,
+        count.till,
+        date_text(date),
+        float.as_centavos(),
+        expected.as_centavos(),
+        counted.as_centavos(),
+        counted_by,
+        entry,
+    )
+    .execute(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    <span class="k">if</span> inserted.rows_affected() == 0 {
+        <span class="k">return</span> <span class="k">Err</span>(Refused::Conflict(<span class="m">format!</span>(
+            <span class="s">&quot;{}&#x27;s drawer was already counted for {}&quot;</span>,
+            count.till, count.date
+        ))
+        .into());
+    }
+    tx.commit().await?;
+    <span class="k">Ok</span>(Counted {
+        till: count.till,
+        date: date_text(date),
+        expected: api_amount(expected),
+        counted: api_amount(counted),
+        difference: api_amount(difference),
+        entry,
+    })
+}</code></pre>
+<p>Card and e-wallet payments don't arrive at the till. The acquirer pays them into the bank a day or two later, less its fees. Until then they sit in the receivable account. A settlement moves them to the bank and books the fees as an expense, and the back office refuses a settlement larger than what's receivable, which catches a payout keyed twice or entered against the wrong day:</p>
+<p class="code-title"><span>crates/back-office/src/posting.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A payout from the card acquirer.</span>
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> CardSettlement {
+    <span class="k">pub</span> reference: String,
+    <span class="k">pub</span> date: String,
+    <span class="k">pub</span> gross: String,
+    <span class="k">pub</span> fees: String,
+}
+
+<span class="c">/// The bank received `gross - fees`; the fees are an expense; the receivable goes down by `gross`, which can&#x27;t be</span>
+<span class="c">/// more than the card and e-wallet sales not yet paid out.</span>
+<span class="k">pub</span> async <span class="k">fn</span> post_settlement(
+    pool: &amp;PgPool,
+    s: CardSettlement,
+    posted_by: &amp;str,
+) -&gt; Result&lt;ledger::Entry, Failure&gt; {
+    <span class="k">let</span> date = parse_date(&amp;s.date)
+        .ok_or_else(|| invalid(<span class="s">&quot;date&quot;</span>, <span class="m">format!</span>(<span class="s">&quot;{:?} is not a date&quot;</span>, s.date)))?;
+    <span class="k">let</span> gross = parse_amount(<span class="s">&quot;gross&quot;</span>, &amp;s.gross)?;
+    <span class="k">let</span> fees = parse_amount(<span class="s">&quot;fees&quot;</span>, &amp;s.fees)?;
+    <span class="k">if</span> gross.is_zero() || fees &gt;= gross {
+        <span class="k">return</span> <span class="k">Err</span>(invalid(<span class="s">&quot;fees&quot;</span>, <span class="s">&quot;the fees must be less than the gross amount&quot;</span>.into()).into());
+    }
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">let</span> receivable = sqlx::<span class="m">query_scalar!</span>(
+        r#<span class="s">&quot;SELECT coalesce(sum(l.debit_centavos - l.credit_centavos), 0)::bigint AS &quot;</span><span class="m">balance!</span><span class="s">&quot;
+           FROM journal_lines l JOIN journal_entries e ON e.id = l.entry_id
+           WHERE l.account_code = &#x27;1100&#x27; AND e.entry_date &lt;= $1::text::date&quot;</span>#,
+        date_text(date),
+    )
+    .fetch_one(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    <span class="k">if</span> gross.as_centavos() &gt; receivable {
+        <span class="k">return</span> <span class="k">Err</span>(invalid(
+            <span class="s">&quot;gross&quot;</span>,
+            <span class="m">format!</span>(
+                <span class="s">&quot;only {} is receivable from card and e-wallet sales on {}&quot;</span>,
+                Money::centavos(receivable),
+                s.date
+            ),
+        )
+        .into());
+    }
+    <span class="k">let</span> <span class="k">mut</span> lines = <span class="m">vec!</span>[(<span class="s">&quot;1020&quot;</span>.to_string(), gross - fees, Money::ZERO)];
+    <span class="k">if</span> !fees.is_zero() {
+        lines.push((<span class="s">&quot;6020&quot;</span>.into(), fees, Money::ZERO));
+    }
+    lines.push((<span class="s">&quot;1100&quot;</span>.into(), Money::ZERO, gross));
+    <span class="k">let</span> entry = ValidEntry {
+        date,
+        memo: <span class="m">format!</span>(<span class="s">&quot;Card settlement {}&quot;</span>, s.reference.trim()),
+        lines,
+    };
+    <span class="k">let</span> entry_id = ledger::post_in(&amp;<span class="k">mut</span> tx, &amp;entry, <span class="s">&quot;card settlement&quot;</span>, <span class="k">None</span>, posted_by).await?;
+    <span class="k">let</span> inserted = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO card_settlements (reference, settled_on, gross_centavos, fees_centavos, entry_id)
+         VALUES ($1, $2::text::date, $3, $4, $5) ON CONFLICT DO NOTHING&quot;</span>,
+        s.reference.trim(),
+        date_text(date),
+        gross.as_centavos(),
+        fees.as_centavos(),
+        entry_id,
+    )
+    .execute(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    <span class="k">if</span> inserted.rows_affected() == 0 {
+        <span class="k">return</span> <span class="k">Err</span>(Refused::Conflict(<span class="m">format!</span>(
+            <span class="s">&quot;settlement {} is already posted&quot;</span>,
+            s.reference.trim()
+        ))
+        .into());
+    }
+    tx.commit().await?;
+    <span class="k">Ok</span>(ledger::get(pool, entry_id).await?.expect(<span class="s">&quot;just posted&quot;</span>))
+}</code></pre>
+<p>The routes give each document to its sender: only a till posts sales and refunds, under its own name; managers post counts and settlements.</p>
+<p class="code-title"><span>crates/back-office/src/server.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Only a till sends its own documents, under the name its token was issued for.</span>
+<span class="k">fn</span> till_name(caller: &amp;Caller) -&gt; Result&lt;&amp;str, ApiError&gt; {
+    <span class="k">match</span> caller {
+        Caller::Till { name } =&gt; <span class="k">Ok</span>(name),
+        Caller::Staff { .. } =&gt; <span class="k">Err</span>(ApiError::Forbidden(
+            <span class="s">&quot;only a till sends its sales and refunds&quot;</span>.into(),
+        )),
+    }
+}
+
+<span class="c">/// 201 when this request posted the document, 200 when it had been posted already.</span>
+<span class="k">fn</span> created(posted: posting::Posted) -&gt; (StatusCode, Json&lt;posting::Posted&gt;) {
+    <span class="k">let</span> status = <span class="k">if</span> posted.new {
+        StatusCode::CREATED
+    } <span class="k">else</span> {
+        StatusCode::OK
+    };
+    (status, Json(posted))
+}
+
+async <span class="k">fn</span> post_sale(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    AppJson(sale): AppJson&lt;posting::Sale&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;posting::Posted&gt;)&gt; {
+    <span class="k">let</span> till = till_name(&amp;caller)?;
+    <span class="k">let</span> posted = posting::post_sale(&amp;state.pool, till, sale).await?;
+    tracing::<span class="m">info!</span>(
+        till,
+        invoice = posted.number,
+        entry = posted.entry,
+        new = posted.new,
+        <span class="s">&quot;sale posted&quot;</span>
+    );
+    <span class="k">Ok</span>(created(posted))
+}
+
+async <span class="k">fn</span> post_refund(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    AppJson(refund): AppJson&lt;posting::Refund&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;posting::Posted&gt;)&gt; {
+    <span class="k">let</span> till = till_name(&amp;caller)?;
+    <span class="k">let</span> posted = posting::post_refund(&amp;state.pool, till, refund).await?;
+    tracing::<span class="m">info!</span>(
+        till,
+        memo = posted.number,
+        entry = posted.entry,
+        new = posted.new,
+        <span class="s">&quot;refund posted&quot;</span>
+    );
+    <span class="k">Ok</span>(created(posted))
+}
+
+async <span class="k">fn</span> post_cash_count(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    AppJson(count): AppJson&lt;posting::CashCount&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;posting::Counted&gt;)&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">let</span> counted = posting::post_cash_count(&amp;state.pool, count, &amp;caller.name()).await?;
+    <span class="k">Ok</span>((StatusCode::CREATED, Json(counted)))
+}
+
+async <span class="k">fn</span> post_settlement(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    AppJson(settlement): AppJson&lt;posting::CardSettlement&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;ledger::Entry&gt;)&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">let</span> entry = posting::post_settlement(&amp;state.pool, settlement, &amp;caller.name()).await?;
+    <span class="k">Ok</span>((StatusCode::CREATED, Json(entry)))
+}</code></pre>
+<h2 class="sec" id="s15-6"><span class="n">15.6</span>A day at Counter 1</h2>
+<p>The session gives Counter 1 a till token and plays a day. A cash sale of two cappuccinos, an ensaymada and a kilo of bananas is sent, and sent again. A copy with a wrong total is refused. The same basket goes to a senior citizen, and the session prints its entry. Then come a card sale, a refund of one cappuccino (also printed), a second refund that asks for too much, and a manager who tries to send a sale herself. Ana counts the drawer, and the acquirer's payout arrives the next day:</p>
+<pre class="output"><code>$ cat sale-1025.json | jq -c &#x27;{invoice, paid_with, amount_due, lines: [.lines[] | &quot;\(.quantity) × \(.barcode) @ \(.unit_price) \(.vat)&quot;]}&#x27;
+{&quot;invoice&quot;:1025,&quot;paid_with&quot;:&quot;cash&quot;,&quot;amount_due&quot;:&quot;505.00&quot;,&quot;lines&quot;:[&quot;2 × 4801000000016 @ 150.00 V&quot;,&quot;1 × 4801000000030 @ 85.00 V&quot;,&quot;1 × 4802000000051 @ 120.00 E&quot;]}
+$ curl -s -w &#x27; %{http_code}\n&#x27; http://127.0.0.1:3000/v1/sales -H &quot;authorization: Bearer $(cat till.token)&quot; -H &#x27;content-type: application/json&#x27; -d @sale-1025.json
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;number&quot;:1025,&quot;entry&quot;:1,&quot;amount&quot;:&quot;505.00&quot;} 201
+$ curl -s -w &#x27; %{http_code}\n&#x27; http://127.0.0.1:3000/v1/sales -H &quot;authorization: Bearer $(cat till.token)&quot; -H &#x27;content-type: application/json&#x27; -d @sale-1025.json
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;number&quot;:1025,&quot;entry&quot;:1,&quot;amount&quot;:&quot;505.00&quot;} 200
+$ jq -c &#x27;.invoice = 1026 | .amount_due = &quot;500.00&quot;&#x27; sale-1025.json | curl -s http://127.0.0.1:3000/v1/sales -H &quot;authorization: Bearer $(cat till.token)&quot; -H &#x27;content-type: application/json&#x27; -d @- | jq -c &#x27;{status, errors: [.errors[].message]}&#x27;
+{&quot;status&quot;:422,&quot;errors&quot;:[&quot;the till charged 500.00, but the lines come to 505.00&quot;]}
+$ jq -c &#x27;.invoice = 1026 | .at = &quot;2026-12-15 11:20&quot; | .amount_due = &quot;371.00&quot; | .discount = {kind: &quot;senior&quot;, holder_name: &quot;Remedios Cruz&quot;, id_no: &quot;OSCA-MKN-0001&quot;}&#x27; sale-1025.json | curl -s -w &#x27; %{http_code}\n&#x27; http://127.0.0.1:3000/v1/sales -H &quot;authorization: Bearer $(cat till.token)&quot; -H &#x27;content-type: application/json&#x27; -d @-
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;number&quot;:1026,&quot;entry&quot;:2,&quot;amount&quot;:&quot;371.00&quot;} 201
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/journal/2 | jq -r &#x27;.memo, (.lines[] | &quot;  \(.account) \(.name | .[0:28])  \(.debit // &quot;&quot;)  \(.credit // &quot;&quot;)&quot;)&#x27;
+Sale: Counter 1, invoice 0000001026
+  1010 Cash on hand  371.00  
+  4090 Sales discounts (SC/PWD)  92.75  
+  4020 Sales, VAT-exempt    463.75
+$ curl -s -w &#x27; %{http_code}\n&#x27; http://127.0.0.1:3000/v1/sales -H &quot;authorization: Bearer $(cat till.token)&quot; -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;invoice&quot;:1027,&quot;at&quot;:&quot;2026-12-15 15:05&quot;,&quot;paid_with&quot;:&quot;card&quot;,&quot;amount_due&quot;:&quot;545.00&quot;,&quot;lines&quot;:[{&quot;barcode&quot;:&quot;4801000000061&quot;,&quot;quantity&quot;:1,&quot;unit_price&quot;:&quot;395.00&quot;,&quot;vat&quot;:&quot;V&quot;,&quot;discountable&quot;:false},{&quot;barcode&quot;:&quot;4801000000016&quot;,&quot;quantity&quot;:1,&quot;unit_price&quot;:&quot;150.00&quot;,&quot;vat&quot;:&quot;V&quot;,&quot;discountable&quot;:true}]}&#x27;
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;number&quot;:1027,&quot;entry&quot;:3,&quot;amount&quot;:&quot;545.00&quot;} 201
+$ curl -s -w &#x27; %{http_code}\n&#x27; http://127.0.0.1:3000/v1/refunds -H &quot;authorization: Bearer $(cat till.token)&quot; -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;memo&quot;:1,&quot;invoice&quot;:1025,&quot;at&quot;:&quot;2026-12-15 16:30&quot;,&quot;paid_with&quot;:&quot;cash&quot;,&quot;amount&quot;:&quot;150.00&quot;,&quot;lines&quot;:[{&quot;barcode&quot;:&quot;4801000000016&quot;,&quot;quantity&quot;:1}]}&#x27;
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;number&quot;:1,&quot;entry&quot;:4,&quot;amount&quot;:&quot;150.00&quot;} 201
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/journal/4 | jq -r &#x27;.memo, (.lines[] | &quot;  \(.account) \(.name | .[0:28])  \(.debit // &quot;&quot;)  \(.credit // &quot;&quot;)&quot;)&#x27;
+Refund: Counter 1, credit memo 0000000001 for invoice 0000001025
+  4100 Sales returns  133.93  
+  2100 Output VAT payable  16.07  
+  1010 Cash on hand    150.00
+$ curl -s http://127.0.0.1:3000/v1/refunds -H &quot;authorization: Bearer $(cat till.token)&quot; -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;memo&quot;:2,&quot;invoice&quot;:1025,&quot;at&quot;:&quot;2026-12-15 16:40&quot;,&quot;paid_with&quot;:&quot;cash&quot;,&quot;amount&quot;:&quot;300.00&quot;,&quot;lines&quot;:[{&quot;barcode&quot;:&quot;4801000000016&quot;,&quot;quantity&quot;:2}]}&#x27; | jq -c &#x27;{status, errors: [.errors[].message]}&#x27;
+{&quot;status&quot;:422,&quot;errors&quot;:[&quot;4801000000016: 2 sold, 1 returned already, so at most 1 can come back&quot;]}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/sales -H &#x27;content-type: application/json&#x27; -d @sale-1025.json | jq -c &#x27;{status, detail}&#x27;
+{&quot;status&quot;:403,&quot;detail&quot;:&quot;only a till sends its sales and refunds&quot;}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/cash-counts -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;till&quot;:&quot;Counter 1&quot;,&quot;date&quot;:&quot;2026-12-15&quot;,&quot;float&quot;:&quot;2000&quot;,&quot;counted&quot;:&quot;2721&quot;}&#x27; | jq -c
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;date&quot;:&quot;2026-12-15&quot;,&quot;expected&quot;:&quot;2726.00&quot;,&quot;counted&quot;:&quot;2721.00&quot;,&quot;difference&quot;:&quot;-5.00&quot;,&quot;entry&quot;:5}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/card-settlements -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;reference&quot;:&quot;ACQ-20261216-0001&quot;,&quot;date&quot;:&quot;2026-12-16&quot;,&quot;gross&quot;:&quot;545&quot;,&quot;fees&quot;:&quot;13.08&quot;}&#x27; | jq -r &#x27;.memo, (.lines[] | &quot;  \(.account) \(.name | .[0:28])  \(.debit // &quot;&quot;)  \(.credit // &quot;&quot;)&quot;)&#x27;
+Card settlement ACQ-20261216-0001
+  1020 Cash in bank  531.92  
+  6020 Card and e-wallet fees  13.08  
+  1100 Card and e-wallet receivable    545.00
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/balances | jq -r &#x27;.[] | &quot;\(.code)  \(.name)  \(.balance)&quot;&#x27;
+1010  Cash on hand  721.00
+1020  Cash in bank  531.92
+1100  Card and e-wallet receivable  0.00
+2100  Output VAT payable  83.57
+4010  Sales, VATable  830.36
+4020  Sales, VAT-exempt  583.75
+4090  Sales discounts (SC/PWD)  92.75
+4100  Sales returns  133.93
+6010  Cash short and over  5.00
+6020  Card and e-wallet fees  13.08</code></pre>
+<p>The senior citizen's entry is the discount at work: the ₱385 of VATable items became VAT-exempt at ₱343.75, plus the bananas, ₱463.75 of exempt sales, and the 20% discount of ₱92.75 is recorded rather than lost, so the shop can show it. The refund reduced output VAT by the ₱16.07 inside a ₱150 cappuccino. The drawer held ₱2,721 against ₱2,726 expected, so ₱5 went to cash short and over. And the card receivable is back to zero once the acquirer paid. Cash on hand shows ₱721 rather than ₱2,721 because this database has no entry for the ₱2,000 float; chapter 14's had one.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Let the tills send their documents, not their totals; work each one out again with the same code, post it once, and write the document and its entry together.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 15 · The tills' postings</p>
+<p><strong>You'll</strong> connect the tills to the books. <strong>Time:</strong> about 60 minutes. The finished code is <code>rust/book3/ch15/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write the migration</strong>: sales, refunds, cash counts and settlements, each with its entry, all append-only.</li>
+  <li><strong>Write the document types</strong> and <code>breakdown</code>, which refuses a sale whose amount due differs from <code>pos-core</code>'s.</li>
+  <li><strong>Write <code>sale_lines</code> and <code>refund_lines</code></strong>, and test that both balance with a discount.</li>
+  <li><strong>Write the four postings</strong>, each in one transaction, the sale idempotent by till and invoice number.</li>
+  <li><strong>Add the routes</strong>, and play a day with a till token.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Post the day's cash deposit: Dr cash in bank, Cr cash on hand. (2) An endpoint that lists a till's invoice numbers with gaps, which should never happen. (3) Accept a batch of sales in one request, each posted or refused on its own.</p>
+
+<h2 class="sec" id="s15-7"><span class="n">15.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 15.1 · Common mistakes when posting a till</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Accepting the till's totals as given</td><td>the books follow any bug or tampering on the till</td><td>send lines; recompute with the same code</td></tr>
+<tr><td>Posting every upload</td><td>a retried sale is counted twice</td><td>a unique key: till and invoice number</td></tr>
+<tr><td>Pricing a refund from the refund's own figures</td><td>refunds for more than was paid</td><td>price returned lines from the original sale</td></tr>
+<tr><td>Crediting sales directly for a refund</td><td>the month's sales shrink and returns can't be seen</td><td>a sales returns contra account</td></tr>
+<tr><td>Adjusting the cash account to the count</td><td>shortfalls vanish into the balance</td><td>cash short and over</td></tr>
+<tr><td>Booking card sales as cash</td><td>cash on hand never matches the drawer</td><td>a receivable until the acquirer pays</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum15">
+  <h2 id="sum15">Summary</h2>
+  <ul>
+    <li>Tills send their documents (sales and refunds) with lines, not just totals; managers send cash counts and card settlements.</li>
+    <li>The back office recomputes each sale with <code>pos-core</code> and refuses any whose amount due differs.</li>
+    <li>Sales are posted once per till and invoice number; a different sale under a used number is refused.</li>
+    <li>Refunds are priced from the original sale, limited to what's left to return, and posted through sales returns.</li>
+    <li>Drawer differences go to cash short and over; card payouts clear the receivable and book the fees.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Idempotent</dt><dd>Having the same effect whether done once or many times, as an upload must be.</dd>
+    <dt>Credit memo</dt><dd>A document that reduces an earlier sale, such as a refund, referring to the original invoice.</dd>
+    <dt>Sales returns</dt><dd>A contra income account for goods returned, kept apart from sales.</dd>
+    <dt>Cash short and over</dt><dd>An account for the difference between the cash counted and the cash expected.</dd>
+    <dt>Card settlement</dt><dd>A card acquirer's payout of card sales, less its fees.</dd>
+    <dt>Float</dt><dd>The change a drawer starts the day with, which stays in it.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the till send its lines and the amount due, rather than just the totals by VAT category? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>From the lines the back office can work the sale out itself, with the same code, and check the till's amount; totals it can only believe. The lines also feed refunds (what can come back) and inventory (<a href="index.html#ch16">chapter 16</a>).</p></details>
+    </li>
+    <li>
+      <p>A till sends invoice 1025 and the connection drops before the answer. What happens when it sends it again, and what if the second copy has a different payment method? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The same copy gets the original posting back with 200, and nothing is posted twice. A different copy is refused with 409: invoice numbers are never reused, so that's a numbering error to investigate.</p></details>
+    </li>
+    <li>
+      <p>A customer returns one ₱150 cappuccino bought with a senior citizen discount. What would the refund come to, and why not ₱150? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Less than ₱150. The back office prices it as it was sold: VAT-exempt at ₱133.93, less 20%, ₱107.14 (to the centavo, as <code>pos-core</code> rounds). The customer paid that, so that's what comes back.</p></details>
+    </li>
+    <li>
+      <p>The owner asks why cash short and over isn't simply netted into cash on hand. Answer as you would to her. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Then cash on hand would match the drawer but the shortfalls would be invisible. In their own account they add up over the month; a pattern (one till, one shift) is something she can act on.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Stripe's engineering blog on <a href="https://stripe.com/blog/idempotency">designing robust APIs with idempotency</a>.</li>
+    <li><code>docs/pos-reference.md</code>: the questions still open for a CPA, including 9 (accounts) and 12 (refunds).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="14-ledger.html">14 · Chart of accounts and the general ledger</a></div>
+  <div><span>Next</span><a href="index.html#ch16">16 · Inventory and cost of goods sold</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
