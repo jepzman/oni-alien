@@ -51,6 +51,10 @@ check against the BIR's own text (bir.gov.ph) before a chapter states it as fact
 | Tills' sales posted with Book 1's sale entry; refunds as credit memos through Sales returns (Dr returns and output VAT, Cr discount and cash) | `back-office/src/posting.rs` (Book 3 ch. 15) | refund documents and VAT on returns **to verify** (question 12) |
 | Drawer differences to Cash short and over; card payouts clear the receivable, fees to an expense | same | standard practice; VAT on acquirer fees not handled (to verify) |
 | Inventory at weighted average cost (perpetual); input VAT on VATable purchases claimed separately, worked out per supplier-invoice line | `back-office/src/inventory.rs` (Book 3 ch. 16) | method is the accountant's choice (PAS 2 allows WAC and FIFO); input VAT details **to verify** |
+| Quarterly VAT figures (2550Q) from the tills' documents, output VAT checked against the ledger; input VAT from purchases | `back-office/src/taxes.rs` (Book 3 ch. 18) | **to verify** (question 17) |
+| Percentage tax for a non-VAT seller: 3% (1% from Jul 2020 to Jun 2023) of the quarter's sales | `taxes::percentage_tax_percent` | **to verify** (question 15) |
+| Summary list of sales: one row per business buyer's TIN, one for the rest | `taxes::summary_list_of_sales` | **to verify** (question 17) |
+| 2307 certificates received: recorded against the invoice, Dr creditable withholding tax, Cr cash on hand | `taxes::record_certificate`, `0007_withholding.sql` | **to verify** (question 16) |
 | The database refuses unbalanced entries and any change to posted ones | deferred constraint trigger and append-only triggers, same migration | design choice |
 
 ## 2b. X and Z readings (built 2026-12-15: `rust/crates/pos-till/src/readings.rs`, `store.rs`)
@@ -112,6 +116,16 @@ the answer and the date here; then set the row's status to **confirmed (CPA, dat
 14. The electronic journal: what must it contain, how long must it be kept (five years, or the NIRC's general
     retention period), in what format must it be exported or submitted, and are there technical requirements for
     making it tamper-evident? (Book 2 ch. 15)
+
+15. Percentage tax for non-VAT sellers: is it 3% of gross quarterly sales (it was 1% from 1 July 2020 to 30 June 2023
+    under the CREATE Act), on sales before or after the senior citizen / PWD discount, filed quarterly on 2551Q?
+    (Book 3 ch. 18)
+16. Creditable withholding tax on the shop's sales to business buyers: the base (the amount net of VAT?), the rates
+    (1% on goods and 2% on services from top withholding agents?), the ATC to expect (WC158?), and how a certificate
+    received at the till should be recorded. (Book 3 ch. 18)
+17. The 2550Q figures and the summary list of sales: is the quarterly VAT return the only VAT return since 2023, how
+    are excess input VAT and the SC/PWD exempt sales reported, and from what threshold, in what format and for which
+    buyers must the summary list of sales be submitted? (Book 3 ch. 18)
 
 ## 5. Sources read (2026-12-15)
 

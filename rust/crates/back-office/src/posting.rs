@@ -206,6 +206,11 @@ pub fn breakdown(sale: &Sale) -> Result<Breakdown, Refused> {
 }
 // ANCHOR_END: recompute
 
+/// A stored sale's breakdown, for reports (chapter 18): the same computation, without checking the amount again.
+pub fn breakdown_of(sale: &Sale) -> Result<Breakdown, Refused> {
+    Ok(draft(sale)?.breakdown(&TaxRules::philippines_2026(), VAT_STATUS))
+}
+
 // ANCHOR: sale_lines
 /// The entry for a sale: Book 1's `sale_entry`, with the back office's account codes. Debit what was received
 /// and the discount given; credit the sales by VAT category, net of VAT, and the VAT owed.
@@ -490,7 +495,8 @@ pub struct Counted {
     pub entry: Option<i64>,
 }
 
-/// What the drawer should hold: the float, plus the day's cash sales, less its cash refunds. A difference goes to
+/// What the drawer should hold: the float, plus the day's cash sales, less its cash refunds, and less the tax
+/// business buyers withheld and paid with a certificate instead of cash (chapter 18). A difference goes to
 /// cash short and over, an expense account: short is a debit, over a credit.
 pub async fn post_cash_count(
     pool: &PgPool,
@@ -507,6 +513,9 @@ pub async fn post_cash_count(
                              WHERE till = $1 AND sold_on = $2::text::date AND paid_with = 'cash'), 0)
                  - coalesce((SELECT sum(amount_centavos) FROM till_refunds
                              WHERE till = $1 AND refunded_on = $2::text::date AND paid_with = 'cash'), 0)
+                 - coalesce((SELECT sum(c.withheld_centavos) FROM withholding_certificates c
+                             JOIN till_sales s USING (till, invoice_no)
+                             WHERE c.till = $1 AND s.sold_on = $2::text::date), 0)
                 )::bigint AS "net!""#,
         count.till,
         date_text(date),

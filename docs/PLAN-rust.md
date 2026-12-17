@@ -436,6 +436,12 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   Web: server fn `statements` (type `MonthStatements`, the struct-name clash again), `src/web/reports.rs` at
   `/reports` with a GET month form, linked from the catalogue. Session builds with cargo-leptos (release server for
   everything) and saves `img/ch17-reports.png`. Disk filled up mid-chapter (target 53 GB): `rm -rf rust/target`.
+- Ch. 18 (tax returns data): `src/taxes.rs` (`Quarter`; `documents` recomputes every sale and refund of the quarter
+  with `posting::breakdown_of`, refunds negative; `vat_return` with output VAT checked against 2100; dated
+  `percentage_tax_percent` 3% / 1% Jul 2020–Jun 2023; `summary_list_of_sales` by buyer TIN; `record_certificate`
+  for 2307s, Dr 1400 Cr 1010, base = amount net of VAT). Migration 0007 (`withholding_certificates`). The cash
+  count deducts certificates. Routes `/v1/tax/{vat-return,percentage-tax,summary-list-of-sales,certificates}`.
+  CPA questions 15–17 added to pos-reference.md.
 
 ### How a Rust Workshop chapter is built
 

@@ -2,7 +2,7 @@
 //! chapter 11 the web app's pages and server functions. Compiled only with the `ssr` feature (the default); the
 //! browser build of the crate leaves it out.
 use crate::auth::{self, Caller, Role, SESSION_COOKIE};
-use crate::{catalogue, db, errors, inventory, ledger, posting, reports, telemetry};
+use crate::{catalogue, db, errors, inventory, ledger, posting, reports, taxes, telemetry};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
@@ -61,6 +61,14 @@ pub fn app(state: AppState) -> Router {
         .route("/reports/balance-sheet", get(balance_sheet))
         .route("/periods", get(closed_periods))
         .route("/periods/{month}/close", post(close_period))
+        // Tax returns data (chapter 18).
+        .route("/tax/vat-return", get(vat_return))
+        .route("/tax/percentage-tax", get(percentage_tax))
+        .route("/tax/summary-list-of-sales", get(summary_list_of_sales))
+        .route(
+            "/tax/certificates",
+            get(list_certificates).post(record_certificate),
+        )
         // After routing, so the middleware can see which route matched (chapter 7).
         .route_layer(axum::middleware::from_fn(telemetry::record));
     Router::new()
@@ -499,6 +507,73 @@ async fn close_period(
     Ok((StatusCode::CREATED, Json(closed)))
 }
 // ANCHOR_END: report_handlers
+
+// ANCHOR: tax_handlers
+/// `?quarter=2026-Q4`
+#[derive(Debug, Deserialize)]
+pub struct QuarterQuery {
+    quarter: String,
+}
+
+impl QuarterQuery {
+    fn parse(&self) -> Result<taxes::Quarter, ApiError> {
+        taxes::Quarter::parse(&self.quarter).ok_or_else(|| {
+            ApiError::Invalid(vec![catalogue::FieldError {
+                field: "quarter",
+                message: format!("{:?} is not a quarter like 2026-Q4", self.quarter),
+            }])
+        })
+    }
+}
+
+async fn vat_return(
+    caller: Caller,
+    State(state): State<AppState>,
+    Query(q): Query<QuarterQuery>,
+) -> Answer<Json<taxes::VatReturn>> {
+    caller.require(Role::Manager)?;
+    Ok(Json(taxes::vat_return(&state.pool, q.parse()?).await?))
+}
+
+async fn percentage_tax(
+    caller: Caller,
+    State(state): State<AppState>,
+    Query(q): Query<QuarterQuery>,
+) -> Answer<Json<taxes::PercentageTax>> {
+    caller.require(Role::Manager)?;
+    Ok(Json(taxes::percentage_tax(&state.pool, q.parse()?).await?))
+}
+
+async fn summary_list_of_sales(
+    caller: Caller,
+    State(state): State<AppState>,
+    Query(q): Query<QuarterQuery>,
+) -> Answer<Json<Vec<taxes::SalesListRow>>> {
+    caller.require(Role::Manager)?;
+    Ok(Json(
+        taxes::summary_list_of_sales(&state.pool, q.parse()?).await?,
+    ))
+}
+
+async fn list_certificates(
+    caller: Caller,
+    State(state): State<AppState>,
+    Query(q): Query<QuarterQuery>,
+) -> Answer<Json<Vec<taxes::CertificateRow>>> {
+    caller.require(Role::Manager)?;
+    Ok(Json(taxes::certificates(&state.pool, q.parse()?).await?))
+}
+
+async fn record_certificate(
+    caller: Caller,
+    State(state): State<AppState>,
+    AppJson(certificate): AppJson<taxes::Certificate>,
+) -> Answer<(StatusCode, Json<ledger::Entry>)> {
+    caller.require(Role::Manager)?;
+    let entry = taxes::record_certificate(&state.pool, certificate, &caller.name()).await?;
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+// ANCHOR_END: tax_handlers
 
 // ANCHOR: sign_in
 #[derive(Deserialize)]
