@@ -47,6 +47,8 @@ check against the BIR's own text (bir.gov.ph) before a chapter states it as fact
 | Every journal entry's debits equal its credits | `JournalEntry::new` (private fields) | standard double entry |
 | A sale: Dr cash or receivable (amount due) and Dr sales discounts (SC/PWD); Cr sales by VAT category (net) and Cr output VAT | `sale_entry` | account names and discount booking to verify (question 9) |
 | Posted entries are never edited; corrections are reversing entries | `Ledger::reverse` | standard practice |
+| The back office's chart of accounts (20 accounts, codes by kind; SC/PWD discounts and sales returns as contra income) | `back-office/migrations/0003_ledger.sql` (Book 3 ch. 14) | **to verify** (question 9) |
+| The database refuses unbalanced entries and any change to posted ones | deferred constraint trigger and append-only triggers, same migration | design choice |
 
 ## 2b. X and Z readings (built 2026-12-15: `rust/crates/pos-till/src/readings.rs`, `store.rs`)
 

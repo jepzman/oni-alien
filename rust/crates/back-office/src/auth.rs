@@ -90,13 +90,26 @@ pub enum Caller {
 }
 
 impl Caller {
+    /// Who to name in the books and the logs: the staff member's username, or "till <name>".
+    pub fn name(&self) -> String {
+        match self {
+            Caller::Staff { username, .. } => username.clone(),
+            Caller::Till { name } => format!("till {name}"),
+        }
+    }
+
     /// Refuses with 403 unless the caller is staff with at least `role`. Tills only read.
     pub fn require(&self, role: Role) -> Result<(), ApiError> {
         match self {
             Caller::Staff { role: r, .. } if *r >= role => Ok(()),
-            _ => Err(ApiError::Forbidden(
-                format!("this needs a {role:?} or above").to_lowercase(),
-            )),
+            _ => {
+                let refusal = match role {
+                    Role::Cashier => "this needs a cashier or above",
+                    Role::Manager => "this needs a manager or above",
+                    Role::Owner => "only the owner may do this",
+                };
+                Err(ApiError::Forbidden(refusal.into()))
+            }
         }
     }
 }

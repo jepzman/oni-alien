@@ -1,0 +1,733 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Chart of accounts and the general ledger · Rust on the Web</title>
+<meta name="description" content="Book 1&#x27;s ledger moved to Postgres: accounts, journal entries and a ledger no one can edit.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=a44f5b230c">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 3</a> · <a href="index.html">Rust on the Web</a></span><span>Part III · Chapter 14</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · The books</p>
+  <p class="chno">14</p>
+  <h1>Chart of accounts and the general ledger</h1>
+  <p class="promise">Book 1 ended with a ledger in memory: journal entries that can't be unbalanced, and mistakes corrected by reversing entries, never by edits. Part III keeps the shop's real books, so that ledger moves into Postgres. This chapter sets up a chart of accounts for a small Philippine shop and a journal that the database itself keeps balanced and append-only, whatever program writes to it. It adds an API through which the owner posts and reverses entries and a manager reads balances. Every later chapter of Part III posts to this ledger.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Design a chart of accounts, with account kinds, codes and contra accounts.</li><li>Store journal entries and lines in Postgres, with one side per line.</li><li>Make the database refuse unbalanced entries, with a deferred constraint trigger.</li><li>Make the ledger append-only, and correct mistakes by reversal.</li><li>Check entries in Rust first, so clients hear every problem at once.</li><li>Report balances the way accountants read them.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li>Book 1, <a href="../ground-up/24-double-entry.html">chapter 24</a> (double entry). <a href="03-database.html">Chapter 3</a> (migrations, transactions) and <a href="05-auth.html">chapter 5</a> (roles).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>60 minutes: the ledger in Postgres</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch14/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">The back office knows the catalogue and who may change it. It doesn't yet know whether the shop made money. That's what the books are for: every peso that comes in or goes out, recorded twice, so the records check themselves. A Philippine corporation must keep books of accounts and file returns from them (<a href="index.html#ch18">chapter 18</a>, <a href="index.html#ch19">chapter 19</a>), so for Kape't Tinapay this isn't optional. The ledger is where all of that starts.</p>
+
+<div class="box box-warn">
+<p class="label">Teaching system, not tax advice</p>
+<p>The accounts and postings in Part III follow standard double entry and the rules as this series understands them on the date of writing. What isn't confirmed is marked "to verify" in <code>docs/pos-reference.md</code>, with questions for a CPA. The chart of accounts below is question 9. Nothing here is filed with the BIR, and a real shop's set-up should be checked by its accountant.</p>
+</div>
+
+<h2 class="sec" id="s14-1"><span class="n">14.1</span>A chart of accounts</h2>
+<p>An <span class="term">account</span> is a named running total: cash on hand, VATable sales, output VAT. The <span class="term">chart of accounts</span> is the list of them, and every amount the books record lands in one. Each account has a <span class="term">kind</span>, which decides which side increases it. Assets and expenses grow with debits; liabilities, equity and income grow with credits. The two sides always total the same, which is the accounting equation, <em>assets = liabilities + equity + income − expenses</em>, kept true entry by entry.</p>
+<p class="code-title"><span>crates/back-office/migrations/0003_ledger.sql</span><span>from the repository</span></p>
+<pre><code>-- The chart of accounts: a four-digit code whose first digit is the kind (1 assets, 2 liabilities, 3 equity,
+-- 4 income, 5 cost of sales, 6 expenses). A contra account sits under a kind but normally has the other balance
+-- (sales discounts reduce income, so they&#x27;re debits). The account list is to confirm with the CPA (question 9).
+CREATE TABLE accounts (
+    code   TEXT    PRIMARY KEY CHECK (code ~ &#x27;^[1-6][0-9]{3}$&#x27;),
+    name   TEXT    NOT NULL UNIQUE,
+    kind   TEXT    NOT NULL CHECK (kind IN (&#x27;asset&#x27;, &#x27;liability&#x27;, &#x27;equity&#x27;, &#x27;income&#x27;, &#x27;expense&#x27;)),
+    contra BOOLEAN NOT NULL DEFAULT false,
+    CHECK (left(code, 1) = CASE kind WHEN &#x27;asset&#x27; THEN &#x27;1&#x27; WHEN &#x27;liability&#x27; THEN &#x27;2&#x27; WHEN &#x27;equity&#x27; THEN &#x27;3&#x27;
+                                     WHEN &#x27;income&#x27; THEN &#x27;4&#x27; ELSE left(code, 1) END),
+    CHECK (kind &lt;&gt; &#x27;expense&#x27; OR left(code, 1) IN (&#x27;5&#x27;, &#x27;6&#x27;))
+);
+
+INSERT INTO accounts (code, name, kind, contra) VALUES
+    (&#x27;1010&#x27;, &#x27;Cash on hand&#x27;,                  &#x27;asset&#x27;,     false),
+    (&#x27;1020&#x27;, &#x27;Cash in bank&#x27;,                  &#x27;asset&#x27;,     false),
+    (&#x27;1100&#x27;, &#x27;Card and e-wallet receivable&#x27;,  &#x27;asset&#x27;,     false),
+    (&#x27;1200&#x27;, &#x27;Inventory&#x27;,                     &#x27;asset&#x27;,     false),
+    (&#x27;1300&#x27;, &#x27;Input VAT&#x27;,                     &#x27;asset&#x27;,     false),
+    (&#x27;1400&#x27;, &#x27;Creditable withholding tax&#x27;,    &#x27;asset&#x27;,     false),
+    (&#x27;2010&#x27;, &#x27;Accounts payable&#x27;,              &#x27;liability&#x27;, false),
+    (&#x27;2100&#x27;, &#x27;Output VAT payable&#x27;,            &#x27;liability&#x27;, false),
+    (&#x27;2200&#x27;, &#x27;Percentage tax payable&#x27;,        &#x27;liability&#x27;, false),
+    (&#x27;3010&#x27;, &#x27;Owner&#x27;&#x27;s capital&#x27;,              &#x27;equity&#x27;,    false),
+    (&#x27;3100&#x27;, &#x27;Retained earnings&#x27;,             &#x27;equity&#x27;,    false),
+    (&#x27;4010&#x27;, &#x27;Sales, VATable&#x27;,                &#x27;income&#x27;,    false),
+    (&#x27;4020&#x27;, &#x27;Sales, VAT-exempt&#x27;,             &#x27;income&#x27;,    false),
+    (&#x27;4030&#x27;, &#x27;Sales, zero-rated&#x27;,             &#x27;income&#x27;,    false),
+    (&#x27;4090&#x27;, &#x27;Sales discounts (SC/PWD)&#x27;,      &#x27;income&#x27;,    true),
+    (&#x27;4100&#x27;, &#x27;Sales returns&#x27;,                 &#x27;income&#x27;,    true),
+    (&#x27;5010&#x27;, &#x27;Cost of goods sold&#x27;,            &#x27;expense&#x27;,   false),
+    (&#x27;6010&#x27;, &#x27;Cash short and over&#x27;,           &#x27;expense&#x27;,   false),
+    (&#x27;6020&#x27;, &#x27;Card and e-wallet fees&#x27;,        &#x27;expense&#x27;,   false),
+    (&#x27;6030&#x27;, &#x27;Percentage tax&#x27;,                &#x27;expense&#x27;,   false);</code></pre>
+<p>The codes follow a common convention: the first digit says the kind, so 1xxx sorts the assets together and a report can group by it. The <code>CHECK</code> constraints hold the database to that. A <span class="term">contra account</span> belongs to one kind but has the other kind's normal side. Sales discounts are income accounts that are debited, because a discount reduces sales. Keeping them apart instead of netting them out is what lets the shop show, and claim, the senior citizen and PWD discounts it gave (Book 1, <a href="../ground-up/23-statutory-discounts.html">chapter 23</a>).</p>
+<p>Book 1's <code>pos_core::Account</code> had the seven accounts a sale touches. The back office's chart adds what Part III needs: inventory and cost of goods sold (<a href="index.html#ch16">chapter 16</a>), input VAT and creditable withholding tax (<a href="index.html#ch18">chapter 18</a>), cash short and over and card fees (<a href="index.html#ch15">chapter 15</a>), and equity. It's data, not an enum, so an accountant can add an account without a new release.</p>
+
+<h2 class="sec" id="s14-2"><span class="n">14.2</span>Entries and lines</h2>
+<p>A <span class="term">journal entry</span> is one event in the books: a date, a memo, and two or more lines, each a debit or a credit to one account. Amounts are centavos in <code>BIGINT</code>s, as in every table since <a href="03-database.html">chapter 3</a>:</p>
+<p class="code-title"><span>crates/back-office/migrations/0003_ledger.sql</span><span>from the repository</span></p>
+<pre><code>-- A journal entry and its lines. Each line is a debit or a credit, never both, never zero.
+CREATE TABLE journal_entries (
+    id         BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    entry_date DATE        NOT NULL,
+    memo       TEXT        NOT NULL CHECK (length(trim(memo)) &gt; 0),
+    source     TEXT        NOT NULL,            -- &#x27;manual&#x27;, &#x27;reversal&#x27;, and from chapter 15 the tills&#x27; documents
+    reverses   BIGINT      UNIQUE REFERENCES journal_entries (id),  -- an entry can be reversed once
+    posted_by  TEXT        NOT NULL,
+    posted_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE journal_lines (
+    entry_id        BIGINT NOT NULL REFERENCES journal_entries (id),
+    line_no         INT    NOT NULL CHECK (line_no &gt;= 1),
+    account_code    TEXT   NOT NULL REFERENCES accounts (code),
+    debit_centavos  BIGINT NOT NULL DEFAULT 0 CHECK (debit_centavos &gt;= 0),
+    credit_centavos BIGINT NOT NULL DEFAULT 0 CHECK (credit_centavos &gt;= 0),
+    PRIMARY KEY (entry_id, line_no),
+    CHECK ((debit_centavos = 0) &lt;&gt; (credit_centavos = 0))
+);
+CREATE INDEX journal_lines_by_account ON journal_lines (account_code);
+CREATE INDEX journal_entries_by_date ON journal_entries (entry_date);</code></pre>
+<p>Each line has a debit column and a credit column, and the table's <code>CHECK</code> says exactly one is non-zero. A single signed amount would be shorter, but a sign is easy to get backwards, and accountants read debits and credits, not plus and minus. <code>source</code> says what produced the entry; from <a href="index.html#ch15">chapter 15</a> most entries come from the tills' documents, not from people. <code>reverses</code> links a correction to the entry it cancels, and being <code>UNIQUE</code>, it allows one reversal per entry.</p>
+
+<h2 class="sec" id="s14-3"><span class="n">14.3</span>Balanced, checked by the database</h2>
+<p>Debits equal credits in every entry: that's the rule double entry rests on. Book 1 enforced it with a private constructor. The back office checks it in Rust too (below), but the books will outlive any one program: an accountant's script, a data fix in <code>psql</code>, the next version of this code. So the database checks it as well.</p>
+<p>The difficulty is timing. An entry is one row in <code>journal_entries</code> and several in <code>journal_lines</code>, inserted one statement at a time, so after the first line it is unbalanced for a moment. A <span class="term">constraint trigger</span> declared <code>DEFERRABLE INITIALLY DEFERRED</code> runs at <code>COMMIT</code> instead of after each statement, when the whole entry is there:</p>
+<p class="code-title"><span>crates/back-office/migrations/0003_ledger.sql</span><span>from the repository</span></p>
+<pre><code>-- Every entry balances, checked when the transaction commits (DEFERRABLE INITIALLY DEFERRED), so that an entry and
+-- its lines can be inserted one statement at a time. An entry without lines, or with one side only, fails too.
+CREATE FUNCTION check_entry_balances() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    debits  BIGINT;
+    credits BIGINT;
+BEGIN
+    SELECT coalesce(sum(debit_centavos), 0), coalesce(sum(credit_centavos), 0)
+      INTO debits, credits
+      FROM journal_lines WHERE entry_id = NEW.id;
+    IF debits = 0 OR credits = 0 THEN
+        RAISE EXCEPTION &#x27;journal entry % needs at least one debit and one credit&#x27;, NEW.id;
+    END IF;
+    IF debits &lt;&gt; credits THEN
+        RAISE EXCEPTION &#x27;journal entry % does not balance: debits % centavos, credits % centavos&#x27;,
+            NEW.id, debits, credits;
+    END IF;
+    RETURN NULL;
+END $$;
+
+CREATE CONSTRAINT TRIGGER entries_balance
+    AFTER INSERT ON journal_entries DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION check_entry_balances();
+
+-- Lines can&#x27;t be added to an entry after the transaction that posted it.
+CREATE FUNCTION check_line_in_new_entry() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM journal_entries WHERE id = NEW.entry_id AND xmin = pg_current_xact_id()::xid) THEN
+        RAISE EXCEPTION &#x27;journal entry % is already posted: post a new entry instead&#x27;, NEW.entry_id;
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER lines_only_with_their_entry
+    BEFORE INSERT ON journal_lines
+    FOR EACH ROW EXECUTE FUNCTION check_line_in_new_entry();</code></pre>
+<p>If the check fails, the commit fails and nothing of the entry is kept. The second trigger closes a gap: the balance is checked once, when the entry is posted, so lines may not be added afterwards. It compares the entry row's <code>xmin</code> (the transaction that wrote it) with the current transaction.</p>
+
+<h2 class="sec" id="s14-4"><span class="n">14.4</span>Append-only, corrected by reversal</h2>
+<p>Posted entries are history. If the owner keyed ₱50,000 instead of ₱5,000, the fix isn't to edit the line but to post an entry that cancels it, a <span class="term">reversing entry</span>, and then the right one. The books then show what happened, including the mistake, which is what an auditor or the BIR will want to see. Triggers make it so:</p>
+<p class="code-title"><span>crates/back-office/migrations/0003_ledger.sql</span><span>from the repository</span></p>
+<pre><code>-- Posted entries are never changed or deleted: a mistake is corrected by a reversing entry.
+CREATE FUNCTION refuse_ledger_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION &#x27;the ledger is append-only: % on % refused; post a reversing entry instead&#x27;, TG_OP, TG_TABLE_NAME;
+END $$;
+
+CREATE TRIGGER journal_entries_append_only BEFORE UPDATE OR DELETE ON journal_entries
+    FOR EACH ROW EXECUTE FUNCTION refuse_ledger_change();
+CREATE TRIGGER journal_lines_append_only BEFORE UPDATE OR DELETE ON journal_lines
+    FOR EACH ROW EXECUTE FUNCTION refuse_ledger_change();
+CREATE TRIGGER journal_entries_no_truncate BEFORE TRUNCATE ON journal_entries
+    FOR EACH STATEMENT EXECUTE FUNCTION refuse_ledger_change();
+CREATE TRIGGER journal_lines_no_truncate BEFORE TRUNCATE ON journal_lines
+    FOR EACH STATEMENT EXECUTE FUNCTION refuse_ledger_change();</code></pre>
+<p>These triggers stop programs and people who connect as the application's role. A database superuser can still drop a trigger, which is why <a href="index.html#ch19">chapter 19</a> adds an audit trail, and why Part IV runs the application with a role that can insert but not alter tables.</p>
+
+<h2 class="sec" id="s14-5"><span class="n">14.5</span>The ledger in Rust</h2>
+<p>The database's checks are the last line of defence, and their messages are for developers. A client posting an entry deserves chapter 4's treatment: every problem, in words, at once. <code>ledger::check</code> does that before anything is written:</p>
+<p class="code-title"><span>crates/back-office/src/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// An entry that passed every check: a real date, amounts as `Money`, debits equal to credits.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> ValidEntry {
+    <span class="k">pub</span> date: Date,
+    <span class="k">pub</span> memo: String,
+    <span class="c">/// (account code, debit, credit): exactly one of the two is non-zero.</span>
+    <span class="k">pub</span> lines: Vec&lt;(String, Money, Money)&gt;,
+}
+
+<span class="c">/// &quot;2026-12-31&quot; → a `pos_core::Date`, which refuses 31 February.</span>
+<span class="k">pub</span> <span class="k">fn</span> parse_date(text: &amp;str) -&gt; Option&lt;Date&gt; {
+    <span class="k">let</span> <span class="k">mut</span> parts = text.trim().splitn(3, &#x27;-&#x27;).map(str::parse::&lt;u32&gt;);
+    <span class="k">let</span> (y, m, d) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
+    Date::new(
+        u16::try_from(y).ok()?,
+        u8::try_from(m).ok()?,
+        u8::try_from(d).ok()?,
+    )
+    .ok()
+}
+
+<span class="c">/// Checks a new entry and reports every problem at once, as chapter 4&#x27;s `validate` does for products.</span>
+<span class="k">pub</span> <span class="k">fn</span> check(new: NewEntry) -&gt; Result&lt;ValidEntry, Refused&gt; {
+    <span class="k">let</span> <span class="k">mut</span> errors = Vec::new();
+    <span class="k">let</span> <span class="k">mut</span> problem = |field, message: String| errors.push(FieldError { field, message });
+    <span class="k">let</span> date = parse_date(&amp;new.date);
+    <span class="k">if</span> date.is_none() {
+        problem(
+            <span class="s">&quot;date&quot;</span>,
+            <span class="m">format!</span>(<span class="s">&quot;{:?} is not a date like 2026-12-31&quot;</span>, new.date),
+        );
+    }
+    <span class="k">if</span> new.memo.trim().is_empty() {
+        problem(<span class="s">&quot;memo&quot;</span>, <span class="s">&quot;must say what the entry is for&quot;</span>.into());
+    }
+    <span class="k">let</span> amount = |text: &amp;Option&lt;String&gt;| {
+        text.as_deref()
+            .map(|t| Money::parse(t).ok().filter(|m| *m &gt; Money::ZERO))
+    };
+    <span class="k">let</span> <span class="k">mut</span> lines = Vec::new();
+    <span class="k">for</span> (i, line) <span class="k">in</span> new.lines.iter().enumerate() {
+        <span class="k">let</span> n = i + 1;
+        <span class="k">match</span> (amount(&amp;line.debit), amount(&amp;line.credit)) {
+            (<span class="k">Some</span>(<span class="k">Some</span>(debit)), <span class="k">None</span>) =&gt; lines.push((line.account.clone(), debit, Money::ZERO)),
+            (<span class="k">None</span>, <span class="k">Some</span>(<span class="k">Some</span>(credit))) =&gt; lines.push((line.account.clone(), Money::ZERO, credit)),
+            (<span class="k">Some</span>(_), <span class="k">Some</span>(_)) | (<span class="k">None</span>, <span class="k">None</span>) =&gt; problem(
+                <span class="s">&quot;lines&quot;</span>,
+                <span class="m">format!</span>(<span class="s">&quot;line {n} needs a debit or a credit, not both or neither&quot;</span>),
+            ),
+            _ =&gt; problem(
+                <span class="s">&quot;lines&quot;</span>,
+                <span class="m">format!</span>(<span class="s">&quot;line {n}&#x27;s amount must be a positive amount like 150.00&quot;</span>),
+            ),
+        }
+    }
+    <span class="k">let</span> total = |pick: <span class="k">fn</span>(&amp;(String, Money, Money)) -&gt; Money| lines.iter().map(pick).sum::&lt;Money&gt;();
+    <span class="k">let</span> (debits, credits) = (total(|l| l.1), total(|l| l.2));
+    <span class="k">if</span> debits.is_zero() || credits.is_zero() {
+        problem(
+            <span class="s">&quot;lines&quot;</span>,
+            <span class="s">&quot;an entry needs at least one debit and one credit&quot;</span>.into(),
+        );
+    } <span class="k">else</span> <span class="k">if</span> debits != credits {
+        problem(
+            <span class="s">&quot;lines&quot;</span>,
+            <span class="m">format!</span>(
+                <span class="s">&quot;debits {debits} and credits {credits} differ by {}&quot;</span>,
+                debits - credits
+            ),
+        );
+    }
+    <span class="k">match</span> date {
+        <span class="k">Some</span>(date) <span class="k">if</span> errors.is_empty() =&gt; <span class="k">Ok</span>(ValidEntry {
+            date,
+            memo: new.memo.trim().into(),
+            lines,
+        }),
+        _ =&gt; <span class="k">Err</span>(Refused::Invalid(errors)),
+    }
+}</code></pre>
+<p class="code-title"><span>crates/back-office/src/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> a_balanced_entry_passes() {
+    <span class="k">let</span> ok = check(new(&amp;[
+        (<span class="s">&quot;1020&quot;</span>, <span class="k">Some</span>(<span class="s">&quot;500000&quot;</span>), <span class="k">None</span>),
+        (<span class="s">&quot;3010&quot;</span>, <span class="k">None</span>, <span class="k">Some</span>(<span class="s">&quot;500,000.00&quot;</span>)),
+    ]))
+    .unwrap();
+    <span class="m">assert_eq!</span>(ok.lines[0].1, Money::pesos(500_000));
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> every_problem_is_reported() {
+    <span class="k">let</span> messages = |n| <span class="k">match</span> check(n) {
+        <span class="k">Err</span>(Refused::Invalid(e)) =&gt; e.into_iter().map(|e| e.message).collect::&lt;Vec&lt;_&gt;&gt;(),
+        other =&gt; <span class="m">panic!</span>(<span class="s">&quot;expected Invalid, got {other:?}&quot;</span>),
+    };
+    <span class="k">let</span> <span class="k">mut</span> bad = new(&amp;[
+        (<span class="s">&quot;1010&quot;</span>, <span class="k">Some</span>(<span class="s">&quot;100&quot;</span>), <span class="k">None</span>),
+        (<span class="s">&quot;3010&quot;</span>, <span class="k">None</span>, <span class="k">Some</span>(<span class="s">&quot;90&quot;</span>)),
+        (<span class="s">&quot;6010&quot;</span>, <span class="k">Some</span>(<span class="s">&quot;-1&quot;</span>), <span class="k">None</span>),
+    ]);
+    bad.date = <span class="s">&quot;2026-02-30&quot;</span>.into();
+    <span class="m">assert_eq!</span>(
+        messages(bad),
+        [
+            <span class="s">&quot;\&quot;2026-02-30\&quot; is not a date like 2026-12-31&quot;</span>,
+            <span class="s">&quot;line 3&#x27;s amount must be a positive amount like 150.00&quot;</span>,
+            <span class="s">&quot;debits 100.00 and credits 90.00 differ by 10.00&quot;</span>,
+        ]
+    );
+}</code></pre>
+<p>Posting is split in two. <code>post_in</code> writes an entry inside a transaction that the caller owns, so the postings of later chapters can record a sale or a cash count and its journal entry in one transaction: both, or neither. It also checks the account codes, which only the database knows:</p>
+<p class="code-title"><span>crates/back-office/src/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Posts a checked entry inside the caller&#x27;s transaction and returns its number. The other postings of later</span>
+<span class="c">/// chapters (a sale, a cash count) call this with their own transaction, so their records and their entry are</span>
+<span class="c">/// written together or not at all.</span>
+<span class="k">pub</span> async <span class="k">fn</span> post_in(
+    tx: &amp;<span class="k">mut</span> Transaction&lt;&#x27;_, Postgres&gt;,
+    entry: &amp;ValidEntry,
+    source: &amp;str,
+    reverses: Option&lt;i64&gt;,
+    posted_by: &amp;str,
+) -&gt; Result&lt;i64, Failure&gt; {
+    <span class="k">let</span> codes: Vec&lt;String&gt; = entry.lines.iter().map(|l| l.0.clone()).collect();
+    <span class="k">let</span> known = sqlx::<span class="m">query_scalar!</span>(<span class="s">&quot;SELECT code FROM accounts WHERE code = ANY($1)&quot;</span>, &amp;codes)
+        .fetch_all(&amp;<span class="k">mut</span> **tx)
+        .await?;
+    <span class="k">let</span> unknown: Vec&lt;FieldError&gt; = codes
+        .iter()
+        .filter(|c| !known.contains(c))
+        .map(|c| FieldError {
+            field: <span class="s">&quot;lines&quot;</span>,
+            message: <span class="m">format!</span>(<span class="s">&quot;there is no account {c}&quot;</span>),
+        })
+        .collect();
+    <span class="k">if</span> !unknown.is_empty() {
+        <span class="k">return</span> <span class="k">Err</span>(Refused::Invalid(unknown).into());
+    }
+    <span class="k">let</span> id = sqlx::<span class="m">query_scalar!</span>(
+        <span class="s">&quot;INSERT INTO journal_entries (entry_date, memo, source, reverses, posted_by)
+         VALUES ($1::text::date, $2, $3, $4, $5) RETURNING id&quot;</span>,
+        date_text(entry.date),
+        entry.memo,
+        source,
+        reverses,
+        posted_by,
+    )
+    .fetch_one(&amp;<span class="k">mut</span> **tx)
+    .await?;
+    <span class="k">for</span> (n, (account, debit, credit)) <span class="k">in</span> entry.lines.iter().enumerate() {
+        sqlx::<span class="m">query!</span>(
+            <span class="s">&quot;INSERT INTO journal_lines (entry_id, line_no, account_code, debit_centavos, credit_centavos)
+             VALUES ($1, $2, $3, $4, $5)&quot;</span>,
+            id,
+            n <span class="k">as</span> i32 + 1,
+            account,
+            debit.as_centavos(),
+            credit.as_centavos(),
+        )
+        .execute(&amp;<span class="k">mut</span> **tx)
+        .await?;
+    }
+    <span class="k">Ok</span>(id) <span class="c">// the database checks the balance when the caller commits</span>
+}
+
+<span class="c">/// Posts a manual entry in a transaction of its own.</span>
+<span class="k">pub</span> async <span class="k">fn</span> post(pool: &amp;PgPool, entry: &amp;ValidEntry, posted_by: &amp;str) -&gt; Result&lt;Entry, Failure&gt; {
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">let</span> id = post_in(&amp;<span class="k">mut</span> tx, entry, <span class="s">&quot;manual&quot;</span>, <span class="k">None</span>, posted_by).await?;
+    tx.commit().await?;
+    <span class="k">Ok</span>(get(pool, id).await?.expect(<span class="s">&quot;just posted&quot;</span>))
+}</code></pre>
+<p>Reversal reads the original's lines and posts them with the sides swapped, through the same <code>post_in</code>:</p>
+<p class="code-title"><span>crates/back-office/src/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Cancels an entry by posting its mirror image, dated `date`: every debit becomes a credit and the other way</span>
+<span class="c">/// round. The original stays, so the books show both the mistake and its correction.</span>
+<span class="k">pub</span> async <span class="k">fn</span> reverse(
+    pool: &amp;PgPool,
+    id: i64,
+    date: Date,
+    posted_by: &amp;str,
+) -&gt; Result&lt;Entry, Failure&gt; {
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">let</span> original = sqlx::<span class="m">query!</span>(<span class="s">&quot;SELECT memo FROM journal_entries WHERE id = $1&quot;</span>, id)
+        .fetch_optional(&amp;<span class="k">mut</span> *tx)
+        .await?
+        .ok_or(Refused::NoSuchEntry(id))?;
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(by) = sqlx::<span class="m">query_scalar!</span>(<span class="s">&quot;SELECT id FROM journal_entries WHERE reverses = $1&quot;</span>, id)
+        .fetch_optional(&amp;<span class="k">mut</span> *tx)
+        .await?
+    {
+        <span class="k">return</span> <span class="k">Err</span>(Refused::AlreadyReversed { entry: id, by }.into());
+    }
+    <span class="k">let</span> lines = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;SELECT account_code, debit_centavos, credit_centavos FROM journal_lines
+         WHERE entry_id = $1 ORDER BY line_no&quot;</span>,
+        id
+    )
+    .fetch_all(&amp;<span class="k">mut</span> *tx)
+    .await?
+    .into_iter()
+    .map(|l| {
+        (
+            l.account_code,
+            Money::centavos(l.credit_centavos),
+            Money::centavos(l.debit_centavos),
+        )
+    })
+    .collect();
+    <span class="k">let</span> mirror = ValidEntry {
+        date,
+        memo: <span class="m">format!</span>(<span class="s">&quot;Reversal of entry {id}: {}&quot;</span>, original.memo),
+        lines,
+    };
+    <span class="k">let</span> new_id = post_in(&amp;<span class="k">mut</span> tx, &amp;mirror, <span class="s">&quot;reversal&quot;</span>, <span class="k">Some</span>(id), posted_by).await?;
+    tx.commit().await?;
+    <span class="k">Ok</span>(get(pool, new_id).await?.expect(<span class="s">&quot;just posted&quot;</span>))
+}</code></pre>
+<p>The tests go past the Rust checks on purpose, to prove that the database's own checks hold:</p>
+<p class="code-title"><span>crates/back-office/src/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[sqlx::test]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> posted_entries_can_be_reversed_once_and_never_changed(pool: PgPool) {
+    <span class="k">let</span> opening = check(new(&amp;[
+        (<span class="s">&quot;1020&quot;</span>, <span class="k">Some</span>(<span class="s">&quot;500000&quot;</span>), <span class="k">None</span>),
+        (<span class="s">&quot;3010&quot;</span>, <span class="k">None</span>, <span class="k">Some</span>(<span class="s">&quot;500000&quot;</span>)),
+    ]))
+    .unwrap();
+    <span class="k">let</span> entry = post(&amp;pool, &amp;opening, <span class="s">&quot;olive&quot;</span>).await.unwrap();
+    <span class="k">let</span> date = parse_date(<span class="s">&quot;2026-12-02&quot;</span>).unwrap();
+    <span class="k">let</span> reversal = reverse(&amp;pool, entry.id, date, <span class="s">&quot;olive&quot;</span>).await.unwrap();
+    <span class="m">assert_eq!</span>(reversal.reverses, <span class="k">Some</span>(entry.id));
+    <span class="m">assert_eq!</span>(reversal.lines[0].credit.as_deref(), <span class="k">Some</span>(<span class="s">&quot;500000.00&quot;</span>));
+    <span class="m">assert!</span>(<span class="m">matches!</span>(
+        reverse(&amp;pool, entry.id, date, <span class="s">&quot;olive&quot;</span>).await,
+        <span class="k">Err</span>(Failure::Refused(Refused::AlreadyReversed { .. }))
+    ));
+    <span class="c">// Past this module, straight to the database: the triggers refuse.</span>
+    <span class="k">let</span> changed = sqlx::query(<span class="s">&quot;UPDATE journal_lines SET debit_centavos = 1&quot;</span>)
+        .execute(&amp;pool)
+        .await;
+    <span class="m">assert!</span>(changed.unwrap_err().to_string().contains(<span class="s">&quot;append-only&quot;</span>));
+    <span class="k">let</span> all = balances(&amp;pool, <span class="k">None</span>).await.unwrap();
+    <span class="m">assert!</span>(all.iter().all(|b| b.balance == <span class="s">&quot;0.00&quot;</span>), <span class="s">&quot;{all:?}&quot;</span>);
+}
+
+<span class="m">#[sqlx::test]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> the_database_refuses_an_unbalanced_entry_even_from_sql(pool: PgPool) {
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await.unwrap();
+    <span class="k">let</span> unbalanced = ValidEntry {
+        date: parse_date(<span class="s">&quot;2026-12-01&quot;</span>).unwrap(),
+        memo: <span class="s">&quot;skips check()&quot;</span>.into(),
+        lines: <span class="m">vec!</span>[
+            (<span class="s">&quot;1010&quot;</span>.into(), Money::pesos(100), Money::ZERO),
+            (<span class="s">&quot;3010&quot;</span>.into(), Money::ZERO, Money::pesos(90)),
+        ],
+    };
+    post_in(&amp;<span class="k">mut</span> tx, &amp;unbalanced, <span class="s">&quot;manual&quot;</span>, <span class="k">None</span>, <span class="s">&quot;olive&quot;</span>)
+        .await
+        .unwrap();
+    <span class="k">let</span> commit = tx.commit().await.unwrap_err().to_string();
+    <span class="m">assert!</span>(commit.contains(<span class="s">&quot;does not balance&quot;</span>), <span class="s">&quot;{commit}&quot;</span>);
+}</code></pre>
+<h2 class="sec" id="s14-6"><span class="n">14.6</span>Balances, and the API</h2>
+<p>An account's balance is its debits minus its credits. Reports show it with the account's normal sign, so that income reads as a positive number, which is how accountants read a trial balance (<a href="index.html#ch17">chapter 17</a>):</p>
+<p class="code-title"><span>crates/back-office/src/ledger.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// An account&#x27;s balance on a date, the way it&#x27;s normally read: debits minus credits for assets and expenses,</span>
+<span class="c">/// credits minus debits for liabilities, equity and income; a contra account the other way round.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Balance {
+    <span class="k">pub</span> code: String,
+    <span class="k">pub</span> name: String,
+    <span class="k">pub</span> kind: String,
+    <span class="k">pub</span> balance: String,
+}
+
+<span class="k">pub</span> async <span class="k">fn</span> balances(pool: &amp;PgPool, as_of: Option&lt;Date&gt;) -&gt; Result&lt;Vec&lt;Balance&gt;, Failure&gt; {
+    <span class="k">let</span> rows = sqlx::<span class="m">query!</span>(
+        r#<span class="s">&quot;SELECT a.code, a.name, a.kind, a.contra,
+                  coalesce(sum(l.debit_centavos), 0)::bigint AS &quot;</span><span class="m">debits!</span><span class="s">&quot;,
+                  coalesce(sum(l.credit_centavos), 0)::bigint AS &quot;</span><span class="m">credits!</span><span class="s">&quot;
+           FROM accounts a
+           JOIN journal_lines l ON l.account_code = a.code
+           JOIN journal_entries e ON e.id = l.entry_id
+           WHERE $1::text IS NULL OR e.entry_date &lt;= $1::text::date
+           GROUP BY a.code ORDER BY a.code&quot;</span>#,
+        as_of.map(date_text),
+    )
+    .fetch_all(pool)
+    .await?;
+    <span class="k">Ok</span>(rows
+        .into_iter()
+        .map(|r| {
+            <span class="k">let</span> debit_normal = <span class="m">matches!</span>(r.kind.as_str(), <span class="s">&quot;asset&quot;</span> | <span class="s">&quot;expense&quot;</span>) != r.contra;
+            <span class="k">let</span> net = <span class="k">if</span> debit_normal {
+                r.debits - r.credits
+            } <span class="k">else</span> {
+                r.credits - r.debits
+            };
+            Balance {
+                code: r.code,
+                name: r.name,
+                kind: r.kind,
+                balance: api_amount(Money::centavos(net)),
+            }
+        })
+        .collect())
+}</code></pre>
+<p>The routes follow Part I: reading the books needs a manager, and posting or reversing needs the owner, who answers for them. Every entry records who posted it.</p>
+<p class="code-title"><span>crates/back-office/src/server.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// `?from=2026-12-01&amp;to=2026-12-31`, `?as_of=2026-12-31`: all optional.</span>
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Period {
+    from: Option&lt;String&gt;,
+    to: Option&lt;String&gt;,
+    as_of: Option&lt;String&gt;,
+}
+
+<span class="k">impl</span> Period {
+    <span class="k">fn</span> date(
+        text: &amp;Option&lt;String&gt;,
+        field: &amp;&#x27;<span class="k">static</span> str,
+    ) -&gt; Result&lt;Option&lt;pos_core::Date&gt;, ApiError&gt; {
+        <span class="k">match</span> text {
+            <span class="k">None</span> =&gt; <span class="k">Ok</span>(<span class="k">None</span>),
+            <span class="k">Some</span>(t) =&gt; ledger::parse_date(t).map(<span class="k">Some</span>).ok_or_else(|| {
+                ApiError::Invalid(<span class="m">vec!</span>[catalogue::FieldError {
+                    field,
+                    message: <span class="m">format!</span>(<span class="s">&quot;{t:?} is not a date like 2026-12-31&quot;</span>),
+                }])
+            }),
+        }
+    }
+}
+
+async <span class="k">fn</span> list_accounts(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+) -&gt; Answer&lt;Json&lt;Vec&lt;ledger::Account&gt;&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">Ok</span>(Json(ledger::accounts(&amp;state.pool).await?))
+}
+
+async <span class="k">fn</span> list_journal(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Query(period): Query&lt;Period&gt;,
+) -&gt; Answer&lt;Json&lt;Vec&lt;ledger::Entry&gt;&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">let</span> (from, to) = (
+        Period::date(&amp;period.from, <span class="s">&quot;from&quot;</span>)?,
+        Period::date(&amp;period.to, <span class="s">&quot;to&quot;</span>)?,
+    );
+    <span class="k">Ok</span>(Json(ledger::entries(&amp;state.pool, <span class="k">None</span>, from, to).await?))
+}
+
+async <span class="k">fn</span> get_entry(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Path(id): Path&lt;i64&gt;,
+) -&gt; Answer&lt;Json&lt;ledger::Entry&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">let</span> entry = ledger::get(&amp;state.pool, id).await?;
+    entry
+        .map(Json)
+        .ok_or_else(|| Refused::NoSuchEntry(id).into())
+}
+
+async <span class="k">fn</span> post_entry(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    AppJson(new): AppJson&lt;ledger::NewEntry&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;ledger::Entry&gt;)&gt; {
+    caller.require(Role::Owner)?;
+    <span class="k">let</span> valid = ledger::check(new)?;
+    <span class="k">let</span> entry = ledger::post(&amp;state.pool, &amp;valid, &amp;caller.name()).await?;
+    tracing::<span class="m">info!</span>(entry = entry.id, by = %caller.name(), <span class="s">&quot;journal entry posted&quot;</span>);
+    <span class="k">Ok</span>((StatusCode::CREATED, Json(entry)))
+}
+
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> ReverseOn {
+    date: String,
+}
+
+async <span class="k">fn</span> reverse_entry(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Path(id): Path&lt;i64&gt;,
+    AppJson(body): AppJson&lt;ReverseOn&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;ledger::Entry&gt;)&gt; {
+    caller.require(Role::Owner)?;
+    <span class="k">let</span> date = Period::date(&amp;<span class="k">Some</span>(body.date), <span class="s">&quot;date&quot;</span>)?.expect(<span class="s">&quot;given&quot;</span>);
+    <span class="k">let</span> entry = ledger::reverse(&amp;state.pool, id, date, &amp;caller.name()).await?;
+    tracing::<span class="m">info!</span>(entry = entry.id, reverses = id, by = %caller.name(), <span class="s">&quot;journal entry reversed&quot;</span>);
+    <span class="k">Ok</span>((StatusCode::CREATED, Json(entry)))
+}
+
+async <span class="k">fn</span> balances(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Query(period): Query&lt;Period&gt;,
+) -&gt; Answer&lt;Json&lt;Vec&lt;ledger::Balance&gt;&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">let</span> as_of = Period::date(&amp;period.as_of, <span class="s">&quot;as_of&quot;</span>)?;
+    <span class="k">Ok</span>(Json(ledger::balances(&amp;state.pool, as_of).await?))
+}</code></pre>
+<h2 class="sec" id="s14-7"><span class="n">14.7</span>Trying it</h2>
+<p>Olive, the owner, and Ana, a manager, sign in. Ana lists the chart. Olive posts the opening entry, the capital she paid into the shop's bank account. Ana tries to post and is refused. Olive posts an entry with two mistakes, and one with an unknown account. Then she moves a change float into the till but keys ₱50,000 instead of ₱5,000, reverses it, posts the right amount, and tries to reverse the same entry again. Ana reads the balances. Last, someone tries to fix the books in <code>psql</code>:</p>
+<pre class="output"><code>$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/accounts | jq -r &#x27;.[] | &quot;\(.code)  \(.name)  (\(.kind)\(if .contra then &quot;, contra&quot; else &quot;&quot; end))&quot;&#x27;
+1010  Cash on hand  (asset)
+1020  Cash in bank  (asset)
+1100  Card and e-wallet receivable  (asset)
+1200  Inventory  (asset)
+1300  Input VAT  (asset)
+1400  Creditable withholding tax  (asset)
+2010  Accounts payable  (liability)
+2100  Output VAT payable  (liability)
+2200  Percentage tax payable  (liability)
+3010  Owner&#x27;s capital  (equity)
+3100  Retained earnings  (equity)
+4010  Sales, VATable  (income)
+4020  Sales, VAT-exempt  (income)
+4030  Sales, zero-rated  (income)
+4090  Sales discounts (SC/PWD)  (income, contra)
+4100  Sales returns  (income, contra)
+5010  Cost of goods sold  (expense)
+6010  Cash short and over  (expense)
+6020  Card and e-wallet fees  (expense)
+6030  Percentage tax  (expense)
+$ curl -s -b olive.cookies http://127.0.0.1:3000/v1/journal -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-01&quot;,&quot;memo&quot;:&quot;Opening: owner&#x27;&quot;&#x27;&quot;&#x27;s capital paid into the bank&quot;,&quot;lines&quot;:[{&quot;account&quot;:&quot;1020&quot;,&quot;debit&quot;:&quot;500,000&quot;},{&quot;account&quot;:&quot;3010&quot;,&quot;credit&quot;:&quot;500,000&quot;}]}&#x27; | jq -c
+{&quot;id&quot;:1,&quot;date&quot;:&quot;2026-12-01&quot;,&quot;memo&quot;:&quot;Opening: owner&#x27;s capital paid into the bank&quot;,&quot;source&quot;:&quot;manual&quot;,&quot;posted_by&quot;:&quot;olive&quot;,&quot;lines&quot;:[{&quot;account&quot;:&quot;1020&quot;,&quot;name&quot;:&quot;Cash in bank&quot;,&quot;debit&quot;:&quot;500000.00&quot;},{&quot;account&quot;:&quot;3010&quot;,&quot;name&quot;:&quot;Owner&#x27;s capital&quot;,&quot;credit&quot;:&quot;500000.00&quot;}]}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/journal -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-01&quot;,&quot;memo&quot;:&quot;Try&quot;,&quot;lines&quot;:[{&quot;account&quot;:&quot;1010&quot;,&quot;debit&quot;:&quot;1&quot;},{&quot;account&quot;:&quot;3010&quot;,&quot;credit&quot;:&quot;1&quot;}]}&#x27; | jq -c &#x27;{status, detail}&#x27;
+{&quot;status&quot;:403,&quot;detail&quot;:&quot;only the owner may do this&quot;}
+$ curl -s -b olive.cookies http://127.0.0.1:3000/v1/journal -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-32&quot;,&quot;memo&quot;:&quot;Float&quot;,&quot;lines&quot;:[{&quot;account&quot;:&quot;1010&quot;,&quot;debit&quot;:&quot;5000&quot;},{&quot;account&quot;:&quot;1020&quot;,&quot;credit&quot;:&quot;500&quot;}]}&#x27; | jq -c &#x27;{status, errors: [.errors[].message]}&#x27;
+{&quot;status&quot;:422,&quot;errors&quot;:[&quot;\&quot;2026-12-32\&quot; is not a date like 2026-12-31&quot;,&quot;debits 5,000.00 and credits 500.00 differ by 4,500.00&quot;]}
+$ curl -s -b olive.cookies http://127.0.0.1:3000/v1/journal -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-01&quot;,&quot;memo&quot;:&quot;Float&quot;,&quot;lines&quot;:[{&quot;account&quot;:&quot;1010&quot;,&quot;debit&quot;:&quot;5000&quot;},{&quot;account&quot;:&quot;1090&quot;,&quot;credit&quot;:&quot;5000&quot;}]}&#x27; | jq -c &#x27;{status, errors: [.errors[].message]}&#x27;
+{&quot;status&quot;:422,&quot;errors&quot;:[&quot;there is no account 1090&quot;]}
+$ curl -s -b olive.cookies http://127.0.0.1:3000/v1/journal -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-01&quot;,&quot;memo&quot;:&quot;Change float for the till&quot;,&quot;lines&quot;:[{&quot;account&quot;:&quot;1010&quot;,&quot;debit&quot;:&quot;50000&quot;},{&quot;account&quot;:&quot;1020&quot;,&quot;credit&quot;:&quot;50000&quot;}]}&#x27; | jq -c &#x27;{id, lines}&#x27;
+{&quot;id&quot;:2,&quot;lines&quot;:[{&quot;account&quot;:&quot;1010&quot;,&quot;name&quot;:&quot;Cash on hand&quot;,&quot;debit&quot;:&quot;50000.00&quot;},{&quot;account&quot;:&quot;1020&quot;,&quot;name&quot;:&quot;Cash in bank&quot;,&quot;credit&quot;:&quot;50000.00&quot;}]}
+$ curl -s -b olive.cookies http://127.0.0.1:3000/v1/journal/2/reverse -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-01&quot;}&#x27; | jq -c &#x27;{id, memo, reverses, lines}&#x27;
+{&quot;id&quot;:3,&quot;memo&quot;:&quot;Reversal of entry 2: Change float for the till&quot;,&quot;reverses&quot;:2,&quot;lines&quot;:[{&quot;account&quot;:&quot;1010&quot;,&quot;name&quot;:&quot;Cash on hand&quot;,&quot;credit&quot;:&quot;50000.00&quot;},{&quot;account&quot;:&quot;1020&quot;,&quot;name&quot;:&quot;Cash in bank&quot;,&quot;debit&quot;:&quot;50000.00&quot;}]}
+$ curl -s -b olive.cookies http://127.0.0.1:3000/v1/journal -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-01&quot;,&quot;memo&quot;:&quot;Change float for the till&quot;,&quot;lines&quot;:[{&quot;account&quot;:&quot;1010&quot;,&quot;debit&quot;:&quot;5000&quot;},{&quot;account&quot;:&quot;1020&quot;,&quot;credit&quot;:&quot;5000&quot;}]}&#x27; | jq -c &#x27;{id, lines}&#x27;
+{&quot;id&quot;:4,&quot;lines&quot;:[{&quot;account&quot;:&quot;1010&quot;,&quot;name&quot;:&quot;Cash on hand&quot;,&quot;debit&quot;:&quot;5000.00&quot;},{&quot;account&quot;:&quot;1020&quot;,&quot;name&quot;:&quot;Cash in bank&quot;,&quot;credit&quot;:&quot;5000.00&quot;}]}
+$ curl -s -b olive.cookies http://127.0.0.1:3000/v1/journal/2/reverse -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;date&quot;:&quot;2026-12-02&quot;}&#x27; | jq -c &#x27;{status, detail}&#x27;
+{&quot;status&quot;:409,&quot;detail&quot;:&quot;journal entry 2 was already reversed by entry 3&quot;}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/balances | jq -r &#x27;.[] | &quot;\(.code)  \(.name)  \(.balance)&quot;&#x27;
+1010  Cash on hand  5000.00
+1020  Cash in bank  495000.00
+3010  Owner&#x27;s capital  500000.00
+$ PGPASSWORD=workshop psql -q -h 127.0.0.1 -U workshop -d back_office_ch14 -c &quot;UPDATE journal_lines SET debit_centavos = 500000 WHERE entry_id = 4 AND line_no = 1&quot;
+ERROR:  the ledger is append-only: UPDATE on journal_lines refused; post a reversing entry instead
+CONTEXT:  PL/pgSQL function refuse_ledger_change() line 3 at RAISE</code></pre>
+<p>The balances show the books after four entries: cash on hand ₱5,000, cash in bank ₱495,000, and owner's capital ₱500,000. The ₱50,000 mistake and its reversal are both in the journal and cancel out in the balances. The bank's balance plus the till's equals the owner's capital: the accounting equation, holding. And the last command shows that the books can't be quietly changed from outside the application either.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Keep the books as an append-only journal of balanced entries, check them in Rust for good messages, and have the database check them again, so that no program can break the rules.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 14 · The ledger in Postgres</p>
+<p><strong>You'll</strong> give the back office its general ledger. <strong>Time:</strong> about 60 minutes. The finished code is <code>rust/book3/ch14/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write the migration</strong>: the chart of accounts, entries, lines, the deferred balance trigger and the append-only triggers. Try each one in <code>psql</code>.</li>
+  <li><strong>Write <code>ledger.rs</code></strong>: the API types, <code>check</code>, <code>post_in</code>, <code>post</code>, <code>reverse</code>, <code>entries</code> and <code>balances</code>.</li>
+  <li><strong>Add two <code>Refused</code> cases</strong> for a missing entry and one already reversed.</li>
+  <li><strong>Add the routes</strong>, with the owner posting and a manager reading.</li>
+  <li><strong>Run <code>cargo sqlx prepare</code></strong>, and the tests, including the ones that go straight to the database.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) An endpoint for an account's ledger card: every line on one account, with a running balance. (2) Let the owner add an account, but never delete or rename one that has lines. (3) A property test that any entry <code>check</code> accepts is also accepted by the database.</p>
+
+<h2 class="sec" id="s14-8"><span class="n">14.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 14.1 · Common mistakes with a ledger in a database</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Checking the balance after each statement</td><td>no multi-line entry can ever be inserted</td><td>a deferred constraint trigger, checked at commit</td></tr>
+<tr><td>Editing a posted entry to fix it</td><td>the books lose their history; reports printed earlier no longer match</td><td>a reversing entry, then the right one</td></tr>
+<tr><td>Signed amounts in one column</td><td>signs get flipped; contra accounts confuse everyone</td><td>a debit column and a credit column, one non-zero</td></tr>
+<tr><td>Trusting only the application's checks</td><td>a script or a manual fix unbalances the books</td><td>constraints and triggers in the database too</td></tr>
+<tr><td>Writing a record and its entry in two transactions</td><td>a sale without its entry, or an entry without its sale</td><td><code>post_in</code> inside the caller's transaction</td></tr>
+<tr><td>Floats for amounts</td><td>centavos lost in sums</td><td>centavos in <code>BIGINT</code>, <code>Money</code> in Rust</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum14">
+  <h2 id="sum14">Summary</h2>
+  <ul>
+    <li>A chart of accounts lists every account with a code, a kind and, for contra accounts, the opposite normal side.</li>
+    <li>Journal entries and their lines live in two tables; each line is a debit or a credit, in centavos.</li>
+    <li>A deferred constraint trigger refuses unbalanced entries at commit, and triggers refuse updates, deletes and late lines.</li>
+    <li>Mistakes are corrected by reversing entries, linked to the entry they cancel, once.</li>
+    <li><code>ledger::check</code> reports every problem at once; <code>post_in</code> lets later chapters post inside their own transactions.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Chart of accounts</dt><dd>The list of a business's accounts, each with a code and a kind.</dd>
+    <dt>Account kind</dt><dd>Asset, liability, equity, income or expense, which decides the side that increases it.</dd>
+    <dt>Contra account</dt><dd>An account that reduces another of its kind and so has the opposite normal balance, such as sales discounts.</dd>
+    <dt>Journal entry</dt><dd>One event in the books: a date, a memo and balanced debit and credit lines.</dd>
+    <dt>Reversing entry</dt><dd>An entry that cancels an earlier one by repeating its lines with the sides swapped.</dd>
+    <dt>Constraint trigger</dt><dd>A Postgres trigger that can be deferred to the end of the transaction, used for rules that span several rows.</dd>
+    <dt>Append-only</dt><dd>Allowing new rows but never changing or deleting old ones.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why must the balance trigger be deferred? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>An entry's lines are inserted one statement at a time, so it's unbalanced between them. A deferred trigger checks at commit, when all the lines are there.</p></details>
+    </li>
+    <li>
+      <p>The owner keyed ₱50,000 for a ₱5,000 float. Which entries end up in the journal, and what are the balances of cash on hand and cash in bank afterwards? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Three: the wrong entry (Dr cash on hand ₱50,000, Cr cash in bank ₱50,000), its reversal (the same with sides swapped), and the right one for ₱5,000. Cash on hand is ₱5,000 and cash in bank ₱495,000, as the session shows.</p></details>
+    </li>
+    <li>
+      <p>Why are sales discounts a contra income account, rather than an expense, or simply lower sales? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>They reduce sales, so they belong with income, but kept in their own account the total given is visible. That's what the shop reports to claim the senior citizen and PWD discounts as a deduction (the exact treatment is CPA question 9).</p></details>
+    </li>
+    <li>
+      <p>A colleague wants a "fix" button that edits a line's amount. What do you build instead, and why is the database's trigger not enough on its own? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A "correct" button that posts a reversal and then the corrected entry, keeping both. The trigger stops edits by the application's role, but a superuser could disable it, so changes to the books are also logged in an audit trail (chapter 19), and the application runs with limited privileges (Part IV).</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL: <a href="https://www.postgresql.org/docs/16/sql-createtrigger.html">CREATE TRIGGER</a>, including constraint triggers.</li>
+    <li>Martin Fowler, <a href="https://martinfowler.com/eaaDev/">analysis patterns for accounting</a>.</li>
+    <li>Book 1, <a href="../ground-up/24-double-entry.html">chapter 24</a>: the same rules in memory.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="13-keep-js.html">13 · When to keep a JavaScript front end</a></div>
+  <div><span>Next</span><a href="index.html#ch15">15 · Posting the till</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

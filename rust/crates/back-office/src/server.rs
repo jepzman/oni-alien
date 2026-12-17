@@ -2,7 +2,7 @@
 //! chapter 11 the web app's pages and server functions. Compiled only with the `ssr` feature (the default); the
 //! browser build of the crate leaves it out.
 use crate::auth::{self, Caller, Role, SESSION_COOKIE};
-use crate::{catalogue, db, errors, telemetry};
+use crate::{catalogue, db, errors, ledger, telemetry};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
@@ -40,6 +40,12 @@ pub fn app(state: AppState) -> Router {
         .route("/sign-in", post(sign_in))
         .route("/sign-out", post(sign_out))
         .route("/me", get(me))
+        // The books (chapter 14): reading needs a manager, posting the owner.
+        .route("/accounts", get(list_accounts))
+        .route("/journal", get(list_journal).post(post_entry))
+        .route("/journal/{id}", get(get_entry))
+        .route("/journal/{id}/reverse", post(reverse_entry))
+        .route("/balances", get(balances))
         // After routing, so the middleware can see which route matched (chapter 7).
         .route_layer(axum::middleware::from_fn(telemetry::record));
     Router::new()
@@ -200,6 +206,106 @@ async fn set_price(
     ))
 }
 // ANCHOR_END: handlers
+
+// ANCHOR: ledger_handlers
+/// `?from=2026-12-01&to=2026-12-31`, `?as_of=2026-12-31`: all optional.
+#[derive(Debug, Deserialize)]
+pub struct Period {
+    from: Option<String>,
+    to: Option<String>,
+    as_of: Option<String>,
+}
+
+impl Period {
+    fn date(
+        text: &Option<String>,
+        field: &'static str,
+    ) -> Result<Option<pos_core::Date>, ApiError> {
+        match text {
+            None => Ok(None),
+            Some(t) => ledger::parse_date(t).map(Some).ok_or_else(|| {
+                ApiError::Invalid(vec![catalogue::FieldError {
+                    field,
+                    message: format!("{t:?} is not a date like 2026-12-31"),
+                }])
+            }),
+        }
+    }
+}
+
+async fn list_accounts(
+    caller: Caller,
+    State(state): State<AppState>,
+) -> Answer<Json<Vec<ledger::Account>>> {
+    caller.require(Role::Manager)?;
+    Ok(Json(ledger::accounts(&state.pool).await?))
+}
+
+async fn list_journal(
+    caller: Caller,
+    State(state): State<AppState>,
+    Query(period): Query<Period>,
+) -> Answer<Json<Vec<ledger::Entry>>> {
+    caller.require(Role::Manager)?;
+    let (from, to) = (
+        Period::date(&period.from, "from")?,
+        Period::date(&period.to, "to")?,
+    );
+    Ok(Json(ledger::entries(&state.pool, None, from, to).await?))
+}
+
+async fn get_entry(
+    caller: Caller,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Answer<Json<ledger::Entry>> {
+    caller.require(Role::Manager)?;
+    let entry = ledger::get(&state.pool, id).await?;
+    entry
+        .map(Json)
+        .ok_or_else(|| Refused::NoSuchEntry(id).into())
+}
+
+async fn post_entry(
+    caller: Caller,
+    State(state): State<AppState>,
+    AppJson(new): AppJson<ledger::NewEntry>,
+) -> Answer<(StatusCode, Json<ledger::Entry>)> {
+    caller.require(Role::Owner)?;
+    let valid = ledger::check(new)?;
+    let entry = ledger::post(&state.pool, &valid, &caller.name()).await?;
+    tracing::info!(entry = entry.id, by = %caller.name(), "journal entry posted");
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReverseOn {
+    date: String,
+}
+
+async fn reverse_entry(
+    caller: Caller,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    AppJson(body): AppJson<ReverseOn>,
+) -> Answer<(StatusCode, Json<ledger::Entry>)> {
+    caller.require(Role::Owner)?;
+    let date = Period::date(&Some(body.date), "date")?.expect("given");
+    let entry = ledger::reverse(&state.pool, id, date, &caller.name()).await?;
+    tracing::info!(entry = entry.id, reverses = id, by = %caller.name(), "journal entry reversed");
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+
+async fn balances(
+    caller: Caller,
+    State(state): State<AppState>,
+    Query(period): Query<Period>,
+) -> Answer<Json<Vec<ledger::Balance>>> {
+    caller.require(Role::Manager)?;
+    let as_of = Period::date(&period.as_of, "as_of")?;
+    Ok(Json(ledger::balances(&state.pool, as_of).await?))
+}
+// ANCHOR_END: ledger_handlers
 
 // ANCHOR: sign_in
 #[derive(Deserialize)]

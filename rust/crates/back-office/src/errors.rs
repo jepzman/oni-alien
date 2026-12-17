@@ -179,6 +179,12 @@ impl From<Refused> for ApiError {
             Refused::NoSuchProduct(b) => ApiError::NotFound(format!("there is no product {b}")),
             Refused::AlreadyExists(b) => ApiError::Conflict(format!("product {b} already exists")),
             Refused::Invalid(errors) => ApiError::Invalid(errors),
+            Refused::NoSuchEntry(id) => {
+                ApiError::NotFound(format!("there is no journal entry {id}"))
+            }
+            Refused::AlreadyReversed { entry, by } => ApiError::Conflict(format!(
+                "journal entry {entry} was already reversed by entry {by}"
+            )),
         }
     }
 }

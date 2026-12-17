@@ -52,6 +52,13 @@ pub enum Refused {
     AlreadyExists(String),
     /// Every field that failed, not just the first: a client fixes them all in one go.
     Invalid(Vec<FieldError>),
+    /// The ledger (chapter 14): no journal entry with this number.
+    NoSuchEntry(i64),
+    /// The ledger: this entry was reversed already, by the entry given.
+    AlreadyReversed {
+        entry: i64,
+        by: i64,
+    },
 }
 
 // ANCHOR: valid

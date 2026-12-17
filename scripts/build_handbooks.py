@@ -237,14 +237,16 @@ def listing(spec):
         lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
     if anchor:
         try:
-            # `// ANCHOR: x` in code; `<!-- ANCHOR: x -->` in HTML or Svelte markup; `# ANCHOR: x` in YAML
-            marks = lambda kind: (f"// {kind}: {anchor}", f"<!-- {kind}: {anchor} -->", f"# {kind}: {anchor}")
+            # `// ANCHOR: x` in code; `<!-- ANCHOR: x -->` in HTML or Svelte markup; `# ANCHOR: x` in YAML and TOML;
+            # `-- ANCHOR: x` in SQL
+            marks = lambda kind: (f"// {kind}: {anchor}", f"<!-- {kind}: {anchor} -->", f"# {kind}: {anchor}",
+                                  f"-- {kind}: {anchor}")
             start = next(i for i, l in enumerate(lines) if l.strip() in marks("ANCHOR"))
             end = next(i for i, l in enumerate(lines) if l.strip() in marks("ANCHOR_END"))
         except StopIteration:
             raise SystemExit(f"listing {spec}: anchor not found")
         lines = lines[start + 1:end]
-    lines = [l for l in lines if not re.match(r"\s*(//|<!--|#) ANCHOR(_END)?: ", l)]
+    lines = [l for l in lines if not re.match(r"\s*(//|<!--|#|--) ANCHOR(_END)?: ", l)]
     indent = min((len(l) - len(l.lstrip()) for l in lines if l.strip()), default=0)
     code = "\n".join(l[indent:] for l in lines).strip("\n")
     shown = path.removeprefix("rust/")

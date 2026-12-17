@@ -402,6 +402,15 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `npm ci`, `tsc`, an expected-failure `tsc -p broken`, `vite build`, and Playwright. Size table in the chapter
   (measured: ch. 12's hydrate module 886 KB / 335 KB gz). **Part II complete (2026-12-16); stopped before Part III
   on the owner's request.**
+- **2026-12-17: Part III started** (owner: "Start Part III", then "stop before part 4": chapters 14–19 only).
+  Ch. 14 (ledger): migration 0003 (accounts with codes by kind and `contra`; `journal_entries`/`journal_lines`, one
+  side per line; deferred constraint trigger `entries_balance`; `lines_only_with_their_entry` compares `xmin` with
+  the current transaction; append-only triggers incl. TRUNCATE). `src/ledger.rs` (`check` reports every problem,
+  `post_in` inside the caller's transaction for later chapters, `reverse` once via `reverses UNIQUE`, `balances` by
+  normal side). Routes `/v1/accounts`, `/v1/journal[/{id}[/reverse]]`, `/v1/balances` (read: manager; post: owner).
+  `Refused::{NoSuchEntry, AlreadyReversed}`; `Caller::name`; the owner refusal now reads "only the owner may do this"
+  (was "this needs a owner or above"). Dates go to SQL as text (`$1::text::date`), no sqlx `time` feature.
+  `build_handbooks.py` listings accept `-- ANCHOR:` (SQL).
 
 ### How a Rust Workshop chapter is built
 
