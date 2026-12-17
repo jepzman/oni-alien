@@ -39,6 +39,10 @@ async fn the_web_app_answers_like_the_api(pool: PgPool) {
     let (ana, ben) = (browser(), browser());
     let password = "correct horse battery";
 
+    // The sign-in page is a page like any other: 200, even though the `who_am_i` behind it refused (chapter 20).
+    let page = ana.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+
     // A server function is a public endpoint: without a session it refuses, as the API does.
     let (status, body) = call(
         &ana,

@@ -452,6 +452,18 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   ledger with brought/carried forward, sales book with credit memos negative). Routes `/v1/books/{book}.csv`
   (manager), `/v1/audit`, `/v1/audit/verify` (owner). CPA question 18. **Part III complete (2026-12-17); stopped
   before Part IV on the owner's request.**
+- **2026-12-17: Part IV started** (owner: "Start Part IV").
+  Ch. 20 (containers): `crates/back-office/Dockerfile` (context `rust/`: chef with cargo-chef 0.1.78 +
+  cargo-leptos 0.3.13 + wasm32 → planner → builder cooking `--release --features ssr` and `--profile wasm-small
+  --features hydrate --target wasm32` → runtime `gcr.io/distroless/cc-debian13:nonroot`, glibc matching
+  rust:1.97-slim-trixie), `rust/.dockerignore`, `Dockerfile.static` (musl static-pie in `FROM scratch`), graceful
+  shutdown in main.rs (tokio `signal`). Fix: `web::api::refused` sets a status only for `/api/` requests (the home
+  page answered 401 to strangers since ch. 11); web_app test checks the page is 200. Measured: image 71.4 MB, Rust
+  image 1.27 GB, static 27.8 MB; first build 13 min 15 s, rebuild after a code change 1 min 33 s.
+  **Environment:** start `dockerd` first (`dockerd > log 2>&1 &`); containers can't reach the agent proxy or trust
+  its CA, so sessions build `workshop/rust-builder:1.97` from `book3/ch20/session/agent-proxy.Dockerfile` (CA +
+  HTTPS_PROXY) and pass `--build-arg BUILDER=… --network host`. Debian apt mirrors aren't allowed, hence distroless.
+  musl: `rustup target add x86_64-unknown-linux-musl`, `apt-get install musl-tools`.
 
 ### How a Rust Workshop chapter is built
 

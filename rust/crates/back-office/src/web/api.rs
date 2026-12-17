@@ -31,10 +31,14 @@ pub fn reason(error: ServerFnError) -> String {
 
 // ANCHOR: server_side
 /// Server side only: an `ApiError` as a server function's error, with the API's status code on the response
-/// (401 for a wrong password, not the 500 a server function answers by default).
+/// (401 for a wrong password, not the 500 a server function answers by default). Only when the request *is* the
+/// server function call: while a page renders, the same function runs inside the page's request, and a refused
+/// `who_am_i` must not turn the sign-in page into a 401 (found in chapter 20).
 #[cfg(feature = "ssr")]
 fn refused(error: crate::errors::ApiError) -> ServerFnError {
-    if let Some(response) = use_context::<leptos_axum::ResponseOptions>() {
+    let calling = use_context::<axum::http::request::Parts>()
+        .is_some_and(|parts| parts.uri.path().starts_with("/api/"));
+    if let (true, Some(response)) = (calling, use_context::<leptos_axum::ResponseOptions>()) {
         response.set_status(error.status());
     }
     ServerFnError::new(error.detail())

@@ -34,7 +34,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let listener = tokio::net::TcpListener::bind(&address).await?;
             tracing::info!(%address, version = env!("CARGO_PKG_VERSION"), "back office listening");
             let metrics = Some(back_office::telemetry::init_metrics());
-            axum::serve(listener, app(AppState { pool, metrics })).await?;
+            axum::serve(
+                listener,
+                app(AppState {
+                    pool: pool.clone(),
+                    metrics,
+                }),
+            )
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+            pool.close().await; // let Postgres know, rather than dropping the connections
+            tracing::info!("back office stopped");
         }
         _ => {
             return Err(
@@ -45,6 +55,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 // ANCHOR_END: main
+
+// ANCHOR: shutdown
+/// Resolves on Ctrl-C or SIGTERM, which is how a container platform, systemd or Kubernetes asks a process to stop
+/// (chapter 20). The server then stops accepting connections and finishes the requests in flight; a till's sale
+/// that was being posted completes instead of being cut off.
+#[cfg(feature = "ssr")]
+async fn shutdown_signal() {
+    let ctrl_c = async { tokio::signal::ctrl_c().await.expect("Ctrl-C handler") };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("shutting down: finishing the requests in flight");
+}
+// ANCHOR_END: shutdown
 
 /// With `hydrate` the crate's library is the browser half, and this binary has nothing to do.
 #[cfg(not(feature = "ssr"))]

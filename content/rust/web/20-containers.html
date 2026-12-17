@@ -1,0 +1,176 @@
+<!-- The Rust Workshop · Book 3 · Rust on the Web · Chapter 20. Body only.
+     Code: rust/book3/ch20/snapshot (Dockerfile, Dockerfile.static, src/main.rs graceful shutdown; rust/.dockerignore) ·
+     outputs: rust/book3/ch20/session/images.sh (needs dockerd running; on the build machine the builder image adds
+     the network proxy's certificate: session/agent-proxy.Dockerfile) -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Shipping</p>
+  <p class="chno">20</p>
+  <h1>Containers for Rust</h1>
+  <p class="promise">The back office has run on a laptop for nineteen chapters. Part IV puts it somewhere the shop's tills can reach. The first step is a container image: one file that holds the server and its web app and runs the same everywhere. A Rust toolchain image is 1.27 GB; the image this chapter builds is 71 MB, and a static build in an empty image is 28 MB. Built carelessly, every one-line change recompiles more than three hundred crates. Built with cargo-chef, the dependencies are cached and a change rebuilds in a minute and a half. And when the platform asks the server to stop, it now finishes the requests in flight first.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Write a multi-stage Dockerfile that builds a Rust server and its Leptos site.</li><li>Cache dependencies across builds with cargo-chef.</li><li>Choose a runtime base: distroless, slim, or nothing at all with a static musl binary.</li><li>Run as a non-root user, without a shell in the image.</li><li>Shut down gracefully on SIGTERM.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li>Parts I to III. Docker (or Podman) installed. <a href="#ch11">Chapter 11</a> for how cargo-leptos builds both halves.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>60 minutes, most of it the first build</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch20/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">A Rust server is easier to ship than most: <code>cargo build --release</code> produces one binary, with no interpreter or virtual machine to install. The back office adds a few things: the site's files from cargo-leptos, a database to reach, and settings from the environment. A container image packages exactly that, built the same way on every machine, and is what every platform of <a href="#ch21">chapter 21</a> accepts.</p>
+
+<h2 class="sec" id="s20-1"><span class="n">20.1</span>Build in one image, run in another</h2>
+<p>Compiling needs a toolchain: rustc, cargo, a C compiler and linker, cargo-leptos, the wasm32 target. Running needs none of it. A <span class="term">multi-stage build</span> uses one image to build and copies only the results into a small one to run. The back office's Dockerfile has four stages:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 20.1 · The stages of the back office's Dockerfile</caption>
+<thead><tr><th>Stage</th><th>From</th><th>Does</th><th>Rebuilt when</th></tr></thead>
+<tbody>
+<tr><td><code>chef</code></td><td>the Rust image</td><td>installs cargo-chef, cargo-leptos and the wasm32 target</td><td>those versions change</td></tr>
+<tr><td><code>planner</code></td><td><code>chef</code></td><td>reduces the workspace to a recipe of its manifests</td><td>any file changes (but it's quick)</td></tr>
+<tr><td><code>builder</code></td><td><code>chef</code></td><td>builds the dependencies from the recipe, then the code</td><td>dependencies change; then code changes</td></tr>
+<tr><td><code>runtime</code></td><td>distroless</td><td>holds the binary and the site</td><td>the binary or the site changes</td></tr>
+</tbody>
+</table>
+</div>
+{{listing rust/crates/back-office/Dockerfile#chef@book3-ch20}}
+<p>The build context is the workspace, <code>rust/</code>, not the back office's folder, because the back office depends on <code>../pos-core</code>. Cargo also reads every workspace member's manifest, so all the members are sent, but a <code>.dockerignore</code> keeps out <code>target/</code>, installed node packages and the books' per-chapter copies:</p>
+{{listing rust/.dockerignore}}
+
+<h2 class="sec" id="s20-2"><span class="n">20.2</span>Caching dependencies with cargo-chef</h2>
+<p>Docker caches each step and reuses it while that step's inputs are unchanged. The obvious Dockerfile copies the source and runs <code>cargo build</code>, so any change to any file invalidates the build step, and Docker compiles every dependency again: for the back office, more than three hundred crates, twice (server and browser), thirteen minutes on the machine this book was built on.</p>
+<p><span class="term">cargo-chef</span> splits the build in two. <code>cargo chef prepare</code> reads the workspace and writes a <em>recipe</em>, the manifests and lock file with the source code left out. <code>cargo chef cook</code> builds every dependency from the recipe. Since the recipe changes only when dependencies do, the cook step stays cached through ordinary code changes:</p>
+{{listing rust/crates/back-office/Dockerfile#planner@book3-ch20}}
+{{listing rust/crates/back-office/Dockerfile#builder@book3-ch20}}
+<p>The two <code>cook</code> commands must build the dependencies exactly as cargo-leptos will, or cargo rebuilds them anyway: same features, same profiles, same targets. The server half is <code>--release</code> with <code>ssr</code>; the browser half is the <code>wasm-small</code> profile with <code>hydrate</code> for wasm32 (<a href="#ch11">chapter 11</a>'s <code>[package.metadata.leptos]</code>). <code>SQLX_OFFLINE=true</code> makes the <code>query!</code> macros use the checked queries in <code>.sqlx/</code>, since no database exists during the build (<a href="#ch3">chapter 3</a>).</p>
+<p>The difference on the book's machine: the first build took 13 minutes 15 seconds; after changing one line of the back office, the rebuild took 1 minute 33 seconds, almost all of it compiling the back office itself.</p>
+
+<h2 class="sec" id="s20-3"><span class="n">20.3</span>What runs</h2>
+<p>The runtime stage starts from <span class="term">distroless</span>, Google's images that contain only what a program needs to run: here glibc and the C and C++ runtimes, OpenSSL's library, CA certificates, time zone data and a non-root user. No shell, no package manager. That's smaller, and there's less in it to have vulnerabilities, or to help someone who breaks in:</p>
+{{listing rust/crates/back-office/Dockerfile#runtime@book3-ch20}}
+<p>The builder uses Debian 13 ("trixie"), and so must the runtime: a binary linked against the builder's glibc 2.41 may not start on an older one. The <code>:nonroot</code> tag runs as user 65532. The settings come from the environment, as since Part I: the site's folder, the address (<code>0.0.0.0</code>, so the container accepts connections from outside itself), JSON logs for the platform's collector (<a href="#ch7">chapter 7</a>). <code>DATABASE_URL</code> isn't in the image: it's a secret, and <a href="#ch22">chapter 22</a> handles it.</p>
+
+<h2 class="sec" id="s20-4"><span class="n">20.4</span>Stopping gracefully</h2>
+<p>A container platform stops a container by sending its main process SIGTERM, waiting a grace period (often 10 or 30 seconds), and then killing it. Until now the back office ignored SIGTERM's meaning and simply died, possibly in the middle of posting a till's sale. Axum's <code>with_graceful_shutdown</code> takes a future; when it completes, the server stops accepting connections and lets the requests in flight finish:</p>
+{{listing rust/crates/back-office/src/main.rs#shutdown@book3-ch20}}
+<p>Because each posting is one database transaction (Part III), even a killed server leaves the books consistent: the transaction rolls back and the till sends the sale again, idempotently (<a href="#ch15">chapter 15</a>). Graceful shutdown makes that the rare case rather than every deploy.</p>
+
+<h2 class="sec" id="s20-5"><span class="n">20.5</span>A static binary in an empty image</h2>
+<p>Rust can link everything, including the C library, into the binary, by building for the <span class="term">musl</span> target. The result runs on any Linux kernel with nothing else present, so it can go in an image built <code>FROM scratch</code>, which contains only what you copy in:</p>
+{{listing rust/crates/back-office/Dockerfile.static#static@book3-ch20}}
+<div class="table-wrap">
+<table>
+<caption>Table 20.2 · Runtime bases for a Rust server</caption>
+<thead><tr><th>Base</th><th>Size here</th><th>Has</th><th>Watch out for</th></tr></thead>
+<tbody>
+<tr><td>Debian slim</td><td>larger than distroless</td><td>a shell and apt, for debugging</td><td>more to patch</td></tr>
+<tr><td>distroless/cc</td><td>71 MB with the back office</td><td>glibc, certificates, time zones, a non-root user</td><td>matching the builder's glibc</td></tr>
+<tr><td>scratch + musl</td><td>28 MB</td><td>only the binary and the site</td><td>no CA certificates or time zones; musl's slower memory allocator</td></tr>
+</tbody>
+</table>
+</div>
+<p>The scratch image is smaller still, but the savings are mostly the base's 43 MB, while the costs are real. A program that makes HTTPS calls needs CA certificates copied in; one that formats times in a time zone needs the zone data. And musl's memory allocator is much slower than glibc's under many threads, which a busy server feels; Rust projects building for musl usually switch the global allocator to mimalloc or jemalloc. The back office stays on distroless, and <a href="#ch23">chapter 23</a> measures what it does under load.</p>
+
+<h2 class="sec" id="s20-6"><span class="n">20.6</span>Trying it</h2>
+<p>The session builds the image, compares its size with the Rust image it was built in, and lists the layers that have content. It runs the image against the local Postgres (<code>--network host</code>, so <code>127.0.0.1</code> is the host's), asks for the health check, the home page and the WebAssembly, and checks the user. It tries to open a shell, stops the container and reads its log. Then it builds the static binary and the scratch image and runs that too:</p>
+{{output ch20-images}}
+<p>The layer list is the image's whole contents: the site (1 MB), the back office (20.8 MB), and distroless's packages, of which glibc (13.7 MB), OpenSSL's library (8.1 MB) and the time zone data are most of it. The home page now answers 200. While building this chapter, the logs showed it answering 401 to anyone not signed in, a bug from <a href="#ch11">chapter 11</a>: the server function <code>who_am_i</code> refused, as it should, and set the status of the whole page it was rendering. It now sets a status only when the request is a server function call. The rest shows the image working as designed: user 65532, no shell to exec into, and a stop that finishes the requests in flight, then says so.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Build in a full image and run in a minimal one; cache dependencies with cargo-chef so code changes rebuild in minutes; run as non-root with nothing but the binary and its files; and finish requests in flight on SIGTERM.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 20 · The back office as an image</p>
+<p><strong>You'll</strong> package the back office for any container platform. <strong>Time:</strong> about 60 minutes, most of it the first build. The finished code is <code>rust/book3/ch20/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add graceful shutdown</strong> to <code>main.rs</code> (tokio's <code>signal</code> feature), and try Ctrl-C during a slow request.</li>
+  <li><strong>Write the <code>.dockerignore</code></strong> and the four-stage <code>Dockerfile</code>; build it from <code>rust/</code>.</li>
+  <li><strong>Change one line</strong> in the back office and build again: only the last builder step should run.</li>
+  <li><strong>Run the image</strong> against your Postgres, and stop it with <code>docker stop</code>; read the log.</li>
+  <li><strong>Build for musl</strong>, put the binary in a scratch image, and compare the sizes.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Use BuildKit cache mounts for cargo's registry instead of cargo-chef, and compare. (2) Switch the musl build to mimalloc. (3) Scan the image for known vulnerabilities with a scanner such as Trivy or Grype.</p>
+
+<h2 class="sec" id="s20-7"><span class="n">20.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 20.3 · Common mistakes with Rust containers</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Shipping the build image</td><td>a 1.3 GB image with a compiler in it</td><td>a multi-stage build; copy only the results</td></tr>
+<tr><td><code>COPY . .</code> before building dependencies</td><td>every change rebuilds every crate</td><td>cargo-chef's recipe, cooked first</td></tr>
+<tr><td>Cooking with other features or profiles than the real build</td><td>the dependencies are built twice anyway</td><td>the same flags as cargo-leptos uses</td></tr>
+<tr><td>A runtime base older than the builder</td><td>"GLIBC_2.39 not found" at start</td><td>the same Debian release, or a static binary</td></tr>
+<tr><td>Listening on 127.0.0.1 in a container</td><td>nothing outside the container can connect</td><td><code>0.0.0.0</code></td></tr>
+<tr><td>Ignoring SIGTERM</td><td>requests cut off on every deploy</td><td><code>with_graceful_shutdown</code></td></tr>
+<tr><td>Secrets in <code>ENV</code> or build arguments</td><td>a password in every copy of the image</td><td>given at run time (chapter 22)</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum20">
+  <h2 id="sum20">Summary</h2>
+  <ul>
+    <li>A multi-stage Dockerfile builds the server and its site with the full toolchain and copies only the binary and the site into a distroless image: 71 MB instead of 1.27 GB.</li>
+    <li>cargo-chef caches the dependencies, built exactly as cargo-leptos builds them; a code change rebuilds in about a minute and a half.</li>
+    <li>The image runs as a non-root user, with no shell, and is configured through the environment.</li>
+    <li>On SIGTERM the server stops accepting connections and finishes the requests in flight.</li>
+    <li>A musl build is fully static and fits in an empty image, at the cost of certificates, time zones and allocator speed.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Container image</dt><dd>A packaged file system and start command that runs the same on any container platform.</dd>
+    <dt>Multi-stage build</dt><dd>A Dockerfile with several stages, where later ones copy results from earlier ones.</dd>
+    <dt>Layer cache</dt><dd>Docker's reuse of a build step whose inputs haven't changed.</dd>
+    <dt>cargo-chef</dt><dd>A tool that builds a Rust project's dependencies from a recipe of its manifests, for layer caching.</dd>
+    <dt>Distroless image</dt><dd>A base image with only what a program needs to run: no shell or package manager.</dd>
+    <dt>musl</dt><dd>A small C library that Rust can link statically, giving binaries with no runtime dependencies.</dd>
+    <dt>Graceful shutdown</dt><dd>Stopping a server by refusing new connections and finishing the requests in flight.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does a change to <code>server.rs</code> not rebuild the dependencies, but adding a crate to <code>Cargo.toml</code> does? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The cook step's input is the recipe, made from the manifests and lock file only. A source change leaves the recipe identical, so Docker reuses the cooked layer; a new dependency changes the recipe and the step runs again.</p></details>
+    </li>
+    <li>
+      <p>The image built on Debian 13 is run on a distroless Debian 12 base. What goes wrong, and what are two fixes? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The binary may need glibc symbols newer than Debian 12's and fail to start. Use matching releases for builder and runtime, or build a static musl binary that needs no glibc at all.</p></details>
+    </li>
+    <li>
+      <p>A deploy replaces the container while a till is posting a sale. Walk through what happens, with and without graceful shutdown. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>With it, the old container stops accepting connections, finishes the sale's request, and exits; the till gets its answer. Without it, the process dies mid-request: the transaction rolls back, the till gets no answer and sends the sale again, which posts it once (the upload is idempotent). The books are right either way, but graceful shutdown avoids the retry.</p></details>
+    </li>
+    <li>
+      <p>A colleague wants the scratch image for production because it's smaller. What would you ask before agreeing? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Whether the server makes outbound TLS calls (it needs CA certificates), uses time zones (it needs zone data), and how it performs under load with musl's allocator (switch to mimalloc and measure). And whether the 43 MB saved matters for this deployment, since debugging a scratch image is harder.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://github.com/LukeMathWalker/cargo-chef">cargo-chef</a> and its notes on matching profiles and features.</li>
+    <li><a href="https://github.com/GoogleContainerTools/distroless">distroless</a> images.</li>
+    <li>Docker's <a href="https://docs.docker.com/build/building/multi-stage/">multi-stage builds</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch19">19 · Books of accounts and the audit trail</a></div>
+  <div><span>Next</span><a href="#ch21">21 · Deploying</a></div>
+</nav>
