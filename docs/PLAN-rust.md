@@ -490,6 +490,17 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   (build_handbooks now copies SVG images). One run on 4 CPUs: search 47 → 915 req/s; health during a sign-in storm
   p50 11.9 → 0.2 ms; sign-ins 197 → 137 req/s (said plainly in the text). `book.css`: `img { height: auto; }` (figures
   with width/height attributes stood 630 px tall on phones).
+- Ch. 24 (CI/CD): `back-office.yml` gains `lint`, `image` (docker/build-push-action, `type=gha` cache, pushes to
+  `ghcr.io/<repo>/back-office` from main only when the variable `PUBLISH_IMAGE=true`; this repo doesn't set it)
+  and `deploy` (by digest over SSH; runs only with `DEPLOY_HOST`; skipped here). Concurrency cancels PR runs only.
+  `/health` sends `back-office-version` (`server::VERSION`, from `option_env!("BACK_OFFICE_COMMIT")`); the
+  Dockerfile takes `BACK_OFFICE_COMMIT` and labels the image `org.opencontainers.image.revision`.
+  `deploy/deploy.sh IMAGE | --rollback` (migrate with the new image, `up -d --no-deps back-office caddy`, wait for
+  the header to show the label, else roll back; `release`/`releases` gitignored), `deploy/authorized_keys.example`
+  (`command=`, `restrict`). Session `release.sh` builds 1111111 (without migration 0010), 2222222 and a broken
+  3333333 (listens on 3001). `out/ch24-ci.txt` is from `rust/book3/ch24/ci-timings.sh RUN_ID...` (real runs:
+  cold image 18 min 47 s, same commit again 21 s). A broken `BACK_OFFICE_ADDR` fails `migrate` too (config loads
+  first), which is why the broken image uses a wrong port.
 
 ### How a Rust Workshop chapter is built
 

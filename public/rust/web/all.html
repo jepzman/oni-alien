@@ -1168,7 +1168,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test tests::a_search_for_a_wildcard_finds_only_that_character ... ignored, needs Postgres: set DATABASE_URL and pass --include-ignored
 test tests::products_round_trip_through_the_database ... ignored, needs Postgres: set DATABASE_URL and pass --include-ignored</code></pre>
-<p>The second run is what CI sees for now: the validation tests pass and the database tests are skipped, saying why. <a href="#chapter-06-testing">Chapter 6</a> runs them in CI too, with a Postgres service, and <a href="index.html#ch24">Chapter 24</a> makes that part of every deploy.</p>
+<p>The second run is what CI sees for now: the validation tests pass and the database tests are skipped, saying why. <a href="#chapter-06-testing">Chapter 6</a> runs them in CI too, with a Postgres service, and <a href="#chapter-24-ci-cd">Chapter 24</a> makes that part of every deploy.</p>
 <div class="box box-key">
 <p class="label">Key idea</p>
 <p class="big">Check queries when the code compiles, let constraints settle what Rust can't see, and put every change and its record in one transaction.</p>
@@ -10831,12 +10831,356 @@ time on CPU inside argon2: 98%</code></pre>
 
 
 </article>
+<article class="sheet chapter" id="chapter-24-ci-cd">
+<header class="opener">
+  <p class="eyebrow">Part IV · Shipping</p>
+  <p class="chno">24</p>
+  <h1>CI/CD for a Rust web app</h1>
+  <p class="promise">Every piece is built: tests against a real Postgres (chapter 6), an image (chapter 20), a server that migrates before it serves (chapter 21), secrets (chapter 22). This chapter joins them into one pipeline that runs on every change. Lint and tests decide whether a change may ship. The image is built from the exact commit, labelled with it, and published to GitHub's registry. A deploy job puts that image on the server, by digest, over an SSH key that can do nothing else. A deploy script checks that the new build is the one answering, and puts the previous one back by itself when it isn't. Rolling back by hand is one command, and works because every migration only ever adds.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Split a workflow into lint, test, image and deploy jobs that depend on each other.</li><li>Build and publish a container image in GitHub Actions, with a layer cache and no stored registry password.</li><li>Deploy an image by digest, with a deploy key restricted to one command.</li><li>Check a deploy by asking the running service which build it is, and roll back automatically when it fails.</li><li>Write migrations that let the previous release keep running.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-06-testing">Chapter 6</a> (the workflow this chapter extends), <a href="#chapter-20-containers">chapter 20</a> (the image), <a href="#chapter-21-deploying">chapter 21</a> (the Compose server) and <a href="#chapter-22-config">chapter 22</a> (its secrets). Book 2's <a href="../desktop/21-ci.html">chapter 21</a> builds the till's installers in CI.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>1 hour: a pipeline, a deploy, a rollback</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch24/snapshot</code>, <code>.github/workflows/back-office.yml</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Until now a release of the back office was a series of commands someone remembered: run the tests, build the image, copy it to the server, migrate, restart, look at it. Each step is easy. Doing all of them, in order, every time, at the end of a long day, is not. <span class="term">Continuous integration</span> (CI) runs the checks on every change, so a broken change is found within minutes, by the person who made it. <span class="term">Continuous delivery</span> (CD) goes on to build and deploy what passed, the same way every time, so a release stops being an event.</p>
+
+<h2 class="sec" id="s24-1"><span class="n">24.1</span>A pipeline of jobs</h2>
+<p>A GitHub Actions workflow is made of <span class="term">jobs</span>, each on a fresh machine, which run in parallel unless one <code>needs</code> another. Chapter 6's workflow has one, <code>test</code>, with a Postgres service. This chapter adds three more, in a chain where each job runs only if the ones before it passed:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 24.1 · The back office's workflow</caption>
+<thead><tr><th>Job</th><th>Needs</th><th>Runs on</th><th>Does</th></tr></thead>
+<tbody>
+<tr><td><code>test</code></td><td></td><td>every change</td><td>migrations, <code>prepare --check</code>, every test against Postgres (chapter 6)</td></tr>
+<tr><td><code>lint</code></td><td></td><td>every change</td><td>rustfmt; clippy on the server and on the browser's build</td></tr>
+<tr><td><code>image</code></td><td>test, lint</td><td>every change; publishes from main</td><td>builds the image (chapter 20), labelled with the commit</td></tr>
+<tr><td><code>deploy</code></td><td>image</td><td>pushes to main, when configured</td><td>puts the published image on the server</td></tr>
+</tbody>
+</table>
+</div>
+<p>Lint runs separately from the tests, so a formatting slip and a failing test are reported together, not one after the other:</p>
+<p class="code-title"><span>.github/workflows/back-office.yml</span><span>from the repository</span></p>
+<pre><code>lint:
+  runs-on: ubuntu-24.04
+  env:
+    SQLX_OFFLINE: &quot;true&quot;
+  steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+        targets: wasm32-unknown-unknown
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: rust
+    - name: Formatted
+      working-directory: rust
+      run: cargo fmt -p back-office --check
+    - name: No clippy warnings, in the server and in the browser&#x27;s build
+      working-directory: rust
+      run: |
+        cargo clippy -p back-office --all-targets -- -D warnings
+        cargo clippy -p back-office --lib --no-default-features --features hydrate \
+          --target wasm32-unknown-unknown -- -D warnings</code></pre>
+<p>One line at the top of the workflow changes meaning now that it deploys. Chapter 6 cancelled a run in progress when a newer push came, which is right for checks: only the latest result matters. Cancelling a deploy halfway would leave the server between two releases, so on main, runs now wait their turn:</p>
+<p class="code-title"><span>.github/workflows/back-office.yml</span><span>from the repository</span></p>
+<pre><code># A newer push replaces a pull request&#x27;s run in progress; on main, runs wait their turn instead, because
+# cancelling one halfway through a deploy would leave the server between two releases.
+concurrency:
+  group: back-office-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == &#x27;pull_request&#x27; }}</code></pre>
+<h2 class="sec" id="s24-2"><span class="n">24.2</span>Building and publishing the image</h2>
+<p>The image job builds chapter 20's Dockerfile with Docker's own actions. Three details matter more than the rest:</p>
+<p class="code-title"><span>.github/workflows/back-office.yml</span><span>from the repository</span></p>
+<pre><code>image:
+  needs: [test, lint]
+  runs-on: ubuntu-24.04
+  permissions:
+    contents: read
+    packages: write # to push to ghcr.io with the job&#x27;s own token: no registry password to store
+  outputs:
+    digest: ${{ steps.build.outputs.digest }}
+  env:
+    IMAGE: ghcr.io/${{ github.repository }}/back-office
+    PUBLISH: ${{ github.event_name == &#x27;push&#x27; &amp;&amp; github.ref == &#x27;refs/heads/main&#x27; &amp;&amp; vars.PUBLISH_IMAGE == &#x27;true&#x27; }}
+  steps:
+    - uses: actions/checkout@v4
+    - uses: docker/setup-buildx-action@v3
+    - name: Sign in to the registry
+      if: env.PUBLISH == &#x27;true&#x27;
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Build the image (chapter 20), and publish it from main
+      id: build
+      uses: docker/build-push-action@v6
+      with:
+        context: rust
+        file: rust/crates/back-office/Dockerfile
+        build-args: BACK_OFFICE_COMMIT=${{ github.sha }}
+        tags: ${{ env.IMAGE }}:${{ github.sha }},${{ env.IMAGE }}:main
+        push: ${{ env.PUBLISH == &#x27;true&#x27; }}
+        # Docker&#x27;s layer cache, kept in GitHub&#x27;s cache between runs: the dependency layers are rebuilt only
+        # when Cargo.lock changes.
+        cache-from: type=gha
+        cache-to: type=gha,mode=max</code></pre>
+<ul>
+<li><strong>The cache.</strong> A fresh CI machine has no layers, so every build would compile hundreds of dependencies. <code>type=gha</code> keeps Docker's layer cache in GitHub's cache between runs; with chapter 20's cargo-chef layers, only a change to <code>Cargo.lock</code> rebuilds them.</li>
+<li><strong>No stored password.</strong> <code>packages: write</code> lets the job's own short-lived <code>GITHUB_TOKEN</code> push to <code>ghcr.io</code>. There is no registry password in the repository's secrets to leak or rotate, and only this job has the permission.</li>
+<li><strong>The commit, inside.</strong> <code>BACK_OFFICE_COMMIT</code> reaches the build twice: compiled into the binary, and as a label on the image.</li>
+</ul>
+<p>Pull requests build the image too, without publishing it, so a change that breaks the Dockerfile is caught before it reaches main. Publishing is switched on by a repository variable, <code>PUBLISH_IMAGE</code>, which the book's own repository doesn't set: it builds, but publishes and deploys nothing.</p>
+<p>The binary learns its commit at compile time with <code>option_env!</code>, and <code>/health</code> sends it back in a header. That answers the question every deploy must ask, "is the new build the one answering?", from outside, through every proxy in between:</p>
+<p class="code-title"><span>crates/back-office/src/server.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The commit this binary was built from: CI passes it to the image build as `BACK_OFFICE_COMMIT` (chapter 24).</span>
+<span class="c">/// A local build says &quot;dev&quot;.</span>
+<span class="k">pub</span> <span class="k">const</span> VERSION: &amp;str = <span class="k">match</span> <span class="m">option_env!</span>(<span class="s">&quot;BACK_OFFICE_COMMIT&quot;</span>) {
+    <span class="k">Some</span>(commit) =&gt; commit,
+    <span class="k">None</span> =&gt; <span class="s">&quot;dev&quot;</span>,
+};</code></pre>
+<p>Here are two real runs of the workflow on this book's repository, job by job. The first was the first image build ever, with an empty cache: almost 19 minutes, nearly all of it compiling dependencies. The second built the same commit again, and every layer came from the cache. Lint got faster too, from <code>rust-cache</code>. A code change lands in between: dependencies cached, the last layer rebuilt, a few minutes. The book's repository doesn't set <code>PUBLISH_IMAGE</code>, so the deploy is skipped:</p>
+<pre class="output"><code># run 1: push to main, success
+test     success  1 min 36 s
+lint     success  2 min 12 s
+image    success  18 min 47 s
+deploy   skipped  0 min 0 s
+# run 2: workflow_dispatch to main, success
+test     success  1 min 33 s
+lint     success  0 min 48 s
+image    success  0 min 21 s
+deploy   skipped  0 min 0 s</code></pre>
+<h2 class="sec" id="s24-3"><span class="n">24.3</span>Deploying, and checking the deploy</h2>
+<p>A tag like <code>:main</code> moves: by the time the server pulls it, it may name a newer image than the one that passed. A <span class="term">digest</span> (<code>@sha256:…</code>) names exactly one image, forever. The deploy job sends the digest that the image job just built:</p>
+<p class="code-title"><span>.github/workflows/back-office.yml</span><span>from the repository</span></p>
+<pre><code>deploy:
+  needs: image
+  if: &gt;-
+    github.event_name == &#x27;push&#x27; &amp;&amp; github.ref == &#x27;refs/heads/main&#x27;
+    &amp;&amp; vars.PUBLISH_IMAGE == &#x27;true&#x27; &amp;&amp; vars.DEPLOY_HOST != &#x27;&#x27;
+  runs-on: ubuntu-24.04
+  # An environment can require a reviewer&#x27;s approval, and keeps its secrets from other jobs and branches.
+  environment:
+    name: production
+    url: https://${{ vars.DEPLOY_HOST }}
+  concurrency:
+    group: deploy-production
+    cancel-in-progress: false
+  steps:
+    - name: Deploy the image, by digest
+      env:
+        SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+        HOST: ${{ vars.DEPLOY_HOST }}
+        IMAGE: ghcr.io/${{ github.repository }}/back-office@${{ needs.image.outputs.digest }}
+      # The key can do one thing: on the server, authorized_keys runs deploy.sh for it, whatever it asks
+      # (deploy/authorized_keys.example), with the image as its argument.
+      run: |
+        install -m 700 -d ~/.ssh
+        printf &#x27;%s\n&#x27; &quot;$SSH_KEY&quot; &gt; ~/.ssh/deploy &amp;&amp; chmod 600 ~/.ssh/deploy
+        printf &#x27;%s\n&#x27; &quot;$KNOWN_HOSTS&quot; &gt; ~/.ssh/known_hosts
+        ssh -i ~/.ssh/deploy &quot;deploy@$HOST&quot; &quot;$IMAGE&quot;</code></pre>
+<p>The job holds an SSH key, which is a risk: anyone who can change the workflow can use it. So the server lets that key do one thing. In <code>authorized_keys</code>, <code>command=</code> replaces whatever the client asks with the deploy script, given the request as its argument, and <code>restrict</code> turns off shells, port forwarding and the rest. The script refuses any argument that isn't an image name. A GitHub <span class="term">environment</span>, <code>production</code>, adds two more guards: its secrets reach only jobs that name it, and it can require someone's approval before each deploy.</p>
+<p>On the server, <code>deploy.sh</code> does what chapter 21 did by hand, in an order that keeps the old server running as long as possible: pull, migrate with the new image, then swap the server. Then it checks, and if the new build doesn't answer, it puts the previous one back:</p>
+<p class="code-title"><span>crates/back-office/deploy/deploy.sh</span><span>from the repository</span></p>
+<pre><code>deploy() {
+    new=$1
+    previous=$(sed -n &#x27;s/^IMAGE=//p&#x27; release 2&gt; /dev/null || true)
+    docker image inspect &quot;$new&quot; &gt; /dev/null 2&gt;&amp;1 || docker pull -q &quot;$new&quot; &gt; /dev/null
+    # Migrations first, with the new image, while the old server runs: so every migration must leave a schema
+    # the old code still works with (add tables, columns and indexes; drop old ones a release later).
+    printf &#x27;IMAGE=%s\n&#x27; &quot;$new&quot; &gt; release.next
+    docker compose --env-file release.next run --rm migrate &gt; /dev/null 2&gt;&amp;1 ||
+        { echo &quot;the migrations failed: the server is still on ${previous:-nothing}&quot;; rm release.next; exit 1; }
+    rm release.next
+    serve &quot;$new&quot;
+    if answers &quot;$(revision &quot;$new&quot;)&quot;; then
+        echo &quot;$new&quot; &gt;&gt; releases
+        echo &quot;deployed $new ($(revision &quot;$new&quot;))&quot;
+    elif [ -n &quot;$previous&quot; ]; then
+        echo &quot;$new didn&#x27;t answer: rolling back to $previous&quot;
+        serve &quot;$previous&quot;
+        answers &quot;$(revision &quot;$previous&quot;)&quot; &amp;&amp; echo &quot;back on $previous&quot;
+        exit 1
+    else
+        echo &quot;$new didn&#x27;t answer, and there is no earlier release&quot;
+        exit 1
+    fi
+}</code></pre>
+<p>"Answers" means <code>/health</code>, through Caddy, reports the new image's commit. A server that crashes at start, listens on the wrong port, can't reach the database or never becomes ready fails that check; so does a deploy that silently left the old container running:</p>
+<p class="code-title"><span>crates/back-office/deploy/deploy.sh</span><span>from the repository</span></p>
+<pre><code># The image&#x27;s commit label (chapter 20&#x27;s Dockerfile), and whether /health, through Caddy, answers with it.
+revision() { docker image inspect -f &#x27;{{index .Config.Labels &quot;org.opencontainers.image.revision&quot;}}&#x27; &quot;$1&quot;; }
+answers() {
+    for _ in $(seq &quot;${DEPLOY_WAIT:-60}&quot;); do
+        running=$(curl -s -D - -o /dev/null http://127.0.0.1:8080/health | tr -d &#x27;\r&#x27; |
+            sed -n &#x27;s/^back-office-version: //Ip&#x27;)
+        [ &quot;$running&quot; = &quot;$1&quot; ] &amp;&amp; return 0
+        sleep 1
+    done
+    return 1
+}</code></pre>
+<h2 class="sec" id="s24-4"><span class="n">24.4</span>Rolling back</h2>
+<p>Rolling back means running the previous image again, without migrating:</p>
+<p class="code-title"><span>crates/back-office/deploy/deploy.sh</span><span>from the repository</span></p>
+<pre><code>rollback() {
+    [ &quot;$(wc -l &lt; releases 2&gt; /dev/null || echo 0)&quot; -ge 2 ] || { echo &quot;no earlier release to go back to&quot;; exit 1; }
+    previous=$(tail -n 2 releases | head -n 1)
+    # No migration: the old code runs on the newer schema, because migrations only ever add (see deploy).
+    serve &quot;$previous&quot;
+    answers &quot;$(revision &quot;$previous&quot;)&quot; || { echo &quot;$previous didn&#x27;t answer either&quot;; exit 1; }
+    sed -i &#x27;$d&#x27; releases
+    echo &quot;rolled back to $previous&quot;
+}</code></pre>
+<p>That only works if the old code can run on the new schema, and that's a rule for writing migrations, not something a script can fix later. <span class="term">Expand, then contract</span>: a release may add tables, columns (nullable, or with defaults) and indexes, which old code ignores. Renaming or dropping something takes two releases: first stop using it, and only when no release that uses it can come back, drop it. Chapter 21's server already cooperates: it refuses a database that is <em>behind</em> its migrations, but runs on one that is ahead.</p>
+<p>Here it all is, on the Compose server of chapters 21 and 22, with three images: <code>1111111</code>, built without chapter 23's search index; <code>2222222</code>, with it; and <code>3333333</code>, a broken release: its server starts, but on port 3001, where Caddy doesn't look:</p>
+<pre class="output"><code>$ docker image inspect -f &#x27;{{index .Config.Labels &quot;org.opencontainers.image.revision&quot;}}&#x27; back-office:1111111 back-office:2222222 back-office:3333333
+1111111
+2222222
+3333333
+$ ./deploy.sh back-office:1111111
+deployed back-office:1111111 (1111111)
+$ docker compose exec db psql -U postgres -d back_office -Atc &#x27;SELECT max(version) FROM _sqlx_migrations&#x27;
+9
+$ ./deploy.sh back-office:2222222
+deployed back-office:2222222 (2222222)
+$ docker compose exec db psql -U postgres -d back_office -Atc &#x27;SELECT max(version) FROM _sqlx_migrations&#x27;
+10
+$ curl -s -D - -o /dev/null http://127.0.0.1:8080/health | grep -iE &#x27;^(HTTP|back-office-version)&#x27; | tr -d &#x27;\r&#x27;
+HTTP/1.1 200 OK
+Back-Office-Version: 2222222
+$ DEPLOY_WAIT=20 ./deploy.sh back-office:3333333; echo &quot;exit $?&quot;
+back-office:3333333 didn&#x27;t answer: rolling back to back-office:2222222
+back on back-office:2222222
+exit 1
+$ curl -s -D - -o /dev/null http://127.0.0.1:8080/health | grep -i &#x27;^back-office-version&#x27; | tr -d &#x27;\r&#x27;
+Back-Office-Version: 2222222
+$ ./deploy.sh --rollback
+rolled back to back-office:1111111
+$ curl -s -D - -o /dev/null http://127.0.0.1:8080/health | grep -i &#x27;^back-office-version&#x27; | tr -d &#x27;\r&#x27;
+Back-Office-Version: 1111111
+$ docker compose exec db psql -U postgres -d back_office -Atc &#x27;SELECT max(version) FROM _sqlx_migrations&#x27;
+10
+$ cat releases
+back-office:1111111
+$ ./deploy.sh &#x27;back-office:2222222; rm -rf /&#x27;; echo &quot;exit $?&quot;
+usage: deploy.sh IMAGE | --rollback
+exit 2</code></pre>
+<p>Each line is one of the promises above. The first deploy migrated to 9 and the second to 10, before swapping the server. The broken release migrated (nothing to do) and started, but never answered, so the script put <code>2222222</code> back and failed, which in CI turns the run red and tells someone. The manual rollback put <code>1111111</code> back on a database at migration 10, which it runs on because migration 10 only added an index. And the deploy key's one command refuses to become two.</p>
+<div class="box box-warn">
+<p class="label">A few seconds of downtime</p>
+<p>The swap stops the old container before the new one starts: with chapter 20's graceful shutdown, requests in flight finish, but new ones get a 502 from Caddy for a second or two. For a back office that's acceptable. Zero-downtime deploys need two servers behind the proxy, started and stopped one at a time; the stretch goals start there.</p>
+</div>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Let the pipeline decide: lint and tests gate the image, the image is built once and named by digest, and a deploy isn't done until the running service reports the new build; migrations only ever add, so the previous release can always come back.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 24 · A pipeline, a deploy, a rollback</p>
+<p><strong>You'll</strong> extend the workflow and deploy through it. <strong>Time:</strong> about 1 hour. The finished code is <code>rust/book3/ch24/snapshot</code> and <code>.github/workflows/back-office.yml</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add the commit</strong> to the Dockerfile and the <code>/health</code> header, with a test.</li>
+  <li><strong>Add the lint and image jobs</strong>, push to a branch, and watch both run on the pull request.</li>
+  <li><strong>Write <code>deploy.sh</code></strong>, and try it on chapter 21's Compose server with two good images and one broken one.</li>
+  <li><strong>On a real server</strong>, make a <code>deploy</code> user in the <code>docker</code> group, add CI's public key with the forced command, and sign it in to <code>ghcr.io</code> if the package is private.</li>
+  <li><strong>Set the repository's variables and secret</strong> and the <code>production</code> environment, merge, and watch a deploy. Then roll back by hand.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Run two back-office containers behind Caddy and swap them one at a time, for a deploy without a 502. (2) Deploy to a staging environment first, and to production only after approval. (3) Scan the image for known vulnerabilities in CI (Trivy or Grype), and fail on critical ones.</p>
+
+<h2 class="sec" id="s24-5"><span class="n">24.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 24.2 · Common mistakes with CI/CD</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Deploying a moving tag</td><td>the server runs an image that didn't pass, or a different one on each server</td><td>deploy by digest</td></tr>
+<tr><td>Building again for each environment</td><td>production runs a build nobody tested</td><td>build once, promote the same image</td></tr>
+<tr><td>Calling a deploy done when the command exits</td><td>a crashed server, reported as a success</td><td>check the running build's version</td></tr>
+<tr><td>A deploy key with a shell</td><td>whoever can change the workflow owns the server</td><td><code>command=</code> and <code>restrict</code>, an environment</td></tr>
+<tr><td>Renaming a column in one release</td><td>the old release can't run, so there is no rollback</td><td>expand, then contract</td></tr>
+<tr><td>Cancelling runs in progress on main</td><td>a deploy stopped halfway</td><td>cancel only pull requests' runs</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum24">
+  <h2 id="sum24">Summary</h2>
+  <ul>
+    <li>The workflow chains lint and tests, then the image, then the deploy; each runs only if the ones before passed.</li>
+    <li>The image is built with a layer cache in GitHub's cache, pushed with the job's own token, and labelled with its commit.</li>
+    <li>The deploy job sends a digest over SSH with a key restricted to one command, from a protected environment.</li>
+    <li><code>deploy.sh</code> migrates, swaps the server, checks <code>/health</code>'s version header, and rolls back by itself when the new build doesn't answer.</li>
+    <li>Migrations only add, so the previous release runs on the new schema and can always come back.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Continuous integration</dt><dd>Building and testing every change automatically, as it's made.</dd>
+    <dt>Continuous delivery</dt><dd>Building and deploying what passed automatically, the same way every time.</dd>
+    <dt>Job</dt><dd>A part of a workflow that runs on its own machine, after the jobs it needs.</dd>
+    <dt>Digest</dt><dd>An image's content hash, <code>sha256:…</code>, which names exactly one image.</dd>
+    <dt>Environment</dt><dd>In GitHub Actions, a named deploy target with its own secrets and protection rules.</dd>
+    <dt>Rollback</dt><dd>Putting the previous release back into service.</dd>
+    <dt>Expand, then contract</dt><dd>Changing a schema in steps that each work with the release before.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the deploy job send <code>@sha256:…</code> rather than <code>:main</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A tag can be moved, by a later run or by hand, so the server could pull an image other than the one this run built and tested. A digest is the image's hash: it can only ever name that image.</p></details>
+    </li>
+    <li>
+      <p><code>docker compose up</code> exited 0, but <code>deploy.sh</code> rolled back. How? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Compose only started the container; the server inside it then failed (a bad setting, here) and never answered. The script waits for <code>/health</code> to report the new commit, which never happened, so it put the previous image back.</p></details>
+    </li>
+    <li>
+      <p>A change renames <code>products.name</code> to <code>products.title</code>. Plan the releases so that each can be rolled back. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Release 1 adds <code>title</code>, fills it from <code>name</code>, and writes both (a trigger or the code). Release 2 reads <code>title</code> and still writes both. Release 3 stops writing <code>name</code>. Release 4, when no release that reads <code>name</code> can come back, drops it. Each step's previous release still finds the columns it uses.</p></details>
+    </li>
+    <li>
+      <p>Someone opens a pull request that adds <code>run: cat ~/.ssh/deploy</code> to the deploy job. What stops it? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>The deploy job runs only on pushes to main, so a pull request never runs it, and the <code>production</code> environment's secrets reach only jobs on the branches it allows, after any required approval. Even with the key, the server's <code>command=</code> lets it run only the deploy script with an image name. Branch protection, so changes to main need review, closes the circle.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>GitHub Docs: <a href="https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment">environments</a>, <a href="https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry">the container registry</a>, <a href="https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions">security hardening</a>.</li>
+    <li>Docker: <a href="https://docs.docker.com/build/ci/github-actions/">GitHub Actions</a> and the <a href="https://docs.docker.com/build/cache/backends/gha/">GitHub Actions cache</a>.</li>
+    <li><code>man sshd</code>, "AUTHORIZED_KEYS FILE FORMAT": <code>command=</code> and <code>restrict</code>.</li>
+    <li>Martin Fowler on <a href="https://martinfowler.com/bliki/ParallelChange.html">parallel change</a> (expand and contract).</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 140 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 147 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
 <p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-B">B</a> · <a href="#gloss-C">C</a> · <a href="#gloss-D">D</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-G">G</a> · <a href="#gloss-H">H</a> · <a href="#gloss-I">I</a> · <a href="#gloss-J">J</a> · <a href="#gloss-L">L</a> · <a href="#gloss-M">M</a> · <a href="#gloss-O">O</a> · <a href="#gloss-P">P</a> · <a href="#gloss-Q">Q</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-T">T</a> · <a href="#gloss-U">U</a> · <a href="#gloss-W">W</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
@@ -10844,11 +11188,11 @@ time on CPU inside argon2: 98%</code></pre>
 <h2 class="sec" id="gloss-B"><span class="n"></span>B</h2>
 <dl class="terms"><dt>Balance brought forward</dt><dd>An account's balance at the start of a period, carried from the period before. <a class="ref" href="#chapter-19-audit">Ch. 19</a></dd><dt>Balance sheet</dt><dd>Assets, liabilities and equity on a date. <a class="ref" href="#chapter-17-closing">Ch. 17</a></dd><dt>Bearer token</dt><dd>A secret sent in the <code>Authorization</code> header; whoever bears it is authenticated. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>BIR Form 2307</dt><dd>The certificate a withholding agent gives for tax it withheld from a payment. <a class="ref" href="#chapter-18-tax-returns">Ch. 18</a></dd><dt>Books of accounts</dt><dd>The journal, the ledger and the subsidiary books a business keeps and must show the tax authority. <a class="ref" href="#chapter-19-audit">Ch. 19</a></dd><dt>Breaking change</dt><dd>A change to an API that makes existing clients fail. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Bundler</dt><dd>A tool such as Vite or webpack that turns an app's modules and assets into the files a browser downloads. <a class="ref" href="#chapter-13-keep-js">Ch. 13</a></dd></dl>
 <h2 class="sec" id="gloss-C"><span class="n"></span>C</h2>
-<dl class="terms"><dt>Cardinality</dt><dd>The number of distinct label combinations of a metric, each a separate time series. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>Card settlement</dt><dd>A card acquirer's payout of card sales, less its fees. <a class="ref" href="#chapter-15-posting">Ch. 15</a></dd><dt>cargo-chef</dt><dd>A tool that builds a Rust project's dependencies from a recipe of its manifests, for layer caching. <a class="ref" href="#chapter-20-containers">Ch. 20</a></dd><dt>cargo-leptos</dt><dd>The build tool that builds a Leptos app's server and browser halves together. <a class="ref" href="#chapter-11-server-functions">Ch. 11</a></dd><dt>Cash short and over</dt><dd>An account for the difference between the cash counted and the cash expected. <a class="ref" href="#chapter-15-posting">Ch. 15</a></dd><dt>cdylib</dt><dd>A crate type for a library loaded by something other than Rust; on Wasm targets, a module. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd><dt>Chart of accounts</dt><dd>The list of a business's accounts, each with a code and a kind. <a class="ref" href="#chapter-14-ledger">Ch. 14</a></dd><dt>Client-side rendering (CSR)</dt><dd>Building the page in the browser, from an almost empty HTML file and the app's code. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Closing entry</dt><dd>The year-end entry that empties income and expense accounts into retained earnings. <a class="ref" href="#chapter-17-closing">Ch. 17</a></dd><dt>Closure (wasm-bindgen)</dt><dd>A Rust closure wrapped so JavaScript can call it, which must be kept alive while JavaScript may. <a class="ref" href="#chapter-09-wasm-bindgen">Ch. 9</a></dd><dt>Code splitting</dt><dd>Dividing an app's code into pieces loaded only when needed, such as one per page. <a class="ref" href="#chapter-13-keep-js">Ch. 13</a></dd><dt>Compile-time checked query</dt><dd>A query whose SQL and types are verified against a database while the program compiles. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>Component</dt><dd>A function that builds part of the page from its props; in Leptos it runs once. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Configuration layers</dt><dd>Sources of settings merged in order, each overriding the ones before. <a class="ref" href="#chapter-22-config">Ch. 22</a></dd><dt>Connection pool</dt><dd>A set of open database connections lent to queries as needed. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>Constraint trigger</dt><dd>A Postgres trigger that can be deferred to the end of the transaction, used for rules that span several rows. <a class="ref" href="#chapter-14-ledger">Ch. 14</a></dd><dt>Container image</dt><dd>A packaged file system and start command that runs the same on any container platform. <a class="ref" href="#chapter-20-containers">Ch. 20</a></dd><dt>Container platform</dt><dd>A service that runs container images, with configuration, scaling and health checks. <a class="ref" href="#chapter-21-deploying">Ch. 21</a></dd><dt>Context</dt><dd>A value provided by a component and available, by type, to every component below it. <a class="ref" href="#chapter-12-forms">Ch. 12</a></dd><dt>Contra account</dt><dd>An account that reduces another of its kind and so has the opposite normal balance, such as sales discounts. <a class="ref" href="#chapter-14-ledger">Ch. 14</a></dd><dt>Cost of goods sold (COGS)</dt><dd>The cost of the goods sold in a period, an expense set against sales. <a class="ref" href="#chapter-16-inventory">Ch. 16</a></dd><dt>Creditable withholding tax</dt><dd>Tax withheld by customers, which the seller claims against its own income tax. <a class="ref" href="#chapter-18-tax-returns">Ch. 18</a></dd><dt>Credit memo</dt><dd>A document that reduces an earlier sale, such as a refund, referring to the original invoice. <a class="ref" href="#chapter-15-posting">Ch. 15</a></dd><dt>CSRF</dt><dd>Cross-site request forgery: another site making a signed-in browser send a request. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd></dl>
+<dl class="terms"><dt>Cardinality</dt><dd>The number of distinct label combinations of a metric, each a separate time series. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>Card settlement</dt><dd>A card acquirer's payout of card sales, less its fees. <a class="ref" href="#chapter-15-posting">Ch. 15</a></dd><dt>cargo-chef</dt><dd>A tool that builds a Rust project's dependencies from a recipe of its manifests, for layer caching. <a class="ref" href="#chapter-20-containers">Ch. 20</a></dd><dt>cargo-leptos</dt><dd>The build tool that builds a Leptos app's server and browser halves together. <a class="ref" href="#chapter-11-server-functions">Ch. 11</a></dd><dt>Cash short and over</dt><dd>An account for the difference between the cash counted and the cash expected. <a class="ref" href="#chapter-15-posting">Ch. 15</a></dd><dt>cdylib</dt><dd>A crate type for a library loaded by something other than Rust; on Wasm targets, a module. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd><dt>Chart of accounts</dt><dd>The list of a business's accounts, each with a code and a kind. <a class="ref" href="#chapter-14-ledger">Ch. 14</a></dd><dt>Client-side rendering (CSR)</dt><dd>Building the page in the browser, from an almost empty HTML file and the app's code. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Closing entry</dt><dd>The year-end entry that empties income and expense accounts into retained earnings. <a class="ref" href="#chapter-17-closing">Ch. 17</a></dd><dt>Closure (wasm-bindgen)</dt><dd>A Rust closure wrapped so JavaScript can call it, which must be kept alive while JavaScript may. <a class="ref" href="#chapter-09-wasm-bindgen">Ch. 9</a></dd><dt>Code splitting</dt><dd>Dividing an app's code into pieces loaded only when needed, such as one per page. <a class="ref" href="#chapter-13-keep-js">Ch. 13</a></dd><dt>Compile-time checked query</dt><dd>A query whose SQL and types are verified against a database while the program compiles. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>Component</dt><dd>A function that builds part of the page from its props; in Leptos it runs once. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Configuration layers</dt><dd>Sources of settings merged in order, each overriding the ones before. <a class="ref" href="#chapter-22-config">Ch. 22</a></dd><dt>Connection pool</dt><dd>A set of open database connections lent to queries as needed. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd><dt>Constraint trigger</dt><dd>A Postgres trigger that can be deferred to the end of the transaction, used for rules that span several rows. <a class="ref" href="#chapter-14-ledger">Ch. 14</a></dd><dt>Container image</dt><dd>A packaged file system and start command that runs the same on any container platform. <a class="ref" href="#chapter-20-containers">Ch. 20</a></dd><dt>Container platform</dt><dd>A service that runs container images, with configuration, scaling and health checks. <a class="ref" href="#chapter-21-deploying">Ch. 21</a></dd><dt>Context</dt><dd>A value provided by a component and available, by type, to every component below it. <a class="ref" href="#chapter-12-forms">Ch. 12</a></dd><dt>Continuous delivery</dt><dd>Building and deploying what passed automatically, the same way every time. <a class="ref" href="#chapter-24-ci-cd">Ch. 24</a></dd><dt>Continuous integration</dt><dd>Building and testing every change automatically, as it's made. <a class="ref" href="#chapter-24-ci-cd">Ch. 24</a></dd><dt>Contra account</dt><dd>An account that reduces another of its kind and so has the opposite normal balance, such as sales discounts. <a class="ref" href="#chapter-14-ledger">Ch. 14</a></dd><dt>Cost of goods sold (COGS)</dt><dd>The cost of the goods sold in a period, an expense set against sales. <a class="ref" href="#chapter-16-inventory">Ch. 16</a></dd><dt>Creditable withholding tax</dt><dd>Tax withheld by customers, which the seller claims against its own income tax. <a class="ref" href="#chapter-18-tax-returns">Ch. 18</a></dd><dt>Credit memo</dt><dd>A document that reduces an earlier sale, such as a refund, referring to the original invoice. <a class="ref" href="#chapter-15-posting">Ch. 15</a></dd><dt>CSRF</dt><dd>Cross-site request forgery: another site making a signed-in browser send a request. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd></dl>
 <h2 class="sec" id="gloss-D"><span class="n"></span>D</h2>
-<dl class="terms"><dt>Default privileges</dt><dd>Postgres grants applied automatically to objects a role creates later. <a class="ref" href="#chapter-21-deploying">Ch. 21</a></dd><dt>Distroless image</dt><dd>A base image with only what a program needs to run: no shell or package manager. <a class="ref" href="#chapter-20-containers">Ch. 20</a></dd><dt>Docker secret</dt><dd>A secret provided to a container as a file under <code>/run/secrets</code>. <a class="ref" href="#chapter-22-config">Ch. 22</a></dd></dl>
+<dl class="terms"><dt>Default privileges</dt><dd>Postgres grants applied automatically to objects a role creates later. <a class="ref" href="#chapter-21-deploying">Ch. 21</a></dd><dt>Digest</dt><dd>An image's content hash, <code>sha256:…</code>, which names exactly one image. <a class="ref" href="#chapter-24-ci-cd">Ch. 24</a></dd><dt>Distroless image</dt><dd>A base image with only what a program needs to run: no shell or package manager. <a class="ref" href="#chapter-20-containers">Ch. 20</a></dd><dt>Docker secret</dt><dd>A secret provided to a container as a file under <code>/run/secrets</code>. <a class="ref" href="#chapter-22-config">Ch. 22</a></dd></dl>
 <h2 class="sec" id="gloss-E"><span class="n"></span>E</h2>
-<dl class="terms"><dt>Edge runtime</dt><dd>A platform that runs small programs in many locations close to users, per request. <a class="ref" href="#chapter-21-deploying">Ch. 21</a></dd><dt>Effect</dt><dd>Code that runs when the signals it reads change, to act outside the reactive system. <a class="ref" href="#chapter-12-forms">Ch. 12</a></dd><dt>End-to-end test</dt><dd>A test that drives the whole system through its real interface, here HTTP over TCP. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd><dt>Event</dt><dd>A structured log record with a level, a message and fields. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>Excess input VAT</dt><dd>Input VAT above the period's output VAT, carried to later periods (rules to verify). <a class="ref" href="#chapter-18-tax-returns">Ch. 18</a></dd><dt>Export</dt><dd>A function or memory that a module offers to its host. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd><dt>Extractor</dt><dd>A type that builds a handler argument from the request. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd></dl>
+<dl class="terms"><dt>Edge runtime</dt><dd>A platform that runs small programs in many locations close to users, per request. <a class="ref" href="#chapter-21-deploying">Ch. 21</a></dd><dt>Effect</dt><dd>Code that runs when the signals it reads change, to act outside the reactive system. <a class="ref" href="#chapter-12-forms">Ch. 12</a></dd><dt>End-to-end test</dt><dd>A test that drives the whole system through its real interface, here HTTP over TCP. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd><dt>Environment</dt><dd>In GitHub Actions, a named deploy target with its own secrets and protection rules. <a class="ref" href="#chapter-24-ci-cd">Ch. 24</a></dd><dt>Event</dt><dd>A structured log record with a level, a message and fields. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>Excess input VAT</dt><dd>Input VAT above the period's output VAT, carried to later periods (rules to verify). <a class="ref" href="#chapter-18-tax-returns">Ch. 18</a></dd><dt>Expand, then contract</dt><dd>Changing a schema in steps that each work with the release before. <a class="ref" href="#chapter-24-ci-cd">Ch. 24</a></dd><dt>Export</dt><dd>A function or memory that a module offers to its host. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd><dt>Extractor</dt><dd>A type that builds a handler argument from the request. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd></dl>
 <h2 class="sec" id="gloss-F"><span class="n"></span>F</h2>
 <dl class="terms"><dt>Fallback</dt><dd>The handler a router uses for requests that match no route. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>figment</dt><dd>A Rust configuration library that merges providers and tracks where each value came from. <a class="ref" href="#chapter-22-config">Ch. 22</a></dd><dt>Fine-grained reactivity</dt><dd>Updating only the parts of a page that read a changed value, with no virtual DOM to compare. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Fixture</dt><dd>Known data loaded before a test runs. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd><dt>Flame graph</dt><dd>A picture of sampled call stacks: width is time, callers below callees. <a class="ref" href="#chapter-23-performance">Ch. 23</a></dd><dt>Float</dt><dd>The change a drawer starts the day with, which stays in it. <a class="ref" href="#chapter-15-posting">Ch. 15</a></dd></dl>
 <h2 class="sec" id="gloss-G"><span class="n"></span>G</h2>
@@ -10858,7 +11202,7 @@ time on CPU inside argon2: 98%</code></pre>
 <h2 class="sec" id="gloss-I"><span class="n"></span>I</h2>
 <dl class="terms"><dt>Idempotent</dt><dd>Having the same effect whether done once or many times, as an upload must be. <a class="ref" href="#chapter-15-posting">Ch. 15</a></dd><dt>Import</dt><dd>A function the host must supply when it loads a module; the module's only way to affect the outside. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd><dt>Income statement</dt><dd>Income less costs and expenses over a period: net sales, gross profit, net income. <a class="ref" href="#chapter-17-closing">Ch. 17</a></dd><dt>Input VAT</dt><dd>VAT paid on purchases, which a VAT-registered business can set against the VAT it collects. <a class="ref" href="#chapter-16-inventory">Ch. 16</a></dd><dt>Integration test crate</dt><dd>A test in <code>tests/</code>, compiled separately and limited to the crate's public API. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd><dt>Inventory shrinkage</dt><dd>Stock lost to damage, theft or error, found by counting. <a class="ref" href="#chapter-16-inventory">Ch. 16</a></dd></dl>
 <h2 class="sec" id="gloss-J"><span class="n"></span>J</h2>
-<dl class="terms"><dt>Journal entry</dt><dd>One event in the books: a date, a memo and balanced debit and credit lines. <a class="ref" href="#chapter-14-ledger">Ch. 14</a></dd><dt>js-sys</dt><dd>Generated Rust bindings to JavaScript's built-in objects. <a class="ref" href="#chapter-09-wasm-bindgen">Ch. 9</a></dd></dl>
+<dl class="terms"><dt>Job</dt><dd>A part of a workflow that runs on its own machine, after the jobs it needs. <a class="ref" href="#chapter-24-ci-cd">Ch. 24</a></dd><dt>Journal entry</dt><dd>One event in the books: a date, a memo and balanced debit and credit lines. <a class="ref" href="#chapter-14-ledger">Ch. 14</a></dd><dt>js-sys</dt><dd>Generated Rust bindings to JavaScript's built-in objects. <a class="ref" href="#chapter-09-wasm-bindgen">Ch. 9</a></dd></dl>
 <h2 class="sec" id="gloss-L"><span class="n"></span>L</h2>
 <dl class="terms"><dt>Latency percentile</dt><dd>The response time a given share of requests beat: p50, p99. <a class="ref" href="#chapter-23-performance">Ch. 23</a></dd><dt>Layer cache</dt><dd>Docker's reuse of a build step whose inputs haven't changed. <a class="ref" href="#chapter-20-containers">Ch. 20</a></dd><dt>Lazy pool</dt><dd>A connection pool that connects only when a query first needs it. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Least privilege</dt><dd>Giving each part of a system only the permissions its job needs. <a class="ref" href="#chapter-21-deploying">Ch. 21</a></dd><dt>Leptos</dt><dd>A Rust web framework built on fine-grained reactivity, for the browser, the server, or both. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Linear memory</dt><dd>A module's single array of bytes, in 64 KiB pages, readable by the host. <a class="ref" href="#chapter-08-wasm">Ch. 8</a></dd><dt>Load test</dt><dd>Sending many concurrent requests for a while to see how a service behaves under them. <a class="ref" href="#chapter-23-performance">Ch. 23</a></dd></dl>
 <h2 class="sec" id="gloss-M"><span class="n"></span>M</h2>
@@ -10870,7 +11214,7 @@ time on CPU inside argon2: 98%</code></pre>
 <h2 class="sec" id="gloss-Q"><span class="n"></span>Q</h2>
 <dl class="terms"><dt>Query plan</dt><dd>How the database will run (or, with ANALYZE, ran) a query: scans, joins, and their costs. <a class="ref" href="#chapter-23-performance">Ch. 23</a></dd></dl>
 <h2 class="sec" id="gloss-R"><span class="n"></span>R</h2>
-<dl class="terms"><dt>Rejection</dt><dd>Axum's response when an extractor can't build its value from the request. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Request id</dt><dd>An identifier carried with a request so its log lines can be found across systems. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>Request line</dt><dd>The first line of an HTTP request: method, target and version. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Resource</dt><dd>A thing an API exposes, such as products, addressed by paths. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Retained earnings</dt><dd>The earnings of past years kept in the business, part of equity. <a class="ref" href="#chapter-17-closing">Ch. 17</a></dd><dt>Reverse proxy</dt><dd>A server in front of an application that accepts connections for it, here with TLS. <a class="ref" href="#chapter-21-deploying">Ch. 21</a></dd><dt>Reversing entry</dt><dd>An entry that cancels an earlier one by repeating its lines with the sides swapped. <a class="ref" href="#chapter-14-ledger">Ch. 14</a></dd><dt>Rotation</dt><dd>Replacing a secret with a new one, ideally with an overlap so nothing stops working. <a class="ref" href="#chapter-22-config">Ch. 22</a></dd><dt>Route</dt><dd>A path pattern and the handlers for its methods. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Route parameter</dt><dd>A named part of a path pattern, such as <code>:barcode</code>, read by the page. <a class="ref" href="#chapter-12-forms">Ch. 12</a></dd><dt>Router</dt><dd>The part of a framework that sends each request to the handler for its method and path. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Row lock</dt><dd>A lock on one row, taken by <code>SELECT … FOR UPDATE</code> and held until the transaction ends. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
+<dl class="terms"><dt>Rejection</dt><dd>Axum's response when an extractor can't build its value from the request. <a class="ref" href="#chapter-04-errors">Ch. 4</a></dd><dt>Request id</dt><dd>An identifier carried with a request so its log lines can be found across systems. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>Request line</dt><dd>The first line of an HTTP request: method, target and version. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Resource</dt><dd>A thing an API exposes, such as products, addressed by paths. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Retained earnings</dt><dd>The earnings of past years kept in the business, part of equity. <a class="ref" href="#chapter-17-closing">Ch. 17</a></dd><dt>Reverse proxy</dt><dd>A server in front of an application that accepts connections for it, here with TLS. <a class="ref" href="#chapter-21-deploying">Ch. 21</a></dd><dt>Reversing entry</dt><dd>An entry that cancels an earlier one by repeating its lines with the sides swapped. <a class="ref" href="#chapter-14-ledger">Ch. 14</a></dd><dt>Rollback</dt><dd>Putting the previous release back into service. <a class="ref" href="#chapter-24-ci-cd">Ch. 24</a></dd><dt>Rotation</dt><dd>Replacing a secret with a new one, ideally with an overlap so nothing stops working. <a class="ref" href="#chapter-22-config">Ch. 22</a></dd><dt>Route</dt><dd>A path pattern and the handlers for its methods. <a class="ref" href="#chapter-02-routing">Ch. 2</a></dd><dt>Route parameter</dt><dd>A named part of a path pattern, such as <code>:barcode</code>, read by the page. <a class="ref" href="#chapter-12-forms">Ch. 12</a></dd><dt>Router</dt><dd>The part of a framework that sends each request to the handler for its method and path. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Row lock</dt><dd>A lock on one row, taken by <code>SELECT … FOR UPDATE</code> and held until the transaction ends. <a class="ref" href="#chapter-03-database">Ch. 3</a></dd></dl>
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
 <dl class="terms"><dt>Sales returns</dt><dd>A contra income account for goods returned, kept apart from sales. <a class="ref" href="#chapter-15-posting">Ch. 15</a></dd><dt>Salt</dt><dd>Random data hashed with each password, so equal passwords hash differently. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Secret</dt><dd>A value that grants access, such as a password, token or key. <a class="ref" href="#chapter-22-config">Ch. 22</a></dd><dt>Server action</dt><dd>A wrapper that dispatches calls to a server function and tracks their pending state and last result. <a class="ref" href="#chapter-11-server-functions">Ch. 11</a></dd><dt>Server function</dt><dd>An async function whose body runs on the server, called from the browser through a generated HTTP request. <a class="ref" href="#chapter-11-server-functions">Ch. 11</a></dd><dt>Server-side rendering (SSR)</dt><dd>Running the components on the server and sending their HTML. <a class="ref" href="#chapter-11-server-functions">Ch. 11</a></dd><dt>Service container</dt><dd>A container CI starts beside a job, such as a database, and removes afterwards. <a class="ref" href="#chapter-06-testing">Ch. 6</a></dd><dt>Session</dt><dd>A server-side record that a browser has signed in, identified by a token in a cookie. <a class="ref" href="#chapter-05-auth">Ch. 5</a></dd><dt>Shell</dt><dd>The HTML document around a Leptos app, rendered only on the server. <a class="ref" href="#chapter-11-server-functions">Ch. 11</a></dd><dt>Signal</dt><dd>A reactive value: reading it in a reactive context subscribes, setting it notifies the subscribers. <a class="ref" href="#chapter-10-leptos">Ch. 10</a></dd><dt>Span</dt><dd>A named stretch of work with fields, inside which events happen. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>spawn_blocking</dt><dd>Tokio's way to run blocking work on a separate thread pool and await its result. <a class="ref" href="#chapter-23-performance">Ch. 23</a></dd><dt>Status code</dt><dd>The number in a response's first line that says how the request went: 200 OK, 404 Not Found, and so on. <a class="ref" href="#chapter-01-http">Ch. 1</a></dd><dt>Subscriber</dt><dd>What receives spans and events and writes them somewhere. <a class="ref" href="#chapter-07-tracing">Ch. 7</a></dd><dt>Summary list of sales</dt><dd>A list of a period's sales by buyer, submitted to the BIR for cross-checking. <a class="ref" href="#chapter-18-tax-returns">Ch. 18</a></dd><dt>systemd credential</dt><dd>A secret file systemd provides to one service, in <code>$CREDENTIALS_DIRECTORY</code>. <a class="ref" href="#chapter-22-config">Ch. 22</a></dd><dt>systemd unit</dt><dd>A file that tells systemd how to run, restart and sandbox a service. <a class="ref" href="#chapter-21-deploying">Ch. 21</a></dd></dl>
 <h2 class="sec" id="gloss-T"><span class="n"></span>T</h2>
@@ -10933,6 +11277,8 @@ time on CPU inside argon2: 98%</code></pre>
 <ol class="answers"><li><p class="q">The file says <code>pool_size = 8</code> and the environment says <code>BACK_OFFICE_POOL_SIZE=20</code>. Which wins, and how would you find out on a running deployment?</p><p>20: the environment is the later layer. <code>back-office config</code> on that machine (or in the container) shows the value and its source.</p></li><li><p class="q">Why is a password in a file safer than in an environment variable, when both are on the same machine?</p><p>A file can be readable by one user and mounted into one container; an environment variable is inherited by child processes, shown by <code>docker inspect</code>, readable in <code>/proc</code>, and often dumped into crash reports and support bundles.</p></li><li><p class="q">A developer adds <code>tracing::info!(?config)</code>. Does that leak the password, and why not?</p><p>No: <code>database_url</code> is a <code>Secret</code>, whose <code>Debug</code> prints <code>[redacted]</code>. Only <code>expose()</code> gives the value, and that call is easy to find and review.</p></li><li><p class="q">Counter 2's laptop is stolen. Write the steps to cut it off without stopping Counter 1, and say what the audit trail will show.</p><p>Issue a new token for Counter 2 (for its replacement laptop), then run <code>revoke-old-till-tokens "Counter 2"</code> at once, which revokes every older token, including the stolen laptop's; there's no overlap to wait for this time. Counter 1's tokens are untouched. The audit trail shows the new token as an insert and the revocation as an update to <code>till_tokens</code>, both by "command line", with their times</p></li></ol>
 <h2 class="sec" id="ans23"><span class="n">23</span><a href="#chapter-23-performance">Load, profiling and tuning</a></h2>
 <ol class="answers"><li><p class="q">The search query took 61 ms, but searches under load waited 690 ms at the median. Where did the rest go?</p><p>Waiting: 32 concurrent requests shared a pool of 10 connections, each busy for the length of a slow scan, so most requests queued for a connection. Postgres's CPUs were shared by the scans too. Faster queries shortened the queue.</p></li><li><p class="q">Why can't an ordinary b-tree index on <code>name</code> serve <code>ILIKE '%Tablea 187655%'</code>?</p><p>A b-tree orders whole values, so it can find values that start with a given prefix. A pattern that starts with <code>%</code> can match anywhere in the name, which no ordering helps with; a trigram index indexes pieces from every position.</p></li><li><p class="q">A colleague adds image resizing for product photos inside an Axum handler. What will happen under load, and what do you suggest?</p><p>Resizing is CPU work that never awaits, so a few uploads at once occupy Tokio's worker threads and every other request waits, as with Argon2. Run it in <code>spawn_blocking</code> (or a Rayon pool), and perhaps limit how many run at once with a semaphore.</p></li><li><p class="q">The owner reads "sign-ins got slower" and asks you to revert the fix. What do you tell her?</p><p>That sign-ins use the same CPU either way; before the fix they took it from everyone, so a burst of sign-ins (or a password-guessing attack) slowed every till's request. Now other requests stay fast and sign-ins share the CPU. Sign-ins are rare and a fraction of a second either way; tills waiting behind them is what customers would notice. More CPUs would speed both.</p></li></ol>
+<h2 class="sec" id="ans24"><span class="n">24</span><a href="#chapter-24-ci-cd">CI/CD for a Rust web app</a></h2>
+<ol class="answers"><li><p class="q">Why does the deploy job send <code>@sha256:…</code> rather than <code>:main</code>?</p><p>A tag can be moved, by a later run or by hand, so the server could pull an image other than the one this run built and tested. A digest is the image's hash: it can only ever name that image.</p></li><li><p class="q"><code>docker compose up</code> exited 0, but <code>deploy.sh</code> rolled back. How?</p><p>Compose only started the container; the server inside it then failed (a bad setting, here) and never answered. The script waits for <code>/health</code> to report the new commit, which never happened, so it put the previous image back.</p></li><li><p class="q">A change renames <code>products.name</code> to <code>products.title</code>. Plan the releases so that each can be rolled back.</p><p>Release 1 adds <code>title</code>, fills it from <code>name</code>, and writes both (a trigger or the code). Release 2 reads <code>title</code> and still writes both. Release 3 stops writing <code>name</code>. Release 4, when no release that reads <code>name</code> can come back, drops it. Each step's previous release still finds the columns it uses.</p></li><li><p class="q">Someone opens a pull request that adds <code>run: cat ~/.ssh/deploy</code> to the deploy job. What stops it?</p><p>The deploy job runs only on pushes to main, so a pull request never runs it, and the <code>production</code> environment's secrets reach only jobs on the branches it allows, after any required approval. Even with the key, the server's <code>command=</code> lets it run only the deploy script with an image name. Branch protection, so changes to main need review, closes the circle.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
