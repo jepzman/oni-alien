@@ -110,15 +110,26 @@ pub fn app(state: AppState) -> Router {
 
 // ANCHOR: health
 /// For a load balancer or monitor: 200 if the database answers, 503 if not.
-async fn health(State(state): State<AppState>) -> StatusCode {
+async fn health(State(state): State<AppState>) -> (StatusCode, [(&'static str, &'static str); 1]) {
+    // Which build answered, so a deploy can tell the new release from the old one (chapter 24).
+    let version = [("back-office-version", VERSION)];
     match sqlx::query("SELECT 1").execute(&state.pool).await {
-        Ok(_) => StatusCode::OK,
+        Ok(_) => (StatusCode::OK, version),
         Err(error) => {
             tracing::error!(%error, "health check: the database didn't answer");
-            StatusCode::SERVICE_UNAVAILABLE
+            (StatusCode::SERVICE_UNAVAILABLE, version)
         }
     }
 }
+
+// ANCHOR: version
+/// The commit this binary was built from: CI passes it to the image build as `BACK_OFFICE_COMMIT` (chapter 24).
+/// A local build says "dev".
+pub const VERSION: &str = match option_env!("BACK_OFFICE_COMMIT") {
+    Some(commit) => commit,
+    None => "dev",
+};
+// ANCHOR_END: version
 
 /// Metrics in Prometheus's text format, for a scraper on the internal network (chapter 21 keeps it off the internet).
 async fn metrics(State(state): State<AppState>) -> Result<String, ApiError> {

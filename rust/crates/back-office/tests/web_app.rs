@@ -109,3 +109,14 @@ async fn the_web_app_answers_like_the_api(pool: PgPool) {
     );
 }
 // ANCHOR_END: web_app_test
+
+/// A deploy asks /health which build answered (chapter 24).
+#[sqlx::test]
+#[ignore = "needs Postgres: set DATABASE_URL and pass --include-ignored"]
+async fn health_names_the_build(pool: PgPool) {
+    let base = spawn(pool).await;
+    let response = reqwest::get(format!("{base}/health")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let version = response.headers()["back-office-version"].to_str().unwrap();
+    assert_eq!(version, option_env!("BACK_OFFICE_COMMIT").unwrap_or("dev"));
+}
