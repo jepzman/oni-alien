@@ -508,6 +508,7 @@ pub async fn post_cash_count(
     let float = parse_amount("float", &count.float)?;
     let counted = parse_amount("counted", &count.counted)?;
     let mut tx = pool.begin().await?;
+    crate::audit::act_as(&mut tx, counted_by).await?; // an exact count posts no entry, but is still audited
     let net_cash = sqlx::query_scalar!(
         r#"SELECT (coalesce((SELECT sum(amount_due_centavos) FROM till_sales
                              WHERE till = $1 AND sold_on = $2::text::date AND paid_with = 'cash'), 0)

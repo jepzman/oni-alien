@@ -11,7 +11,11 @@ pub mod reports;
 pub mod web;
 
 #[cfg(feature = "ssr")]
+pub mod audit;
+#[cfg(feature = "ssr")]
 pub mod auth;
+#[cfg(feature = "ssr")]
+pub mod books;
 #[cfg(feature = "ssr")]
 pub mod db;
 #[cfg(feature = "ssr")]

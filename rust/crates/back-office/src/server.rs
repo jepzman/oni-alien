@@ -2,7 +2,9 @@
 //! chapter 11 the web app's pages and server functions. Compiled only with the `ssr` feature (the default); the
 //! browser build of the crate leaves it out.
 use crate::auth::{self, Caller, Role, SESSION_COOKIE};
-use crate::{catalogue, db, errors, inventory, ledger, posting, reports, taxes, telemetry};
+use crate::{
+    audit, books, catalogue, db, errors, inventory, ledger, posting, reports, taxes, telemetry,
+};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
@@ -69,6 +71,10 @@ pub fn app(state: AppState) -> Router {
             "/tax/certificates",
             get(list_certificates).post(record_certificate),
         )
+        // Books of accounts and the audit trail (chapter 19).
+        .route("/books/{book}", get(book_csv))
+        .route("/audit", get(audit_trail))
+        .route("/audit/verify", get(verify_audit))
         // After routing, so the middleware can see which route matched (chapter 7).
         .route_layer(axum::middleware::from_fn(telemetry::record));
     Router::new()
@@ -208,7 +214,7 @@ async fn add_product(
     let valid = validate(new)?;
     Ok((
         StatusCode::CREATED,
-        Json(db::insert(&state.pool, valid).await?),
+        Json(db::insert(&state.pool, valid, &caller.name()).await?),
     ))
 }
 
@@ -225,7 +231,7 @@ async fn set_price(
 ) -> Answer<Json<Product>> {
     caller.require(Role::Manager)?;
     Ok(Json(
-        db::set_price(&state.pool, &barcode, &body.price).await?,
+        db::set_price(&state.pool, &barcode, &body.price, &caller.name()).await?,
     ))
 }
 // ANCHOR_END: handlers
@@ -574,6 +580,68 @@ async fn record_certificate(
     Ok((StatusCode::CREATED, Json(entry)))
 }
 // ANCHOR_END: tax_handlers
+
+// ANCHOR: book_handlers
+/// `/v1/books/general-journal.csv?from=…&to=…`, and the same for `general-ledger.csv` and `sales-book.csv`.
+async fn book_csv(
+    caller: Caller,
+    State(state): State<AppState>,
+    Path(book): Path<String>,
+    Query(period): Query<Period>,
+) -> Answer<([(axum::http::HeaderName, String); 2], String)> {
+    use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    caller.require(Role::Manager)?;
+    let from = required(Period::date(&period.from, "from")?, "from")?;
+    let to = required(Period::date(&period.to, "to")?, "to")?;
+    let text = match book.as_str() {
+        "general-journal.csv" => books::general_journal(&state.pool, from, to).await?,
+        "general-ledger.csv" => books::general_ledger(&state.pool, from, to).await?,
+        "sales-book.csv" => books::sales_book(&state.pool, from, to).await?,
+        _ => return Err(ApiError::NotFound(format!("there is no book {book}"))),
+    };
+    let file = format!(
+        "attachment; filename=\"{}-{from}-{to}.csv\"",
+        book.trim_end_matches(".csv")
+    );
+    Ok((
+        [
+            (CONTENT_TYPE, "text/csv; charset=utf-8".into()),
+            (CONTENT_DISPOSITION, file),
+        ],
+        text,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Limit {
+    #[serde(default = "twenty")]
+    limit: i64,
+}
+
+fn twenty() -> i64 {
+    20
+}
+
+/// The audit trail and its check are the owner's: they show what everyone else did.
+async fn audit_trail(
+    caller: Caller,
+    State(state): State<AppState>,
+    Query(q): Query<Limit>,
+) -> Answer<Json<Vec<audit::Change>>> {
+    caller.require(Role::Owner)?;
+    Ok(Json(
+        audit::trail(&state.pool, q.limit.clamp(1, 500)).await?,
+    ))
+}
+
+async fn verify_audit(
+    caller: Caller,
+    State(state): State<AppState>,
+) -> Answer<Json<audit::Verification>> {
+    caller.require(Role::Owner)?;
+    Ok(Json(audit::verify(&state.pool).await?))
+}
+// ANCHOR_END: book_handlers
 
 // ANCHOR: sign_in
 #[derive(Deserialize)]

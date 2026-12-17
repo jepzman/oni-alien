@@ -442,8 +442,16 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   for 2307s, Dr 1400 Cr 1010, base = amount net of VAT). Migration 0007 (`withholding_certificates`). The cash
   count deducts certificates. Routes `/v1/tax/{vat-return,percentage-tax,summary-list-of-sales,certificates}`.
   CPA questions 15–17 added to pos-reference.md.
-- **2026-12-17: paused in ch. 19** (session time limit). Draft `rust/book3/ch19/wip/0008_audit.sql` (untested);
-  the plan for `audit.rs`, `books.rs`, routes, tests and the page is in `docs/HANDOFF-rust.md` §1.
+- Ch. 19 (books, audit trail; paused once for the session limit, finished 2026-12-17): migration 0008
+  (`audit_log` with SHA-256 chain, append-only with its own refusal; one trigger function `audit_change(key)` on
+  products, staff, till_tokens, journal_entries, closed_periods, cash_counts, stock counts, certificates; secrets
+  stripped; `pg_advisory_xact_lock` orders the chain; actor from `app.actor` else "database user …").
+  `src/audit.rs` (`act_as` via runtime `sqlx::query` because `query!` on a SELECT has no `.execute`; `trail`;
+  `verify` recomputes with `sha2`). `db::insert`/`set_price` take an actor and use a transaction; `post_in`,
+  `close`, cash counts and the CLI set it. `src/books.rs` (CSV with the `csv` crate: general journal, general
+  ledger with brought/carried forward, sales book with credit memos negative). Routes `/v1/books/{book}.csv`
+  (manager), `/v1/audit`, `/v1/audit/verify` (owner). CPA question 18. **Part III complete (2026-12-17); stopped
+  before Part IV on the owner's request.**
 
 ### How a Rust Workshop chapter is built
 

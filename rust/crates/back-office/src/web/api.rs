@@ -130,7 +130,7 @@ pub async fn set_price(barcode: String, price: String) -> Result<Product, Server
     caller
         .require(crate::auth::Role::Manager)
         .map_err(refused)?;
-    crate::db::set_price(&state.pool, &barcode, &price)
+    crate::db::set_price(&state.pool, &barcode, &price, &caller.name())
         .await
         .map_err(|e| refused(e.into()))
 }
@@ -156,7 +156,7 @@ pub async fn add_product(
         vat,
     })
     .map_err(|r| refused(r.into()))?;
-    crate::db::insert(&state.pool, valid)
+    crate::db::insert(&state.pool, valid, &caller.name())
         .await
         .map_err(|e| refused(e.into()))
 }

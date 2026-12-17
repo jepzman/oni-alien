@@ -176,6 +176,7 @@ pub async fn post_in(
     if !unknown.is_empty() {
         return Err(Refused::Invalid(unknown).into());
     }
+    crate::audit::act_as(tx, posted_by).await?; // chapter 19: the audit trail names who posted
     // Chapter 17: a closed month takes no entries. The database refuses too; this says so in words.
     if let Some(month) = sqlx::query_scalar!(
         r#"SELECT to_char(month, 'YYYY-MM') AS "month!" FROM closed_periods

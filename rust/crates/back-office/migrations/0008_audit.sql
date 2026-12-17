@@ -15,10 +15,15 @@ CREATE TABLE audit_log (
     hash      TEXT        NOT NULL    -- SHA-256 of prev_hash and this row's fields
 );
 
+CREATE FUNCTION refuse_audit_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'the audit trail is append-only: % refused', TG_OP;
+END $$;
+
 CREATE TRIGGER audit_log_append_only BEFORE UPDATE OR DELETE ON audit_log
-    FOR EACH ROW EXECUTE FUNCTION refuse_ledger_change();
+    FOR EACH ROW EXECUTE FUNCTION refuse_audit_change();
 CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON audit_log
-    FOR EACH STATEMENT EXECUTE FUNCTION refuse_ledger_change();
+    FOR EACH STATEMENT EXECUTE FUNCTION refuse_audit_change();
 -- ANCHOR_END: table
 
 -- ANCHOR: trigger

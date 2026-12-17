@@ -55,6 +55,7 @@ check against the BIR's own text (bir.gov.ph) before a chapter states it as fact
 | Percentage tax for a non-VAT seller: 3% (1% from Jul 2020 to Jun 2023) of the quarter's sales | `taxes::percentage_tax_percent` | **to verify** (question 15) |
 | Summary list of sales: one row per business buyer's TIN, one for the rest | `taxes::summary_list_of_sales` | **to verify** (question 17) |
 | 2307 certificates received: recorded against the invoice, Dr creditable withholding tax, Cr cash on hand | `taxes::record_certificate`, `0007_withholding.sql` | **to verify** (question 16) |
+| Books as CSV exports (general journal, general ledger, sales book); an append-only audit trail with a hash chain, written by triggers | `back-office/src/books.rs`, `audit.rs`, `0008_audit.sql` (Book 3 ch. 19) | registration and form of the books **to verify** (question 18) |
 | The database refuses unbalanced entries and any change to posted ones | deferred constraint trigger and append-only triggers, same migration | design choice |
 
 ## 2b. X and Z readings (built 2026-12-15: `rust/crates/pos-till/src/readings.rs`, `store.rs`)
@@ -126,6 +127,11 @@ the answer and the date here; then set the row's status to **confirmed (CPA, dat
 17. The 2550Q figures and the summary list of sales: is the quarterly VAT return the only VAT return since 2023, how
     are excess input VAT and the SC/PWD exempt sales reported, and from what threshold, in what format and for which
     buyers must the summary list of sales be submitted? (Book 3 ch. 18)
+
+18. Books of accounts: which books must a small corporation keep (journal, ledger, sales and purchase books, cash
+    receipts and disbursements), how must books kept in a computer system be registered with the BIR and printed or
+    submitted, and for how long (five years after EOPT?) must they be kept? Is an audit trail with a hash chain, as
+    built here, enough for the BIR's requirements on computerized books? (Book 3 ch. 19)
 
 ## 5. Sources read (2026-12-15)
 

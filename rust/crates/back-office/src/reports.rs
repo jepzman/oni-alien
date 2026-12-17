@@ -263,6 +263,7 @@ mod server {
         let (first, last) = month(month_text)
             .ok_or_else(|| invalid(format!("{month_text:?} is not a month like 2026-12")))?;
         let mut tx = pool.begin().await?;
+        crate::audit::act_as(&mut tx, closed_by).await?;
         sqlx::query!("LOCK TABLE closed_periods IN EXCLUSIVE MODE")
             .execute(&mut *tx)
             .await?;

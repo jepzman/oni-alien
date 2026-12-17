@@ -87,7 +87,9 @@ pub async fn get(pool: &PgPool, barcode: &str) -> Result<Option<Product>, Failur
 /// Adds a checked product. Uniqueness is the database's job: two clients adding the same barcode at once can't
 /// both succeed, which a "look first, then insert" check in Rust couldn't promise.
 #[tracing::instrument(skip(pool), err(Debug))]
-pub async fn insert(pool: &PgPool, p: ValidProduct) -> Result<Product, Failure> {
+pub async fn insert(pool: &PgPool, p: ValidProduct, actor: &str) -> Result<Product, Failure> {
+    let mut tx = pool.begin().await?;
+    crate::audit::act_as(&mut tx, actor).await?; // for the audit trail (chapter 19)
     let inserted = sqlx::query!(
         r#"INSERT INTO products (barcode, name, price_centavos, vat) VALUES ($1, $2, $3, $4)
            RETURNING barcode, name, price_centavos, vat"#,
@@ -96,10 +98,13 @@ pub async fn insert(pool: &PgPool, p: ValidProduct) -> Result<Product, Failure> 
         p.price.as_centavos(),
         p.vat.to_string(),
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await;
     match inserted {
-        Ok(r) => Ok(product(r.barcode, r.name, r.price_centavos, r.vat)),
+        Ok(r) => {
+            tx.commit().await?;
+            Ok(product(r.barcode, r.name, r.price_centavos, r.vat))
+        }
         Err(e)
             if e.as_database_error()
                 .is_some_and(|d| d.is_unique_violation()) =>
@@ -114,9 +119,15 @@ pub async fn insert(pool: &PgPool, p: ValidProduct) -> Result<Product, Failure> 
 // ANCHOR: set_price
 /// Changes a price and records the change, in one transaction: both happen, or neither does.
 #[tracing::instrument(skip(pool), err(Debug))]
-pub async fn set_price(pool: &PgPool, barcode: &str, price: &str) -> Result<Product, Failure> {
+pub async fn set_price(
+    pool: &PgPool,
+    barcode: &str,
+    price: &str,
+    actor: &str,
+) -> Result<Product, Failure> {
     let price = parse_price(price).map_err(|e| Refused::Invalid(vec![e]))?;
     let mut tx = pool.begin().await?;
+    crate::audit::act_as(&mut tx, actor).await?; // for the audit trail (chapter 19)
     // FOR UPDATE locks the row until commit, so two changes to one price can't interleave.
     let old = sqlx::query_scalar!(
         "SELECT price_centavos FROM products WHERE barcode = $1 FOR UPDATE",

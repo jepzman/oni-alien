@@ -221,27 +221,37 @@ pub async fn add_staff(
     role: Role,
 ) -> Result<(), sqlx::Error> {
     let role = format!("{role:?}").to_lowercase();
+    let mut tx = pool.begin().await?;
+    // The audit trail (chapter 19) names the command line as the actor: there's no signed-in user here.
+    sqlx::query("SELECT set_config('app.actor', 'command line', true)")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query!(
         "INSERT INTO staff (username, password_hash, role) VALUES ($1, $2, $3)",
         username,
         hash_password(password),
         role
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    tx.commit().await
 }
 
 /// Creates a till's token and returns it. It's shown once: only its hash is kept.
 pub async fn new_till_token(pool: &PgPool, till_name: &str) -> Result<String, sqlx::Error> {
     let token = new_token();
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.actor', 'command line', true)")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query!(
         "INSERT INTO till_tokens (token_hash, till_name) VALUES ($1, $2)",
         token_hash(&token),
         till_name
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(token)
 }
 // ANCHOR_END: admin
