@@ -17,7 +17,7 @@ Everything is committed, pushed to `main` and deployed (GitHub Pages and the Clo
 On the last commit all three workflows were green: **Deploy to GitHub Pages**, **Till** (`.github/workflows/till.yml`)
 and **Back office** (`.github/workflows/back-office.yml`).
 
-**Next: Book 4, "One Core, Every Screen"** (planned: only a cover on the landing page, no outline yet). Book 3
+**Next: Book 4, "One Core, Every Screen"** (a cover on the landing page and a plan in `docs/PLAN-rust.md` §Book 4; no `book.py` yet). Book 3
 was finished on 2026-12-17 with appendices A–C; ask the owner before starting Book 4.
 
 Part IV in short (ch. 20–24): a distroless image with cargo-chef (`Dockerfile`, `Dockerfile.static` for musl on
