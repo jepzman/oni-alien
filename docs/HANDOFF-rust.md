@@ -10,16 +10,15 @@ questions).
 | --- | --- | --- | --- |
 | 1 · Rust from the Ground Up | **complete** (24 chapters, appendices A–E) | `/rust/ground-up/` | `content/rust/ground-up/` |
 | 2 · Rust on the Desktop | **complete** (21 chapters, appendices A–E) | `/rust/desktop/` | `content/rust/desktop/` |
-| 3 · Rust on the Web | **all 24 chapters done**; appendices A–C not written (D and E are generated) | `/rust/web/` | `content/rust/web/` |
+| 3 · Rust on the Web | **complete** (24 chapters, appendices A–E) | `/rust/web/` | `content/rust/web/` |
 | 4 · One Core, Every Screen | planned (cover on the landing page) | n/a | n/a |
 
 Everything is committed, pushed to `main` and deployed (GitHub Pages and the Cloudflare mirror deploy on every push).
 On the last commit all three workflows were green: **Deploy to GitHub Pages**, **Till** (`.github/workflows/till.yml`)
 and **Back office** (`.github/workflows/back-office.yml`).
 
-**Next: Book 3, appendices A–C** (outline in `content/rust/web/book.py`: A HTTP and REST, B Postgres for Rust
-programmers, C setting up the back office's code). The owner said "stop after this chapter" after ch. 24
-(2026-12-17): ask before starting them.
+**Next: Book 4, "One Core, Every Screen"** (planned: only a cover on the landing page, no outline yet). Book 3
+was finished on 2026-12-17 with appendices A–C; ask the owner before starting Book 4.
 
 Part IV in short (ch. 20–24): a distroless image with cargo-chef (`Dockerfile`, `Dockerfile.static` for musl on
 scratch), graceful shutdown, owner and app database roles (`deploy/roles.sql`, migration 0009), `back-office

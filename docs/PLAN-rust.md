@@ -501,6 +501,11 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   3333333 (listens on 3001). `out/ch24-ci.txt` is from `rust/book3/ch24/ci-timings.sh RUN_ID...` (real runs:
   cold image 18 min 47 s, same commit again 21 s). A broken `BACK_OFFICE_ADDR` fails `migrate` too (config loads
   first), which is why the broken image uses a wrong port.
+- Appendices A–C (2026-12-17; **Book 3 complete**): A HTTP and REST (methods, statuses, headers, the cookie's
+  attributes, conventions, every `/v1` route with its role, checked against `server.rs`'s `require` calls); B Postgres
+  (install, psql, sqlx-cli, types incl. dates as text since the workspace's sqlx has no date feature, the SQL
+  features by chapter, roles, error messages); C setup (tools and versions by part, commands, how the book was made,
+  what isn't replayed, the `ch08-wasm` musl difference). No new code or sessions.
 
 ### How a Rust Workshop chapter is built
 
