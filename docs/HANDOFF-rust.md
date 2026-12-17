@@ -10,16 +10,31 @@ questions).
 | --- | --- | --- | --- |
 | 1 · Rust from the Ground Up | **complete** (24 chapters, appendices A–E) | `/rust/ground-up/` | `content/rust/ground-up/` |
 | 2 · Rust on the Desktop | **complete** (21 chapters, appendices A–E) | `/rust/desktop/` | `content/rust/desktop/` |
-| 3 · Rust on the Web | **Parts I–III done: chapters 1–19** of 24; Part IV (20–24) and appendices A–C not written | `/rust/web/` | `content/rust/web/` |
+| 3 · Rust on the Web | **all 24 chapters done**; appendices A–C not written (D and E are generated) | `/rust/web/` | `content/rust/web/` |
 | 4 · One Core, Every Screen | planned (cover on the landing page) | n/a | n/a |
 
 Everything is committed, pushed to `main` and deployed (GitHub Pages and the Cloudflare mirror deploy on every push).
 On the last commit all three workflows were green: **Deploy to GitHub Pages**, **Till** (`.github/workflows/till.yml`)
 and **Back office** (`.github/workflows/back-office.yml`).
 
-**Next: Book 3, Part IV, chapter 20 "Containers for Rust"** (outline in `content/rust/web/book.py`), then 21–24
-(deploying, configuration and secrets, load and profiling, CI/CD) and appendices A–C (D glossary and E answers are
-generated). The owner said "stop before part 4" (2026-12-17): ask before starting.
+**Next: Book 3, appendices A–C** (outline in `content/rust/web/book.py`: A HTTP and REST, B Postgres for Rust
+programmers, C setting up the back office's code). The owner said "stop after this chapter" after ch. 24
+(2026-12-17): ask before starting them.
+
+Part IV in short (ch. 20–24): a distroless image with cargo-chef (`Dockerfile`, `Dockerfile.static` for musl on
+scratch), graceful shutdown, owner and app database roles (`deploy/roles.sql`, migration 0009), `back-office
+migrate`, a hardened systemd unit, Compose + Caddy with secrets (`deploy/`), a Cloudflare Worker
+(`rust/book3/ch21/edge`), typed layered config (`src/config.rs`, figment), a trigram index (migration 0010) and
+Argon2 on `spawn_blocking`, and CI/CD: lint/test/image/deploy jobs, `/health`'s `back-office-version` header,
+`deploy/deploy.sh` with automatic rollback. The image is built in CI but not published (no `PUBLISH_IMAGE`), and
+the deploy job is skipped (no `DEPLOY_HOST`).
+
+Part IV environment notes: start Docker with `dockerd > /tmp/dockerd.log 2>&1 &`. Containers can't reach the
+internet through the agent proxy by themselves: sessions build `workshop/rust-builder:1.97` from
+`rust/book3/ch20/session/agent-proxy.Dockerfile` (the proxy's CA + `HTTPS_PROXY`) and build with
+`--build-arg BUILDER=… --network host`. Debian's apt mirrors are blocked, hence distroless and no `apt-get` in
+images. The Docker build cache grows past 30 GB: `docker builder prune -af`. Ch. 23's load numbers aren't a
+replayed session (`rust/book3/ch23/measure.sh`), nor is ch. 24's CI timing (`rust/book3/ch24/ci-timings.sh`).
 
 Part III in short: the back office keeps the shop's books in Postgres. Migrations 0003–0008: the ledger (balanced
 and append-only by triggers), the tills' documents, inventory, period locks, withholding certificates, the audit
