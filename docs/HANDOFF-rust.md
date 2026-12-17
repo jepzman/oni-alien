@@ -1,6 +1,6 @@
 # Handoff: Series 7 · The Rust Workshop
 
-Status as of **2026-12-16**. Read this first, then `docs/PLAN-rust.md` (the plan, and the progress log in §8a with
+Status as of **2026-12-17**. Read this first, then `docs/PLAN-rust.md` (the plan, and the progress log in §8a with
 every decision and gotcha in order), then `docs/pos-reference.md` (the tax rules, their sources and the open CPA
 questions).
 
@@ -10,21 +10,38 @@ questions).
 | --- | --- | --- | --- |
 | 1 · Rust from the Ground Up | **complete** (24 chapters, appendices A–E) | `/rust/ground-up/` | `content/rust/ground-up/` |
 | 2 · Rust on the Desktop | **complete** (21 chapters, appendices A–E) | `/rust/desktop/` | `content/rust/desktop/` |
-| 3 · Rust on the Web | **Parts I and II done: chapters 1–13** of 24; appendices A–C not written | `/rust/web/` | `content/rust/web/` |
+| 3 · Rust on the Web | **Chapters 1–18 done**; ch. 19 (end of Part III) in progress; Part IV and appendices A–C not written | `/rust/web/` | `content/rust/web/` |
 | 4 · One Core, Every Screen | planned (cover on the landing page) | n/a | n/a |
 
 Everything is committed, pushed to `main` and deployed (GitHub Pages and the Cloudflare mirror deploy on every push).
 On the last commit all three workflows were green: **Deploy to GitHub Pages**, **Till** (`.github/workflows/till.yml`)
 and **Back office** (`.github/workflows/back-office.yml`).
 
-**Next: Book 3, Part III, chapter 14 "Chart of accounts and the general ledger"** (outline in
-`content/rust/web/book.py`): then 15–19 (posting the till, inventory and COGS, closing, tax returns data, audit
-trail), Part IV (containers, deploying, config, performance, CI/CD), appendices A–C (D glossary and E answers are
-generated). The owner asked to stop before Part III (2026-12-16); ask before starting.
+**Next: finish Book 3, chapter 19 "Books of accounts and the audit trail"**, the last chapter of Part III. The
+owner said "stop before part 4" (2026-12-17): after ch. 19, stop and ask before Part IV (chapters 20–24) and the
+appendices.
 
-Part II in short: ch. 8–9 and 13 are chapter crates (`rust/book3/ch08`, `ch09`, `ch13`); ch. 10–12 grow the back
-office into a full-stack Leptos 0.8 app (`crates/back-office/src/web/`), built with cargo-leptos. Part III's
-screens should be new pages and server functions in `src/web/`, reusing `db.rs`/`auth.rs` as ch. 12 does.
+Chapter 19's state (paused for the session's time limit, nothing of it committed except a draft):
+- `rust/book3/ch19/wip/0008_audit.sql` is a **draft migration, written but never run or tested**: an append-only
+  `audit_log` with a SHA-256 hash chain, filled by one trigger function `audit_change(key_column)` on products,
+  staff, till_tokens, journal_entries, closed_periods, cash_counts, stock count movements and withholding
+  certificates. Actor = `current_setting('app.actor', true)`, else "database user …"; `pg_advisory_xact_lock`
+  serializes the chain; secrets (`password_hash`, `token_hash`) are stripped. Move it to
+  `rust/crates/back-office/migrations/0008_audit.sql`, try it in psql, then `sqlx migrate run`.
+- To write: `src/audit.rs` (`act_as(tx, actor)` = `SELECT set_config('app.actor', $1, true)`; `trail`; `verify`
+  recomputing each hash with the `sha2` crate over `prev_hash, actor, action, subject, key, old_row or "",
+  new_row or ""` joined by `\u{1f}`, reporting the first broken id). Call `act_as` in `db::insert` and
+  `db::set_price` (they need an actor parameter and a transaction; callers in server.rs and web/api.rs),
+  `ledger::post_in` (posted_by), `reports::close`, `taxes::record_certificate`, `posting::post_cash_count`,
+  `auth::add_staff` / `new_till_token` ("command line").
+- To write: `src/books.rs`, CSV exports with the `csv` crate (workspace dep; add as an optional `ssr` dependency):
+  general journal, general ledger with opening and running balances, sales book (every sale and credit memo with
+  its breakdown via `posting::breakdown_of`). Routes `/v1/books/{general-journal,general-ledger,sales-book}.csv`
+  (manager), `/v1/audit`, `/v1/audit/verify` (owner).
+- Then: tests (a DB test that a superuser edit of `audit_log`, with its trigger disabled, is found by `verify`),
+  `rust_snapshot.py book3-ch19`, `rust/book3/ch19/session/*.sh`, `content/rust/web/19-audit.html` (the BIR's
+  books of accounts and computerized-books registration are **to verify**: add CPA question 18), PLAN log, commit.
+- Then the wrap-up: `rust_outputs.py --check` for book3 (with `CHROMIUM_PATH`), CI green, this file updated.
 
 ## 2. The code
 
@@ -34,6 +51,9 @@ All in `rust/` (one Cargo workspace; `rust/README.md` lists the crates):
 - `crates/pos-till`: Book 2's till (Tauri 2.13 + Svelte 5 page in `ui/`). Not a default member: run `npm ci && npm run
   build` in `ui/` first. `crates/pos-till-logic`, `pos-till-egui`, `pos-till-slint`: shared logic and the two native
   screens.
+- Part III (ch. 14–18) added to `crates/back-office`: migrations 0003–0007; `src/ledger.rs`, `posting.rs`,
+  `inventory.rs`, `reports.rs` (types shared with the web app; `/reports` page), `taxes.rs`. Per chapter in
+  `docs/PLAN-rust.md` §8a.
 - `crates/back-office`: Book 3's server (Axum 0.8, sqlx 0.9 + Postgres, `query!` macros, auth, telemetry) and, from
   ch. 10, its Leptos 0.8 web app (`src/web/`: pages, `Session` context, server functions in `api.rs`). Features:
   `ssr` (default: the server; `cargo test`, CI and `sqlx prepare` use it) and `hydrate` (the browser half, built by
@@ -89,6 +109,10 @@ Screenshots (Book 2): `bash rust/crates/pos-till/screenshots.sh content/rust/des
   for test runs. DB tests are `#[ignore]`d; run with `-- --include-ignored`.
 - The update-signing key in `crates/pos-till/tauri.conf.json` is a demo key whose private half was discarded.
 - `.gitattributes` marks `crates/pos-till/tests/fixtures/**` binary (Windows CRLF broke a signature).
+- Part III sessions: the back office logs to stdout, so take a till token with `new-till-token … | tail -n 1`; a
+  failed session leaves its server on :3000 (`pkill -f 'back-office$'`); `DATABASE_URL` must be set for clippy (the
+  `query!` macros check online) and `cargo sqlx prepare` after any query change. `rust/target` refilled the disk
+  in ch. 17 (53 GB): `rm -rf rust/target` and rebuild.
 - Leptos: a `#[server] fn x` generates a struct named `X`, so `fn me` / `fn product` clash with types `Me` /
   `Product` (hence `who_am_i`, `find_product`, with explicit `endpoint`s). `generate_route_list(App)` renders the
   app outside any request: server functions must use `use_context`, never `expect_context`. Resolver 3 picks old

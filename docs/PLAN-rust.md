@@ -442,6 +442,8 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   for 2307s, Dr 1400 Cr 1010, base = amount net of VAT). Migration 0007 (`withholding_certificates`). The cash
   count deducts certificates. Routes `/v1/tax/{vat-return,percentage-tax,summary-list-of-sales,certificates}`.
   CPA questions 15–17 added to pos-reference.md.
+- **2026-12-17: paused in ch. 19** (session time limit). Draft `rust/book3/ch19/wip/0008_audit.sql` (untested);
+  the plan for `audit.rs`, `books.rs`, routes, tests and the page is in `docs/HANDOFF-rust.md` §1.
 
 ### How a Rust Workshop chapter is built
 
