@@ -182,7 +182,15 @@ pub async fn sign_in(pool: &PgPool, username: &str, password: &str) -> Result<St
     let stored = staff
         .as_ref()
         .map_or(DUMMY.as_str(), |s| s.password_hash.as_str());
-    let matches = password_matches(password, stored);
+    // ANCHOR: blocking
+    // Argon2 is meant to be slow: tens of milliseconds of CPU and 19 MB of memory per check. Run on an async
+    // worker thread, it holds that thread and every request queued on it (chapter 23); on the blocking pool it
+    // holds only itself.
+    let (password, stored) = (password.to_string(), stored.to_string());
+    let matches = tokio::task::spawn_blocking(move || password_matches(&password, &stored))
+        .await
+        .expect("the password check doesn't panic");
+    // ANCHOR_END: blocking
     let Some(staff) = staff.filter(|_| matches) else {
         tracing::warn!(username, "sign-in refused"); // never the password, not even a wrong one
         return Err(ApiError::Unauthorized("wrong username or password".into()));

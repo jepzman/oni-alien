@@ -440,7 +440,7 @@ def build_books(keys, root, url_base, out_root=None, css_href=None, home="../../
             (out / a["page"]).write_text(render_appendix(book, a, css, home), encoding="utf-8")
         img = book_dir(book) / "img"  # screenshots (Book 2): copied as they are
         if img.is_dir():
-            for f in sorted(img.glob("*.png")):
+            for f in sorted([*img.glob("*.png"), *img.glob("*.svg")]):
                 (out / "img").mkdir(exist_ok=True)
                 (out / "img" / f.name).write_bytes(f.read_bytes())
         lab = book_dir(book) / "lab"  # lab files readers download (Handbook 4's appendix C prints the same files)

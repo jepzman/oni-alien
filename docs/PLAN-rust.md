@@ -483,6 +483,13 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   (folder 0700, files 0444: Compose bind-mounts keep host permissions, and owner-only files gave Postgres empty
   passwords), `LoadCredential=` in the unit. figment's test `Jail` sets env for the whole process: never set
   `DATABASE_URL` in it (raced the sqlx tests). Docker build cache hit 39 GB: `docker builder prune -af`.
+- Ch. 23 (load, profiling, tuning): migration `0010_search_index.sql` (pg_trgm GIN on `products.name`), Argon2 check
+  in `auth::sign_in` moved to `spawn_blocking`. Measured by `rust/book3/ch23/measure.sh BEFORE AFTER` (two release
+  binaries built with `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`; 200k seeded products; oha; perf → rustfilt →
+  inferno), not a replayed session: it writes `out/ch23-search.txt`, `out/ch23-storm.txt`, `img/ch23-flamegraph.svg`
+  (build_handbooks now copies SVG images). One run on 4 CPUs: search 47 → 915 req/s; health during a sign-in storm
+  p50 11.9 → 0.2 ms; sign-ins 197 → 137 req/s (said plainly in the text). `book.css`: `img { height: auto; }` (figures
+  with width/height attributes stood 630 px tall on phones).
 
 ### How a Rust Workshop chapter is built
 
