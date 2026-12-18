@@ -2771,8 +2771,7 @@ def handbook_items(books):
     return "\n".join(items)
 
 
-RUST_PLANNED = [  # Series 7 books still to be written (docs/PLAN-rust.md §2)
-    (4, "One Core, Every Screen", "The capstone: tills sync with the server, one workspace, one test suite, one CI pipeline."),
+RUST_PLANNED = [  # Series 7 books not yet outlined in content/rust/ (docs/PLAN-rust.md §2); Book 4 was outlined 2026-12-18
 ]
 
 

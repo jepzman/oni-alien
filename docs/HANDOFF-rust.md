@@ -11,14 +11,16 @@ questions).
 | 1 · Rust from the Ground Up | **complete** (24 chapters, appendices A–E) | `/rust/ground-up/` | `content/rust/ground-up/` |
 | 2 · Rust on the Desktop | **complete** (21 chapters, appendices A–E) | `/rust/desktop/` | `content/rust/desktop/` |
 | 3 · Rust on the Web | **complete** (24 chapters, appendices A–E) | `/rust/web/` | `content/rust/web/` |
-| 4 · One Core, Every Screen | planned (cover on the landing page) | n/a | n/a |
+| 4 · One Core, Every Screen | **outlined** (14 chapters, none written) | `/rust/one-core/` | `content/rust/one-core/` |
 
 Everything is committed, pushed to `main` and deployed (GitHub Pages and the Cloudflare mirror deploy on every push).
 On the last commit all three workflows were green: **Deploy to GitHub Pages**, **Till** (`.github/workflows/till.yml`)
 and **Back office** (`.github/workflows/back-office.yml`).
 
-**Next: Book 4, "One Core, Every Screen"** (a cover on the landing page and a plan in `docs/PLAN-rust.md` §Book 4; no `book.py` yet). Book 3
-was finished on 2026-12-17 with appendices A–C; ask the owner before starting Book 4.
+**Next: Book 4, "One Core, Every Screen", chapter 1.** Outlined 2026-12-18 in `content/rust/one-core/book.py` (14
+chapters, four parts; registered in `RUST_BOOKS`, so `/rust/one-core/` shows the contents). Read `docs/PLAN-rust.md`
+§Book 4 first: the snapshot script needs a book4 mode before ch. 1. The owner asked only for the outline: ask before
+writing chapters.
 
 Part IV in short (ch. 20–24): a distroless image with cargo-chef (`Dockerfile`, `Dockerfile.static` for musl on
 scratch), graceful shutdown, owner and app database roles (`deploy/roles.sql`, migration 0009), `back-office

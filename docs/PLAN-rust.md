@@ -28,7 +28,7 @@ and answers), so the build cost is mostly configuration.
 | 1 | **Rust from the Ground Up** | ~24 | the POS core library (catalogue, cart, Philippine VAT and statutory discounts, payments, stock, a double-entry ledger) and a `pos` command-line tool, tested |
 | 2 | **Rust on the Desktop** | ~21 | the till: a Tauri desktop app with barcode scanning, BIR-format invoices, X and Z readings, an electronic journal and offline sales, packaged for three systems |
 | 3 | **Rust on the Web** | ~24 | the back office: an Axum API and a Leptos web app for products, stores, staff, the general ledger, tax returns data and reports, deployed |
-| 4 | **One Core, Every Screen** | ~11 | the capstone: tills sync with the server, one workspace, one CI pipeline |
+| 4 | **One Core, Every Screen** | 14 | the capstone: tills sync with the server, one workspace, one CI pipeline |
 
 ### Book 1 · Rust from the Ground Up
 
@@ -63,11 +63,33 @@ and answers), so the build cost is mostly configuration.
 
 ### Book 4 · One Core, Every Screen
 
-1 A workspace with a shared core crate · 2 Keeping the core free of I/O (ports and adapters, as in Series 1 Vol. 8) ·
+**Outlined 2026-12-18** in `content/rust/one-core/book.py` (14 chapters, four parts; no chapter written yet). The
+first sketch (11 chapters, below) was reworked against what Books 2 and 3 actually built:
+
+| Part | Chapters |
+| --- | --- |
+| I · One core | 1 Three programs, one workspace · 2 Keeping the core free of I/O (ports and adapters; link Series 1 Vol. 8, `../../inside-app/notes/ports-adapters.html`) · 3 One wire format (a `pos-protocol` crate, golden JSON files, ts-rs for the till's page) |
+| II · Sync | 4 Offline first: the till's outbox · 5 Pulling the catalogue · 6 When the till and the server disagree · 7 The tills in the field (heartbeats, versions, Z readings and the head hash, crash reports with consent) · 8 Electronic invoicing (to verify; simulated endpoint, nothing sent to the BIR) |
+| III · Every screen | 9 One test suite for three front ends · 10 Mobile, briefly (Tauri Android) · 11 A performance budget across targets |
+| IV · One release | 12 Versioning and releases · 13 One CI pipeline · 14 What you built, and what's next |
+| Appendices | A The sync protocol · B From teaching system to a shop's system · C Running the whole system · D Glossary · E Answers |
+
+Why the changes: "Sharing types with TypeScript" is no longer a chapter, because the till has used ts-rs since Book 2
+ch. 4; it is part of ch. 3. "Sync" became four chapters (4–7), because Books 2 and 3 promised several pieces of it:
+sales sync (Book 2 ch. 6, Book 3 ch. 15, which built the receiving side, idempotent by till and invoice number), the
+till's CSP `connect-src` (Book 2 ch. 8), request ids from the till (Book 3 ch. 7), the e-journal's head hash on a
+server (Book 2 ch. 15) and crash reports with consent (Book 2 ch. 20). Releases and CI got a part of their own.
+
+Before ch. 1: `scripts/rust_snapshot.py` needs a book4 mode that snapshots several crates per chapter (the new
+`pos-protocol` and `pos-sync`, the till, the back office, pos-core), and `rust_outputs.py` a matching workspace
+copy. Ch. 8 needs the BIR's e-invoicing rules checked first (RR 11-2025, RR 26-2025 in §4a): CPA/BIR questions go in
+`docs/pos-reference.md`. Ch. 10 needs the Android SDK, which this environment can't download (dl.google.com isn't
+allowed): build it on a GitHub runner, which has the SDK.
+
+The first sketch, kept for reference: 1 A workspace with a shared core crate · 2 Keeping the core free of I/O ·
 3 Sync: offline first on the desktop, online on the web · 4 One test suite for three front ends · 5 Versioning and
 releases · 6 Sharing types with TypeScript (ts-rs / specta) · 7 Mobile, briefly (Tauri mobile) · 8 Performance budget
-across targets · 9 One CI pipeline · 10 Electronic invoicing: sending invoice data to the BIR when it is required · 11 Capstone
-review: what you built, what to do next.
+across targets · 9 One CI pipeline · 10 Electronic invoicing · 11 Capstone review.
 
 ## 3. Shape of a chapter
 
