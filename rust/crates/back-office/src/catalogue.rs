@@ -138,6 +138,10 @@ pub const SAMPLE: [(&str, &str, &str, char); 6] = [
     ("4801000000061", "Ground coffee 250 g", "395", 'V'),
 ];
 
+/// The sample product the till treats as not taking a senior citizen or PWD discount (Book 2's catalogue). Which
+/// goods the laws cover is still to verify (docs/pos-reference.md); the back office records it since Book 4.
+pub const SAMPLE_NOT_DISCOUNTABLE: &str = "4801000000061";
+
 #[cfg(test)]
 mod tests {
     use super::*;

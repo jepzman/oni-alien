@@ -69,6 +69,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let listener = tokio::net::TcpListener::bind(config.addr).await?;
             let address = config.addr;
             tracing::info!(%address, version = env!("CARGO_PKG_VERSION"), "back office listening");
+            // ANCHOR: scheduler
+            // Book 4, chapter 5: scheduled prices reach the back office's own products table once a minute.
+            let scheduler = pool.clone();
+            tokio::spawn(async move {
+                let mut minute = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    minute.tick().await;
+                    if let Err(error) = back_office::db::apply_scheduled_prices(&scheduler).await {
+                        tracing::warn!(?error, "scheduled prices: not applied this time");
+                    }
+                }
+            });
+            // ANCHOR_END: scheduler
             let metrics = Some(back_office::telemetry::init_metrics());
             let state = AppState {
                 pool: pool.clone(),

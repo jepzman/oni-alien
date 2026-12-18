@@ -98,6 +98,33 @@ pub struct Posted {
 }
 // ANCHOR_END: messages
 
+// ANCHOR: catalogue
+/// One product as it is from `from` onwards: added, renamed or repriced (Book 4, chapter 5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export, export_to = "../bindings/"))]
+pub struct CatalogueChange {
+    /// The change's place in the feed: a till asks for the changes after the last one it has.
+    #[cfg_attr(test, ts(type = "number"))]
+    pub seq: i64,
+    pub barcode: String,
+    pub name: String,
+    pub price: String,
+    /// "V", "E" or "Z".
+    pub vat: String,
+    /// Whether a senior citizen or PWD discount may apply.
+    pub discountable: bool,
+    /// When it takes effect, in Philippine time: "2026-12-20 06:00". Often already past.
+    pub from: String,
+}
+
+/// A page of the feed, oldest first. An empty page means the till is up to date.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export, export_to = "../bindings/"))]
+pub struct CatalogueChanges {
+    pub changes: Vec<CatalogueChange>,
+}
+// ANCHOR_END: catalogue
+
 // ANCHOR: amount
 /// An amount as the messages write it: "1234.50", with no thousands separator and no peso sign.
 pub fn amount_text(m: Money) -> String {

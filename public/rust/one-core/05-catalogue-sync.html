@@ -1,0 +1,621 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Pulling the catalogue · One Core, Every Screen</title>
+<meta name="description" content="Prices and products flow the other way: a change feed with a cursor, and prices that take effect at a time.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 4</a> · <a href="index.html">One Core, Every Screen</a></span><span>Part II · Chapter 5</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Sync</p>
+  <p class="chno">5</p>
+  <h1>Pulling the catalogue</h1>
+  <p class="promise">Sales flow from the till to the back office; products and prices flow the other way. This chapter gives the back office a <span class="term">change feed</span>: every product change, numbered in commit order by a database trigger, which a till reads from where it left off with a cursor. Prices can be scheduled ("90 pesos from New Year's Day, 6 a.m."), and the till applies them at that minute from what it pulled days before, with or without a network. Two bugs turned up on the way. One was a rule for changes that arrive out of time order. The other was in the till's cart, where a second cappuccino joined the first at the old price.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Build a change feed with a database trigger and a cursor.</li><li>Explain why sequence numbers need commit order, and get it.</li><li>Schedule changes ahead, so offline clients apply them on time.</li><li>Apply changes in order, and decide what an out-of-time-order change may still change.</li><li>Keep a price the customer was told when the catalogue changes under the cart.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="04-outbox.html">Chapter 4</a>; Book 3's <a href="../web/03-database.html">chapter 3</a> (the catalogue) and <a href="../web/19-audit.html">chapter 19</a> (triggers and advisory locks).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>1 hour: a feed and a puller</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch05/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Until now the till's catalogue was the six sample products it was born with. A manager could change a price in the back office, and the tills would go on charging the old one. They need the change, and they need it the way they need everything: without waiting for the network at the moment it matters.</p>
+
+<h2 class="sec" id="s5-1"><span class="n">5.1</span>A feed with a cursor</h2>
+<p>The back office could push changes to the tills, but it doesn't know where they are or whether they're on, and a push to a till that's off is lost. So the tills <span class="term">pull</span>, every round of <a href="04-outbox.html">chapter 4</a>'s task, and the back office keeps what they pull from: a table with every product as it was added or changed, numbered in order. A till remembers the highest number it has, its <span class="term">cursor</span>, and asks for everything after it.</p>
+<p>A trigger fills the table, so every change is recorded whichever client made it (the API, the web app, someone in <code>psql</code>), in the change's own transaction:</p>
+<p class="code-title"><span>crates/back-office/migrations/0011_catalogue_feed.sql</span><span>from the repository</span></p>
+<pre><code>CREATE TABLE catalogue_changes (
+    seq            BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    barcode        TEXT        NOT NULL REFERENCES products (barcode),
+    name           TEXT        NOT NULL,
+    price_centavos BIGINT      NOT NULL CHECK (price_centavos &gt;= 0),
+    vat            TEXT        NOT NULL CHECK (vat IN (&#x27;V&#x27;, &#x27;E&#x27;, &#x27;Z&#x27;)),
+    discountable   BOOLEAN     NOT NULL,
+    effective_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- false only for a scheduled price that hasn&#x27;t reached the back office&#x27;s own products table yet
+    applied        BOOLEAN     NOT NULL DEFAULT true
+);
+
+-- Today&#x27;s catalogue, as the first changes: a new till&#x27;s first request gets every product.
+INSERT INTO catalogue_changes (barcode, name, price_centavos, vat, discountable)
+SELECT barcode, name, price_centavos, vat, discountable FROM products ORDER BY barcode;
+
+-- Numbers are handed out at insert, but a till sees a change only when its transaction commits: two writers could
+-- commit 10 before 9, and a till that read in between would move its cursor past 9 for good. One writer at a time,
+-- until it commits, keeps commit order and number order the same (as the audit trail does, Book 3 chapter 19).
+CREATE FUNCTION record_catalogue_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(19021);
+    INSERT INTO catalogue_changes (barcode, name, price_centavos, vat, discountable)
+    VALUES (NEW.barcode, NEW.name, NEW.price_centavos, NEW.vat, NEW.discountable);
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER products_feed AFTER INSERT OR UPDATE ON products
+    FOR EACH ROW EXECUTE FUNCTION record_catalogue_change();</code></pre>
+<p>The lock in the trigger is there because of a trap in numbered feeds. Postgres hands out the numbers when rows are inserted, but a reader sees a row only when its transaction commits. Two managers saving at the same moment could get 9 and 10 and commit 10 first; a till reading in between would see 10, set its cursor to 10, and never ask for 9 again. With a transaction-scoped advisory lock, writers to the feed take turns until they commit, so commit order and number order are the same. Book 3's audit trail did the same for its hash chain. Timestamps instead of numbers would be worse: clocks skew, and two changes can share a time.</p>
+<p>The migration also adds a <code>discountable</code> column to the back office's products. The till has always known which products may take a senior citizen or PWD discount; the back office never did, and the feed can't tell a till about a new product without it. The feed itself is a query and an endpoint any till can read:</p>
+<p class="code-title"><span>crates/back-office/src/db.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The catalogue feed (Book 4, chapter 5): the changes after `after`, oldest first, at most `limit` of them. Times</span>
+<span class="c">/// are written in Philippine time, by the zone&#x27;s name: Postgres reads a bare &quot;+08&quot; as POSIX, which means UTC-8.</span>
+<span class="k">pub</span> async <span class="k">fn</span> catalogue_changes(
+    pool: &amp;PgPool,
+    after: i64,
+    limit: i64,
+) -&gt; Result&lt;Vec&lt;CatalogueChange&gt;, Failure&gt; {
+    <span class="k">let</span> rows = sqlx::<span class="m">query!</span>(
+        r#<span class="s">&quot;SELECT seq, barcode, name, price_centavos, vat, discountable,
+                  to_char(effective_at AT TIME ZONE &#x27;Asia/Manila&#x27;, &#x27;YYYY-MM-DD HH24:MI&#x27;) AS &quot;</span><span class="m">from!</span><span class="s">&quot;
+           FROM catalogue_changes WHERE seq &gt; $1 ORDER BY seq LIMIT $2&quot;</span>#,
+        after,
+        limit,
+    )
+    .fetch_all(pool)
+    .await?;
+    <span class="k">Ok</span>(rows
+        .into_iter()
+        .map(|r| CatalogueChange {
+            seq: r.seq,
+            barcode: r.barcode,
+            name: r.name,
+            price: api_amount(Money::centavos(r.price_centavos)),
+            vat: r.vat,
+            discountable: r.discountable,
+            from: r.from,
+        })
+        .collect())
+}</code></pre>
+<p>Times go out as Philippine time, like every time in the messages, and the query names the zone, <code>'Asia/Manila'</code>. The obvious alternative, <code>AT TIME ZONE '+08'</code>, is a trap: Postgres reads a bare offset as POSIX, where the sign is reversed, so <code>'+08'</code> means eight hours <em>west</em> of Greenwich.</p>
+
+<h2 class="sec" id="s5-2"><span class="n">5.2</span>Prices from a time</h2>
+<p>Price changes in a shop are often planned: new prices from the first of the month, at opening. If the back office changed its price at that minute and the tills pulled it afterwards, a till that's offline then, or just between rounds, would sell at the old price. So a scheduled price goes into the feed when it's scheduled, with the time it takes effect, and every till has it days ahead:</p>
+<p class="code-title"><span>crates/back-office/src/db.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A price that takes effect at `from` (Philippine time, &quot;2026-12-20 06:00&quot;). It goes into the feed now, with that</span>
+<span class="c">/// time, so every till has it in advance and applies it on time even if it&#x27;s offline then; the back office&#x27;s own</span>
+<span class="c">/// price changes when `apply_scheduled_prices` finds it due.</span>
+<span class="k">pub</span> async <span class="k">fn</span> schedule_price(
+    pool: &amp;PgPool,
+    barcode: &amp;str,
+    price: &amp;str,
+    from: &amp;str,
+    actor: &amp;str,
+) -&gt; Result&lt;CatalogueChange, Failure&gt; {
+    <span class="k">let</span> price = parse_price(price).map_err(|e| Refused::Invalid(<span class="m">vec!</span>[e]))?;
+    <span class="k">let</span> from: pos_core::DateTime = from.parse().map_err(|_| {
+        Refused::Invalid(<span class="m">vec!</span>[FieldError {
+            field: <span class="s">&quot;from&quot;</span>,
+            message: <span class="m">format!</span>(<span class="s">&quot;{from:?} is not a time like 2026-12-20 06:00&quot;</span>),
+        }])
+    })?;
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">crate</span>::audit::act_as(&amp;<span class="k">mut</span> tx, actor).await?;
+    <span class="c">// the feed&#x27;s writers take turns, as in the trigger (migration 0011)</span>
+    sqlx::query(<span class="s">&quot;SELECT pg_advisory_xact_lock(19021)&quot;</span>)
+        .execute(&amp;<span class="k">mut</span> *tx)
+        .await?;
+    <span class="k">let</span> seq = sqlx::<span class="m">query_scalar!</span>(
+        <span class="s">&quot;INSERT INTO catalogue_changes (barcode, name, price_centavos, vat, discountable, effective_at, applied)
+         SELECT barcode, name, $2, vat, discountable, ($3 || &#x27; Asia/Manila&#x27;)::timestamptz, false
+         FROM products WHERE barcode = $1
+         RETURNING seq&quot;</span>,
+        barcode,
+        price.as_centavos(),
+        from.to_string(),
+    )
+    .fetch_optional(&amp;<span class="k">mut</span> *tx)
+    .await?
+    .ok_or_else(|| Refused::NoSuchProduct(barcode.to_string()))?;
+    tx.commit().await?;
+    <span class="k">let</span> change = catalogue_changes(pool, seq - 1, 1).await?;
+    <span class="k">Ok</span>(change.into_iter().next().expect(<span class="s">&quot;the change just recorded&quot;</span>))
+}
+
+<span class="c">/// Brings the back office&#x27;s own prices up to date with scheduled prices that are now due; run every minute. The</span>
+<span class="c">/// update fires the feed&#x27;s trigger, so the feed gets the price a second time: tills apply it again, and nothing</span>
+<span class="c">/// changes.</span>
+<span class="k">pub</span> async <span class="k">fn</span> apply_scheduled_prices(pool: &amp;PgPool) -&gt; Result&lt;u64, Failure&gt; {
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">crate</span>::audit::act_as(&amp;<span class="k">mut</span> tx, <span class="s">&quot;scheduled price&quot;</span>).await?;
+    <span class="k">let</span> applied = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;WITH due AS (
+             UPDATE catalogue_changes SET applied = true
+             WHERE NOT applied AND effective_at &lt;= now()
+             RETURNING seq, barcode, price_centavos
+         ), latest AS (
+             SELECT DISTINCT ON (barcode) barcode, price_centavos FROM due ORDER BY barcode, seq DESC
+         )
+         UPDATE products p SET price_centavos = latest.price_centavos
+         FROM latest WHERE p.barcode = latest.barcode&quot;</span>,
+    )
+    .execute(&amp;<span class="k">mut</span> *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    <span class="k">Ok</span>(applied)
+}</code></pre>
+<p>The back office's own products table catches up once a minute, from a small task in the server, and its update fires the trigger, so the feed gets the price a second time. That's harmless, because applying a change twice changes nothing.</p>
+<p class="code-title"><span>crates/back-office/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">// Book 4, chapter 5: scheduled prices reach the back office&#x27;s own products table once a minute.</span>
+<span class="k">let</span> scheduler = pool.clone();
+tokio::spawn(async <span class="k">move</span> {
+    <span class="k">let</span> <span class="k">mut</span> minute = tokio::time::interval(std::time::Duration::from_secs(60));
+    <span class="k">loop</span> {
+        minute.tick().await;
+        <span class="k">if</span> <span class="k">let</span> <span class="k">Err</span>(error) = back_office::db::apply_scheduled_prices(&amp;scheduler).await {
+            tracing::<span class="m">warn!</span>(?error, <span class="s">&quot;scheduled prices: not applied this time&quot;</span>);
+        }
+    }
+});</code></pre>
+<p>A database test runs the whole feed against Postgres: the fixture's products, an immediate price, a scheduled one, and the back office's own price staying put until the time comes:</p>
+<p class="code-title"><span>crates/back-office/tests/feed.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[sqlx::test(fixtures(path = &quot;../src/fixtures&quot;, scripts(&quot;staff&quot;, &quot;products&quot;)))]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> every_change_reaches_the_feed_in_order(pool: PgPool) {
+    <span class="k">let</span> all = db::catalogue_changes(&amp;pool, 0, 100).await.unwrap();
+    <span class="m">assert_eq!</span>(
+        all.len(),
+        6,
+        <span class="s">&quot;the fixture&#x27;s six products, as they were added&quot;</span>
+    );
+    <span class="k">let</span> last = all.last().unwrap().seq;
+
+    db::set_price(&amp;pool, <span class="s">&quot;4801000000016&quot;</span>, <span class="s">&quot;160&quot;</span>, <span class="s">&quot;ana&quot;</span>)
+        .await
+        .unwrap();
+    db::schedule_price(&amp;pool, <span class="s">&quot;4801000000030&quot;</span>, <span class="s">&quot;90&quot;</span>, <span class="s">&quot;2030-01-01 06:00&quot;</span>, <span class="s">&quot;ana&quot;</span>)
+        .await
+        .unwrap();
+    <span class="k">let</span> new = db::catalogue_changes(&amp;pool, last, 100).await.unwrap();
+    <span class="k">let</span> seen: Vec&lt;_&gt; = new
+        .iter()
+        .map(|c| (c.barcode.as_str(), c.price.as_str(), c.from.as_str()))
+        .collect();
+    <span class="m">assert_eq!</span>(seen[1], (<span class="s">&quot;4801000000030&quot;</span>, <span class="s">&quot;90.00&quot;</span>, <span class="s">&quot;2030-01-01 06:00&quot;</span>));
+    <span class="m">assert_eq!</span>((seen[0].0, seen[0].1), (<span class="s">&quot;4801000000016&quot;</span>, <span class="s">&quot;160.00&quot;</span>));
+    <span class="m">assert!</span>(new[0].seq &lt; new[1].seq);
+
+    <span class="c">// Not due yet: the back office&#x27;s own price stays until 2030.</span>
+    <span class="m">assert_eq!</span>(db::apply_scheduled_prices(&amp;pool).await.unwrap(), 0);
+    <span class="k">let</span> ensaymada = db::get(&amp;pool, <span class="s">&quot;4801000000030&quot;</span>).await.unwrap().unwrap();
+    <span class="m">assert_eq!</span>(ensaymada.price, <span class="s">&quot;85.00&quot;</span>);
+    <span class="c">// Nothing after the last change: the till is up to date.</span>
+    <span class="m">assert!</span>(
+        db::catalogue_changes(&amp;pool, new[1].seq, 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}</code></pre>
+<h2 class="sec" id="s5-3"><span class="n">5.3</span>Applying changes on time</h2>
+<p>On the till, the rule for applying changes is pure, so it goes in <code>pos-sync</code> next to the outbox's rules. Each change is a product's full state at the time it was recorded; the till keeps each product with the number of the change that last set it:</p>
+<p class="code-title"><span>crates/pos-sync/src/catalogue.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A change as the till keeps it, parsed.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Change {
+    <span class="k">pub</span> seq: i64,
+    <span class="k">pub</span> barcode: String,
+    <span class="k">pub</span> line: Line,
+    <span class="k">pub</span> from: DateTime,
+}
+
+<span class="c">/// A product on the till: its line, and the feed number of the change that last set it (0: never).</span>
+<span class="m">#[derive(Debug, Clone, PartialEq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Item {
+    <span class="k">pub</span> barcode: String,
+    <span class="k">pub</span> line: Line,
+    <span class="k">pub</span> seq: i64,
+}</code></pre>
+<p>Applying is "replace by barcode, in feed order", with one exception that writing the tests turned up. A price scheduled on the 18th for New Year's Day carries the product's name <em>as of the 18th</em>. If the product is renamed on the 19th, the rename is applied at once, and then on New Year's Day the older, scheduled change becomes due, and would bring the old name back. A change that's older than what last set the product can't undo what happened after it was recorded, so it brings only its price:</p>
+<p class="code-title"><span>crates/pos-sync/src/catalogue.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Applies every change due at `now` to `items`, in feed order, and returns the numbers of those it applied.</span>
+<span class="c">/// A change newer than what set a product replaces the product whole; a new barcode goes at the end. A change</span>
+<span class="c">/// *older* than what set the product (a price scheduled before a later rename, say) brings only its price: it</span>
+<span class="c">/// can&#x27;t undo what happened after it was recorded.</span>
+<span class="k">pub</span> <span class="k">fn</span> apply_due(items: &amp;<span class="k">mut</span> Vec&lt;Item&gt;, pending: &amp;[Change], now: DateTime) -&gt; Vec&lt;i64&gt; {
+    <span class="k">let</span> <span class="k">mut</span> due: Vec&lt;&amp;Change&gt; = pending.iter().filter(|c| c.from &lt;= now).collect();
+    due.sort_by_key(|c| c.seq);
+    <span class="k">for</span> change <span class="k">in</span> &amp;due {
+        <span class="k">match</span> items.iter_mut().find(|i| i.barcode == change.barcode) {
+            <span class="k">Some</span>(item) <span class="k">if</span> change.seq &gt; item.seq =&gt; {
+                (item.line, item.seq) = (change.line.clone(), change.seq);
+            }
+            <span class="k">Some</span>(item) =&gt; item.line.unit_price = change.line.unit_price,
+            <span class="k">None</span> =&gt; items.push(Item {
+                barcode: change.barcode.clone(),
+                line: change.line.clone(),
+                seq: change.seq,
+            }),
+        }
+    }
+    due.iter().map(|c| c.seq).collect()
+}</code></pre>
+<p class="code-title"><span>crates/pos-sync/src/catalogue.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> changes_wait_for_their_time() {
+    <span class="k">let</span> <span class="k">mut</span> items = <span class="m">vec!</span>[];
+    <span class="k">let</span> pending = [
+        change(
+            1,
+            <span class="s">&quot;4801000000030&quot;</span>,
+            <span class="s">&quot;Ensaymada, ube&quot;</span>,
+            8_500,
+            <span class="s">&quot;2026-12-15 08:00&quot;</span>,
+        ),
+        change(
+            2,
+            <span class="s">&quot;4801000000030&quot;</span>,
+            <span class="s">&quot;Ensaymada, ube&quot;</span>,
+            9_000,
+            <span class="s">&quot;2026-12-20 06:00&quot;</span>,
+        ),
+    ];
+    <span class="m">assert_eq!</span>(apply_due(&amp;<span class="k">mut</span> items, &amp;pending, at(<span class="s">&quot;2026-12-18 12:00&quot;</span>)), [1]);
+    <span class="m">assert_eq!</span>(shown(&amp;items), [(<span class="s">&quot;Ensaymada, ube&quot;</span>.into(), 8_500)]);
+    <span class="c">// Offline on the 20th: the price still changes on time, from what the till pulled days ago.</span>
+    <span class="m">assert_eq!</span>(
+        apply_due(&amp;<span class="k">mut</span> items, &amp;pending[1..], at(<span class="s">&quot;2026-12-20 06:00&quot;</span>)),
+        [2]
+    );
+    <span class="m">assert_eq!</span>(shown(&amp;items), [(<span class="s">&quot;Ensaymada, ube&quot;</span>.into(), 9_000)]);
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> a_late_scheduled_price_doesnt_undo_a_later_rename() {
+    <span class="k">let</span> <span class="k">mut</span> items = <span class="m">vec!</span>[];
+    <span class="k">let</span> pending = [
+        change(
+            1,
+            <span class="s">&quot;4801000000030&quot;</span>,
+            <span class="s">&quot;Ensaymada, ube&quot;</span>,
+            8_500,
+            <span class="s">&quot;2026-12-15 08:00&quot;</span>,
+        ),
+        change(
+            2,
+            <span class="s">&quot;4801000000030&quot;</span>,
+            <span class="s">&quot;Ensaymada, ube&quot;</span>,
+            9_000,
+            <span class="s">&quot;2027-01-01 06:00&quot;</span>,
+        ), <span class="c">// scheduled on the 18th</span>
+        change(
+            3,
+            <span class="s">&quot;4801000000030&quot;</span>,
+            <span class="s">&quot;Ensaymada, ube (large)&quot;</span>,
+            8_500,
+            <span class="s">&quot;2026-12-19 10:00&quot;</span>,
+        ), <span class="c">// renamed on the 19th</span>
+    ];
+    apply_due(&amp;<span class="k">mut</span> items, &amp;pending, at(<span class="s">&quot;2026-12-19 10:00&quot;</span>));
+    apply_due(&amp;<span class="k">mut</span> items, &amp;pending[1..2], at(<span class="s">&quot;2027-01-01 06:00&quot;</span>));
+    <span class="m">assert_eq!</span>(shown(&amp;items), [(<span class="s">&quot;Ensaymada, ube (large)&quot;</span>.into(), 9_000)]);
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> new_products_join_at_the_end() {
+    <span class="k">let</span> <span class="k">mut</span> items = <span class="m">vec!</span>[];
+    <span class="k">let</span> pending = [
+        change(
+            1,
+            <span class="s">&quot;4801000000016&quot;</span>,
+            <span class="s">&quot;Cappuccino 12 oz&quot;</span>,
+            15_000,
+            <span class="s">&quot;2026-12-15 08:00&quot;</span>,
+        ),
+        change(
+            2,
+            <span class="s">&quot;4801000000078&quot;</span>,
+            <span class="s">&quot;Calamansi juice&quot;</span>,
+            9_500,
+            <span class="s">&quot;2026-12-15 08:00&quot;</span>,
+        ),
+    ];
+    apply_due(&amp;<span class="k">mut</span> items, &amp;pending, at(<span class="s">&quot;2026-12-15 09:00&quot;</span>));
+    <span class="m">assert_eq!</span>(
+        items.iter().map(|i| i.barcode.as_str()).collect::&lt;Vec&lt;_&gt;&gt;(),
+        [<span class="s">&quot;4801000000016&quot;</span>, <span class="s">&quot;4801000000078&quot;</span>]
+    );
+}</code></pre>
+<p>The till's side is <a href="02-pure-core.html">chapter 2</a>'s shell again: a table for the changes it pulled, with the feed's number as its key, so a page fetched twice is harmless; and a method that reads the products and the pending changes, calls <code>apply_due</code>, and writes the result in one transaction:</p>
+<p class="code-title"><span>crates/pos-till/migrations/0006_catalogue_feed.sql</span><span>from the repository</span></p>
+<pre><code>CREATE TABLE catalogue_feed (
+    seq     INTEGER PRIMARY KEY,
+    body    TEXT    NOT NULL,              -- the change as the back office sent it (pos-protocol&#x27;s JSON)
+    applied INTEGER NOT NULL DEFAULT 0 CHECK (applied IN (0, 1))
+);
+-- Which change last set each product: a change older than that brings only its price (pos-sync&#x27;s `apply_due`).
+ALTER TABLE products ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;</code></pre>
+<p class="code-title"><span>crates/pos-till/src/sync.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">impl</span> HttpUplink {
+    <span class="c">/// One page of the catalogue feed, after the change numbered `after`.</span>
+    <span class="k">pub</span> async <span class="k">fn</span> changes(&amp;<span class="k">self</span>, after: i64) -&gt; Result&lt;CatalogueChanges, String&gt; {
+        <span class="k">let</span> s = &amp;<span class="k">self</span>.settings;
+        <span class="k">let</span> response = <span class="k">self</span>
+            .client
+            .get(<span class="m">format!</span>(
+                <span class="s">&quot;{}/v1/catalogue/changes?after={after}&quot;</span>,
+                s.server.trim_end_matches(&#x27;/&#x27;)
+            ))
+            .bearer_auth(&amp;s.token)
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        <span class="k">if</span> response.status() != reqwest::StatusCode::OK {
+            <span class="k">return</span> <span class="k">Err</span>(<span class="m">format!</span>(
+                <span class="s">&quot;the catalogue feed answered {}&quot;</span>,
+                response.status().as_u16()
+            ));
+        }
+        <span class="k">let</span> body = response.text().await.map_err(|e| e.to_string())?;
+        serde_json::from_str(&amp;body).map_err(|e| <span class="m">format!</span>(<span class="s">&quot;the catalogue feed sent {e}&quot;</span>))
+    }
+}
+
+<span class="c">/// Pulls every change after the till&#x27;s cursor, a page at a time, and keeps them; returns how many it got.</span>
+<span class="k">pub</span> async <span class="k">fn</span> pull(store: &amp;Store, uplink: &amp;HttpUplink) -&gt; Result&lt;usize, String&gt; {
+    <span class="k">let</span> <span class="k">mut</span> total = 0;
+    <span class="k">loop</span> {
+        <span class="k">let</span> after = store.catalogue_cursor().await.map_err(|e| e.to_string())?;
+        <span class="k">let</span> page = uplink.changes(after).await?;
+        <span class="k">if</span> page.changes.is_empty() {
+            <span class="k">return</span> <span class="k">Ok</span>(total);
+        }
+        total += page.changes.len();
+        store
+            .record_changes(&amp;page.changes)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+}</code></pre>
+<p>Which clock decides when a price is due? The till's <code>Clock</code> from <a href="02-pure-core.html">chapter 2</a>, the one that dates invoices, because a price is "in effect" for sales, and a sale's time is its invoice's. (<a href="04-outbox.html">Chapter 4</a>'s retries used the machine's clock in seconds instead: those are about elapsed time, not about what the invoice says.) The background task now does both directions in each round, and hands a new catalogue to the till's state and its window:</p>
+<p class="code-title"><span>crates/pos-till/src/sync.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Unix seconds now: retry times are about elapsed time, so they use the machine&#x27;s clock, never the fixed</span>
+<span class="c">/// demonstration clock that dates invoices (chapter 2).</span>
+<span class="k">pub</span> <span class="k">fn</span> unix_now() -&gt; u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+<span class="c">/// A number from 0 to 1 for the backoff&#x27;s jitter: the clock&#x27;s nanoseconds. Enough to spread tills apart; nothing</span>
+<span class="c">/// depends on it being unpredictable.</span>
+<span class="k">pub</span> <span class="k">fn</span> jitter() -&gt; f64 {
+    <span class="k">let</span> nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    f64::from(nanos % 1_000) / 1_000.0
+}
+
+<span class="c">/// Every 10 seconds, for as long as the till runs: drains the outbox, pulls the catalogue&#x27;s changes, and applies</span>
+<span class="c">/// those due by the till&#x27;s clock (chapter 2&#x27;s, which dates invoices: a price takes effect at the time of sale),</span>
+<span class="c">/// handing the new catalogue to `refresh` when it changed.</span>
+<span class="k">pub</span> async <span class="k">fn</span> run(
+    store: Store,
+    <span class="k">mut</span> uplink: HttpUplink,
+    clock: Arc&lt;dyn Clock&gt;,
+    refresh: <span class="k">impl</span> Fn(Vec&lt;(String, Line)&gt;) + Send + &#x27;<span class="k">static</span>,
+) {
+    <span class="k">let</span> <span class="k">mut</span> outbox = store.outbox();
+    <span class="k">loop</span> {
+        <span class="k">let</span> round = pos_sync::drain(&amp;<span class="k">mut</span> outbox, &amp;<span class="k">mut</span> uplink, unix_now(), jitter).await;
+        <span class="k">if</span> round != pos_sync::Round::default() {
+            log::<span class="m">info!</span>(
+                <span class="s">&quot;outbox: {} delivered, {} held, {} to retry&quot;</span>,
+                round.delivered,
+                round.held,
+                round.retrying
+            );
+        }
+        <span class="k">if</span> <span class="k">let</span> <span class="k">Err</span>(error) = pull(&amp;store, &amp;uplink).await {
+            log::<span class="m">debug!</span>(<span class="s">&quot;catalogue: not pulled this time: {error}&quot;</span>); <span class="c">// offline is normal</span>
+        }
+        <span class="k">match</span> store.apply_due_changes(clock.now()).await {
+            <span class="k">Ok</span>(applied) <span class="k">if</span> !applied.is_empty() =&gt; {
+                log::<span class="m">info!</span>(<span class="s">&quot;catalogue: {} change(s) applied&quot;</span>, applied.len());
+                <span class="k">if</span> <span class="k">let</span> <span class="k">Ok</span>(catalogue) = store.catalogue().await {
+                    refresh(catalogue);
+                }
+            }
+            <span class="k">Ok</span>(_) =&gt; {}
+            <span class="k">Err</span>(error) =&gt; log::<span class="m">warn!</span>(<span class="s">&quot;catalogue: changes not applied: {error}&quot;</span>),
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}</code></pre>
+<h2 class="sec" id="s5-4"><span class="n">5.4</span>The price the customer was told</h2>
+<p>When a new catalogue arrives in the middle of a sale, what happens to the cart? The rule is the one a cashier would give: a product already rung up keeps the price it was rung up at, because that's the price the customer was told. <code>Till::set_catalogue</code> replaces the catalogue and leaves the cart alone:</p>
+<p class="code-title"><span>crates/pos-till-logic/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A new catalogue from the back office (Book 4, chapter 5). The cart keeps its lines as they are: a product</span>
+<span class="c">/// already rung up keeps the price it was rung up at, which is the price the customer was told.</span>
+<span class="k">pub</span> <span class="k">fn</span> set_catalogue(&amp;<span class="k">mut</span> <span class="k">self</span>, catalogue: Vec&lt;(String, Line)&gt;) {
+    <span class="k">self</span>.catalogue = catalogue
+        .into_iter()
+        .map(|(barcode, line)| Product { barcode, line })
+        .collect();
+}</code></pre>
+<p>Its test found a bug from Book 2. The test rings up a cappuccino at 150, changes the price to 160, and rings up another. The cart showed one line, two cappuccinos, 300.00: <code>Till::add</code> merged a product into the existing line by name, so the second cup took the old price. Before prices could change during a sale, that was the right thing to do. Now a product merges into a line only when the price matches as well, and the second cup gets a line of its own at 160. The back office needed no change: it already works a sale out from each line's own price, so a sale with the same product at two prices adds up.</p>
+
+<h2 class="sec" id="s5-5"><span class="n">5.5</span>The round trip</h2>
+<p>The session runs the back office and the till's example program from <a href="04-outbox.html">chapter 4</a>, which gained <code>pull</code> and <code>apply</code>. A new till pulls the whole catalogue; a manager raises the cappuccino's price, schedules the ensaymada's for New Year's Day 2030, and adds a product; the till pulls again; then, with the server stopped, the till's clock is moved to just before and just after 6 a.m. on New Year's Day:</p>
+<pre class="output"><code>$ till till.db pull http://127.0.0.1:3000 &quot;$(cat till.token)&quot; now
+pulled 6 change(s); cursor 6
+applied 6 change(s) at now
+  4801000000016  Cappuccino 12 oz        150.00
+  4801000000023  Iced coffee 16 oz       165.00
+  4801000000030  Ensaymada, ube           85.00
+  4801000000047  Pandesal, 10 pcs         50.00
+  4802000000051  Lakatan bananas, kg     120.00
+  4801000000061  Ground coffee 250 g     395.00
+$ curl -s -b ana.cookies -X PUT http://127.0.0.1:3000/v1/products/4801000000016/price -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;price&quot;:&quot;160&quot;}&#x27;; echo
+{&quot;barcode&quot;:&quot;4801000000016&quot;,&quot;name&quot;:&quot;Cappuccino 12 oz&quot;,&quot;price&quot;:&quot;160.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/products/4801000000030/scheduled-prices -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;price&quot;:&quot;90&quot;,&quot;from&quot;:&quot;2030-01-01 06:00&quot;}&#x27; | jq -c &#x27;{seq, name, price, from}&#x27;
+{&quot;seq&quot;:8,&quot;name&quot;:&quot;Ensaymada, ube&quot;,&quot;price&quot;:&quot;90.00&quot;,&quot;from&quot;:&quot;2030-01-01 06:00&quot;}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/products -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;barcode&quot;:&quot;4801000000078&quot;,&quot;name&quot;:&quot;Calamansi juice&quot;,&quot;price&quot;:&quot;95&quot;,&quot;vat&quot;:&quot;V&quot;}&#x27;; echo
+{&quot;barcode&quot;:&quot;4801000000078&quot;,&quot;name&quot;:&quot;Calamansi juice&quot;,&quot;price&quot;:&quot;95.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+$ curl -s http://127.0.0.1:3000/v1/catalogue/changes?after=6 -H &quot;authorization: Bearer $(cat till.token)&quot; | jq -c &#x27;.changes[] | [.seq, .name, .price]&#x27;
+[7,&quot;Cappuccino 12 oz&quot;,&quot;160.00&quot;]
+[8,&quot;Ensaymada, ube&quot;,&quot;90.00&quot;]
+[9,&quot;Calamansi juice&quot;,&quot;95.00&quot;]
+$ till till.db pull http://127.0.0.1:3000 &quot;$(cat till.token)&quot; now
+pulled 3 change(s); cursor 9
+applied 2 change(s) at now
+  4801000000016  Cappuccino 12 oz        160.00
+  4801000000023  Iced coffee 16 oz       165.00
+  4801000000030  Ensaymada, ube           85.00
+  4801000000047  Pandesal, 10 pcs         50.00
+  4802000000051  Lakatan bananas, kg     120.00
+  4801000000061  Ground coffee 250 g     395.00
+  4801000000078  Calamansi juice          95.00
+$ till till.db apply &quot;2030-01-01 05:59&quot;
+applied 0 change(s) at 2030-01-01 05:59
+  4801000000016  Cappuccino 12 oz        160.00
+  4801000000023  Iced coffee 16 oz       165.00
+  4801000000030  Ensaymada, ube           85.00
+  4801000000047  Pandesal, 10 pcs         50.00
+  4802000000051  Lakatan bananas, kg     120.00
+  4801000000061  Ground coffee 250 g     395.00
+  4801000000078  Calamansi juice          95.00
+$ till till.db apply &quot;2030-01-01 06:00&quot;
+applied 1 change(s) at 2030-01-01 06:00
+  4801000000016  Cappuccino 12 oz        160.00
+  4801000000023  Iced coffee 16 oz       165.00
+  4801000000030  Ensaymada, ube           90.00
+  4801000000047  Pandesal, 10 pcs         50.00
+  4802000000051  Lakatan bananas, kg     120.00
+  4801000000061  Ground coffee 250 g     395.00
+  4801000000078  Calamansi juice          95.00</code></pre>
+<p>The first pull brings the six products the back office was seeded with (changes 1 to 6). The second brings three changes, applies two, and keeps the third: the ensaymada stays at 85. At 5:59 a.m. in 2030 nothing is due; at 6:00 the till, with no server to ask, changes the price to 90.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Let clients pull a numbered feed from a cursor, recorded by a trigger and numbered in commit order; send scheduled changes ahead with their effective time so clients apply them on time offline; apply changes in feed order, letting a change older than the product's state bring only what it was scheduled for; and never reprice what's already in the cart.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 5 · A feed and a puller</p>
+<p><strong>You'll</strong> send the catalogue to the tills. <strong>Time:</strong> about 1 hour. The finished code is <code>rust/book4/ch05/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write migration 0011</strong>: the <code>discountable</code> column, the feed table seeded with today's products, the trigger with its lock.</li>
+  <li><strong>Add the feed endpoint and scheduled prices</strong> to the back office, the scheduler task, and the database test.</li>
+  <li><strong>Add <code>CatalogueChange</code></strong> to <code>pos-protocol</code>, with a golden file.</li>
+  <li><strong>Write <code>apply_due</code></strong> in <code>pos-sync</code>, starting from the rename test.</li>
+  <li><strong>Give the till its feed table</strong>, the cursor, <code>pull</code> and <code>apply_due_changes</code>, and refresh the till's state and its window when changes apply.</li>
+  <li><strong>Write the cart test</strong> for a price change mid-sale, watch it fail, and fix <code>Till::add</code>.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Let a manager withdraw a scheduled price before it's due (the feed needs a way to say so). (2) Show the till's next scheduled change on its screen. (3) Measure how long a new till takes to pull a catalogue of 5,000 products, and change the page size if it's too slow.</p>
+
+<h2 class="sec" id="s5-6"><span class="n">5.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 5.1 · Common mistakes with a change feed</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>A "modified since" timestamp as the cursor</td><td>changes at the same instant, or from a skewed clock, are skipped</td><td>a number the database assigns</td></tr>
+<tr><td>Numbers without commit order</td><td>a change committed late is behind a reader's cursor, missed for good</td><td>one writer at a time until commit, or read only settled numbers</td></tr>
+<tr><td>Recording changes in application code</td><td>a change made another way never reaches the tills</td><td>a trigger, in the change's transaction</td></tr>
+<tr><td>Sending a scheduled change when it's due</td><td>offline or slow clients apply it late</td><td>send it ahead, with its time</td></tr>
+<tr><td>Letting a late-due change overwrite everything</td><td>an old name or VAT code comes back</td><td>only what the change was for, when it's older than the product's state</td></tr>
+<tr><td>Repricing the cart</td><td>the customer pays a price they weren't told</td><td>lines keep the price they were rung up at</td></tr>
+<tr><td><code>AT TIME ZONE '+08'</code></td><td>times sixteen hours off: POSIX offsets are reversed</td><td>a zone name: <code>'Asia/Manila'</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum5">
+  <h2 id="sum5">Summary</h2>
+  <ul>
+    <li>The back office records every product change in a numbered feed, by trigger, with an advisory lock that keeps commit order and number order the same; tills pull what's after their cursor.</li>
+    <li>Scheduled prices go into the feed ahead of time with their effective time; the back office's own table catches up once a minute.</li>
+    <li><code>pos-sync</code>'s <code>apply_due</code> applies due changes in feed order; a change older than a product's state brings only its price.</li>
+    <li>The till keeps pulled changes, applies them by its invoice clock, and refreshes its state and window; the cart keeps the prices it was rung up at, which needed a fix to how lines merge.</li>
+    <li>The session showed a new till's first pull, immediate and scheduled changes, and a 2030 price applied offline at exactly 6:00.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Change feed</dt><dd>An ordered, append-only record of changes that readers consume from where they left off.</dd>
+    <dt>Cursor</dt><dd>A reader's position in a feed: the last item it has.</dd>
+    <dt>Pull</dt><dd>The reader asks for changes, as opposed to the source pushing them.</dd>
+    <dt>Effective time</dt><dd>When a change takes effect, which may be later than when it was recorded.</dd>
+    <dt>Commit order</dt><dd>The order in which transactions become visible; not always the order they started or got their numbers.</dd>
+    <dt>Advisory lock</dt><dd>A lock on a number that the application chooses, held here until the transaction ends.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Without the advisory lock, how could a till miss a price change for good? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Two transactions get feed numbers 9 and 10, and 10 commits first. A till pulling then sees 10 but not 9, and moves its cursor to 10; when 9 commits, it's behind the cursor, and no later pull asks for it.</p></details>
+    </li>
+    <li>
+      <p>Why does the till apply a price by its invoice clock and not by the machine's clock? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>"In effect" is about sales: the price a sale gets should be the one in effect at that sale's time, which is the time on its invoice. If a demonstration freezes the invoice clock, prices should follow the same frozen time.</p></details>
+    </li>
+    <li>
+      <p>A manager schedules 90 for New Year's Day, then on the 20th changes the VAT code of the same product from V to E. What does the till show on New Year's Day, and why? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Price 90 with the VAT code E. The VAT change (newer) was applied on the 20th; the scheduled change is older than that, so when it becomes due it brings only its price.</p></details>
+    </li>
+    <li>
+      <p>A shop wants to stop selling a product. How would you add that to the feed without breaking tills that don't know about it yet? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Add an optional field (say <code>"withdrawn": true</code>, default false), which old tills ignore, and keep sending the product's full state; new tills drop withdrawn products from the screen but keep them for refunds and reports. Old tills would go on selling it, so the back office should still accept sales of it, or the shop should update tills before withdrawing products: a versioning question for chapter 12.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em>, the chapter on stream processing, on change data capture.</li>
+    <li>PostgreSQL: <a href="https://www.postgresql.org/docs/16/explicit-locking.html#ADVISORY-LOCKS">advisory locks</a>, and <a href="https://www.postgresql.org/docs/16/datatype-datetime.html#DATATYPE-TIMEZONES">time zones</a>, POSIX offsets included.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="04-outbox.html">4 · Offline first: the till's outbox</a></div>
+  <div><span>Next</span><a href="index.html#ch6">6 · When the till and the server disagree</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 4 · One Core, Every Screen</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

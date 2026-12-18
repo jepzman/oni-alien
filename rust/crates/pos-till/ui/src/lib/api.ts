@@ -39,6 +39,10 @@ export const hardwareInfo = () => invoke<HardwareInfo>("hardware_info");
 export const onPrinter = (handler: (event: PrinterEvent) => void): Promise<UnlistenFn> =>
   listen<PrinterEvent>("printer", (event) => handler(event.payload));
 
+/** Calls `handler` when the back office's catalogue changes reach the till (Book 4, chapter 5). */
+export const onCatalogueChanged = (handler: () => void): Promise<UnlistenFn> =>
+  listen("catalogue-changed", () => handler());
+
 /** A rejected command's error, as the Rust side sent it. */
 export function asCommandError(error: unknown): CommandError {
   if (typeof error === "object" && error !== null && "kind" in error && "message" in error) {

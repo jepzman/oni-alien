@@ -8,7 +8,7 @@ use pos_core::{
     Buyer, BuyerDetails, Discount, DiscountKind, InvoiceDraft, InvoiceSeries, TaxTreatment, Tin,
     VatStatus,
 };
-use pos_protocol::{Posted, Refund, RefundLine, Sale};
+use pos_protocol::{CatalogueChange, CatalogueChanges, Posted, Refund, RefundLine, Sale};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -106,6 +106,38 @@ fn a_refund_and_an_answer() {
         cost_entry: None,
     };
     golden("posted", &posted);
+}
+
+#[test]
+fn a_page_of_the_catalogue_feed() {
+    let change = |seq, barcode: &str, name: &str, price: &str, from: &str| CatalogueChange {
+        seq,
+        barcode: barcode.into(),
+        name: name.into(),
+        price: price.into(),
+        vat: "V".into(),
+        discountable: true,
+        from: from.into(),
+    };
+    let page = CatalogueChanges {
+        changes: vec![
+            change(
+                7,
+                "4801000000016",
+                "Cappuccino 12 oz",
+                "160.00",
+                "2026-12-18 10:15",
+            ),
+            change(
+                8,
+                "4801000000030",
+                "Ensaymada, ube",
+                "90.00",
+                "2026-12-20 06:00",
+            ),
+        ],
+    };
+    golden("catalogue-changes", &page);
 }
 
 /// A message from before a field existed still reads, with the field's default: how optional fields are added.

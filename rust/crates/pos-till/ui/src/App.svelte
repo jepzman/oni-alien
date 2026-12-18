@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import {
-    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onPrinter, removeLine, scan, setQuantity, checkUpdate, crashNotice, installUpdate, verifyJournal, voidInvoice, xReading, zReading,
+    addToCart, asCommandError, catalogue, checkout, clearCart, daySummary, hardwareInfo, onCatalogueChanged, onPrinter, removeLine, scan, setQuantity, checkUpdate, crashNotice, installUpdate, verifyJournal, voidInvoice, xReading, zReading,
     type BuyerInput, type CartView, type CheckoutView, type CommandError, type DaySummary, type HardwareInfo, type JournalCheck, type PrinterEvent, type ProductView, type ReadingView, type UpdateInfo,
   } from "./lib/api";
 
@@ -64,10 +64,12 @@
   // ANCHOR_END: void
   let scanBox: HTMLInputElement;
   let stopListening: (() => void) | undefined;
+  let stopCatalogue: (() => void) | undefined;
 
   // ANCHOR: listen
   onMount(async () => {
     stopListening = await onPrinter((event) => (printer = event)); // Rust pushes; the page just shows it
+    stopCatalogue = await onCatalogueChanged(async () => (products = await catalogue())); // Book 4, chapter 5
     products = await catalogue();
     cart = await clearCart();
     today = await daySummary(); // from the database: survives a restart
@@ -75,7 +77,10 @@
     crashReport = await crashNotice();
     scanBox.focus();
   });
-  onDestroy(() => stopListening?.());
+  onDestroy(() => {
+    stopListening?.();
+    stopCatalogue?.();
+  });
   // ANCHOR_END: listen
 
   // ANCHOR: pay

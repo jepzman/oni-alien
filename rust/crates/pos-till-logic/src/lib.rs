@@ -237,11 +237,11 @@ impl Till {
             .catalogue
             .get(id)
             .ok_or(TillError::UnknownProduct(id))?;
-        match self
-            .cart
-            .iter_mut()
-            .find(|l| l.description == product.line.description)
-        {
+        // The same product at the same price adds to its line. A product whose price changed since it was rung up
+        // starts a new line at the new price (Book 4, chapter 5): the earlier line keeps the price it was rung up at.
+        match self.cart.iter_mut().find(|l| {
+            l.description == product.line.description && l.unit_price == product.line.unit_price
+        }) {
             Some(existing) => existing.quantity += 1,
             None => self.cart.push(product.line.clone()),
         }
@@ -339,6 +339,17 @@ impl Till {
     }
     // ANCHOR_END: numbered
 
+    // ANCHOR: set_catalogue
+    /// A new catalogue from the back office (Book 4, chapter 5). The cart keeps its lines as they are: a product
+    /// already rung up keeps the price it was rung up at, which is the price the customer was told.
+    pub fn set_catalogue(&mut self, catalogue: Vec<(String, Line)>) {
+        self.catalogue = catalogue
+            .into_iter()
+            .map(|(barcode, line)| Product { barcode, line })
+            .collect();
+    }
+    // ANCHOR_END: set_catalogue
+
     // ANCHOR: message
     /// The message the back office receives for an invoice this till issued (Book 4, chapter 3). The invoice's
     /// lines carry the products' names, so the till looks their barcodes up in its own catalogue.
@@ -400,6 +411,27 @@ impl Default for Till {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_price_doesnt_change_a_line_already_rung_up() {
+        let mut till = Till::new();
+        till.add(0).unwrap(); // a cappuccino at 150
+        let mut catalogue: Vec<(String, Line)> = till
+            .catalogue
+            .iter()
+            .map(|p| (p.barcode.clone(), p.line.clone()))
+            .collect();
+        catalogue[0].1.unit_price = pos_core::Money::centavos(16_000);
+        till.set_catalogue(catalogue);
+        till.add(0).unwrap(); // a second one, after the change
+        let prices: Vec<_> = till
+            .cart_view()
+            .lines
+            .iter()
+            .map(|l| l.amount.clone())
+            .collect();
+        assert_eq!(prices, ["150.00", "160.00"]);
+    }
 
     #[test]
     fn a_sale_message_names_the_products_by_barcode() {

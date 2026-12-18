@@ -1,7 +1,9 @@
 //! The till's database: SQLite through sqlx (Book 1, chapter 19), in the app's data folder.
 //! Holds the catalogue, every sale and its receipt, and so the next invoice number.
 use pos_core::sample::line;
-use pos_core::{Invoice, Line, Money, TaxTreatment};
+use pos_core::{DateTime, Invoice, Line, Money, TaxTreatment};
+use pos_protocol::CatalogueChange;
+use pos_sync::catalogue::{Change, Item, apply_due};
 
 use crate::journal::{self, Check};
 use crate::readings::{self, Closed, Reading, ReadingKind, Sold};
@@ -11,6 +13,7 @@ use sqlx::sqlite::{
 use sqlx::{FromRow, Row, Transaction};
 
 // ANCHOR: open
+#[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
 }
@@ -45,7 +48,10 @@ impl Store {
         for (position, (barcode, name, price, treatment, discountable)) in
             rows.into_iter().enumerate()
         {
-            sqlx::query("INSERT INTO products VALUES (?, ?, ?, ?, ?, ?)")
+            sqlx::query(
+                "INSERT INTO products (barcode, name, price_centavos, treatment, discountable, position)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
                 .bind(barcode)
                 .bind(name)
                 .bind(price)
@@ -75,13 +81,7 @@ impl Store {
         Ok(rows
             .into_iter()
             .map(|r| {
-                let treatment = match r.treatment.as_str() {
-                    "E" => TaxTreatment::Exempt,
-                    "Z" => TaxTreatment::ZeroRated,
-                    _ => TaxTreatment::Vatable,
-                };
-                let mut product = line(&r.name, 1, "0", treatment, r.discountable);
-                product.unit_price = Money::centavos(r.price_centavos);
+                let product = product_line(r.name, r.price_centavos, r.treatment, r.discountable);
                 (r.barcode, product)
             })
             .collect())
@@ -184,6 +184,83 @@ impl Store {
         }
     }
 
+    // ANCHOR: feed
+    /// The till's place in the back office's catalogue feed: the highest change it has (Book 4, chapter 5).
+    pub async fn catalogue_cursor(&self) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM catalogue_feed")
+            .fetch_one(&self.pool)
+            .await
+    }
+
+    /// Keeps changes pulled from the feed; one already kept is ignored, so a page fetched twice is harmless.
+    pub async fn record_changes(&self, changes: &[CatalogueChange]) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        for change in changes {
+            sqlx::query("INSERT OR IGNORE INTO catalogue_feed (seq, body) VALUES (?, ?)")
+                .bind(change.seq)
+                .bind(serde_json::to_string(change).expect("a change serializes"))
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await
+    }
+
+    /// Applies the kept changes that are due at `now` to the products, in one transaction, and returns their
+    /// numbers. The rules are pos-sync's; this reads the rows and writes the result.
+    pub async fn apply_due_changes(&self, now: DateTime) -> Result<Vec<i64>, sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = sqlx::query("SELECT barcode, name, price_centavos, treatment, discountable, seq FROM products ORDER BY position")
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut items: Vec<Item> = rows
+            .iter()
+            .map(|r| Item {
+                barcode: r.get(0),
+                line: product_line(r.get(1), r.get(2), r.get(3), r.get(4)),
+                seq: r.get(5),
+            })
+            .collect();
+        let bodies: Vec<String> =
+            sqlx::query_scalar("SELECT body FROM catalogue_feed WHERE applied = 0 ORDER BY seq")
+                .fetch_all(&mut *tx)
+                .await?;
+        let pending: Vec<Change> = bodies
+            .iter()
+            .filter_map(|body| serde_json::from_str::<CatalogueChange>(body).ok())
+            .filter_map(|c| {
+                Change::from_message(&c)
+                    .map_err(|e| log::warn!("catalogue: {e}"))
+                    .ok()
+            })
+            .collect();
+        let applied = apply_due(&mut items, &pending, now);
+        for (position, item) in items.iter().enumerate() {
+            let l = &item.line;
+            sqlx::query(
+                "INSERT OR REPLACE INTO products (barcode, name, price_centavos, treatment, discountable, position, seq)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&item.barcode)
+            .bind(&l.description)
+            .bind(l.unit_price.as_centavos())
+            .bind(treatment_code(l.treatment))
+            .bind(l.discountable)
+            .bind(position as i64)
+            .bind(item.seq)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for seq in &applied {
+            sqlx::query("UPDATE catalogue_feed SET applied = 1 WHERE seq = ?")
+                .bind(seq)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(applied)
+    }
+    // ANCHOR_END: feed
+
     /// For demonstrations (examples/outbox.rs): a delivered sale waits again, as if its answer had been lost.
     pub async fn outbox_forget(&self, number: u64) -> Result<(), sqlx::Error> {
         sqlx::query(
@@ -259,6 +336,26 @@ impl Store {
         })
     }
     // ANCHOR_END: summary
+}
+
+/// A product row as a line of one.
+fn product_line(name: String, price_centavos: i64, treatment: String, discountable: bool) -> Line {
+    let treatment = match treatment.as_str() {
+        "E" => TaxTreatment::Exempt,
+        "Z" => TaxTreatment::ZeroRated,
+        _ => TaxTreatment::Vatable,
+    };
+    let mut product = line(&name, 1, "0", treatment, discountable);
+    product.unit_price = Money::centavos(price_centavos);
+    product
+}
+
+fn treatment_code(t: TaxTreatment) -> &'static str {
+    match t {
+        TaxTreatment::Vatable => "V",
+        TaxTreatment::Exempt => "E",
+        TaxTreatment::ZeroRated => "Z",
+    }
 }
 
 // ANCHOR: period

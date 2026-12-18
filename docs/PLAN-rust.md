@@ -579,6 +579,21 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `#[expect]` with a reason) — without it HTTPS panicked. `examples/outbox.rs` drives store + logic + uplink for the
   session (sell / send / status / forget / tamper). Session `outbox.sh`: back office on Postgres DB
   `back_office_b4ch04`, offline sales, delivery, a lost answer (200), a tampered sale held (422).
+- **Book 4, ch. 5** (2026-12-18, "Pulling the catalogue"). back-office migration `0011_catalogue_feed.sql`: products
+  get `discountable` (ground coffee false; seed and fixture too, `catalogue::SAMPLE_NOT_DISCOUNTABLE`), table
+  `catalogue_changes` (seq identity, full product state, `effective_at`, `applied`), seeded from products, filled by
+  an AFTER INSERT/UPDATE trigger taking `pg_advisory_xact_lock(19021)` (commit order = seq order; schedule_price takes
+  it too). `db::{catalogue_changes, schedule_price, apply_scheduled_prices}` (times as 'Asia/Manila', never '+08');
+  routes `GET /v1/catalogue/changes?after=N` (100 a page) and `POST /v1/products/{barcode}/scheduled-prices`; main
+  spawns a once-a-minute scheduler; `tests/feed.rs`. pos-protocol: `CatalogueChange`, `CatalogueChanges` + golden.
+  pos-sync `catalogue::{Change, Item, apply_due}` (feed order; a change older than the item's seq brings only its
+  price). pos-till migration `0006` (`catalogue_feed`, products.seq), `Store::{catalogue_cursor, record_changes,
+  apply_due_changes}` (Store is Clone), `sync::pull`, `HttpUplink::changes`; `sync::run(store, uplink, clock,
+  refresh)` drains, pulls, applies by the invoice Clock, refreshes `Till` and emits "catalogue-changed" (page
+  reloads its buttons). pos-till-logic `Till::set_catalogue`; `Till::add` now merges only same name AND price
+  (Book 2 merged by name: a 2nd cup after a price change took the old price). Example gains `pull … now` and
+  `apply TIME`. Session `catalogue.sh` (DB `back_office_b4ch05`): first pull of 6, price/schedule/new product, pull
+  of 3 applying 2, offline apply at 2030-01-01 05:59 (0) and 06:00 (1). Disk filled again: `rm -rf rust/target`.
 
 ### How a Rust Workshop chapter is built
 

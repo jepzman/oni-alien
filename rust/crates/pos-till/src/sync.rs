@@ -2,7 +2,14 @@
 //! the SQLite outbox and HTTP, and the background task that drains one into the other.
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use std::sync::Arc;
+
+use pos_core::Line;
+use pos_protocol::CatalogueChanges;
 use pos_sync::{Kind, Message, Outbox, Reply, Uplink};
+use pos_till_logic::clock::Clock;
+
+use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use sqlx::sqlite::SqlitePool;
@@ -177,6 +184,50 @@ impl Uplink for HttpUplink {
 }
 // ANCHOR_END: http
 
+// ANCHOR: pull
+impl HttpUplink {
+    /// One page of the catalogue feed, after the change numbered `after`.
+    pub async fn changes(&self, after: i64) -> Result<CatalogueChanges, String> {
+        let s = &self.settings;
+        let response = self
+            .client
+            .get(format!(
+                "{}/v1/catalogue/changes?after={after}",
+                s.server.trim_end_matches('/')
+            ))
+            .bearer_auth(&s.token)
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(format!(
+                "the catalogue feed answered {}",
+                response.status().as_u16()
+            ));
+        }
+        let body = response.text().await.map_err(|e| e.to_string())?;
+        serde_json::from_str(&body).map_err(|e| format!("the catalogue feed sent {e}"))
+    }
+}
+
+/// Pulls every change after the till's cursor, a page at a time, and keeps them; returns how many it got.
+pub async fn pull(store: &Store, uplink: &HttpUplink) -> Result<usize, String> {
+    let mut total = 0;
+    loop {
+        let after = store.catalogue_cursor().await.map_err(|e| e.to_string())?;
+        let page = uplink.changes(after).await?;
+        if page.changes.is_empty() {
+            return Ok(total);
+        }
+        total += page.changes.len();
+        store
+            .record_changes(&page.changes)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+}
+// ANCHOR_END: pull
+
 // ANCHOR: task
 /// Unix seconds now: retry times are about elapsed time, so they use the machine's clock, never the fixed
 /// demonstration clock that dates invoices (chapter 2).
@@ -195,8 +246,16 @@ pub fn jitter() -> f64 {
     f64::from(nanos % 1_000) / 1_000.0
 }
 
-/// Drains the outbox every 10 seconds, for as long as the till runs.
-pub async fn run(mut outbox: SqliteOutbox, mut uplink: HttpUplink) {
+/// Every 10 seconds, for as long as the till runs: drains the outbox, pulls the catalogue's changes, and applies
+/// those due by the till's clock (chapter 2's, which dates invoices: a price takes effect at the time of sale),
+/// handing the new catalogue to `refresh` when it changed.
+pub async fn run(
+    store: Store,
+    mut uplink: HttpUplink,
+    clock: Arc<dyn Clock>,
+    refresh: impl Fn(Vec<(String, Line)>) + Send + 'static,
+) {
+    let mut outbox = store.outbox();
     loop {
         let round = pos_sync::drain(&mut outbox, &mut uplink, unix_now(), jitter).await;
         if round != pos_sync::Round::default() {
@@ -206,6 +265,19 @@ pub async fn run(mut outbox: SqliteOutbox, mut uplink: HttpUplink) {
                 round.held,
                 round.retrying
             );
+        }
+        if let Err(error) = pull(&store, &uplink).await {
+            log::debug!("catalogue: not pulled this time: {error}"); // offline is normal
+        }
+        match store.apply_due_changes(clock.now()).await {
+            Ok(applied) if !applied.is_empty() => {
+                log::info!("catalogue: {} change(s) applied", applied.len());
+                if let Ok(catalogue) = store.catalogue().await {
+                    refresh(catalogue);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => log::warn!("catalogue: changes not applied: {error}"),
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }

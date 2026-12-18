@@ -601,7 +601,7 @@ pub fn run() {
                 Ok::<_, sqlx::Error>((store, catalogue, next))
             })?;
             app.manage(Mutex::new(Till::from_parts(catalogue, next)));
-            let outbox = store.outbox();
+            let sync_store = store.clone();
             app.manage(store);
             // Settings live in the config folder; the printer they name becomes managed state too.
             let settings = Settings::load(&app.path().app_config_dir()?.join("settings.json"));
@@ -612,7 +612,23 @@ pub fn run() {
             match settings.sync.clone() {
                 Some(sync) => {
                     log::info!("sending sales to {}", sync.server);
-                    tauri::async_runtime::spawn(sync::run(outbox, sync::HttpUplink::new(sync)));
+                    let handle = app.handle().clone();
+                    // A new catalogue goes to the till's state, and the page is told to reload its buttons.
+                    let refresh = move |catalogue| {
+                        handle
+                            .state::<Mutex<Till>>()
+                            .lock()
+                            .expect("till state poisoned")
+                            .set_catalogue(catalogue);
+                        let _ = handle.emit("catalogue-changed", ());
+                    };
+                    let clock = app.state::<TillClock>().0.clone();
+                    tauri::async_runtime::spawn(sync::run(
+                        sync_store,
+                        sync::HttpUplink::new(sync),
+                        clock,
+                        refresh,
+                    ));
                 }
                 None => log::info!("no \"sync\" in settings.json: sales stay in the outbox"),
             }

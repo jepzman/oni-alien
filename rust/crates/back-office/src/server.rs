@@ -41,6 +41,9 @@ pub fn app(state: AppState) -> Router {
         .route("/products", get(list_products).post(add_product))
         .route("/products/{barcode}", get(get_product))
         .route("/products/{barcode}/price", put(set_price))
+        // Book 4, chapter 5: the tills' catalogue feed, and prices scheduled ahead.
+        .route("/products/{barcode}/scheduled-prices", post(schedule_price))
+        .route("/catalogue/changes", get(catalogue_changes))
         .route("/sign-in", post(sign_in))
         .route("/sign-out", post(sign_out))
         .route("/me", get(me))
@@ -235,6 +238,49 @@ async fn add_product(
 pub struct NewPrice {
     price: String,
 }
+
+// ANCHOR: feed_handlers
+/// `?after=41`: the changes after the 41st, oldest first, 100 at a time. Anyone signed in, and every till.
+#[derive(Debug, Deserialize)]
+pub struct FeedQuery {
+    #[serde(default)]
+    after: i64,
+}
+
+async fn catalogue_changes(
+    _caller: Caller,
+    State(state): State<AppState>,
+    Query(query): Query<FeedQuery>,
+) -> Answer<Json<pos_protocol::CatalogueChanges>> {
+    let changes = db::catalogue_changes(&state.pool, query.after, 100).await?;
+    Ok(Json(pos_protocol::CatalogueChanges { changes }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScheduledPrice {
+    price: String,
+    from: String,
+}
+
+/// A price from a later time: 201 with the feed entry the tills will receive.
+async fn schedule_price(
+    caller: Caller,
+    State(state): State<AppState>,
+    Path(barcode): Path<String>,
+    AppJson(body): AppJson<ScheduledPrice>,
+) -> Answer<(StatusCode, Json<pos_protocol::CatalogueChange>)> {
+    caller.require(Role::Manager)?;
+    let change = db::schedule_price(
+        &state.pool,
+        &barcode,
+        &body.price,
+        &body.from,
+        &caller.name(),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(change)))
+}
+// ANCHOR_END: feed_handlers
 
 async fn set_price(
     caller: Caller,

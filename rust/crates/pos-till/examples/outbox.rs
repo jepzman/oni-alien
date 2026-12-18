@@ -4,11 +4,14 @@
 //!     cargo run -p pos-till --example outbox -- till.db send http://127.0.0.1:3000 "$(cat till.token)"
 //!     cargo run -p pos-till --example outbox -- till.db status
 //! `forget N` marks a delivered sale as waiting again, as if the back office's answer had been lost; `tamper N`
-//! changes a waiting sale's amount, as a bug would.
+//! changes a waiting sale's amount, as a bug would. Chapter 5 adds the catalogue's direction:
+//!     ... till.db pull http://127.0.0.1:3000 "$(cat till.token)" "2026-12-18 12:00"   (pull, then apply what's due)
+//!     ... till.db apply "2030-01-01 06:00"                                         (apply what's due, offline)
 use pos_core::sample::at;
 use pos_sync::drain;
 use pos_till_lib::store::Store;
 use pos_till_lib::sync::{self, HttpUplink, SyncSettings};
+use pos_till_lib::till::clock::philippine_time;
 use pos_till_lib::till::{BuyerInput, Till};
 
 #[tokio::main(flavor = "current_thread")]
@@ -55,6 +58,22 @@ async fn main() {
             println!("{round:?}");
         }
         ["status"] => {}
+        ["pull", server, token, now] => {
+            let settings = SyncSettings {
+                server: server.into(),
+                name: "till-1".into(),
+                token: token.into(),
+            };
+            let pulled = sync::pull(&store, &HttpUplink::new(settings))
+                .await
+                .expect("the feed");
+            println!(
+                "pulled {pulled} change(s); cursor {}",
+                store.catalogue_cursor().await.unwrap()
+            );
+            return apply(&store, now).await;
+        }
+        ["apply", now] => return apply(&store, now).await,
         ["forget", n] => store
             .outbox_forget(n.parse().unwrap())
             .await
@@ -70,5 +89,22 @@ async fn main() {
         .expect("the outbox")
     {
         println!("  {line}");
+    }
+}
+
+/// Applies the changes due at `now` ("now": the machine's time in the Philippines) and shows the catalogue.
+async fn apply(store: &Store, now: &str) {
+    let at = match now {
+        "now" => philippine_time(std::time::SystemTime::now()),
+        text => text.parse().expect("a time like 2030-01-01 06:00"),
+    };
+    let applied = store.apply_due_changes(at).await.expect("applied");
+    println!("applied {} change(s) at {now}", applied.len());
+    for (barcode, line) in store.catalogue().await.expect("the catalogue") {
+        println!(
+            "  {barcode}  {:<22} {:>7}",
+            line.description,
+            line.unit_price.to_string()
+        );
     }
 }

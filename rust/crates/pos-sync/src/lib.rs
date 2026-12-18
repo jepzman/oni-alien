@@ -2,7 +2,9 @@
 //! so a recorded sale is always a sale to send; a background task then drains the outbox: it sends what is due, in
 //! order, and decides from each answer whether the message is delivered, must be tried again later, or must wait for
 //! a person. Those decisions are here, without I/O: the outbox's storage and the network are ports (chapter 2),
-//! implemented by the till with SQLite and HTTP, and in the tests by fakes.
+//! implemented by the till with SQLite and HTTP, and in the tests by fakes. The `catalogue` module is the other
+//! direction (chapter 5): the back office's product changes, applied by the till when they take effect.
+pub mod catalogue;
 pub mod policy;
 
 pub use policy::{Verdict, backoff, verdict};
