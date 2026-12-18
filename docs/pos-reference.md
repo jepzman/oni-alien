@@ -133,6 +133,11 @@ the answer and the date here; then set the row's status to **confirmed (CPA, dat
     submitted, and for how long (five years after EOPT?) must they be kept? Is an audit trail with a hash chain, as
     built here, enough for the BIR's requirements on computerized books? (Book 3 ch. 19)
 
+19. A POS whose database was restored from a backup can issue an invoice number a second time. What must the
+    taxpayer do: report it to the BIR (how, how soon), cancel or reissue one of the invoices, and how are both sales
+    recorded in the books and the Z readings? Does a gap in the numbers the back office received (a sale held by the
+    till) need anything beyond the till's own records? (Book 4 ch. 6)
+
 ## 5. Sources read (2026-12-15)
 
 The BIR's own pages and the PwC and tax-centre summaries could not be opened from the build session (network

@@ -184,6 +184,22 @@ impl Store {
         }
     }
 
+    // ANCHOR: resolve
+    /// A person has dealt with a held message (Book 4, chapter 6): it's kept, with their note, and stops waiting
+    /// for someone. Refuses a message that isn't held: delivered and waiting ones aren't anyone's to resolve.
+    pub async fn resolve_held(&self, number: u64, note: &str) -> Result<bool, sqlx::Error> {
+        let updated = sqlx::query(
+            "UPDATE outbox SET resolved_at = datetime('now'), resolution = ?
+             WHERE number = ? AND held_at IS NOT NULL AND resolved_at IS NULL",
+        )
+        .bind(note)
+        .bind(number as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+    // ANCHOR_END: resolve
+
     // ANCHOR: feed
     /// The till's place in the back office's catalogue feed: the highest change it has (Book 4, chapter 5).
     pub async fn catalogue_cursor(&self) -> Result<i64, sqlx::Error> {

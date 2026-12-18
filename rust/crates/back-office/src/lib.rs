@@ -29,6 +29,8 @@ pub mod ledger;
 #[cfg(feature = "ssr")]
 pub mod posting;
 #[cfg(feature = "ssr")]
+pub mod review;
+#[cfg(feature = "ssr")]
 mod server;
 #[cfg(feature = "ssr")]
 pub mod taxes;

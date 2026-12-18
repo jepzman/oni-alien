@@ -7,6 +7,8 @@
 //! changes a waiting sale's amount, as a bug would. Chapter 5 adds the catalogue's direction:
 //!     ... till.db pull http://127.0.0.1:3000 "$(cat till.token)" "2026-12-18 12:00"   (pull, then apply what's due)
 //!     ... till.db apply "2030-01-01 06:00"                                         (apply what's due, offline)
+//! Chapter 6: `sell N "2031-01-01 09:00"` dates the sales as a till with a wrong clock would; `resolve N "note"`
+//! records a person's decision about a held sale.
 use pos_core::sample::at;
 use pos_sync::drain;
 use pos_till_lib::store::Store;
@@ -22,7 +24,9 @@ async fn main() {
         .await
         .expect("the till's database");
     match args[1..] {
-        ["sell", n] => {
+        ["sell", n] | ["sell", n, _] => {
+            // an optional time for every sale, as from a till whose clock is wrong (chapter 6)
+            let fixed: Option<pos_core::DateTime> = args.get(3).map(|t| t.parse().expect("a time"));
             for i in 0..n.parse::<usize>().expect("a number of sales") {
                 let catalogue = store.catalogue().await.expect("the catalogue");
                 let next = store.next_invoice_number(1_024).await.expect("a number");
@@ -33,7 +37,7 @@ async fn main() {
                 let (invoice, view) = till
                     .checkout_numbered(
                         sale.number(),
-                        at(9, 42 + i as u8),
+                        fixed.unwrap_or(at(9, 42 + i as u8)),
                         &BuyerInput::default(),
                         32,
                     )
@@ -74,6 +78,20 @@ async fn main() {
             return apply(&store, now).await;
         }
         ["apply", now] => return apply(&store, now).await,
+        ["resolve", n, note] => {
+            let done = store
+                .resolve_held(n.parse().unwrap(), note)
+                .await
+                .expect("updated");
+            println!(
+                "{}",
+                if done {
+                    "resolved"
+                } else {
+                    "not held: nothing to resolve"
+                }
+            );
+        }
         ["forget", n] => store
             .outbox_forget(n.parse().unwrap())
             .await

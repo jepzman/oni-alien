@@ -1,0 +1,165 @@
+<!-- The Rust Workshop · Book 4 · One Core, Every Screen · Chapter 6. Body only.
+     Code: rust/book4/ch06/snapshot (back-office: migration 0012 refused_documents, src/review.rs, server.rs refused()
+     and review handlers, tests/review.rs; pos-sync src/review.rs gaps; pos-till: migration 0007, Store::resolve_held,
+     example's `sell N TIME` and `resolve`) · outputs: rust/book4/ch06/session/review.sh -->
+<header class="opener">
+  <p class="eyebrow">Part II · Sync</p>
+  <p class="chno">6</p>
+  <h1>When the till and the server disagree</h1>
+  <p class="promise">Two programs that keep their own records will sometimes disagree. A till restored from yesterday's backup issues an invoice number the back office already has, with different contents. A till's clock runs years ahead. A bug sends a total that doesn't add up, and the back office is left with a hole in the till's numbering. Some of this can be decided by rules, but much of it can't, and the system's job is to notice, keep everything, decide only what's safe to decide, and put the rest in front of a person. This chapter writes down who decides what. The back office keeps every refused document and builds a review list of gaps, future-dated sales and refusals, and a person's decision is recorded on both sides.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Decide, case by case, what a program may settle and what must wait for a person.</li><li>Keep refused data where people will see it, without letting it into the books.</li><li>Find gaps in a numbered series, and know what a gap can mean.</li><li>Treat a client's clock as evidence, not as truth.</li><li>Record a person's decision so the next person can read it.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch4">Chapter 4</a> (held messages); Book 2's <a href="../desktop/13-serial-numbers.html">chapter 13</a> (numbers without gaps) and Book 3's <a href="../web/15-posting.html">chapter 15</a> (the 409 for a different invoice).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>45 minutes: a review list</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch06/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Distributed systems texts talk about conflict resolution as if it were an algorithm: last writer wins, merge the two, pick the higher version. For a shop's sales, almost none of that applies. An invoice is a legal document the customer already holds. Neither program may change it, renumber it or drop it to make the records agree. What the programs can do is refuse what they can't accept, keep it anyway, and make sure a person finds out.</p>
+
+<h2 class="sec" id="s6-1"><span class="n">6.1</span>Who decides what</h2>
+<p>The rules so far, and the ones this chapter adds, fit in one table. Read the last column first: it's the one that decides how much code each case needs.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 6.1 · Disagreements between a till and the back office</caption>
+<thead><tr><th>Case</th><th>Noticed by</th><th>Decided by</th><th>Chapter</th></tr></thead>
+<tbody>
+<tr><td>The same sale sent twice</td><td>back office (same till, number and contents)</td><td>the program: 200, posted once</td><td>Book 3, 15</td></tr>
+<tr><td>A total that doesn't add up</td><td>back office, by working the sale out again</td><td>the program refuses (422); a person fixes the cause</td><td>Book 3, 15</td></tr>
+<tr><td>A different sale under a used number</td><td>back office (same till and number, other contents)</td><td>the program refuses (409); <strong>a person</strong> decides what happened</td><td>Book 3, 15; here</td></tr>
+<tr><td>A price changed while a sale was open</td><td>the till</td><td>the program: the line keeps the price it was rung up at</td><td><a href="#ch5">5</a></td></tr>
+<tr><td>A missing number in what was received</td><td>back office, comparing numbers</td><td><strong>a person</strong>: it's a held sale, an unsent one or a lost one</td><td>here</td></tr>
+<tr><td>A sale dated in the future</td><td>back office, against its own clock</td><td>the program accepts it; <strong>a person</strong> fixes the till's clock</td><td>here</td></tr>
+</tbody>
+</table>
+</div>
+<p>The 409 deserves its sentence. When the back office gets invoice 1026 from a till that already sent a different 1026, it can't tell which is "right": both may be real sales with real receipts. A rule that kept the first, or the second, would put a sale out of the books silently. So it refuses the second, which keeps the books consistent, and this chapter makes sure the refusal doesn't stay in a till's outbox where nobody looks.</p>
+<div class="box box-warn">
+<p class="label">To verify</p>
+<p>What a shop must do when a POS issues an invoice number twice, or when the back office is missing one (report it to the BIR, cancel one of the invoices, how to record both sales) is a compliance question this book doesn't answer. It's question 19 for the CPA in <code>docs/pos-reference.md</code>. The system's part is to make sure it's noticed, and to keep both documents.</p>
+</div>
+
+<h2 class="sec" id="s6-2"><span class="n">6.2</span>Keeping what was refused</h2>
+<p><a href="#ch4">Chapter 4</a>'s till holds a refused message in its outbox, which is safe but local. Someone at the back office, where the books are kept, should see it too. So the back office keeps every document it refuses for what it says (409 and 422; a 401 is about the till's token, not the document), in a table of its own, never in the books:</p>
+{{listing rust/crates/back-office/migrations/0012_review.sql#refused@book4-ch06}}
+<p>The refusal is recorded after the posting's transaction has rolled back, in a task of its own, so the till gets its answer at once and a failure to record it can't change that answer:</p>
+{{listing rust/crates/back-office/src/server.rs#refused@book4-ch06}}
+<p>This is <span class="term">quarantine</span>: data that can't go where it belongs is kept apart, intact, with why it was refused, until a person decides. Deleting it would be easier, and would lose a real sale.</p>
+
+<h2 class="sec" id="s6-3"><span class="n">6.3</span>Gaps and clocks</h2>
+<p>A till numbers its invoices without gaps (Book 2, <a href="../desktop/13-serial-numbers.html">chapter 13</a>), so a gap in what the back office received has a meaning: a sale still in the till's outbox, held there, or lost with the till's disk. Finding gaps is a pure function, in <code>pos-sync</code> beside the other sync rules:</p>
+{{listing rust/crates/pos-sync/src/review.rs#gaps@book4-ch06}}
+<p>A gap isn't always a problem; a till that's been offline since noon has one until it reconnects. That's why the review list shows gaps instead of raising alarms, and a person, who knows that Counter 2 had no network this afternoon, reads it.</p>
+<p>Clocks are the other kind of evidence. Each sale carries the till's time, which is the time on the customer's invoice. The back office never refuses a sale for its time: the invoice exists, with that date on it. A sale dated in the past is normal (it waited in an outbox); a sale dated in the future means the till's clock is ahead, which makes its invoices' dates wrong, and someone should fix it. The review list compares each sale's time with the back office's clock, with five minutes' grace:</p>
+{{listing rust/crates/back-office/src/review.rs#review@book4-ch06}}
+<p>One more decision is in that code: resolving takes a note, and refuses an empty one. "Resolved" by itself tells the next person nothing; "re-rung as 1028" or "posted by hand, reported to the accountant" is the record a shop needs when someone asks about this in a year.</p>
+<p>A database test covers the whole list with sales made by the till's own code: a gap, a sale from 2031, a refusal, and its resolution, which may happen only once:</p>
+{{listing rust/crates/back-office/tests/review.rs#review_test@book4-ch06}}
+
+<h2 class="sec" id="s6-4"><span class="n">6.4</span>Closing the loop on the till</h2>
+<p>On the till, a held message waits for someone. When the matter is dealt with, it should stop waiting, and still be there, with what was decided:</p>
+{{listing rust/crates/pos-till/src/store.rs#resolve@book4-ch06}}
+<p>Resolving doesn't resend anything. If the problem was elsewhere and the same message would now be accepted, retrying is the answer; if the message itself was wrong, sending it again changes nothing, and the till must produce a correct document, which, for an invoice already issued, is a question for the accountant, not for code.</p>
+
+<h2 class="sec" id="s6-5"><span class="n">6.5</span>A bad morning</h2>
+<p>The session acts out a morning that goes wrong. A till sells two sales, and its database is copied ("last night's backup"). It sells a third, invoice 1026, and sends all three. Then its disk is replaced and the backup restored: the till's last invoice is 1025 again. It sells a new 1026, a sale whose clock says 2031, one sale a bug corrupts (1028) and one more, and sends everything. Then the manager reads the review list, resolves the duplicate, and the till records the decision too:</p>
+{{output ch06-review}}
+<p>The restored till resent 1024 and 1025, which it believed unsent: 200, already posted, nothing doubled. The second 1026 was refused with 409 and held; 1027, dated 2031, was accepted and flagged; 1028 was refused and left a gap; 1029 went through. The review list put all of it in one place, with the back office's own reasons. After the manager's note, the duplicate is off the list, and the gap and its refusal stay until someone deals with them.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Let programs decide only what has one right answer (a repeat, a price already rung up); refuse what doesn't, keep it apart with the reason, and show people gaps, clocks and refusals in one list, where a decision needs a note and is kept on both sides.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 6 · A review list</p>
+<p><strong>You'll</strong> make disagreements visible and give them an owner. <strong>Time:</strong> about 45 minutes. The finished code is <code>rust/book4/ch06/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>gaps</code></strong> in <code>pos-sync</code>, with the property that received and missing numbers cover the range.</li>
+  <li><strong>Add <code>refused_documents</code></strong> and record 409s and 422s from the sale and refund endpoints, after the refusal.</li>
+  <li><strong>Write the review list and <code>resolve</code></strong>, with the database test, and the two endpoints for managers.</li>
+  <li><strong>Let the till resolve a held message</strong> with a note.</li>
+  <li><strong>Act out the bad morning</strong> with a backup copy of the till's database.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) A review page in the back office's web app, built like Book 3's <a href="../web/12-forms.html">chapter 12</a> forms. (2) A "held" panel on the till's screen, with the back office's reason and the resolve button. (3) Show both documents side by side for a 409: the one posted and the one refused.</p>
+
+<h2 class="sec" id="s6-6"><span class="n">6.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 6.2 · Common mistakes with disagreements</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Last writer wins, for documents</td><td>a real sale disappears from the books</td><td>refuse, keep, show a person</td></tr>
+<tr><td>Refusing and forgetting</td><td>the refusal lives in one till's outbox, unseen</td><td>keep refused documents where the books are</td></tr>
+<tr><td>Recording the refusal in the refused transaction</td><td>it rolls back with the posting</td><td>a separate write, after the answer</td></tr>
+<tr><td>Rejecting sales for their time</td><td>issued invoices refused; the till retries or holds forever</td><td>accept, flag the clock</td></tr>
+<tr><td>Alarming on every gap</td><td>alarms for every offline till, soon ignored</td><td>a list a person reads with what they know</td></tr>
+<tr><td>Resolving without a note</td><td>nobody can say later what was decided</td><td>a required note, and who wrote it</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum6">
+  <h2 id="sum6">Summary</h2>
+  <ul>
+    <li>A table of disagreements says which a program decides (repeats, prices in the cart) and which wait for a person (a reused number, a gap, a wrong clock).</li>
+    <li>The back office keeps every document it refuses for what it says, outside the books, recorded after the refusal.</li>
+    <li>A pure <code>gaps</code> finds missing invoice numbers; sales dated more than five minutes ahead flag a till's clock; neither changes the books.</li>
+    <li>Resolving needs a note, is recorded on the back office and on the till, and resends nothing.</li>
+    <li>The session's restored till produced a 409, a future sale and a gap, all in one review list; what to do about a reused number is a CPA question.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Conflict</dt><dd>Two records of the same thing that disagree, such as two different invoices under one number.</dd>
+    <dt>Quarantine</dt><dd>Keeping data that can't be accepted apart and intact, with the reason, until someone decides.</dd>
+    <dt>Gap</dt><dd>A number missing from a series that should have none.</dd>
+    <dt>Clock skew</dt><dd>The difference between two machines' clocks.</dd>
+    <dt>Review list</dt><dd>The things a person must look at, gathered in one place, each with what's known about it.</dd>
+    <dt>Resolution</dt><dd>A person's recorded decision about a quarantined item, with who and why.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why doesn't the back office keep the newer of two invoices numbered 1026? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Both can be real sales with receipts in customers' hands; "newer" says nothing about which is valid. Keeping one would drop the other from the books without anyone knowing. Refusing the second keeps the books consistent, and keeping it in quarantine makes sure a person decides.</p></details>
+    </li>
+    <li>
+      <p>Why is the refusal recorded in a separate task, after the answer? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The posting's transaction rolled back when the sale was refused, so anything written in it is gone. A separate write after the refusal survives, and running it in the background means the till's answer doesn't wait for it, nor change if it fails.</p></details>
+    </li>
+    <li>
+      <p>Counter 2 shows a gap from 1310 to 1342 at 3 p.m. Which question do you ask first, and what would each answer mean? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Is Counter 2 online? If not, the sales are in its outbox and will arrive: nothing to do. If it is, look at its outbox: held sales are refused ones (they're in the review list too); waiting ones with errors point to its token or network; if the till doesn't have them at all, they were lost, which is a matter for the accountant and question 19.</p></details>
+    </li>
+    <li>
+      <p>Should the till refuse to sell when its clock is more than a day off from the back office's? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Not by refusing to sell: a till that stops is worse, and it may not have a network to compare with. It could warn the cashier and the back office (chapter 7's heartbeats carry the till's clock), and a manager can fix it. If the shop wants a hard rule, it belongs in the shop's procedure, decided with the accountant, since invoice dates have legal weight.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Pat Helland, <a href="https://queue.acm.org/detail.cfm?id=2884038">Immutability changes everything</a>, on records that are never changed, only added to.</li>
+    <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em>, on conflict resolution and why "last write wins" loses data.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch5">5 · Pulling the catalogue</a></div>
+  <div><span>Next</span><a href="#ch7">7 · The tills in the field</a></div>
+</nav>

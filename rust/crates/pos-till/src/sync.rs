@@ -111,7 +111,8 @@ pub async fn describe(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT kind, number, attempts,
                 CASE WHEN delivered_at IS NOT NULL THEN 'delivered (' || answer || ')'
-                     WHEN held_at IS NOT NULL THEN 'held: ' || answer
+                     WHEN resolved_at IS NOT NULL THEN 'resolved: ' || resolution
+                     WHEN held_at IS NOT NULL THEN 'held: ' || substr(answer, 1, 3)
                      ELSE 'waiting' || COALESCE(': ' || last_error, '') END
          FROM outbox ORDER BY id",
     )

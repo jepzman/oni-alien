@@ -54,7 +54,7 @@ BOOK = dict(
                   "change feeds · cursors · effective dates · the price at the time of sale · build step"),
                  (6, "conflicts", "When the till and the server disagree",
                   "Clock skew, a different sale under a used number, gaps in serials: what each side decides, and what waits for a person.",
-                  "clocks · conflict rules · quarantine · gap detection · a review screen · build step"),
+                  "clocks · conflict rules · quarantine · gap detection · a review list · build step"),
                  (7, "field", "The tills in the field",
                   "The back office watches its tills: versions, last contact, Z readings and the e-journal's head hash, and crash reports sent only with consent.",
                   "heartbeats · versions in the field · head hashes off the machine · consent · build step"),

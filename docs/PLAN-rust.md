@@ -594,6 +594,16 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   (Book 2 merged by name: a 2nd cup after a price change took the old price). Example gains `pull … now` and
   `apply TIME`. Session `catalogue.sh` (DB `back_office_b4ch05`): first pull of 6, price/schedule/new product, pull
   of 3 applying 2, offline apply at 2030-01-01 05:59 (0) and 06:00 (1). Disk filled again: `rm -rf rust/target`.
+- **Book 4, ch. 6** (2026-12-18, "When the till and the server disagree"). pos-sync `review::gaps` (+ proptest).
+  back-office migration `0012_review.sql` (`refused_documents`, never deleted, resolved with a note), `src/review.rs`
+  (`record_refusal`, `review`: per till gaps, sales more than 5 min ahead by `document::jsonb->>'at'`, unresolved
+  refusals; `resolve` needs a note, once), server: `refused()` records 409/422 from /sales and /refunds in a spawned
+  task after the rollback; `GET /v1/review`, `POST /v1/review/{id}/resolve` (managers); `tests/review.rs`;
+  back-office depends on pos-sync (optional, ssr only). pos-till migration `0007` (outbox resolved_at, resolution),
+  `Store::resolve_held`; example `sell N TIME`, `resolve N NOTE`. Session `review.sh` (DB `back_office_b4ch06`): a
+  restored till (cp of till.db) reissues 1026 (409, held), a 2031 sale (flagged), a tampered 1028 (422, gap), then
+  resolve on both sides. CPA question 19 (reused numbers after a restore; gaps). book.py topic "a review screen" became
+  "a review list" (the screen is a stretch goal).
 
 ### How a Rust Workshop chapter is built
 

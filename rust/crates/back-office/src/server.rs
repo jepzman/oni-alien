@@ -3,7 +3,8 @@
 //! browser build of the crate leaves it out.
 use crate::auth::{self, Caller, Role, SESSION_COOKIE};
 use crate::{
-    audit, books, catalogue, db, errors, inventory, ledger, posting, reports, taxes, telemetry,
+    audit, books, catalogue, db, errors, inventory, ledger, posting, reports, review, taxes,
+    telemetry,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -44,6 +45,9 @@ pub fn app(state: AppState) -> Router {
         // Book 4, chapter 5: the tills' catalogue feed, and prices scheduled ahead.
         .route("/products/{barcode}/scheduled-prices", post(schedule_price))
         .route("/catalogue/changes", get(catalogue_changes))
+        // Book 4, chapter 6: what a person should look at, and their decisions.
+        .route("/review", get(review))
+        .route("/review/{id}/resolve", post(resolve))
         .route("/sign-in", post(sign_in))
         .route("/sign-out", post(sign_out))
         .route("/me", get(me))
@@ -406,6 +410,80 @@ fn till_name(caller: &Caller) -> Result<&str, ApiError> {
     }
 }
 
+// ANCHOR: refused
+/// A till's document the back office refused because of what it says (409, 422): kept for the review list as
+/// well (Book 4, chapter 6). In the background, so the till gets its answer at once; a failure to keep it is logged.
+fn refused(
+    state: &AppState,
+    till: &str,
+    kind: &'static str,
+    number: u64,
+    body: &str,
+    failure: db::Failure,
+) -> ApiError {
+    let error = ApiError::from(failure);
+    let status = error.status().as_u16();
+    if matches!(status, 409 | 422) {
+        let (pool, till, body, problem) = (
+            state.pool.clone(),
+            till.to_string(),
+            body.to_string(),
+            error.detail(),
+        );
+        tokio::spawn(async move {
+            if let Err(e) =
+                review::record_refusal(&pool, &till, kind, number, &body, status, &problem).await
+            {
+                tracing::error!(
+                    ?e,
+                    till,
+                    kind,
+                    number,
+                    "a refused document wasn't kept for review"
+                );
+            }
+        });
+    }
+    error
+}
+// ANCHOR_END: refused
+
+// ANCHOR: review_handlers
+async fn review(
+    caller: Caller,
+    State(state): State<AppState>,
+) -> Answer<Json<Vec<review::TillReview>>> {
+    caller.require(Role::Manager)?;
+    Ok(Json(review::review(&state.pool).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Resolution {
+    note: String,
+}
+
+async fn resolve(
+    caller: Caller,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    AppJson(body): AppJson<Resolution>,
+) -> Answer<StatusCode> {
+    caller.require(Role::Manager)?;
+    if body.note.trim().is_empty() {
+        return Err(ApiError::Invalid(vec![catalogue::FieldError {
+            field: "note",
+            message: "say what was decided".into(),
+        }]));
+    }
+    match review::resolve(&state.pool, id, &body.note, &caller.name()).await? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(ApiError::NotFound(format!(
+            "there is no unresolved refusal {id}"
+        ))),
+    }
+}
+// ANCHOR_END: review_handlers
+
 /// 201 when this request posted the document, 200 when it had been posted already.
 fn created(posting: posting::Posting) -> (StatusCode, Json<pos_protocol::Posted>) {
     let status = if posting.new {
@@ -422,7 +500,13 @@ async fn post_sale(
     AppJson(sale): AppJson<posting::Sale>,
 ) -> Answer<(StatusCode, Json<pos_protocol::Posted>)> {
     let till = till_name(&caller)?;
-    let posting = posting::post_sale(&state.pool, till, sale).await?;
+    let (number, body) = (
+        sale.invoice,
+        serde_json::to_string(&sale).expect("a sale serializes"),
+    );
+    let posting = posting::post_sale(&state.pool, till, sale)
+        .await
+        .map_err(|failure| refused(&state, till, "sale", number, &body, failure))?;
     tracing::info!(
         till,
         invoice = posting.posted.number,
@@ -439,7 +523,13 @@ async fn post_refund(
     AppJson(refund): AppJson<posting::Refund>,
 ) -> Answer<(StatusCode, Json<pos_protocol::Posted>)> {
     let till = till_name(&caller)?;
-    let posting = posting::post_refund(&state.pool, till, refund).await?;
+    let (number, body) = (
+        refund.memo,
+        serde_json::to_string(&refund).expect("a refund serializes"),
+    );
+    let posting = posting::post_refund(&state.pool, till, refund)
+        .await
+        .map_err(|failure| refused(&state, till, "refund", number, &body, failure))?;
     tracing::info!(
         till,
         memo = posting.posted.number,
