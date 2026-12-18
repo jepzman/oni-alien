@@ -110,6 +110,8 @@ Screenshots (Book 2): `bash rust/crates/pos-till/screenshots.sh content/rust/des
 - GitHub's Actions cache is 10 GB per repository, shared by every workflow. The Back office image job's Docker layers
   (`type=gha,mode=max`, Book 3 ch. 24) can evict the Pages workflow's PDF cache when `Cargo.lock` changes; a cold
   render of every PDF takes ~27 min, so the PDF step's timeout is 50 min (it was 30, and timed out on 2026-12-18).
+- The Pages artifact is ~1.3 GB (over GitHub's 1 GB guidance); `deploy-pages` sometimes needs more than its default
+  10 minutes, so `pages.yml` gives it 30. If it still times out, re-run the deploy job, or shrink the site.
 - macOS runners are sometimes unavailable ("not acquired by Runner"): re-run with
   `gh api -X POST repos/jepzman/oni-alien/actions/runs/<id>/rerun-failed-jobs`.
 - sqlx: with `DATABASE_URL` set at build time the macros check online (an empty DB fails); use `SQLX_OFFLINE=true`
