@@ -348,10 +348,10 @@ pub async fn run(
     refresh: impl Fn(Vec<(String, Line)>) + Send + 'static,
 ) {
     let mut outbox = store.outbox();
-    let mut round: u64 = 0;
+    let mut tick: u64 = 0;
     loop {
         // Book 4, chapter 7: a heartbeat, and any crash reports the shop agreed to send, about once a minute.
-        if round % 6 == 0 {
+        if tick.is_multiple_of(6) {
             if let Err(error) = send_heartbeat(&store, &uplink, clock.now()).await {
                 log::debug!("heartbeat: not sent: {error}");
             }
@@ -382,7 +382,7 @@ pub async fn run(
             Err(error) => log::warn!("catalogue: changes not applied: {error}"),
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
-        round = round.wrapping_add(1);
+        tick = tick.wrapping_add(1);
     }
 }
 // ANCHOR_END: task
