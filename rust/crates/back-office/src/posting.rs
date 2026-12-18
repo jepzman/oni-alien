@@ -247,6 +247,8 @@ pub async fn post_sale(pool: &PgPool, till: &str, sale: Sale) -> Result<Posting,
     // Chapter 16: the cost of what was sold leaves inventory, in the same transaction.
     let cost_entry =
         crate::inventory::issue_for_sale(&mut tx, till, sale.invoice, at.date, &sale.lines).await?;
+    // Book 4, chapter 8: the sale's e-invoice, in the same transaction too.
+    crate::einvoice::enqueue(&mut tx, till, &sale, &b).await?;
     tx.commit().await?;
     Ok(Posting {
         posted: Posted {

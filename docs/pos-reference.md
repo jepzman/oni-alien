@@ -138,6 +138,13 @@ the answer and the date here; then set the row's status to **confirmed (CPA, dat
     recorded in the books and the Z readings? Does a gap in the numbers the back office received (a sale held by the
     till) need anything beyond the till's own records? (Book 4 ch. 6)
 
+20. Electronic invoicing (RR 11-2025 as amended by RR 26-2025; Book 4 ch. 8). Secondary sources (2026-12-18) say: the
+    first groups must issue e-invoices by 31 December 2026; POS users follow later, once the BIR's system can receive
+    their data, under rules not yet issued; a Permit to Issue, then EIS certification within six months, and a
+    Permit to Transmit before live data; JSON through the EIS API within three calendar days of the invoice; payloads
+    signed as JWS (reportedly RS256), encryption unclear. Which of this applies to a small VAT-registered shop with
+    POS tills, from when, and what exactly are the schema, signing keys and certificates, and the transmission limit?
+
 ## 5. Sources read (2026-12-15)
 
 The BIR's own pages and the PwC and tax-centre summaries could not be opened from the build session (network

@@ -3447,22 +3447,496 @@ crash-2026-12-18-10-40.txt.sent</code></pre>
 
 
 </article>
+<article class="sheet chapter" id="chapter-08-e-invoicing">
+<header class="opener">
+  <p class="eyebrow">Part II · Sync</p>
+  <p class="chno">8</p>
+  <h1>Electronic invoicing</h1>
+  <p class="promise">The Philippines is moving invoicing online: under RR 11-2025, sellers will send their invoices' data to the BIR's Electronic Invoicing System (EIS) through an API, signed, within days of each sale. For POS users the date isn't set yet, and the technical rules this book could find come from secondary sources. So this chapter builds everything up to the point of sending, against a stand-in. Every posted sale gets an e-invoice in an outbox, in the posting's own transaction. A background task signs each one as a JWS and sends it with <a href="#chapter-04-outbox">chapter 4</a>'s rules, and a simulated receiver checks the signature and acknowledges. Nothing goes to the BIR, and every BIR-specific detail is marked "to verify".</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Build toward a regulation that isn't final, keeping what's certain apart from what isn't.</li><li>Decide which part of a system should talk to a government service.</li><li>Sign a message as a compact JWS, and verify one.</li><li>Reuse a tested set of rules (the outbox's) with new adapters.</li><li>Keep a signing key out of the code, the image and the logs.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#chapter-03-protocol">Chapter 3</a> and <a href="#chapter-04-outbox">chapter 4</a>; Book 2's <a href="../desktop/16-registration.html">chapter 16</a>, which listed e-invoicing for Book 4; Book 3's <a href="../web/22-config.html">chapter 22</a> (secrets).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>1 hour: an e-invoice outbox, signed</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch08/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Every earlier chapter's tax facts were checked, or marked, against the BIR's own texts. This one starts from less. On 18 December 2026 the regulations' broad lines were public, but the EIS's technical specification wasn't something this book could read. What it found came from consultants' and vendors' summaries. That isn't a reason to wait. It's a reason to build the part that doesn't depend on the details, and to make the parts that do easy to change.</p>
+
+<h2 class="sec" id="s8-1"><span class="n">8.1</span>What is known, and what isn't</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 8.1 · E-invoicing in the Philippines, as secondary sources describe it on 18 December 2026</caption>
+<thead><tr><th>Point</th><th>What the sources say</th><th>Status</th></tr></thead>
+<tbody>
+<tr><td>The rule</td><td>RR 11-2025: covered sellers issue e-invoices and send their data to the BIR's EIS</td><td>to verify</td></tr>
+<tr><td>When</td><td>RR 26-2025: 31 December 2026 for the first groups; POS users later, once the BIR's system can receive their data</td><td>to verify; no date for POS users</td></tr>
+<tr><td>Permits</td><td>a Permit to Issue, then EIS certification of the software within six months; a Permit to Transmit before live data</td><td>to verify</td></tr>
+<tr><td>How fast</td><td>within three calendar days of the invoice</td><td>to verify</td></tr>
+<tr><td>Format</td><td>JSON, through the EIS API, following the BIR's schema</td><td>schema not seen</td></tr>
+<tr><td>Signing</td><td>JWS, reportedly RS256 (RSA with SHA-256), with keys tied to certification</td><td>to verify</td></tr>
+<tr><td>Encryption</td><td>mentioned by one source only</td><td>unclear</td></tr>
+</tbody>
+</table>
+</div>
+<p>Two things follow for the code. First, the shape of the work is settled whatever the details: every sale becomes a structured record, signed, sent through an API with retries, acknowledged, within days. That's <a href="#chapter-04-outbox">chapter 4</a>'s outbox again, and it can be built now. Second, the details live in a few places: the payload's fields, the signature's algorithm, the endpoint. Each is kept in one function or one setting, so the day the specification is available, the change is small and obvious.</p>
+<div class="box box-warn">
+<p class="label">To verify</p>
+<p>Everything in table 8.1 is question 20 for the CPA in <code>docs/pos-reference.md</code>. The payload below is this book's shape, not the BIR's schema; the signature uses Ed25519, not RS256; and the receiver is a simulator. A shop must not treat this code as e-invoicing compliance.</p>
+</div>
+
+<h2 class="sec" id="s8-2"><span class="n">8.2</span>Who sends</h2>
+<p>The till issues the invoice, so it could send the e-invoice too. It shouldn't. Each till would need its own certified key and its own permits, and would send from a shop's patchy internet. The back office already receives every sale, checks it, and posts it once. It's one system to certify, one key to protect, and one place to retry from, on a server with a reliable connection. So the e-invoice is written where the sale is posted, in the same transaction, which makes it impossible to post a sale without its e-invoice:</p>
+<p class="code-title"><span>crates/back-office/migrations/0014_einvoice.sql</span><span>from the repository</span></p>
+<pre><code>CREATE TABLE einvoice_outbox (
+    id           BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    till         TEXT        NOT NULL,
+    invoice_no   BIGINT      NOT NULL,
+    body         TEXT        NOT NULL,          -- the e-invoice&#x27;s JSON, signed when it&#x27;s sent
+    attempts     INTEGER     NOT NULL DEFAULT 0,
+    due_at       BIGINT      NOT NULL DEFAULT 0, -- Unix seconds
+    last_error   TEXT,
+    delivered_at TIMESTAMPTZ,
+    held_at      TIMESTAMPTZ,
+    answer       TEXT,                           -- the receiving system&#x27;s acknowledgement, or its refusal
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (till, invoice_no)
+);</code></pre>
+<p class="code-title"><span>crates/back-office/src/einvoice.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The e-invoice for a sale the back office has just worked out again (`b` is its own breakdown, not the till&#x27;s).</span>
+<span class="k">pub</span> <span class="k">fn</span> payload(seller_tin: &amp;str, till: &amp;str, sale: &amp;Sale, b: &amp;Breakdown) -&gt; EInvoice {
+    EInvoice {
+        seller_tin: seller_tin.into(),
+        till: till.into(),
+        invoice: sale.invoice,
+        issued_at: sale.at.clone(),
+        buyer: sale.buyer.clone(),
+        lines: sale.lines.clone(),
+        vatable_sales: amount_text(b.vatable_sales),
+        vat: amount_text(b.vat_amount),
+        vat_exempt_sales: amount_text(b.vat_exempt_sales),
+        zero_rated_sales: amount_text(b.zero_rated_sales),
+        discount: amount_text(b.less_vat + b.less_discount),
+        amount_due: amount_text(b.amount_due),
+    }
+}
+
+<span class="c">/// Puts a sale&#x27;s e-invoice in the outbox, inside the transaction that posts the sale.</span>
+<span class="k">pub</span> async <span class="k">fn</span> enqueue(
+    tx: &amp;<span class="k">mut</span> Transaction&lt;&#x27;_, Postgres&gt;,
+    till: &amp;str,
+    sale: &amp;Sale,
+    b: &amp;Breakdown,
+) -&gt; Result&lt;(), Failure&gt; {
+    <span class="k">let</span> seller = pos_core::sample::shop(pos_core::VatStatus::VatRegistered).seller;
+    <span class="k">let</span> body = serde_json::to_string(&amp;payload(&amp;seller.tin.to_string(), till, sale, b))
+        .expect(<span class="s">&quot;an e-invoice serializes&quot;</span>);
+    sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO einvoice_outbox (till, invoice_no, body) VALUES ($1, $2, $3)&quot;</span>,
+        till,
+        sale.invoice <span class="k">as</span> i64,
+        body
+    )
+    .execute(&amp;<span class="k">mut</span> **tx)
+    .await?;
+    <span class="k">Ok</span>(())
+}</code></pre>
+<p>The figures come from the back office's own breakdown of the sale, the one it worked out again with <code>pos-core</code> (Book 3, <a href="../web/15-posting.html">chapter 15</a>), not from the till's claim. The payload's type lives in <code>pos-protocol</code>, next to the other messages, with a golden file:</p>
+<p class="code-title"><span>crates/pos-protocol/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// One invoice as the back office reports it for electronic invoicing (Book 4, chapter 8). This is this book&#x27;s</span>
+<span class="c">/// shape, built from what the BIR&#x27;s e-invoicing guidance describes (seller, buyer, lines, the VAT breakdown and the</span>
+<span class="c">/// total): **not** the BIR&#x27;s schema, which a certified system must follow exactly and which is still to verify.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="m">#[cfg_attr(test, derive(ts_rs::TS), ts(export, export_to = &quot;../bindings/&quot;))]</span>
+<span class="k">pub</span> <span class="k">struct</span> EInvoice {
+    <span class="k">pub</span> seller_tin: String,
+    <span class="k">pub</span> till: String,
+    <span class="m">#[cfg_attr(test, ts(type = &quot;number&quot;))]</span>
+    <span class="k">pub</span> invoice: u64,
+    <span class="k">pub</span> issued_at: String,
+    <span class="m">#[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+    <span class="m">#[cfg_attr(test, ts(optional))]</span>
+    <span class="k">pub</span> buyer: Option&lt;SaleBuyer&gt;,
+    <span class="k">pub</span> lines: Vec&lt;SaleLine&gt;,
+    <span class="k">pub</span> vatable_sales: String,
+    <span class="k">pub</span> vat: String,
+    <span class="k">pub</span> vat_exempt_sales: String,
+    <span class="k">pub</span> zero_rated_sales: String,
+    <span class="k">pub</span> discount: String,
+    <span class="k">pub</span> amount_due: String,
+}</code></pre>
+<h2 class="sec" id="s8-3"><span class="n">8.3</span>Signing</h2>
+<p>A signature proves who sent a message and that it wasn't changed on the way. A <span class="term">JWS</span> (JSON Web Signature, RFC 7515) in its compact form is three parts joined by dots: a header naming the algorithm, the payload, and the signature over the first two, each encoded as base64url. Here is all of it:</p>
+<p class="code-title"><span>crates/back-office/src/einvoice.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A JWS in compact form, `header.payload.signature`, each part base64url without padding, the signature over</span>
+<span class="c">/// `header.payload`. Ed25519 (&quot;EdDSA&quot;) here; the BIR&#x27;s system is reported to expect RS256 (RSA with SHA-256) and</span>
+<span class="c">/// keys under its certification, which is to verify: only this function and its key would change.</span>
+<span class="k">pub</span> <span class="k">fn</span> sign(payload: &amp;[u8], key: &amp;SigningKey) -&gt; String {
+    <span class="k">let</span> header = B64.encode(br#<span class="s">&quot;{&quot;</span>alg<span class="s">&quot;:&quot;</span>EdDSA<span class="s">&quot;,&quot;</span>typ<span class="s">&quot;:&quot;</span>JOSE<span class="s">&quot;}&quot;</span>#);
+    <span class="k">let</span> signing_input = <span class="m">format!</span>(<span class="s">&quot;{header}.{}&quot;</span>, B64.encode(payload));
+    <span class="k">let</span> signature = key.sign(signing_input.as_bytes());
+    <span class="m">format!</span>(<span class="s">&quot;{signing_input}.{}&quot;</span>, B64.encode(signature.to_bytes()))
+}
+
+<span class="c">/// The payload of a compact JWS whose signature `key` verifies, or why not: what a receiver does first.</span>
+<span class="k">pub</span> <span class="k">fn</span> verify(jws: &amp;str, key: &amp;VerifyingKey) -&gt; Result&lt;Vec&lt;u8&gt;, String&gt; {
+    <span class="k">let</span> <span class="k">mut</span> parts = jws.split(&#x27;.&#x27;);
+    <span class="k">let</span> (<span class="k">Some</span>(header), <span class="k">Some</span>(payload), <span class="k">Some</span>(signature), <span class="k">None</span>) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    <span class="k">else</span> {
+        <span class="k">return</span> <span class="k">Err</span>(<span class="s">&quot;not a compact JWS: three parts expected&quot;</span>.into());
+    };
+    <span class="k">let</span> signature = B64
+        .decode(signature)
+        .map_err(|_| <span class="s">&quot;the signature isn&#x27;t base64url&quot;</span>)?;
+    <span class="k">let</span> signature = Signature::from_slice(&amp;signature)
+        .map_err(|_| <span class="s">&quot;the signature isn&#x27;t an Ed25519 signature&quot;</span>)?;
+    key.verify(<span class="m">format!</span>(<span class="s">&quot;{header}.{payload}&quot;</span>).as_bytes(), &amp;signature)
+        .map_err(
+            |_| <span class="s">&quot;the signature doesn&#x27;t match: changed on the way, or signed with another key&quot;</span>,
+        )?;
+    B64.decode(payload)
+        .map_err(|_| <span class="s">&quot;the payload isn&#x27;t base64url&quot;</span>.into())
+}</code></pre>
+<p>The algorithm is Ed25519, a modern signature scheme with small keys and a pure-Rust implementation. The BIR's system is reported to expect RS256, an RSA signature, with keys under its certification. If that's confirmed, <code>sign</code> and its key type change, and nothing else does. A unit test signs a payload, verifies it, then changes one amount in the payload and checks that verification fails.</p>
+<p>The key is a secret, so it's handled like Book 3's database password (<a href="../web/22-config.html">chapter 22</a>). A command writes it to a file only its owner can read and prints the public half, which is the part a receiver needs. The server reads it from a path given in its configuration, never from the code, the image or an environment variable:</p>
+<p class="code-title"><span>crates/back-office/src/main.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">// Book 4, chapter 8: a key to sign e-invoices with, in a file only its owner can read. The public half is</span>
+<span class="c">// printed, for the receiving system.</span>
+<span class="k">if</span> <span class="k">let</span> [command, file] = &amp;args[..]
+    &amp;&amp; command == <span class="s">&quot;einvoice-key&quot;</span>
+{
+    <span class="k">let</span> secret: [u8; 32] = rand::random();
+    <span class="k">let</span> key = ed25519_dalek::SigningKey::from_bytes(&amp;secret);
+    <span class="k">let</span> <span class="k">mut</span> options = std::fs::OpenOptions::new();
+    options.write(<span class="k">true</span>).create_new(<span class="k">true</span>);
+    <span class="m">#[cfg(unix)]</span>
+    std::os::unix::fs::OpenOptionsExt::mode(&amp;<span class="k">mut</span> options, 0o600);
+    std::io::Write::write_all(&amp;<span class="k">mut</span> options.open(file)?, hex::encode(secret).as_bytes())?;
+    <span class="m">println!</span>(<span class="s">&quot;{}&quot;</span>, hex::encode(key.verifying_key().to_bytes()));
+    <span class="k">return</span> <span class="k">Ok</span>(());
+}</code></pre>
+<h2 class="sec" id="s8-4"><span class="n">8.4</span>The same rules, new adapters</h2>
+<p>Sending e-invoices is the till's problem again, with different ends: a Postgres table instead of SQLite, and a government API instead of the back office. <a href="#chapter-04-outbox">Chapter 4</a> put the rules (what's due, which answers mean retry or hold, the backoff, the order) behind two ports, and they apply unchanged. The back office writes two adapters:</p>
+<p class="code-title"><span>crates/back-office/src/einvoice.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The outbox port on Postgres.</span>
+<span class="k">pub</span> <span class="k">struct</span> PgOutbox {
+    <span class="k">pub</span> pool: PgPool,
+}
+
+<span class="k">impl</span> Outbox <span class="k">for</span> PgOutbox {
+    async <span class="k">fn</span> waiting(&amp;<span class="k">mut</span> <span class="k">self</span>) -&gt; Vec&lt;Message&gt; {
+        <span class="k">let</span> rows = sqlx::<span class="m">query!</span>(
+            <span class="s">&quot;SELECT id, invoice_no, body, attempts, due_at FROM einvoice_outbox
+             WHERE delivered_at IS NULL AND held_at IS NULL ORDER BY id LIMIT 100&quot;</span>
+        )
+        .fetch_all(&amp;<span class="k">self</span>.pool)
+        .await
+        .unwrap_or_default();
+        rows.into_iter()
+            .map(|r| Message {
+                id: r.id,
+                kind: Kind::Sale,
+                number: r.invoice_no <span class="k">as</span> u64,
+                body: r.body,
+                attempts: r.attempts <span class="k">as</span> u32,
+                due_at: r.due_at <span class="k">as</span> u64,
+            })
+            .collect()
+    }
+    async <span class="k">fn</span> delivered(&amp;<span class="k">mut</span> <span class="k">self</span>, id: i64, _status: u16) {
+        <span class="k">let</span> _ = sqlx::<span class="m">query!</span>(
+            <span class="s">&quot;UPDATE einvoice_outbox SET delivered_at = now() WHERE id = $1&quot;</span>,
+            id
+        )
+        .execute(&amp;<span class="k">self</span>.pool)
+        .await;
+    }
+    async <span class="k">fn</span> retry_at(&amp;<span class="k">mut</span> <span class="k">self</span>, id: i64, attempts: u32, at: u64, error: &amp;str) {
+        <span class="k">let</span> _ = sqlx::<span class="m">query!</span>(
+            <span class="s">&quot;UPDATE einvoice_outbox SET attempts = $2, due_at = $3, last_error = $4 WHERE id = $1&quot;</span>,
+            id,
+            attempts <span class="k">as</span> i32,
+            at <span class="k">as</span> i64,
+            error
+        )
+        .execute(&amp;<span class="k">self</span>.pool)
+        .await;
+    }
+    async <span class="k">fn</span> hold(&amp;<span class="k">mut</span> <span class="k">self</span>, id: i64, status: u16, problem: &amp;str) {
+        <span class="k">let</span> answer = <span class="m">format!</span>(<span class="s">&quot;{status} {problem}&quot;</span>);
+        <span class="k">let</span> _ = sqlx::<span class="m">query!</span>(
+            <span class="s">&quot;UPDATE einvoice_outbox SET held_at = now(), answer = $2 WHERE id = $1&quot;</span>,
+            id,
+            answer
+        )
+        .execute(&amp;<span class="k">self</span>.pool)
+        .await;
+    }
+}
+
+<span class="c">/// The uplink port: the receiving system&#x27;s API, each e-invoice signed as it leaves. A delivered e-invoice&#x27;s answer</span>
+<span class="c">/// (the receiver&#x27;s acknowledgement) is kept by `run`, which sees the reply.</span>
+<span class="k">pub</span> <span class="k">struct</span> ReceiverUplink {
+    <span class="k">pub</span> client: reqwest::Client,
+    <span class="k">pub</span> endpoint: String,
+    <span class="k">pub</span> key: SigningKey,
+    <span class="k">pub</span> pool: PgPool,
+}
+
+<span class="k">impl</span> Uplink <span class="k">for</span> ReceiverUplink {
+    async <span class="k">fn</span> send(&amp;<span class="k">mut</span> <span class="k">self</span>, message: &amp;Message) -&gt; Reply {
+        <span class="k">let</span> jws = sign(message.body.as_bytes(), &amp;<span class="k">self</span>.key);
+        <span class="k">let</span> request = <span class="k">self</span>
+            .client
+            .post(&amp;<span class="k">self</span>.endpoint)
+            .header(<span class="s">&quot;content-type&quot;</span>, <span class="s">&quot;application/jose&quot;</span>)
+            .body(jws);
+        <span class="k">match</span> request.send().await {
+            <span class="k">Ok</span>(response) =&gt; {
+                <span class="k">let</span> status = response.status().as_u16();
+                <span class="k">let</span> body = response.text().await.unwrap_or_default();
+                <span class="k">if</span> status == 200 || status == 201 {
+                    <span class="k">let</span> _ = sqlx::<span class="m">query!</span>(
+                        <span class="s">&quot;UPDATE einvoice_outbox SET answer = $2 WHERE id = $1&quot;</span>,
+                        message.id,
+                        body
+                    )
+                    .execute(&amp;<span class="k">self</span>.pool)
+                    .await;
+                }
+                Reply::Answered { status, body }
+            }
+            <span class="k">Err</span>(error) =&gt; Reply::NoAnswer(error.without_url().to_string()),
+        }
+    }
+}</code></pre>
+<p class="code-title"><span>crates/back-office/src/einvoice.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Sends the e-invoice outbox every five seconds, for as long as the server runs.</span>
+<span class="k">pub</span> async <span class="k">fn</span> run(pool: PgPool, endpoint: String, key: SigningKey) {
+    install_crypto_provider();
+    <span class="k">let</span> client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect(<span class="s">&quot;an HTTP client&quot;</span>);
+    <span class="k">let</span> <span class="k">mut</span> outbox = PgOutbox { pool: pool.clone() };
+    <span class="k">let</span> <span class="k">mut</span> uplink = ReceiverUplink {
+        client,
+        endpoint,
+        key,
+        pool,
+    };
+    <span class="k">loop</span> {
+        <span class="k">let</span> now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        <span class="k">let</span> jitter = f64::from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos())
+                % 1_000,
+        ) / 1_000.0;
+        <span class="k">let</span> round = pos_sync::drain(&amp;<span class="k">mut</span> outbox, &amp;<span class="k">mut</span> uplink, now, || jitter).await;
+        <span class="k">if</span> round != pos_sync::Round::default() {
+            tracing::<span class="m">info!</span>(
+                delivered = round.delivered,
+                held = round.held,
+                retrying = round.retrying,
+                <span class="s">&quot;e-invoices&quot;</span>
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}</code></pre>
+<p>That's the payoff of <a href="#chapter-02-pure-core">chapter 2</a>'s separation: the e-invoice sender is a hundred lines of adapters, and the hard part, retrying correctly and in order, was written and tested once.</p>
+<p>It came with one surprise from <a href="#chapter-01-one-workspace">chapter 1</a>. The back office now uses reqwest built the way the till builds it, without a cryptography provider, so it installs <code>ring</code> before making a client. But its tests use reqwest too, and features unify within a build: the tests' clients were suddenly the same reqwest, and every one of them panicked for want of a provider, even for plain HTTP to a local server. The fix is one function the tests call:</p>
+<p class="code-title"><span>crates/back-office/src/einvoice.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// As on the till (chapter 4): reqwest is built without a crypto provider, so the program installs ring for</span>
+<span class="c">/// rustls before making a client. Features unify across a build (chapter 1), so the reqwest the back office&#x27;s tests</span>
+<span class="c">/// use is this same reqwest: their clients need the provider too, even for plain HTTP, and the tests call this.</span>
+<span class="k">pub</span> <span class="k">fn</span> install_crypto_provider() {
+    <span class="m">#[expect(
+        deprecated,
+        reason = &quot;ring lacks post-quantum key exchange, but aws-lc-rs would add a C library to the server&#x27;s image&quot;
+    )]</span>
+    <span class="k">let</span> _ = rustls::crypto::ring::default_provider().install_default();
+}</code></pre>
+<h2 class="sec" id="s8-5"><span class="n">8.5</span>A stand-in receiver</h2>
+<p>To test the whole path, the back office's examples include a small receiver. It verifies the signature with the shop's public key, reads the e-invoice, and acknowledges it, or answers 503 to the first requests, as a busy service would:</p>
+<p class="code-title"><span>crates/back-office/examples/eis.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust">async <span class="k">fn</span> receive(
+    State(r): State&lt;Arc&lt;Receiver&gt;&gt;,
+    jws: String,
+) -&gt; (StatusCode, Json&lt;serde_json::Value&gt;) {
+    <span class="k">if</span> r.fail_first.load(Ordering::SeqCst) &gt; 0 {
+        r.fail_first.fetch_sub(1, Ordering::SeqCst);
+        <span class="m">println!</span>(<span class="s">&quot;busy: 503&quot;</span>);
+        <span class="k">return</span> (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::<span class="m">json!</span>({<span class="s">&quot;error&quot;</span>: <span class="s">&quot;busy, try later&quot;</span>})),
+        );
+    }
+    <span class="k">let</span> payload = <span class="k">match</span> back_office::einvoice::verify(&amp;jws, &amp;r.key) {
+        <span class="k">Ok</span>(payload) =&gt; payload,
+        <span class="k">Err</span>(why) =&gt; {
+            <span class="m">println!</span>(<span class="s">&quot;refused: {why}&quot;</span>);
+            <span class="k">return</span> (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::<span class="m">json!</span>({ <span class="s">&quot;error&quot;</span>: why })),
+            );
+        }
+    };
+    <span class="k">match</span> serde_json::from_slice::&lt;EInvoice&gt;(&amp;payload) {
+        <span class="k">Ok</span>(e) =&gt; {
+            <span class="m">println!</span>(
+                <span class="s">&quot;accepted {} {:010}: {} lines, amount due {}&quot;</span>,
+                e.till,
+                e.invoice,
+                e.lines.len(),
+                e.amount_due
+            );
+            <span class="k">let</span> ack = <span class="m">format!</span>(<span class="s">&quot;SIM-{}-{:010}&quot;</span>, e.till.replace(&#x27; &#x27;, <span class="s">&quot;&quot;</span>), e.invoice);
+            (StatusCode::CREATED, Json(serde_json::<span class="m">json!</span>({ <span class="s">&quot;ack&quot;</span>: ack })))
+        }
+        <span class="k">Err</span>(e) =&gt; {
+            <span class="m">println!</span>(<span class="s">&quot;refused: {e}&quot;</span>);
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::<span class="m">json!</span>({ <span class="s">&quot;error&quot;</span>: e.to_string() })),
+            )
+        }
+    }
+}</code></pre>
+<p>The session makes a key, starts the receiver (busy for its first request) and the back office configured to send to it, then has a till send two sales:</p>
+<pre class="output"><code>$ back-office einvoice-key einvoice.key &gt; einvoice.pub; ls -l einvoice.key | cut -c1-10; wc -c &lt; einvoice.pub
+-rw-------
+65
+$ till till.db send http://127.0.0.1:3000 &quot;$(cat till.token)&quot; | grep Round
+Round { delivered: 2, retrying: 0, held: 0 }
+$ cat eis.log
+busy: 503
+accepted Counter 1 0000001024: 2 lines, amount due 270.00
+accepted Counter 1 0000001025: 2 lines, amount due 285.00
+$ PGPASSWORD=workshop psql -h 127.0.0.1 -U workshop -d back_office_b4ch08 -Atc &quot;SELECT invoice_no, attempts, answer, delivered_at IS NOT NULL FROM einvoice_outbox ORDER BY invoice_no&quot;
+1024|1|{&quot;ack&quot;:&quot;SIM-Counter1-0000001024&quot;}|t
+1025|0|{&quot;ack&quot;:&quot;SIM-Counter1-0000001025&quot;}|t
+$ PGPASSWORD=workshop psql -h 127.0.0.1 -U workshop -d back_office_b4ch08 -Atc &quot;SELECT body FROM einvoice_outbox WHERE invoice_no = 1024&quot; | jq -c &#x27;{seller_tin, till, invoice, vatable_sales, vat, vat_exempt_sales, amount_due}&#x27;
+{&quot;seller_tin&quot;:&quot;123-456-789-00000&quot;,&quot;till&quot;:&quot;Counter 1&quot;,&quot;invoice&quot;:1024,&quot;vatable_sales&quot;:&quot;133.93&quot;,&quot;vat&quot;:&quot;16.07&quot;,&quot;vat_exempt_sales&quot;:&quot;120.00&quot;,&quot;amount_due&quot;:&quot;270.00&quot;}</code></pre>
+<p>The key file is readable by its owner only, and the public key is 64 hex digits and a newline. The till's two sales were posted, and with them two e-invoices. The receiver's first answer was 503, so 1024 waited and was tried again, and 1025 waited behind it; then both were accepted, signatures verified. The back office kept each acknowledgement. The e-invoice carries the back office's own figures: VATable sales 133.93 and VAT 16.07 for the cappuccino, 120.00 exempt for the bananas, 270.00 due.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Build toward an unfinished rule by separating what's certain (a signed, structured record per sale, sent reliably from one place) from what isn't (schema, algorithm, endpoint), keeping each uncertain detail in one function or setting; then a tested outbox and a signature do the rest.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 8 · An e-invoice outbox, signed</p>
+<p><strong>You'll</strong> prepare the back office for e-invoicing. <strong>Time:</strong> about 1 hour. The finished code is <code>rust/book4/ch08/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Read the current regulations</strong> on the BIR's site and compare them with table 8.1. Write down what changed.</li>
+  <li><strong>Add <code>EInvoice</code></strong> to <code>pos-protocol</code>, and migration 0014; enqueue the e-invoice in <code>post_sale</code>'s transaction.</li>
+  <li><strong>Write <code>sign</code> and <code>verify</code></strong>, with the test that a changed amount fails.</li>
+  <li><strong>Write the two adapters</strong> and the sending task, started only when an endpoint and a key are configured.</li>
+  <li><strong>Add <code>einvoice-key</code></strong>, run the simulator, and send a day's sales through it.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Make the signer a trait with Ed25519 and RS256 implementations, chosen by configuration. (2) Add an e-invoice section to <a href="#chapter-06-conflicts">chapter 6</a>'s review list: held e-invoices, and any older than three days. (3) Re-send a refund as a credit memo e-invoice.</p>
+
+<h2 class="sec" id="s8-6"><span class="n">8.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 8.2 · Common mistakes when preparing for e-invoicing</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Waiting for the final specification</td><td>months of work squeezed into weeks before a deadline</td><td>build the certain parts now; isolate the rest</td></tr>
+<tr><td>Coding to a vendor's summary as if it were the rule</td><td>a confident implementation of the wrong thing</td><td>mark it, ask, check the official text</td></tr>
+<tr><td>Sending from every till</td><td>many keys, many permits, flaky connections</td><td>one sender, where the sales are checked</td></tr>
+<tr><td>Writing the e-invoice after the posting commits</td><td>a crash leaves a posted sale with no e-invoice</td><td>the same transaction</td></tr>
+<tr><td>Figures from the till's message</td><td>an unchecked number reported to the BIR</td><td>the back office's own breakdown</td></tr>
+<tr><td>A signing key in the image or an environment variable</td><td>the key leaks with the image or a crash dump</td><td>a file only its owner can read, named in configuration</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum8">
+  <h2 id="sum8">Summary</h2>
+  <ul>
+    <li>RR 11-2025 and RR 26-2025 set the course; for POS users the date and the technical rules are still to come, and this book's facts are from secondary sources, to verify.</li>
+    <li>The back office, not each till, sends: every posted sale's e-invoice goes into an outbox in the posting's transaction, with the back office's own figures.</li>
+    <li>Each e-invoice is signed as a compact JWS (Ed25519 here; RS256 reportedly expected) with a key read from a protected file.</li>
+    <li>Chapter 4's rules send them unchanged, through a Postgres outbox and an HTTP adapter; a simulator verified the signatures and acknowledged after one 503.</li>
+    <li>Unified features made the tests' reqwest need a crypto provider too.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>E-invoicing</dt><dd>Issuing invoices as structured data and sending them to the tax authority's system.</dd>
+    <dt>EIS</dt><dd>The BIR's Electronic Invoicing System, which receives invoice data through an API.</dd>
+    <dt>JWS</dt><dd>JSON Web Signature: a signed message in a standard form; compact JWS is header, payload and signature, base64url, joined by dots.</dd>
+    <dt>Ed25519</dt><dd>A signature scheme on an elliptic curve, with 32-byte keys and 64-byte signatures.</dd>
+    <dt>RS256</dt><dd>RSA signatures with SHA-256, the JWS algorithm the EIS is reported to use.</dd>
+    <dt>Acknowledgement</dt><dd>The receiver's confirmation that it accepted a message, kept as proof of sending.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is the e-invoice written in the posting's transaction, and not by the sending task when it runs? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>So a posted sale and its e-invoice exist together or not at all: a crash after posting can't leave a sale with nothing to send. The task only sends what's already there, as the till's sender does.</p></details>
+    </li>
+    <li>
+      <p>The receiver says a signature doesn't match. Name two causes. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The message changed on the way (or was built differently from what was signed), or it was signed with a key other than the one whose public half the receiver has, such as an old key after a rotation.</p></details>
+    </li>
+    <li>
+      <p>The BIR confirms RS256 with a certificate it issues. What changes in the code? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>sign</code> (its algorithm and header), the key type and how it's read (a certificate and an RSA key instead of 64 hex digits), and the key command. The outbox, the adapters' sending, the retry rules and the payload builder don't change.</p></details>
+    </li>
+    <li>
+      <p>The rule allows three calendar days. How would you make sure the shop never misses it? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Report e-invoices that aren't delivered within, say, one day, and any held one at once, in chapter 6's review list and chapter 7's fleet list, with the oldest one's age. Retries alone don't help when the receiver refuses or a key has expired; a person must be told in time.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The BIR's own issuances, RR 11-2025 and RR 26-2025, on <a href="https://www.bir.gov.ph/">bir.gov.ph</a>: the texts to check this chapter against.</li>
+    <li>Secondary summaries this chapter read: <a href="https://orkids.ph/guides/bir-eis-e-invoicing">Orkids</a>, <a href="https://www.lookuptax.com/docs/einvoicing/eis-einvoicing-philippines">LookupTax</a>, <a href="https://www.cleartax.com/ph/bir-eis-portal">ClearTax</a>.</li>
+    <li>RFC 7515, <a href="https://www.rfc-editor.org/rfc/rfc7515">JSON Web Signature</a>; RFC 8037, <a href="https://www.rfc-editor.org/rfc/rfc8037">EdDSA in JOSE</a>.</li>
+  </ul>
+</section>
+
+
+
+</article>
 <article class="sheet chapter" id="appendix-d-glossary">
 <header class="opener">
   <p class="eyebrow">Appendix</p>
   <p class="chno">D</p>
   <h1>Glossary</h1>
-  <p class="promise">All 44 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
+  <p class="promise">All 50 key terms from the book's chapters, in one place. Each entry links to the chapter that explains it properly.</p>
 </header>
 <p class="glossary-nav"><a href="#gloss-A">A</a> · <a href="#gloss-C">C</a> · <a href="#gloss-D">D</a> · <a href="#gloss-E">E</a> · <a href="#gloss-F">F</a> · <a href="#gloss-G">G</a> · <a href="#gloss-H">H</a> · <a href="#gloss-I">I</a> · <a href="#gloss-J">J</a> · <a href="#gloss-L">L</a> · <a href="#gloss-O">O</a> · <a href="#gloss-P">P</a> · <a href="#gloss-Q">Q</a> · <a href="#gloss-R">R</a> · <a href="#gloss-S">S</a> · <a href="#gloss-T">T</a> · <a href="#gloss-W">W</a></p>
 <h2 class="sec" id="gloss-A"><span class="n"></span>A</h2>
-<dl class="terms"><dt>Adapter</dt><dd>An implementation of a port: for the real world, or for tests. <a class="ref" href="#chapter-02-pure-core">Ch. 2</a></dd><dt>Additive features</dt><dd>Features that only add code or capabilities, so any combination of them works. <a class="ref" href="#chapter-01-one-workspace">Ch. 1</a></dd><dt>Advisory lock</dt><dd>A lock on a number that the application chooses, held here until the transaction ends. <a class="ref" href="#chapter-05-catalogue-sync">Ch. 5</a></dd><dt>At-least-once delivery</dt><dd>Delivery that never loses a message but may repeat it. <a class="ref" href="#chapter-04-outbox">Ch. 4</a></dd></dl>
+<dl class="terms"><dt>Acknowledgement</dt><dd>The receiver's confirmation that it accepted a message, kept as proof of sending. <a class="ref" href="#chapter-08-e-invoicing">Ch. 8</a></dd><dt>Adapter</dt><dd>An implementation of a port: for the real world, or for tests. <a class="ref" href="#chapter-02-pure-core">Ch. 2</a></dd><dt>Additive features</dt><dd>Features that only add code or capabilities, so any combination of them works. <a class="ref" href="#chapter-01-one-workspace">Ch. 1</a></dd><dt>Advisory lock</dt><dd>A lock on a number that the application chooses, held here until the transaction ends. <a class="ref" href="#chapter-05-catalogue-sync">Ch. 5</a></dd><dt>At-least-once delivery</dt><dd>Delivery that never loses a message but may repeat it. <a class="ref" href="#chapter-04-outbox">Ch. 4</a></dd></dl>
 <h2 class="sec" id="gloss-C"><span class="n"></span>C</h2>
 <dl class="terms"><dt>Change feed</dt><dd>An ordered, append-only record of changes that readers consume from where they left off. <a class="ref" href="#chapter-05-catalogue-sync">Ch. 5</a></dd><dt>Clock skew</dt><dd>The difference between two machines' clocks. <a class="ref" href="#chapter-06-conflicts">Ch. 6</a></dd><dt>Commit order</dt><dd>The order in which transactions become visible; not always the order they started or got their numbers. <a class="ref" href="#chapter-05-catalogue-sync">Ch. 5</a></dd><dt>Compatible change</dt><dd>A change to a message that readers on both sides, old and new, still handle. <a class="ref" href="#chapter-03-protocol">Ch. 3</a></dd><dt>Conflict</dt><dd>Two records of the same thing that disagree, such as two different invoices under one number. <a class="ref" href="#chapter-06-conflicts">Ch. 6</a></dd><dt>Consent</dt><dd>The data's owner deciding, and recording, that it may be sent. <a class="ref" href="#chapter-07-field">Ch. 7</a></dd><dt>Contract test</dt><dd>A test that one side's real output is accepted by the other side's real code. <a class="ref" href="#chapter-03-protocol">Ch. 3</a></dd><dt>Cursor</dt><dd>A reader's position in a feed: the last item it has. <a class="ref" href="#chapter-05-catalogue-sync">Ch. 5</a></dd></dl>
 <h2 class="sec" id="gloss-D"><span class="n"></span>D</h2>
 <dl class="terms"><dt>Dual write</dt><dd>Writing to two places (a database and a server) with no way to make both succeed or both fail. <a class="ref" href="#chapter-04-outbox">Ch. 4</a></dd><dt>Duplicate dependency</dt><dd>One crate compiled in two or more versions in the same build. <a class="ref" href="#chapter-01-one-workspace">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-E"><span class="n"></span>E</h2>
-<dl class="terms"><dt>Effective time</dt><dd>When a change takes effect, which may be later than when it was recorded. <a class="ref" href="#chapter-05-catalogue-sync">Ch. 5</a></dd><dt>Exponential backoff</dt><dd>Waiting longer after each failed attempt, by a constant factor, up to a cap. <a class="ref" href="#chapter-04-outbox">Ch. 4</a></dd></dl>
+<dl class="terms"><dt>Ed25519</dt><dd>A signature scheme on an elliptic curve, with 32-byte keys and 64-byte signatures. <a class="ref" href="#chapter-08-e-invoicing">Ch. 8</a></dd><dt>Effective time</dt><dd>When a change takes effect, which may be later than when it was recorded. <a class="ref" href="#chapter-05-catalogue-sync">Ch. 5</a></dd><dt>E-invoicing</dt><dd>Issuing invoices as structured data and sending them to the tax authority's system. <a class="ref" href="#chapter-08-e-invoicing">Ch. 8</a></dd><dt>EIS</dt><dd>The BIR's Electronic Invoicing System, which receives invoice data through an API. <a class="ref" href="#chapter-08-e-invoicing">Ch. 8</a></dd><dt>Exponential backoff</dt><dd>Waiting longer after each failed attempt, by a constant factor, up to a cap. <a class="ref" href="#chapter-04-outbox">Ch. 4</a></dd></dl>
 <h2 class="sec" id="gloss-F"><span class="n"></span>F</h2>
 <dl class="terms"><dt>Fake</dt><dd>A small working implementation of a port for tests, such as a fixed clock. <a class="ref" href="#chapter-02-pure-core">Ch. 2</a></dd><dt>Feature unification</dt><dd>Cargo compiling each dependency once per command, with every feature any selected package asked for. <a class="ref" href="#chapter-01-one-workspace">Ch. 1</a></dd><dt>Fleet</dt><dd>All the clients of one kind that a service looks after, such as a shop's tills. <a class="ref" href="#chapter-07-field">Ch. 7</a></dd><dt>FromStr</dt><dd>The standard trait for parsing a type from text, which <code>str::parse</code> calls. <a class="ref" href="#chapter-01-one-workspace">Ch. 1</a></dd><dt>Functional core, imperative shell</dt><dd>Decisions in pure functions over values; the I/O around them in a thin layer that reads, calls and writes. <a class="ref" href="#chapter-02-pure-core">Ch. 2</a></dd></dl>
 <h2 class="sec" id="gloss-G"><span class="n"></span>G</h2>
@@ -3472,7 +3946,7 @@ crash-2026-12-18-10-40.txt.sent</code></pre>
 <h2 class="sec" id="gloss-I"><span class="n"></span>I</h2>
 <dl class="terms"><dt>Idempotent receiver</dt><dd>A receiver for which getting a message twice has the same effect as getting it once. <a class="ref" href="#chapter-04-outbox">Ch. 4</a></dd><dt>I/O</dt><dd>Anything whose result depends on the world outside a function's arguments: files, databases, the network, the clock. <a class="ref" href="#chapter-02-pure-core">Ch. 2</a></dd></dl>
 <h2 class="sec" id="gloss-J"><span class="n"></span>J</h2>
-<dl class="terms"><dt>Jitter</dt><dd>A random part of each wait, so that clients that failed together don't retry together. <a class="ref" href="#chapter-04-outbox">Ch. 4</a></dd></dl>
+<dl class="terms"><dt>Jitter</dt><dd>A random part of each wait, so that clients that failed together don't retry together. <a class="ref" href="#chapter-04-outbox">Ch. 4</a></dd><dt>JWS</dt><dd>JSON Web Signature: a signed message in a standard form; compact JWS is header, payload and signature, base64url, joined by dots. <a class="ref" href="#chapter-08-e-invoicing">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-L"><span class="n"></span>L</h2>
 <dl class="terms"><dt>Lint level</dt><dd>What the compiler does when a lint fires: <code>allow</code>, <code>expect</code>, <code>warn</code>, <code>deny</code> or <code>forbid</code>. <a class="ref" href="#chapter-01-one-workspace">Ch. 1</a></dd></dl>
 <h2 class="sec" id="gloss-O"><span class="n"></span>O</h2>
@@ -3482,7 +3956,7 @@ crash-2026-12-18-10-40.txt.sent</code></pre>
 <h2 class="sec" id="gloss-Q"><span class="n"></span>Q</h2>
 <dl class="terms"><dt>Quarantine</dt><dd>Keeping data that can't be accepted apart and intact, with the reason, until someone decides. <a class="ref" href="#chapter-06-conflicts">Ch. 6</a></dd></dl>
 <h2 class="sec" id="gloss-R"><span class="n"></span>R</h2>
-<dl class="terms"><dt>Resolution</dt><dd>A person's recorded decision about a quarantined item, with who and why. <a class="ref" href="#chapter-06-conflicts">Ch. 6</a></dd><dt>Review list</dt><dd>The things a person must look at, gathered in one place, each with what's known about it. <a class="ref" href="#chapter-06-conflicts">Ch. 6</a></dd></dl>
+<dl class="terms"><dt>Resolution</dt><dd>A person's recorded decision about a quarantined item, with who and why. <a class="ref" href="#chapter-06-conflicts">Ch. 6</a></dd><dt>Review list</dt><dd>The things a person must look at, gathered in one place, each with what's known about it. <a class="ref" href="#chapter-06-conflicts">Ch. 6</a></dd><dt>RS256</dt><dd>RSA signatures with SHA-256, the JWS algorithm the EIS is reported to use. <a class="ref" href="#chapter-08-e-invoicing">Ch. 8</a></dd></dl>
 <h2 class="sec" id="gloss-S"><span class="n"></span>S</h2>
 <dl class="terms"><dt>Shrinking</dt><dd>A property-testing library's search for the smallest input that still fails. <a class="ref" href="#chapter-02-pure-core">Ch. 2</a></dd></dl>
 <h2 class="sec" id="gloss-T"><span class="n"></span>T</h2>
@@ -3511,6 +3985,8 @@ crash-2026-12-18-10-40.txt.sent</code></pre>
 <ol class="answers"><li><p class="q">Why doesn't the back office keep the newer of two invoices numbered 1026?</p><p>Both can be real sales with receipts in customers' hands; "newer" says nothing about which is valid. Keeping one would drop the other from the books without anyone knowing. Refusing the second keeps the books consistent, and keeping it in quarantine makes sure a person decides.</p></li><li><p class="q">Why is the refusal recorded in a separate task, after the answer?</p><p>The posting's transaction rolled back when the sale was refused, so anything written in it is gone. A separate write after the refusal survives, and running it in the background means the till's answer doesn't wait for it, nor change if it fails.</p></li><li><p class="q">Counter 2 shows a gap from 1310 to 1342 at 3 p.m. Which question do you ask first, and what would each answer mean?</p><p>Is Counter 2 online? If not, the sales are in its outbox and will arrive: nothing to do. If it is, look at its outbox: held sales are refused ones (they're in the review list too); waiting ones with errors point to its token or network; if the till doesn't have them at all, they were lost, which is a matter for the accountant and question 19.</p></li><li><p class="q">Should the till refuse to sell when its clock is more than a day off from the back office's?</p><p>Not by refusing to sell: a till that stops is worse, and it may not have a network to compare with. It could warn the cashier and the back office (chapter 7's heartbeats carry the till's clock), and a manager can fix it. If the shop wants a hard rule, it belongs in the shop's procedure, decided with the accountant, since invoice dates have legal weight.</p></li></ol>
 <h2 class="sec" id="ans7"><span class="n">7</span><a href="#chapter-07-field">The tills in the field</a></h2>
 <ol class="answers"><li><p class="q">After the rewrite, the till's own check said <code>Intact</code>. Why, and what told the back office otherwise?</p><p>The attacker recomputed every hash after the changed entry with the till's own function, so the chain is internally consistent again. The back office had kept the hash the till reported for that Z reading before the rewrite; the new heartbeat reported a different hash for the same reading.</p></li><li><p class="q">Why does an offline till get one reason and not three?</p><p>Its waiting sales and its old catalogue are consequences of being offline, and will fix themselves when it reconnects. Listing them would add noise around the one thing a person can do something about.</p></li><li><p class="q">The shop's IT person suggests updating <code>journal_heads</code> with every heartbeat, "so it's always current". What do you answer?</p><p>Then an attacker's heartbeat would replace the honest hash, and the mismatch would never be seen. The first report for each Z reading is the reference; it must never change. New Z readings add new rows, so the table stays current anyway.</p></li><li><p class="q">Should the heartbeat include the day's sales total, "since we have it"?</p><p>No: the back office already gets every sale through the outbox, checked and posted. A second total in heartbeats would be an unchecked copy that disagrees whenever sales are waiting, and invites people to read the wrong number. Heartbeats describe the machine; the books come from the documents.</p></li></ol>
+<h2 class="sec" id="ans8"><span class="n">8</span><a href="#chapter-08-e-invoicing">Electronic invoicing</a></h2>
+<ol class="answers"><li><p class="q">Why is the e-invoice written in the posting's transaction, and not by the sending task when it runs?</p><p>So a posted sale and its e-invoice exist together or not at all: a crash after posting can't leave a sale with nothing to send. The task only sends what's already there, as the till's sender does.</p></li><li><p class="q">The receiver says a signature doesn't match. Name two causes.</p><p>The message changed on the way (or was built differently from what was signed), or it was signed with a key other than the one whose public half the receiver has, such as an old key after a rotation.</p></li><li><p class="q">The BIR confirms RS256 with a certificate it issues. What changes in the code?</p><p><code>sign</code> (its algorithm and header), the key type and how it's read (a certificate and an RSA key instead of 64 hex digits), and the key command. The outbox, the adapters' sending, the retry rules and the payload builder don't change.</p></li><li><p class="q">The rule allows three calendar days. How would you make sure the shop never misses it?</p><p>Report e-invoices that aren't delivered within, say, one day, and any held one at once, in chapter 6's review list and chapter 7's fleet list, with the oldest one's age. Retries alone don't help when the receiver refuses or a key has expired; a person must be told in time.</p></li></ol>
 </article>
 </main>
 <footer class="colophon"><span>The Rust Workshop · Book 4 · One Core, Every Screen</span><span>by Jefrey Romel Tagunicar</span></footer>

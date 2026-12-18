@@ -11,16 +11,16 @@ questions).
 | 1 · Rust from the Ground Up | **complete** (24 chapters, appendices A–E) | `/rust/ground-up/` | `content/rust/ground-up/` |
 | 2 · Rust on the Desktop | **complete** (21 chapters, appendices A–E) | `/rust/desktop/` | `content/rust/desktop/` |
 | 3 · Rust on the Web | **complete** (24 chapters, appendices A–E) | `/rust/web/` | `content/rust/web/` |
-| 4 · One Core, Every Screen | **Part I done: chapters 1–3** of 14 | `/rust/one-core/` | `content/rust/one-core/` |
+| 4 · One Core, Every Screen | **Parts I–II done: chapters 1–8** of 14 | `/rust/one-core/` | `content/rust/one-core/` |
 
 Everything is committed, pushed to `main` and deployed (GitHub Pages and the Cloudflare mirror deploy on every push).
 On the last commit all three workflows were green: **Deploy to GitHub Pages**, **Till** (`.github/workflows/till.yml`)
 and **Back office** (`.github/workflows/back-office.yml`).
 
-**Next: Book 4, "One Core, Every Screen", chapter 4** ("Offline first: the till's outbox"; Part II). Outlined
-2026-12-18 in `content/rust/one-core/book.py` (14 chapters); Part I (ch. 1–3) written the same day. Book 4 snapshots the whole system per
+**Next: Book 4, "One Core, Every Screen", chapter 9** ("One test suite for three front ends"; Part III).
+Outlined 2026-12-18 in `content/rust/one-core/book.py` (14 chapters); Parts I and II (ch. 1–8) written the same day. Book 4 snapshots the whole system per
 chapter (`python3 scripts/rust_snapshot.py book4-chNN`, see `docs/PLAN-rust.md` §8a's Book 4 entry). The owner asked
-for Part I: ask before starting Part II.
+for Parts I and II: ask before starting Part III.
 
 Part IV in short (ch. 20–24): a distroless image with cargo-chef (`Dockerfile`, `Dockerfile.static` for musl on
 scratch), graceful shutdown, owner and app database roles (`deploy/roles.sql`, migration 0009), `back-office

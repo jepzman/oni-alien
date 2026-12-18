@@ -5,6 +5,7 @@ use reqwest::StatusCode;
 use sqlx::PgPool;
 
 async fn spawn(pool: PgPool) -> String {
+    back_office::einvoice::install_crypto_provider(); // for the test's own reqwest clients (Book 4, chapter 8)
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let state = AppState {

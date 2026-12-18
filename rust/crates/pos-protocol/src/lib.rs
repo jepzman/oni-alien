@@ -170,6 +170,31 @@ pub struct CrashReport {
 }
 // ANCHOR_END: heartbeat
 
+// ANCHOR: einvoice
+/// One invoice as the back office reports it for electronic invoicing (Book 4, chapter 8). This is this book's
+/// shape, built from what the BIR's e-invoicing guidance describes (seller, buyer, lines, the VAT breakdown and the
+/// total): **not** the BIR's schema, which a certified system must follow exactly and which is still to verify.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export, export_to = "../bindings/"))]
+pub struct EInvoice {
+    pub seller_tin: String,
+    pub till: String,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub invoice: u64,
+    pub issued_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub buyer: Option<SaleBuyer>,
+    pub lines: Vec<SaleLine>,
+    pub vatable_sales: String,
+    pub vat: String,
+    pub vat_exempt_sales: String,
+    pub zero_rated_sales: String,
+    pub discount: String,
+    pub amount_due: String,
+}
+// ANCHOR_END: einvoice
+
 // ANCHOR: amount
 /// An amount as the messages write it: "1234.50", with no thousands separator and no peso sign.
 pub fn amount_text(m: Money) -> String {

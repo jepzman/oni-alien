@@ -616,6 +616,17 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   Example: `z`, `heartbeat`, `verify`, `rewrite-journal SEQ FROM TO` (drops the journal triggers, recomputes the
   chain, restores them; uses `sqlx::AssertSqlSafe` for the stored trigger SQL), `crash`, `send-crashes … yes|no`.
   Session `field.sh` (DB `back_office_b4ch07`): look (6 behind) → rewrite → till says Intact → back office says act.
+- **Book 4, ch. 8** (2026-12-18, "Electronic invoicing"; Part II done). Facts from secondary sources only (web
+  search 2026-12-18), all to verify: CPA question 20. pos-protocol `EInvoice` (this book's shape, not the BIR's
+  schema) + golden. back-office migration `0014_einvoice.sql` (`einvoice_outbox`), `src/einvoice.rs`: `payload`
+  (the back office's own breakdown), `enqueue` in `post_sale`'s transaction, compact JWS `sign`/`verify` (Ed25519;
+  RS256 reportedly expected), `read_key`, adapters `PgOutbox` + `ReceiverUplink` for pos-sync's `drain`, `run`
+  every 5 s when config `einvoice_endpoint` and `einvoice_key` are set (new `Config` fields), and
+  `install_crypto_provider` (ring; reqwest `rustls-no-provider` + rustls ring as on the till). Feature unification:
+  the tests' reqwest then needed the provider too, so `tests/{end_to_end,web_app}.rs` call it in `spawn`.
+  `back-office einvoice-key FILE` (0600, prints the public key). `examples/eis.rs`: a simulated receiver
+  (EIS_FAIL_FIRST). New deps: ed25519-dalek 3, base64 0.23, reqwest, rustls. Session `einvoice.sh` (DB
+  `back_office_b4ch08`): one 503, then both acknowledged. Disk filled twice in Part II: `rm -rf rust/target/debug`.
 
 ### How a Rust Workshop chapter is built
 
