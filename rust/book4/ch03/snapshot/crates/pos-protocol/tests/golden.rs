@@ -1,0 +1,120 @@
+//! The messages' JSON, pinned (Book 4, chapter 3). Each test writes a message as JSON and compares it with the file
+//! in tests/golden/: a change to a field's name, type or presence shows up as a failing test and a diff in review,
+//! not as a till whose sales the server refuses. After a deliberate change: UPDATE_GOLDEN=1 cargo test.
+use std::fmt::Debug;
+
+use pos_core::sample::{at, line, shop};
+use pos_core::{
+    Buyer, BuyerDetails, Discount, DiscountKind, InvoiceDraft, InvoiceSeries, TaxTreatment, Tin,
+    VatStatus,
+};
+use pos_protocol::{Posted, Refund, RefundLine, Sale};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+// ANCHOR: golden
+fn golden<T: Serialize + DeserializeOwned + PartialEq + Debug>(name: &str, message: &T) {
+    let path = format!("{}/tests/golden/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    let json = serde_json::to_string_pretty(message).unwrap() + "\n";
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, &json).unwrap();
+    }
+    let saved = std::fs::read_to_string(&path).expect("no golden file: run with UPDATE_GOLDEN=1");
+    assert_eq!(
+        json, saved,
+        "{name}.json no longer matches: is the change compatible?"
+    );
+    assert_eq!(
+        &serde_json::from_str::<T>(&saved).unwrap(),
+        message,
+        "{name}.json doesn't read back"
+    );
+}
+// ANCHOR_END: golden
+
+/// A sale issued by pos-core, as the till issues it, and its message.
+fn sale(buyer: Buyer, discount: Option<Discount>, paid_with: &str) -> Sale {
+    let s = shop(VatStatus::VatRegistered);
+    let draft = InvoiceDraft {
+        at: at(9, 42),
+        lines: vec![
+            line("Cappuccino 12 oz", 2, "150", TaxTreatment::Vatable, true),
+            line("Lakatan bananas, kg", 1, "120", TaxTreatment::Exempt, true),
+        ],
+        buyer,
+        discount,
+    };
+    let invoice = draft
+        .issue(
+            &mut InvoiceSeries::starting_at(1_031),
+            &s.rules,
+            &s.seller,
+            &s.pos,
+            &s.provider,
+        )
+        .unwrap();
+    let barcodes = ["4801000000016".to_string(), "4802000000051".to_string()];
+    Sale::from_invoice(&invoice, &barcodes, paid_with).unwrap()
+}
+
+/// Everything a sale's message can carry: a PWD discount and a business buyer.
+fn full_sale() -> Sale {
+    let buyer = Buyer::Business(Some(BuyerDetails {
+        name: "Kusina ni Lola, Inc.".into(),
+        address: "12 Mabini St., Quezon City".into(),
+        tin: Tin::parse("123-456-789-00000").unwrap(),
+    }));
+    let discount = Discount {
+        kind: DiscountKind::Pwd,
+        holder_name: "Ana Reyes".into(),
+        id_no: "PWD-0042".into(),
+        holder_tin: None,
+    };
+    sale(buyer, Some(discount), "card")
+}
+
+// ANCHOR: tests
+#[test]
+fn a_full_sale() {
+    golden("sale", &full_sale());
+}
+
+#[test]
+fn a_cash_sale_leaves_out_what_it_doesnt_have() {
+    golden("sale-minimal", &sale(Buyer::Consumer, None, "cash"));
+}
+
+#[test]
+fn a_refund_and_an_answer() {
+    let refund = Refund {
+        memo: 7,
+        invoice: 1_031,
+        at: "2026-12-16 10:05".into(),
+        lines: vec![RefundLine {
+            barcode: "4801000000016".into(),
+            quantity: 1,
+        }],
+        paid_with: "card".into(),
+        amount: "120.00".into(),
+    };
+    golden("refund", &refund);
+    let posted = Posted {
+        till: "till-1".into(),
+        number: 1_031,
+        entry: 58,
+        amount: "396.00".into(),
+        cost_entry: None,
+    };
+    golden("posted", &posted);
+}
+
+/// A message from before a field existed still reads, with the field's default: how optional fields are added.
+#[test]
+fn an_older_sale_without_the_optional_fields_still_reads() {
+    let older = r#"{"invoice": 1024, "at": "2026-12-15 09:42", "paid_with": "cash", "amount_due": "150.00",
+                    "lines": [{"barcode": "4801000000016", "quantity": 1, "unit_price": "150.00", "vat": "V",
+                               "discountable": true}]}"#;
+    let sale: Sale = serde_json::from_str(older).unwrap();
+    assert_eq!((sale.discount, sale.buyer), (None, None));
+}
+// ANCHOR_END: tests

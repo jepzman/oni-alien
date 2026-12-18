@@ -1,0 +1,694 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Closing a period · Rust on the Web</title>
+<meta name="description" content="Trial balance, income statement and balance sheet, and locking a closed month.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 3</a> · <a href="index.html">Rust on the Web</a></span><span>Part III · Chapter 17</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · The books</p>
+  <p class="chno">17</p>
+  <h1>Closing a period</h1>
+  <p class="promise">A month of postings is a long list of entries. The owner wants three answers from it: do the books balance, did the shop make money, and what does it own and owe. Those are the trial balance, the income statement and the balance sheet. This chapter reads all three from the ledger and puts them on a page in the web app. Then it closes the month, so that its figures are final and nothing more can be dated in it. Closing December also closes the year: the year's income and expenses move into retained earnings, and January starts from zero.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Produce a trial balance, an income statement and a balance sheet from journal lines.</li><li>Let contra accounts and normal sides fall out of one signed sum.</li><li>Show unclosed earnings in equity so the balance sheet balances on any day.</li><li>Lock a closed month in the database and in Rust, and close months in order.</li><li>Post a year-end closing entry to retained earnings.</li><li>Share report types between the API and a Leptos page.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="14-ledger.html">Chapters 14</a> to <a href="16-inventory.html">16</a>, and <a href="12-forms.html">chapter 12</a> for the page.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>60 minutes: statements and period locks</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch17/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">By the end of December the back office has every sale, refund, delivery, count and payout of the month, each a balanced entry. A bookkeeper used to spend the first days of January adding these up by hand, finding the column that doesn't foot, and typing totals into a spreadsheet. Here the totals are queries, and they can't fail to foot, because every entry that went in balanced.</p>
+
+<h2 class="sec" id="s17-1"><span class="n">17.1</span>Three statements from one sum</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 17.1 · The statements this chapter produces</caption>
+<thead><tr><th>Statement</th><th>Answers</th><th>Covers</th><th>Accounts</th></tr></thead>
+<tbody>
+<tr><td>Trial balance</td><td>do debits equal credits?</td><td>every entry up to a date</td><td>all, each on its normal side</td></tr>
+<tr><td>Income statement</td><td>did the shop make money?</td><td>a period: from one date to another</td><td>income (4xxx), cost of sales (5xxx), expenses (6xxx)</td></tr>
+<tr><td>Balance sheet</td><td>what does it own and owe?</td><td>everything up to a date</td><td>assets, liabilities, equity</td></tr>
+</tbody>
+</table>
+</div>
+<p>All three start from the same number: for each account, debits less credits over some entries. One query gives it, with an option to leave out the year-end closing entry, which <a href="#s17-4">section 17.4</a> explains:</p>
+<p class="code-title"><span>crates/back-office/src/reports.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Every account&#x27;s debits less credits for entries dated `from` to `to` (either open-ended). Year-end closing</span>
+<span class="c">/// entries can be left out, so a year&#x27;s income statement still shows the year&#x27;s income.</span>
+async <span class="k">fn</span> sums(
+    pool: &amp;PgPool,
+    from: Option&lt;Date&gt;,
+    to: Option&lt;Date&gt;,
+    with_closing: bool,
+) -&gt; Result&lt;Vec&lt;Net&gt;, Failure&gt; {
+    <span class="k">let</span> rows = sqlx::<span class="m">query!</span>(
+        r#<span class="s">&quot;SELECT a.code, a.name, a.kind,
+                  sum(l.debit_centavos - l.credit_centavos)::bigint AS &quot;</span><span class="m">net_debit!</span><span class="s">&quot;
+           FROM accounts a
+           JOIN journal_lines l ON l.account_code = a.code
+           JOIN journal_entries e ON e.id = l.entry_id
+           WHERE ($1::text IS NULL OR e.entry_date &gt;= $1::text::date)
+             AND ($2::text IS NULL OR e.entry_date &lt;= $2::text::date)
+             AND ($3 OR e.source &lt;&gt; &#x27;closing&#x27;)
+           GROUP BY a.code ORDER BY a.code&quot;</span>#,
+        from.map(date_text),
+        to.map(date_text),
+        with_closing,
+    )
+    .fetch_all(pool)
+    .await?;
+    <span class="k">Ok</span>(rows
+        .into_iter()
+        .map(|r| Net {
+            code: r.code,
+            name: r.name,
+            kind: r.kind,
+            net_debit: r.net_debit,
+        })
+        .collect())
+}
+
+<span class="k">fn</span> row(n: &amp;Net, amount: i64) -&gt; Row {
+    Row {
+        code: n.code.clone(),
+        name: n.name.clone(),
+        amount: api_amount(Money::centavos(amount)),
+    }
+}</code></pre>
+<p>A debit-less-credit sum carries its own sign. Income accounts have credit balances, so their sums are negative; turn the sign once for the income section and every income account reads positive. Then the contra accounts look after themselves. Sales discounts and sales returns have debit balances, so after the same sign change they read negative, as deductions from sales. Nothing in the code knows that 4090 is a contra account. The types the statements return are compiled in both builds, so the web page shows exactly what the API sends:</p>
+<p class="code-title"><span>crates/back-office/src/reports.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// One line of a statement: an account and its amount, with the sign the statement reads it with (a contra</span>
+<span class="c">/// account such as sales discounts shows as a negative sale).</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Row {
+    <span class="k">pub</span> code: String,
+    <span class="k">pub</span> name: String,
+    <span class="k">pub</span> amount: String,
+}
+
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> TrialBalanceRow {
+    <span class="k">pub</span> code: String,
+    <span class="k">pub</span> name: String,
+    <span class="k">pub</span> debit: Option&lt;String&gt;,
+    <span class="k">pub</span> credit: Option&lt;String&gt;,
+}
+
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> TrialBalance {
+    <span class="k">pub</span> as_of: String,
+    <span class="k">pub</span> rows: Vec&lt;TrialBalanceRow&gt;,
+    <span class="k">pub</span> total_debits: String,
+    <span class="k">pub</span> total_credits: String,
+}
+
+<span class="c">/// Income less expenses over a period: what the shop earned.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> IncomeStatement {
+    <span class="k">pub</span> from: String,
+    <span class="k">pub</span> to: String,
+    <span class="k">pub</span> sales: Vec&lt;Row&gt;,
+    <span class="k">pub</span> net_sales: String,
+    <span class="k">pub</span> cost_of_sales: Vec&lt;Row&gt;,
+    <span class="k">pub</span> gross_profit: String,
+    <span class="k">pub</span> expenses: Vec&lt;Row&gt;,
+    <span class="k">pub</span> net_income: String,
+}
+
+<span class="c">/// What the shop has and owes on a date. The earnings not yet closed into retained earnings are part of equity.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> BalanceSheet {
+    <span class="k">pub</span> as_of: String,
+    <span class="k">pub</span> assets: Vec&lt;Row&gt;,
+    <span class="k">pub</span> total_assets: String,
+    <span class="k">pub</span> liabilities: Vec&lt;Row&gt;,
+    <span class="k">pub</span> equity: Vec&lt;Row&gt;,
+    <span class="k">pub</span> total_liabilities_and_equity: String,
+}
+
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> ClosedPeriod {
+    <span class="k">pub</span> month: String,
+    <span class="k">pub</span> closed_by: String,
+    <span class="k">pub</span> closing_entry: Option&lt;i64&gt;,
+}</code></pre>
+<h2 class="sec" id="s17-2"><span class="n">17.2</span>The trial balance</h2>
+<p>The <span class="term">trial balance</span> lists every account's balance in a debit or credit column. Its two totals are equal: each entry added the same amount to both sides. With paper books, a trial balance that didn't balance meant a posting error somewhere. Here the database's trigger (<a href="14-ledger.html">chapter 14</a>) makes that impossible, so the report is a confirmation, and the accountant's usual first look at the books:</p>
+<p class="code-title"><span>crates/back-office/src/reports.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Each account&#x27;s balance on its normal side. Debits equal credits, always: it&#x27;s how the ledger is built,</span>
+<span class="c">/// and the report shows it.</span>
+<span class="k">pub</span> async <span class="k">fn</span> trial_balance(pool: &amp;PgPool, as_of: Date) -&gt; Result&lt;TrialBalance, Failure&gt; {
+    <span class="k">let</span> <span class="k">mut</span> rows = Vec::new();
+    <span class="k">let</span> (<span class="k">mut</span> debits, <span class="k">mut</span> credits) = (0, 0);
+    <span class="k">for</span> n <span class="k">in</span> sums(pool, <span class="k">None</span>, <span class="k">Some</span>(as_of), <span class="k">true</span>)
+        .await?
+        .into_iter()
+        .filter(|n| n.net_debit != 0)
+    {
+        <span class="k">let</span> amount = |c: i64| <span class="k">Some</span>(api_amount(Money::centavos(c)));
+        <span class="k">let</span> (debit, credit) = <span class="k">if</span> n.net_debit &gt; 0 {
+            debits += n.net_debit;
+            (amount(n.net_debit), <span class="k">None</span>)
+        } <span class="k">else</span> {
+            credits -= n.net_debit;
+            (<span class="k">None</span>, amount(-n.net_debit))
+        };
+        rows.push(TrialBalanceRow {
+            code: n.code,
+            name: n.name,
+            debit,
+            credit,
+        });
+    }
+    <span class="k">Ok</span>(TrialBalance {
+        as_of: date_text(as_of),
+        rows,
+        total_debits: api_amount(Money::centavos(debits)),
+        total_credits: api_amount(Money::centavos(credits)),
+    })
+}</code></pre>
+<h2 class="sec" id="s17-3"><span class="n">17.3</span>The income statement and the balance sheet</h2>
+<p>The <span class="term">income statement</span> covers a period. Net sales are sales less discounts and returns; less the cost of goods sold, that's <span class="term">gross profit</span>; less the expenses, <span class="term">net income</span>. The <span class="term">balance sheet</span> is a snapshot on one date: assets on one side, liabilities and equity on the other.</p>
+<p class="code-title"><span>crates/back-office/src/reports.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Sales (4xxx, contra accounts negative), cost of sales (5xxx) and expenses (6xxx) over a period.</span>
+<span class="k">pub</span> async <span class="k">fn</span> income_statement(
+    pool: &amp;PgPool,
+    from: Date,
+    to: Date,
+) -&gt; Result&lt;IncomeStatement, Failure&gt; {
+    <span class="k">let</span> nets = sums(pool, <span class="k">Some</span>(from), <span class="k">Some</span>(to), <span class="k">false</span>).await?;
+    <span class="k">let</span> section = |digit: char, sign: i64| -&gt; (Vec&lt;Row&gt;, i64) {
+        <span class="k">let</span> rows: Vec&lt;&amp;Net&gt; = nets
+            .iter()
+            .filter(|n| n.code.starts_with(digit) &amp;&amp; n.net_debit != 0)
+            .collect();
+        <span class="k">let</span> total = rows.iter().map(|n| sign * n.net_debit).sum();
+        (
+            rows.into_iter()
+                .map(|n| row(n, sign * n.net_debit))
+                .collect(),
+            total,
+        )
+    };
+    <span class="k">let</span> (sales, net_sales) = section(&#x27;4&#x27;, -1); <span class="c">// income is credit-normal</span>
+    <span class="k">let</span> (cost_of_sales, cost) = section(&#x27;5&#x27;, 1);
+    <span class="k">let</span> (expenses, other) = section(&#x27;6&#x27;, 1);
+    <span class="k">let</span> money = |c: i64| api_amount(Money::centavos(c));
+    <span class="k">Ok</span>(IncomeStatement {
+        from: date_text(from),
+        to: date_text(to),
+        sales,
+        net_sales: money(net_sales),
+        cost_of_sales,
+        gross_profit: money(net_sales - cost),
+        expenses,
+        net_income: money(net_sales - cost - other),
+    })
+}
+
+<span class="c">/// Assets against liabilities and equity on a date. Income and expenses not yet closed into retained earnings</span>
+<span class="c">/// appear as one equity line, so the two sides balance on any day of the year.</span>
+<span class="k">pub</span> async <span class="k">fn</span> balance_sheet(pool: &amp;PgPool, as_of: Date) -&gt; Result&lt;BalanceSheet, Failure&gt; {
+    <span class="k">let</span> nets = sums(pool, <span class="k">None</span>, <span class="k">Some</span>(as_of), <span class="k">true</span>).await?;
+    <span class="k">let</span> pick = |kind: &amp;str, sign: i64| -&gt; Vec&lt;Row&gt; {
+        nets.iter()
+            .filter(|n| n.kind == kind &amp;&amp; n.net_debit != 0)
+            .map(|n| row(n, sign * n.net_debit))
+            .collect()
+    };
+    <span class="k">let</span> total = |kinds: &amp;[&amp;str], sign: i64| -&gt; i64 {
+        nets.iter()
+            .filter(|n| kinds.contains(&amp;n.kind.as_str()))
+            .map(|n| sign * n.net_debit)
+            .sum()
+    };
+    <span class="k">let</span> earnings = total(&amp;[<span class="s">&quot;income&quot;</span>, <span class="s">&quot;expense&quot;</span>], -1);
+    <span class="k">let</span> <span class="k">mut</span> equity = pick(<span class="s">&quot;equity&quot;</span>, -1);
+    <span class="k">if</span> earnings != 0 {
+        equity.push(Row {
+            code: String::new(),
+            name: <span class="s">&quot;Earnings not yet closed&quot;</span>.into(),
+            amount: api_amount(Money::centavos(earnings)),
+        });
+    }
+    <span class="k">let</span> money = |c: i64| api_amount(Money::centavos(c));
+    <span class="k">Ok</span>(BalanceSheet {
+        as_of: date_text(as_of),
+        assets: pick(<span class="s">&quot;asset&quot;</span>, 1),
+        total_assets: money(total(&amp;[<span class="s">&quot;asset&quot;</span>], 1)),
+        liabilities: pick(<span class="s">&quot;liability&quot;</span>, -1),
+        equity,
+        total_liabilities_and_equity: money(total(&amp;[<span class="s">&quot;liability&quot;</span>, <span class="s">&quot;equity&quot;</span>], -1) + earnings),
+    })
+}</code></pre>
+<p>During the year, the balance sheet has a gap the size of the year's earnings. Income and expense accounts aren't assets, liabilities or equity, yet their balances are part of what the owner has. The balance sheet shows them as one equity line, <em>earnings not yet closed</em>, and then the two sides agree on any day of the year. At the year's end the closing entry moves those earnings into retained earnings, and the line disappears.</p>
+
+<h2 class="sec" id="s17-4"><span class="n">17.4</span>Closing a month</h2>
+<p>Once the owner has reviewed December's statements, and perhaps filed returns from them (<a href="18-tax-returns.html">chapter 18</a>), December's figures must not change. A late correction dated 15 December would silently alter statements already given to the bank or the BIR. <span class="term">Closing</span> a period locks it, with a table and a trigger:</p>
+<p class="code-title"><span>crates/back-office/migrations/0006_periods.sql</span><span>from the repository</span></p>
+<pre><code>CREATE TABLE closed_periods (
+    month         DATE        PRIMARY KEY CHECK (extract(day FROM month) = 1),  -- the first day of the month
+    closed_by     TEXT        NOT NULL,
+    closed_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    closing_entry BIGINT      REFERENCES journal_entries (id)                  -- at the year&#x27;s end only
+);
+
+CREATE TRIGGER closed_periods_append_only BEFORE UPDATE OR DELETE ON closed_periods
+    FOR EACH ROW EXECUTE FUNCTION refuse_ledger_change();
+
+-- The database&#x27;s own check, for any program: no entry dated in a closed month.
+CREATE FUNCTION refuse_closed_period() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM closed_periods WHERE month = date_trunc(&#x27;month&#x27;, NEW.entry_date)::date) THEN
+        RAISE EXCEPTION &#x27;the period % is closed: date the entry in an open period&#x27;,
+            to_char(NEW.entry_date, &#x27;YYYY-MM&#x27;);
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER journal_entries_open_period BEFORE INSERT ON journal_entries
+    FOR EACH ROW EXECUTE FUNCTION refuse_closed_period();</code></pre>
+<p>The trigger stops any program. <code>post_in</code> also checks first, so a till whose late sale arrives after the close gets a 409 that says what to do, not a database error. A correction then goes into the open month, dated there, where it belongs.</p>
+<p>Closing has two more rules. Months close in order: December can't be closed while November, which has entries, is still open, because November's figures feed December's balance sheet. And closing December closes the year. The <span class="term">closing entry</span>, dated 31 December, empties every income and expense account into <span class="term">retained earnings</span>: each account gets the opposite of its balance, and the difference, the year's net income, goes to 3100. The income statement leaves closing entries out, so the year's statement still shows the year; the balance sheet includes them, so retained earnings appear.</p>
+<p class="code-title"><span>crates/back-office/src/reports.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Closes a month: no entry can be dated in it afterwards. Earlier months with entries must be closed first,</span>
+<span class="c">/// so the books close in order. December also closes the year: every income and expense account is</span>
+<span class="c">/// emptied into retained earnings by a closing entry dated 31 December, and the next year starts from zero.</span>
+<span class="k">pub</span> async <span class="k">fn</span> close(
+    pool: &amp;PgPool,
+    month_text: &amp;str,
+    closed_by: &amp;str,
+) -&gt; Result&lt;ClosedPeriod, Failure&gt; {
+    <span class="k">let</span> invalid = |m: String| {
+        Failure::from(Refused::Invalid(<span class="m">vec!</span>[FieldError {
+            field: <span class="s">&quot;month&quot;</span>,
+            message: m,
+        }]))
+    };
+    <span class="k">let</span> (first, last) = month(month_text)
+        .ok_or_else(|| invalid(<span class="m">format!</span>(<span class="s">&quot;{month_text:?} is not a month like 2026-12&quot;</span>)))?;
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    sqlx::<span class="m">query!</span>(<span class="s">&quot;LOCK TABLE closed_periods IN EXCLUSIVE MODE&quot;</span>)
+        .execute(&amp;<span class="k">mut</span> *tx)
+        .await?;
+    <span class="k">let</span> open_before = sqlx::<span class="m">query_scalar!</span>(
+        r#<span class="s">&quot;SELECT to_char(date_trunc(&#x27;month&#x27;, e.entry_date), &#x27;YYYY-MM&#x27;) AS &quot;</span><span class="m">month!</span><span class="s">&quot;
+           FROM journal_entries e
+           WHERE e.entry_date &lt; $1::text::date
+             AND NOT EXISTS (SELECT 1 FROM closed_periods c
+                             WHERE c.month = date_trunc(&#x27;month&#x27;, e.entry_date)::date)
+           ORDER BY 1 LIMIT 1&quot;</span>#,
+        date_text(first),
+    )
+    .fetch_optional(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(earlier) = open_before {
+        <span class="k">return</span> <span class="k">Err</span>(Refused::Conflict(<span class="m">format!</span>(
+            <span class="s">&quot;close {earlier} first: the books close in order&quot;</span>
+        ))
+        .into());
+    }
+    <span class="k">let</span> closing_entry = <span class="k">if</span> month_text.trim().ends_with(<span class="s">&quot;-12&quot;</span>) {
+        <span class="k">let</span> year_start =
+            ledger::parse_date(&amp;<span class="m">format!</span>(<span class="s">&quot;{}-01-01&quot;</span>, &amp;month_text.trim()[..4])).expect(<span class="s">&quot;a year&quot;</span>);
+        <span class="k">let</span> year = sums(pool, <span class="k">Some</span>(year_start), <span class="k">Some</span>(last), <span class="k">true</span>).await?;
+        <span class="k">let</span> <span class="k">mut</span> lines: Vec&lt;(String, Money, Money)&gt; = Vec::new();
+        <span class="k">let</span> <span class="k">mut</span> earnings = 0;
+        <span class="k">for</span> n <span class="k">in</span> year
+            .iter()
+            .filter(|n| <span class="m">matches!</span>(n.kind.as_str(), <span class="s">&quot;income&quot;</span> | <span class="s">&quot;expense&quot;</span>) &amp;&amp; n.net_debit != 0)
+        {
+            earnings -= n.net_debit;
+            <span class="k">let</span> amount = Money::centavos(n.net_debit.abs());
+            <span class="c">// The opposite side of each balance empties the account.</span>
+            lines.push(<span class="k">if</span> n.net_debit &gt; 0 {
+                (n.code.clone(), Money::ZERO, amount)
+            } <span class="k">else</span> {
+                (n.code.clone(), amount, Money::ZERO)
+            });
+        }
+        <span class="k">if</span> lines.is_empty() {
+            <span class="k">None</span>
+        } <span class="k">else</span> {
+            <span class="k">let</span> amount = Money::centavos(earnings.abs());
+            <span class="k">if</span> earnings &gt; 0 {
+                lines.push((<span class="s">&quot;3100&quot;</span>.into(), Money::ZERO, amount));
+            } <span class="k">else</span> <span class="k">if</span> earnings &lt; 0 {
+                lines.push((<span class="s">&quot;3100&quot;</span>.into(), amount, Money::ZERO));
+            }
+            <span class="k">let</span> entry = ValidEntry {
+                date: last,
+                memo: <span class="m">format!</span>(
+                    <span class="s">&quot;Closing the year {}: income and expenses to retained earnings&quot;</span>,
+                    &amp;month_text.trim()[..4]
+                ),
+                lines,
+            };
+            <span class="k">Some</span>(ledger::post_in(&amp;<span class="k">mut</span> tx, &amp;entry, <span class="s">&quot;closing&quot;</span>, <span class="k">None</span>, closed_by).await?)
+        }
+    } <span class="k">else</span> {
+        <span class="k">None</span>
+    };
+    <span class="k">let</span> inserted = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO closed_periods (month, closed_by, closing_entry) VALUES ($1::text::date, $2, $3)
+         ON CONFLICT DO NOTHING&quot;</span>,
+        date_text(first),
+        closed_by,
+        closing_entry,
+    )
+    .execute(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    <span class="k">if</span> inserted.rows_affected() == 0 {
+        <span class="k">return</span> <span class="k">Err</span>(
+            Refused::Conflict(<span class="m">format!</span>(<span class="s">&quot;{} is already closed&quot;</span>, month_text.trim())).into(),
+        );
+    }
+    tx.commit().await?;
+    <span class="k">Ok</span>(ClosedPeriod {
+        month: month_text.trim().into(),
+        closed_by: closed_by.into(),
+        closing_entry,
+    })
+}</code></pre>
+<p>Only the owner closes, because closing is final; reading the reports needs a manager:</p>
+<p class="code-title"><span>crates/back-office/src/server.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">fn</span> required(date: Option&lt;pos_core::Date&gt;, field: &amp;&#x27;<span class="k">static</span> str) -&gt; Result&lt;pos_core::Date, ApiError&gt; {
+    date.ok_or_else(|| {
+        ApiError::Invalid(<span class="m">vec!</span>[catalogue::FieldError {
+            field,
+            message: <span class="s">&quot;is required, like 2026-12-31&quot;</span>.into(),
+        }])
+    })
+}
+
+async <span class="k">fn</span> trial_balance(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Query(period): Query&lt;Period&gt;,
+) -&gt; Answer&lt;Json&lt;reports::TrialBalance&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">let</span> as_of = required(Period::date(&amp;period.as_of, <span class="s">&quot;as_of&quot;</span>)?, <span class="s">&quot;as_of&quot;</span>)?;
+    <span class="k">Ok</span>(Json(reports::trial_balance(&amp;state.pool, as_of).await?))
+}
+
+async <span class="k">fn</span> income_statement(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Query(period): Query&lt;Period&gt;,
+) -&gt; Answer&lt;Json&lt;reports::IncomeStatement&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">let</span> from = required(Period::date(&amp;period.from, <span class="s">&quot;from&quot;</span>)?, <span class="s">&quot;from&quot;</span>)?;
+    <span class="k">let</span> to = required(Period::date(&amp;period.to, <span class="s">&quot;to&quot;</span>)?, <span class="s">&quot;to&quot;</span>)?;
+    <span class="k">Ok</span>(Json(
+        reports::income_statement(&amp;state.pool, from, to).await?,
+    ))
+}
+
+async <span class="k">fn</span> balance_sheet(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Query(period): Query&lt;Period&gt;,
+) -&gt; Answer&lt;Json&lt;reports::BalanceSheet&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">let</span> as_of = required(Period::date(&amp;period.as_of, <span class="s">&quot;as_of&quot;</span>)?, <span class="s">&quot;as_of&quot;</span>)?;
+    <span class="k">Ok</span>(Json(reports::balance_sheet(&amp;state.pool, as_of).await?))
+}
+
+async <span class="k">fn</span> closed_periods(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+) -&gt; Answer&lt;Json&lt;Vec&lt;reports::ClosedPeriod&gt;&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">Ok</span>(Json(reports::closed(&amp;state.pool).await?))
+}
+
+<span class="c">/// Closing is final, so only the owner closes a month.</span>
+async <span class="k">fn</span> close_period(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Path(month): Path&lt;String&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;reports::ClosedPeriod&gt;)&gt; {
+    caller.require(Role::Owner)?;
+    <span class="k">let</span> closed = reports::close(&amp;state.pool, &amp;month, &amp;caller.name()).await?;
+    tracing::<span class="m">info!</span>(month = %closed.month, by = %caller.name(), <span class="s">&quot;period closed&quot;</span>);
+    <span class="k">Ok</span>((StatusCode::CREATED, Json(closed)))
+}</code></pre>
+<div class="box box-warn">
+<p class="label">Fiscal years and reopening</p>
+<p>The book assumes a calendar year, as most small Philippine corporations use; a fiscal year ending another month would close at that month instead. There's no way to reopen a closed month here. Some systems allow it with the owner's approval and an audit record (<a href="19-audit.html">chapter 19</a>), but the usual practice, a correction in the next open period, keeps every statement ever printed true.</p>
+</div>
+<p>The test closes out of order, in order, and then tries a late entry:</p>
+<p class="code-title"><span>crates/back-office/src/reports.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[sqlx::test]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> closing_the_year_moves_earnings_to_retained_earnings(pool: PgPool) {
+    entry(
+        &amp;pool,
+        <span class="s">&quot;2026-11-30&quot;</span>,
+        &amp;[(<span class="s">&quot;1020&quot;</span>, <span class="s">&quot;100000&quot;</span>, <span class="s">&quot;&quot;</span>), (<span class="s">&quot;3010&quot;</span>, <span class="s">&quot;&quot;</span>, <span class="s">&quot;100000&quot;</span>)],
+    )
+    .await
+    .unwrap();
+    entry(
+        &amp;pool,
+        <span class="s">&quot;2026-12-15&quot;</span>,
+        &amp;[
+            (<span class="s">&quot;1010&quot;</span>, <span class="s">&quot;1120&quot;</span>, <span class="s">&quot;&quot;</span>),
+            (<span class="s">&quot;4010&quot;</span>, <span class="s">&quot;&quot;</span>, <span class="s">&quot;1000&quot;</span>),
+            (<span class="s">&quot;2100&quot;</span>, <span class="s">&quot;&quot;</span>, <span class="s">&quot;120&quot;</span>),
+        ],
+    )
+    .await
+    .unwrap();
+    entry(
+        &amp;pool,
+        <span class="s">&quot;2026-12-15&quot;</span>,
+        &amp;[(<span class="s">&quot;5010&quot;</span>, <span class="s">&quot;600&quot;</span>, <span class="s">&quot;&quot;</span>), (<span class="s">&quot;1020&quot;</span>, <span class="s">&quot;&quot;</span>, <span class="s">&quot;600&quot;</span>)],
+    )
+    .await
+    .unwrap();
+    <span class="k">let</span> date = |d| parse_date(d).unwrap();
+
+    <span class="k">let</span> statement = income_statement(&amp;pool, date(<span class="s">&quot;2026-12-01&quot;</span>), date(<span class="s">&quot;2026-12-31&quot;</span>))
+        .await
+        .unwrap();
+    <span class="m">assert_eq!</span>(
+        (
+            statement.gross_profit.as_str(),
+            statement.net_income.as_str()
+        ),
+        (<span class="s">&quot;400.00&quot;</span>, <span class="s">&quot;400.00&quot;</span>)
+    );
+    <span class="k">let</span> sheet = balance_sheet(&amp;pool, date(<span class="s">&quot;2026-12-31&quot;</span>)).await.unwrap();
+    <span class="m">assert_eq!</span>(sheet.total_assets, sheet.total_liabilities_and_equity);
+
+    <span class="m">assert!</span>(<span class="m">matches!</span>(
+        close(&amp;pool, <span class="s">&quot;2026-12&quot;</span>, <span class="s">&quot;olive&quot;</span>).await,
+        <span class="k">Err</span>(Failure::Refused(Refused::Conflict(_)))
+    ));
+    close(&amp;pool, <span class="s">&quot;2026-11&quot;</span>, <span class="s">&quot;olive&quot;</span>).await.unwrap();
+    <span class="k">let</span> december = close(&amp;pool, <span class="s">&quot;2026-12&quot;</span>, <span class="s">&quot;olive&quot;</span>).await.unwrap();
+    <span class="m">assert!</span>(december.closing_entry.is_some());
+
+    <span class="c">// The year&#x27;s statement still shows the year; the balance sheet shows the earnings retained.</span>
+    <span class="k">let</span> statement = income_statement(&amp;pool, date(<span class="s">&quot;2026-12-01&quot;</span>), date(<span class="s">&quot;2026-12-31&quot;</span>))
+        .await
+        .unwrap();
+    <span class="m">assert_eq!</span>(statement.net_income, <span class="s">&quot;400.00&quot;</span>);
+    <span class="k">let</span> sheet = balance_sheet(&amp;pool, date(<span class="s">&quot;2026-12-31&quot;</span>)).await.unwrap();
+    <span class="k">let</span> retained = sheet.equity.iter().find(|r| r.code == <span class="s">&quot;3100&quot;</span>).unwrap();
+    <span class="m">assert_eq!</span>(retained.amount, <span class="s">&quot;400.00&quot;</span>);
+    <span class="k">let</span> late = entry(&amp;pool, <span class="s">&quot;2026-12-31&quot;</span>, &amp;[(<span class="s">&quot;1010&quot;</span>, <span class="s">&quot;1&quot;</span>, <span class="s">&quot;&quot;</span>), (<span class="s">&quot;6010&quot;</span>, <span class="s">&quot;&quot;</span>, <span class="s">&quot;1&quot;</span>)]).await;
+    <span class="m">assert!</span>(
+        <span class="m">matches!</span>(late, <span class="k">Err</span>(Failure::Refused(Refused::Conflict(m))) <span class="k">if</span> m.starts_with(<span class="s">&quot;2026-12 is closed&quot;</span>))
+    );
+}</code></pre>
+<h2 class="sec" id="s17-5"><span class="n">17.5</span>December at Kape't Tinapay</h2>
+<p>The session builds the full app with cargo-leptos and posts a December through the API: the opening capital on 30 November, the till's float, two deliveries, three sales (one with a senior citizen discount, one by card), a refund, the drawer count and the card payout. Then it prints the trial balance, the month's income statement and the balance sheet. It tries to close December first, then closes November and December and prints the closing entry. A late sale from the till is refused. Last, the owner opens the reports page in the browser:</p>
+<pre class="output"><code>$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/reports/trial-balance?as_of=2026-12-31&#x27; | jq -r &#x27;(.rows[] | &quot;\(.code)  \(.name | .[0:28] | . + &quot; &quot; * (28 - length))  \(.debit // &quot;&quot; | &quot; &quot; * (10 - length) + .)  \(.credit // &quot;&quot; | &quot; &quot; * (10 - length) + .)&quot;), &quot;      Totals                        \(.total_debits | &quot; &quot; * (10 - length) + .)  \(.total_credits | &quot; &quot; * (10 - length) + .)&quot;&#x27;
+1010  Cash on hand                     2721.00            
+1020  Cash in bank                   497502.96            
+1200  Inventory                        7220.00            
+1300  Input VAT                         768.00            
+2010  Accounts payable                             7168.00
+2100  Output VAT payable                            168.22
+3010  Owner&#x27;s capital                            500000.00
+4010  Sales, VATable                               1535.71
+4020  Sales, VAT-exempt                             583.75
+4090  Sales discounts (SC/PWD)           92.75            
+4100  Sales returns                     133.93            
+5010  Cost of goods sold                980.00            
+6010  Cash short and over                 5.00            
+6020  Card and e-wallet fees             32.04            
+      Totals                         509455.68   509455.68
+$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/reports/income-statement?from=2026-12-01&amp;to=2026-12-31&#x27; | jq -r &#x27;&quot;Sales:&quot;, (.sales[] | &quot;  \(.name)  \(.amount)&quot;), &quot;Net sales  \(.net_sales)&quot;, &quot;Cost of sales:&quot;, (.cost_of_sales[] | &quot;  \(.name)  \(.amount)&quot;), &quot;Gross profit  \(.gross_profit)&quot;, &quot;Expenses:&quot;, (.expenses[] | &quot;  \(.name)  \(.amount)&quot;), &quot;Net income  \(.net_income)&quot;&#x27;
+Sales:
+  Sales, VATable  1535.71
+  Sales, VAT-exempt  583.75
+  Sales discounts (SC/PWD)  -92.75
+  Sales returns  -133.93
+Net sales  1892.78
+Cost of sales:
+  Cost of goods sold  980.00
+Gross profit  912.78
+Expenses:
+  Cash short and over  5.00
+  Card and e-wallet fees  32.04
+Net income  875.74
+$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/reports/balance-sheet?as_of=2026-12-31&#x27; | jq -r &#x27;&quot;Total assets  \(.total_assets)&quot;, &quot;Equity:&quot;, (.equity[] | &quot;  \(.name)  \(.amount)&quot;), &quot;Total liabilities and equity  \(.total_liabilities_and_equity)&quot;&#x27;
+Total assets  508211.96
+Equity:
+  Owner&#x27;s capital  500000.00
+  Earnings not yet closed  875.74
+Total liabilities and equity  508211.96
+$ curl -s -X POST -b olive.cookies http://127.0.0.1:3000/v1/periods/2026-12/close | jq -c &#x27;{status, detail}&#x27;
+{&quot;status&quot;:409,&quot;detail&quot;:&quot;close 2026-11 first: the books close in order&quot;}
+$ curl -s -X POST -b olive.cookies http://127.0.0.1:3000/v1/periods/2026-11/close | jq -c
+{&quot;month&quot;:&quot;2026-11&quot;,&quot;closed_by&quot;:&quot;olive&quot;,&quot;closing_entry&quot;:null}
+$ curl -s -X POST -b olive.cookies http://127.0.0.1:3000/v1/periods/2026-12/close | tee december.json | jq -c
+{&quot;month&quot;:&quot;2026-12&quot;,&quot;closed_by&quot;:&quot;olive&quot;,&quot;closing_entry&quot;:14}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/journal/$(jq .closing_entry december.json) | jq -r &#x27;.memo, (.lines[] | &quot;  \(.account) \(.name | .[0:28])  \(.debit // &quot;&quot;)  \(.credit // &quot;&quot;)&quot;)&#x27;
+Closing the year 2026: income and expenses to retained earnings
+  4010 Sales, VATable  1535.71  
+  4020 Sales, VAT-exempt  583.75  
+  4090 Sales discounts (SC/PWD)    92.75
+  4100 Sales returns    133.93
+  5010 Cost of goods sold    980.00
+  6010 Cash short and over    5.00
+  6020 Card and e-wallet fees    32.04
+  3100 Retained earnings    875.74
+$ curl -s http://127.0.0.1:3000/v1/sales -H &quot;authorization: Bearer $(cat till.token)&quot; -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;invoice&quot;:1028,&quot;at&quot;:&quot;2026-12-31 18:55&quot;,&quot;paid_with&quot;:&quot;cash&quot;,&quot;amount_due&quot;:&quot;85.00&quot;,&quot;lines&quot;:[{&quot;barcode&quot;:&quot;4801000000030&quot;,&quot;quantity&quot;:1,&quot;unit_price&quot;:&quot;85.00&quot;,&quot;vat&quot;:&quot;V&quot;,&quot;discountable&quot;:true}]}&#x27; | jq -c &#x27;{status, detail}&#x27;
+{&quot;status&quot;:409,&quot;detail&quot;:&quot;2026-12 is closed: date the entry in an open period&quot;}
+$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/reports/balance-sheet?as_of=2026-12-31&#x27; | jq -r &#x27;&quot;Equity:&quot;, (.equity[] | &quot;  \(.name)  \(.amount)&quot;)&#x27;
+Equity:
+  Owner&#x27;s capital  500000.00
+  Retained earnings  875.74
+$ node book3/ch17/drive.cjs http://127.0.0.1:3000/
+at /reports
+Income statement, 2026-12-01 to 2026-12-31
+  Net sales  1892.78
+  Gross profit  912.78
+  Net income  875.74
+Balance sheet at 2026-12-31
+  Total assets  508211.96
+  Total liabilities and equity  508211.96</code></pre>
+<figure class="wide" id="fig17-1">
+  <div class="fig-frame"><img src="img/ch17-reports.png" width="900" height="1300" alt="The reports page for December 2026, signed in as olive (owner). Income statement: Sales, VATable 1535.71; Sales, VAT-exempt 583.75; Sales discounts −92.75; Sales returns −133.93; Net sales 1892.78; Cost of goods sold 980.00; Gross profit 912.78; Cash short and over 5.00; Card and e-wallet fees 32.04; Net income 875.74. Balance sheet at 2026-12-31: Cash on hand 2721.00, Cash in bank 497502.96, Inventory 7220.00, Input VAT 768.00, Total assets 508211.96; Accounts payable 7168.00, Output VAT payable 168.22; Owner's capital 500000.00, Retained earnings 875.74; Total liabilities and equity 508211.96." loading="lazy"></div>
+  <figcaption>Figure 17.1 · December's statements after the close: the net income is now retained earnings.</figcaption>
+</figure>
+<p>Read it from the top. The trial balance foots at ₱509,455.68 on both sides. Net sales of ₱1,892.78 are the VATable and exempt sales less the senior citizen's discount and the returned cappuccino. The cost of goods sold, ₱980, is three bags of coffee and two kilos of bananas at average cost; the cappuccinos and ensaymadas aren't tracked (<a href="16-inventory.html">chapter 16</a>). After cash short and over and the card fees, the shop earned ₱875.74 in its first fortnight. Before the close, the balance sheet shows that as "earnings not yet closed"; after it, as retained earnings, and either way assets equal liabilities and equity. The closing entry is the income statement turned round, and the late sale of 31 December stays on the till until it's dated into January.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Statements are sums of the journal, signed by normal side; closing a period locks it so its statements stay true, and closing the year moves its earnings into retained earnings.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 17 · Statements and period locks</p>
+<p><strong>You'll</strong> give the owner December's statements and close the year. <strong>Time:</strong> about 60 minutes. The finished code is <code>rust/book3/ch17/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>reports.rs</code></strong>: the shared types, then <code>sums</code>, <code>trial_balance</code>, <code>income_statement</code> and <code>balance_sheet</code> behind <code>ssr</code>.</li>
+  <li><strong>Write the migration</strong> with <code>closed_periods</code> and its trigger, and check the period in <code>post_in</code>.</li>
+  <li><strong>Write <code>close</code></strong>: in order, with the year-end closing entry for December.</li>
+  <li><strong>Add the routes</strong>, then the <code>statements</code> server function and the reports page with its GET form.</li>
+  <li><strong>Post a month</strong> through the API, read the statements, close it, and send a late sale.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) A comparative income statement: this month beside last month. (2) Refuse to close a month in which a till's invoice numbers have a gap. (3) Thousands separators on the page, through <code>Money</code>'s own display.</p>
+
+<h2 class="sec" id="s17-6"><span class="n">17.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 17.2 · Common mistakes with statements and closing</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Special-casing each contra account</td><td>a new contra account shows with the wrong sign</td><td>one signed sum per account; flip once per section</td></tr>
+<tr><td>A balance sheet without current earnings</td><td>it only balances after the year-end close</td><td>show "earnings not yet closed" in equity</td></tr>
+<tr><td>Counting the closing entry in the income statement</td><td>the year's income statement shows zero</td><td>leave closing entries out of it</td></tr>
+<tr><td>Correcting a closed month</td><td>statements already given out stop being true</td><td>a correction in the open period</td></tr>
+<tr><td>Closing months out of order</td><td>a later month final while an earlier one can change</td><td>refuse while an earlier month with entries is open</td></tr>
+<tr><td>Checking the lock only in the database</td><td>a late till sale gets a 500</td><td>check in <code>post_in</code> too, and answer 409</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum17">
+  <h2 id="sum17">Summary</h2>
+  <ul>
+    <li>Every statement starts from each account's debits less credits over some entries.</li>
+    <li>The trial balance shows each balance on its side, and its totals are equal; the income statement shows net sales, gross profit and net income for a period; the balance sheet shows assets against liabilities and equity on a date, with unclosed earnings in equity.</li>
+    <li>Closed months are locked by a trigger and checked in <code>post_in</code>; months close in order, by the owner.</li>
+    <li>Closing December posts the year's closing entry, which moves income and expenses into retained earnings.</li>
+    <li>The report types are shared with the web app, whose reports page uses a plain GET form.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Trial balance</dt><dd>A list of every account's balance in debit and credit columns, whose totals are equal.</dd>
+    <dt>Income statement</dt><dd>Income less costs and expenses over a period: net sales, gross profit, net income.</dd>
+    <dt>Balance sheet</dt><dd>Assets, liabilities and equity on a date.</dd>
+    <dt>Gross profit</dt><dd>Net sales less the cost of goods sold.</dd>
+    <dt>Retained earnings</dt><dd>The earnings of past years kept in the business, part of equity.</dd>
+    <dt>Closing entry</dt><dd>The year-end entry that empties income and expense accounts into retained earnings.</dd>
+    <dt>Period lock</dt><dd>A rule that no entry may be dated in a closed period.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why do sales discounts come out negative on the income statement without any code that knows 4090 is a contra account? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Each account's sum is debits less credits. Income accounts sum negative and are flipped to read positive; sales discounts are debited, so they sum positive and the same flip makes them negative, a deduction.</p></details>
+    </li>
+    <li>
+      <p>On 15 December the balance sheet shows "earnings not yet closed" of ₱875.74. What happens to that line on 31 December after the close, and why do the totals not change? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>It disappears and retained earnings shows ₱875.74. The closing entry moves the balances from income and expense accounts to retained earnings, both inside equity, so total equity is unchanged.</p></details>
+    </li>
+    <li>
+      <p>Why does the income statement leave out closing entries, but the balance sheet include them? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The closing entry zeroes every income and expense account; counted in the income statement, the year would show no income. The balance sheet needs it, because it's what puts the year's earnings into retained earnings.</p></details>
+    </li>
+    <li>
+      <p>The accountant finds in February that a December delivery was entered twice. December is closed. What do you do, and what don't you do? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Post a correcting entry in February (reverse the duplicate's effect there, with a memo naming the December entry). Don't reopen December or edit its entry: its statements were reviewed and may have been used for returns. If the amount is material, the accountant may also note it in the year's financial statements.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PAS 1, <em>Presentation of Financial Statements</em>: the structure behind the income statement and balance sheet.</li>
+    <li><code>docs/pos-reference.md</code>: the chart of accounts is still CPA question 9.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="16-inventory.html">16 · Inventory and cost of goods sold</a></div>
+  <div><span>Next</span><a href="18-tax-returns.html">18 · Tax returns data</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Tracing and metrics · Rust on the Web</title>
+<meta name="description" content="Structured logs, spans across async code, and the numbers that tell you the service is healthy.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 3</a> · <a href="index.html">Rust on the Web</a></span><span>Part I · Chapter 7</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part I · The server</p>
+  <p class="chno">7</p>
+  <h1>Tracing and metrics</h1>
+  <p class="promise">The back office runs on a server nobody watches. When the owner says "the price change didn't work this morning", someone needs to find that one request. When the tills feel slow, someone needs to see how slow, since when, and on which route. This chapter adds structured logs through <code>tracing</code>: a span for every request with an id that a till can supply, and events inside it, in text or JSON. It adds Prometheus metrics that count and time every request by route pattern, and a health check that a load balancer can ask. The last chapter of Part I.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Log structured events with <code>tracing</code>, and choose levels and formats at run time.</li><li>Give every request a span and an id with <code>tower-http</code>, and follow one request across services.</li><li>Instrument functions so errors carry their context.</li><li>Count and time requests in Prometheus's format, with labels that don't explode.</li><li>Answer a health check, and keep personal data out of telemetry.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="06-testing.html">Chapter 6</a>. Book 2's <a href="../desktop/20-logs-and-crashes.html">chapter 20</a> (the till's logs) is the desktop side of the same ideas.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes: logs, request ids and metrics</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch07/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Book 2's till wrote its log to a file on one laptop (<a href="../desktop/20-logs-and-crashes.html">chapter 20</a>). A server is different in two ways: many requests are in flight at once, so log lines from different requests interleave, and the logs are read by machines (a log collector, a search) as much as by people. Both call for structure.</p>
+
+<h2 class="sec" id="s7-1"><span class="n">7.1</span>Logs, traces and metrics</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 7.1 · Three kinds of telemetry</caption>
+<thead><tr><th>Kind</th><th>Answers</th><th>The back office's</th></tr></thead>
+<tbody>
+<tr><td>Logs (events)</td><td>what happened, with details</td><td>"signed in", "sign-in refused", "database error", each request answered</td></tr>
+<tr><td>Traces (spans)</td><td>which events belong to the same piece of work, and how long it took</td><td>a span per request, with its id, method and path; spans for database calls</td></tr>
+<tr><td>Metrics</td><td>how much, how often, how slow, over time</td><td>requests by route and status; their durations</td></tr>
+</tbody>
+</table>
+</div>
+<p>The <code>tracing</code> crate does the first two: an <em>event</em> is a log line with structured fields, and a <em>span</em> is a stretch of work that events happen inside. Every event inside a request's span is printed with that span's fields, so interleaved lines can be told apart and followed.</p>
+
+<h2 class="sec" id="s7-2"><span class="n">7.2</span>Setting up logging</h2>
+<p>A <span class="term">subscriber</span> decides where events go and which are kept. The back office's writes to standard output, which is where container platforms and system services collect logs from (<a href="20-containers.html">Chapter 20</a>), as readable text by default, or as one JSON object per line with <code>LOG_FORMAT=json</code>, which log collectors parse without guessing. <code>RUST_LOG</code> chooses the level, per module if needed:</p>
+<p class="code-title"><span>crates/back-office/src/telemetry.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Logs to standard output: readable text by default, one JSON object per line with LOG_FORMAT=json (what log</span>
+<span class="c">/// collectors read). RUST_LOG picks what&#x27;s logged, e.g. `info` or `back_office=debug,tower_http=info`.</span>
+<span class="k">pub</span> <span class="k">fn</span> init_logging() {
+    <span class="k">let</span> filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(<span class="s">&quot;info&quot;</span>));
+    <span class="k">let</span> logs = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(<span class="k">false</span>);
+    <span class="k">if</span> std::env::var(<span class="s">&quot;LOG_FORMAT&quot;</span>).as_deref() == <span class="k">Ok</span>(<span class="s">&quot;json&quot;</span>) {
+        logs.json().flatten_event(<span class="k">true</span>).init();
+    } <span class="k">else</span> {
+        logs.init();
+    }
+}
+
+<span class="c">/// Installs the process-wide metrics recorder and returns the handle that renders `/metrics`.</span>
+<span class="k">pub</span> <span class="k">fn</span> init_metrics() -&gt; PrometheusHandle {
+    PrometheusBuilder::new()
+        .install_recorder()
+        .expect(<span class="s">&quot;a metrics recorder, installed once&quot;</span>)
+}</code></pre>
+<p>Events are written with fields, not formatted into a sentence: <code>tracing::warn!(username, "sign-in refused")</code> records <code>username</code> as a field a log search can filter on. And the rule from Book 2 holds: some fields never go in a log. A refused sign-in logs the username, which a security review needs, and never the password, not even the wrong one.</p>
+
+<h2 class="sec" id="s7-3"><span class="n">7.3</span>A span and an id for every request</h2>
+<p><code>tower-http</code> provides the pieces as layers around the whole app. The first gives every request an id, keeping one the caller sent in <code>x-request-id</code>; the second opens a span holding it and logs when the response goes out; the third copies the id into the response:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">// Every request gets an id (kept from an `x-request-id` header if the caller sent one, so a request</span>
+<span class="c">// can be followed from a till to the server), a span holding it, and a log line when it&#x27;s answered.</span>
+tower::ServiceBuilder::new()
+    .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+    .layer(
+        TraceLayer::new_for_http()
+            .make_span_with(|request: &amp;axum::http::Request&lt;_&gt;| {
+                <span class="k">let</span> id = request
+                    .headers()
+                    .get(<span class="s">&quot;x-request-id&quot;</span>)
+                    .and_then(|v| v.to_str().ok());
+                <span class="k">let</span> (method, path) = (request.method(), request.uri().path());
+                tracing::<span class="m">info_span!</span>(<span class="s">&quot;request&quot;</span>, id = id.unwrap_or(<span class="s">&quot;-&quot;</span>), %method, path)
+            })
+            .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
+    )
+    .layer(PropagateRequestIdLayer::x_request_id()),</code></pre>
+<p>Keeping the caller's id is what makes a request traceable across systems. When a till (Book 4) sends a sale with <code>x-request-id: till-1-sale-1025</code>, the same id appears in the till's log, in every back-office log line about that request, and in the response, so a support question about one sale leads to every line about it on both sides.</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[tokio::test]</span>
+async <span class="k">fn</span> every_answer_carries_the_request_id() {
+    <span class="k">let</span> pool = PgPool::connect_lazy(<span class="s">&quot;postgres://nobody@localhost/never-used&quot;</span>).unwrap();
+    <span class="k">let</span> state = AppState {
+        pool,
+        metrics: <span class="k">None</span>,
+    };
+    <span class="k">let</span> from_a_till = Request::get(<span class="s">&quot;/v1/me&quot;</span>)
+        .header(<span class="s">&quot;x-request-id&quot;</span>, <span class="s">&quot;till-1-sale-1025&quot;</span>)
+        .body(Body::empty())
+        .unwrap();
+    <span class="k">let</span> response = app(state.clone()).oneshot(from_a_till).await.unwrap();
+    <span class="m">assert_eq!</span>(response.headers()[<span class="s">&quot;x-request-id&quot;</span>], <span class="s">&quot;till-1-sale-1025&quot;</span>); <span class="c">// kept, so logs on both sides match</span>
+    <span class="k">let</span> anonymous = app(state)
+        .oneshot(Request::get(<span class="s">&quot;/v1/me&quot;</span>).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    <span class="m">assert_eq!</span>(anonymous.headers()[<span class="s">&quot;x-request-id&quot;</span>].len(), 36); <span class="c">// a new UUID</span>
+}</code></pre>
+<p>Inside the request, the database functions are <span class="term">instrumented</span>: <code>#[tracing::instrument(skip(pool), err(Debug))]</code> opens a span named after the function, with its arguments as fields (the pool is skipped: it isn't useful and is large), and logs the error if it returns one. A database error is then logged inside both the request's span and the function's, with the barcode it was about.</p>
+
+<h2 class="sec" id="s7-4"><span class="n">7.4</span>Metrics, by route</h2>
+<p>Logs are for single requests. "Are price changes slower since yesterday?" needs numbers over time. The <code>metrics</code> crate records counters and histograms through a process-wide recorder, and <code>metrics-exporter-prometheus</code> renders them in Prometheus's text format at <code>/metrics</code>, where a Prometheus server (or any compatible collector) scrapes them every few seconds. One middleware counts and times every API request:</p>
+<p class="code-title"><span>crates/back-office/src/telemetry.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Counts every request and times it, labelled by method, route *pattern* and status. The pattern</span>
+<span class="c">/// (`/v1/products/{barcode}`), not the path: with one label value per barcode, the number of time series would</span>
+<span class="c">/// grow with the catalogue.</span>
+<span class="k">pub</span> async <span class="k">fn</span> record(request: Request, next: Next) -&gt; Response {
+    <span class="k">let</span> started = Instant::now();
+    <span class="k">let</span> method = request.method().to_string();
+    <span class="k">let</span> route = request
+        .extensions()
+        .get::&lt;MatchedPath&gt;()
+        .map_or(<span class="s">&quot;unmatched&quot;</span>.to_string(), |p| p.as_str().to_string());
+    <span class="k">let</span> response = next.run(request).await;
+    <span class="k">let</span> status = response.status().as_u16().to_string();
+    <span class="k">let</span> labels = [(<span class="s">&quot;method&quot;</span>, method), (<span class="s">&quot;route&quot;</span>, route), (<span class="s">&quot;status&quot;</span>, status)];
+    metrics::<span class="m">counter!</span>(<span class="s">&quot;http_requests_total&quot;</span>, &amp;labels).increment(1);
+    metrics::<span class="m">histogram!</span>(<span class="s">&quot;http_request_duration_seconds&quot;</span>, &amp;labels)
+        .record(started.elapsed().as_secs_f64());
+    response
+}</code></pre>
+<p>The <code>route</code> label is the key design choice. Every distinct set of label values is a separate time series that the metrics server stores. Labelled by path, the back office would create a series for each barcode anyone ever asked about; labelled by the route <em>pattern</em>, it has one per endpoint. Axum provides the pattern as <code>MatchedPath</code>, but only after routing, so the middleware is added with <code>route_layer</code>, which runs after a route has matched.</p>
+<p>A health endpoint answers one question for load balancers and monitors: can this instance serve? It checks the database with <code>SELECT 1</code>:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// For a load balancer or monitor: 200 if the database answers, 503 if not.</span>
+async <span class="k">fn</span> health(State(state): State&lt;AppState&gt;) -&gt; StatusCode {
+    <span class="k">match</span> sqlx::query(<span class="s">&quot;SELECT 1&quot;</span>).execute(&amp;state.pool).await {
+        <span class="k">Ok</span>(_) =&gt; StatusCode::OK,
+        <span class="k">Err</span>(error) =&gt; {
+            tracing::<span class="m">error!</span>(%error, <span class="s">&quot;health check: the database didn&#x27;t answer&quot;</span>);
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+<span class="c">/// Metrics in Prometheus&#x27;s text format, for a scraper on the internal network (chapter 21 keeps it off the internet).</span>
+async <span class="k">fn</span> metrics(State(state): State&lt;AppState&gt;) -&gt; Result&lt;String, ApiError&gt; {
+    state
+        .metrics
+        .as_ref()
+        .map(|m| m.render())
+        .ok_or_else(|| ApiError::NotFound(<span class="s">&quot;metrics are off&quot;</span>.into()))
+}</code></pre>
+<h2 class="sec" id="s7-5"><span class="n">7.5</span>Trying it</h2>
+<p>A manager signs in, changes a price with a till-style request id, looks up three products (one missing), someone guesses a password, and the monitor checks health and metrics. Then the server's log, with timestamps, generated UUIDs and latencies masked because they differ on every run:</p>
+<pre class="output"><code>$ curl -s -c ana.cookies http://127.0.0.1:3000/v1/sign-in -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;username&quot;:&quot;ana&quot;,&quot;password&quot;:&quot;ensaymada at seven&quot;}&#x27;
+$ curl -s -b ana.cookies -H &#x27;x-request-id: till-1-sale-1025&#x27; -X PUT http://127.0.0.1:3000/v1/products/4801000000016/price -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;price&quot;:&quot;155&quot;}&#x27;
+{&quot;barcode&quot;:&quot;4801000000016&quot;,&quot;name&quot;:&quot;Cappuccino 12 oz&quot;,&quot;price&quot;:&quot;155.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+$ curl -s -o /dev/null -b ana.cookies http://127.0.0.1:3000/v1/products/4801000000030
+$ curl -s -o /dev/null -b ana.cookies http://127.0.0.1:3000/v1/products/4801000000047
+$ curl -s -o /dev/null -b ana.cookies http://127.0.0.1:3000/v1/products/4809999999999
+$ curl -s -o /dev/null http://127.0.0.1:3000/v1/sign-in -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;username&quot;:&quot;ana&quot;,&quot;password&quot;:&quot;guess&quot;}&#x27;
+$ curl -s -w &#x27;%{http_code}\n&#x27; http://127.0.0.1:3000/health
+200
+$ curl -s http://127.0.0.1:3000/metrics | grep &#x27;^http_requests_total&#x27; | sort
+http_requests_total{method=&quot;GET&quot;,route=&quot;/v1/products/{barcode}&quot;,status=&quot;200&quot;} 2
+http_requests_total{method=&quot;GET&quot;,route=&quot;/v1/products/{barcode}&quot;,status=&quot;404&quot;} 1
+http_requests_total{method=&quot;POST&quot;,route=&quot;/v1/sign-in&quot;,status=&quot;204&quot;} 1
+http_requests_total{method=&quot;POST&quot;,route=&quot;/v1/sign-in&quot;,status=&quot;401&quot;} 1
+http_requests_total{method=&quot;PUT&quot;,route=&quot;/v1/products/{barcode}/price&quot;,status=&quot;200&quot;} 1
+$ sed -E &#x27;s/^[0-9T:.-]+Z +//; s/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/&lt;uuid&gt;/g; s/latency=[0-9.]+ [a-zµ]+/latency=…/&#x27; server.log
+INFO relation &quot;_sqlx_migrations&quot; already exists, skipping
+INFO back office listening address=127.0.0.1:3000 version=&quot;0.1.0&quot;
+INFO request{id=&quot;&lt;uuid&gt;&quot; method=POST path=&quot;/v1/sign-in&quot;}: signed in username=&quot;ana&quot;
+INFO request{id=&quot;&lt;uuid&gt;&quot; method=POST path=&quot;/v1/sign-in&quot;}: finished processing request latency=… status=204
+INFO request{id=&quot;till-1-sale-1025&quot; method=PUT path=&quot;/v1/products/4801000000016/price&quot;}: finished processing request latency=… status=200
+INFO request{id=&quot;&lt;uuid&gt;&quot; method=GET path=&quot;/v1/products/4801000000030&quot;}: finished processing request latency=… status=200
+INFO request{id=&quot;&lt;uuid&gt;&quot; method=GET path=&quot;/v1/products/4801000000047&quot;}: finished processing request latency=… status=200
+INFO request{id=&quot;&lt;uuid&gt;&quot; method=GET path=&quot;/v1/products/4809999999999&quot;}: finished processing request latency=… status=404
+WARN request{id=&quot;&lt;uuid&gt;&quot; method=POST path=&quot;/v1/sign-in&quot;}: sign-in refused username=&quot;ana&quot;
+INFO request{id=&quot;&lt;uuid&gt;&quot; method=POST path=&quot;/v1/sign-in&quot;}: finished processing request latency=… status=401
+INFO request{id=&quot;&lt;uuid&gt;&quot; method=GET path=&quot;/health&quot;}: finished processing request latency=… status=200
+INFO request{id=&quot;&lt;uuid&gt;&quot; method=GET path=&quot;/metrics&quot;}: finished processing request latency=… status=200</code></pre>
+<p>Every request has its own line with its status; the price change carries the id the caller chose; the sign-in events are inside their requests' spans. The counters group the two successful product lookups and the missing one under one route pattern, split by status. The first log line is a notice from Postgres itself, passed on by sqlx, when the migrations table already exists.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Log events with fields inside a span per request, carry the caller's request id through, and label metrics by route pattern, never by anything a user typed.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 7 · Logs, request ids and metrics</p>
+<p><strong>You'll</strong> make the back office observable. <strong>Time:</strong> about 40 minutes. The finished code is <code>rust/book3/ch07/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add the crates</strong>: <code>tracing</code>, <code>tracing-subscriber</code> (<code>env-filter</code>, <code>json</code>), <code>tower</code>, <code>tower-http</code> (<code>trace</code>, <code>request-id</code>, <code>util</code>), <code>metrics</code>, and <code>metrics-exporter-prometheus</code> without default features.</li>
+  <li><strong>Write <code>telemetry.rs</code></strong>, call <code>init_logging</code> and <code>init_metrics</code> in <code>main</code>, and replace every <code>println!</code> and <code>eprintln!</code> with events.</li>
+  <li><strong>Add the layers</strong>, the metrics <code>route_layer</code>, <code>/health</code> and <code>/metrics</code>, and instrument the database functions.</li>
+  <li><strong>Run it</strong> with <code>RUST_LOG=info</code>, then with <code>LOG_FORMAT=json</code>, and compare.</li>
+  <li><strong>Stop Postgres</strong> while the server runs, ask <code>/health</code>, and read the error in the log.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Export spans to an OpenTelemetry collector with <code>tracing-opentelemetry</code>. (2) Count signed-in sessions as a gauge. (3) Add histogram buckets suited to the back office (most requests should take under 50 ms).</p>
+
+<h2 class="sec" id="s7-6"><span class="n">7.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 7.2 · Common mistakes with telemetry</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Values formatted into the message</td><td>logs can't be searched by field</td><td>fields: <code>info!(username, "signed in")</code></td></tr>
+<tr><td>Labels from user input (paths, barcodes, usernames)</td><td>the metrics server fills up with series</td><td>route patterns and status codes</td></tr>
+<tr><td>Generating a new id for every request</td><td>a till's request can't be matched to the server's</td><td>keep the caller's <code>x-request-id</code></td></tr>
+<tr><td>Logging bodies, cookies or passwords</td><td>personal data and secrets in every log copy</td><td>log what happened, not what was sent</td></tr>
+<tr><td>Metrics middleware before routing</td><td>no route pattern to label with</td><td><code>route_layer</code></td></tr>
+<tr><td>A health check that ignores the database</td><td>"healthy" instances that can't serve anything</td><td>check what the service depends on</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum7">
+  <h2 id="sum7">Summary</h2>
+  <ul>
+    <li><code>tracing</code> records structured events inside spans; a subscriber writes them as text or JSON, filtered by <code>RUST_LOG</code>.</li>
+    <li><code>tower-http</code> gives every request a span and an id, keeping the caller's, and logs each response.</li>
+    <li>Instrumented functions add their own spans and log their errors with context.</li>
+    <li>A route-layer middleware counts and times requests in Prometheus's format, labelled by route pattern.</li>
+    <li><code>/health</code> checks the database; telemetry never holds passwords or customers' data.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Span</dt><dd>A named stretch of work with fields, inside which events happen.</dd>
+    <dt>Event</dt><dd>A structured log record with a level, a message and fields.</dd>
+    <dt>Subscriber</dt><dd>What receives spans and events and writes them somewhere.</dd>
+    <dt>Request id</dt><dd>An identifier carried with a request so its log lines can be found across systems.</dd>
+    <dt>Cardinality</dt><dd>The number of distinct label combinations of a metric, each a separate time series.</dd>
+    <dt>Health check</dt><dd>An endpoint that says whether an instance can serve requests.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the back office keep an <code>x-request-id</code> the caller sent instead of always making its own? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>So one id appears in the caller's logs and in the server's; a problem with one till's sale can then be followed from the till to every server log line about it.</p></details>
+    </li>
+    <li>
+      <p>What would happen to the metrics if the <code>route</code> label used the request's path? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>A new time series for every barcode requested (and every mistyped one), growing without limit; the metrics server would use more and more memory and queries would slow down.</p></details>
+    </li>
+    <li>
+      <p>Why is the metrics middleware added with <code>route_layer</code> and not <code>layer</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p><code>MatchedPath</code>, the route pattern, only exists after routing; <code>route_layer</code> wraps the matched route, so the middleware runs after the match and can read it.</p></details>
+    </li>
+    <li>
+      <p>The log shows a refused sign-in for "ana". What must not be in that line, and why is the username acceptable? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Never the password, not even a wrong one (it may be a real password with a typo, or another site's). The staff username is needed to spot repeated guessing against one account, and it's the shop's own staff data, not a customer's.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The <a href="https://docs.rs/tracing">tracing</a> and <a href="https://docs.rs/tracing-subscriber">tracing-subscriber</a> documentation.</li>
+    <li><a href="https://docs.rs/tower-http/latest/tower_http/trace/index.html">tower_http::trace</a> and <a href="https://docs.rs/tower-http/latest/tower_http/request_id/index.html">request_id</a>.</li>
+    <li>Prometheus: <a href="https://prometheus.io/docs/practices/naming/">metric and label naming</a>, including cardinality.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="06-testing.html">6 · Testing a web service</a></div>
+  <div><span>Next</span><a href="08-wasm.html">8 · WebAssembly: what it is and is not</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

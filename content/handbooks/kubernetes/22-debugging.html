@@ -1,0 +1,345 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 22. Body only. Generated into 22-debugging.html by scripts/gen_lab_appendix.py. -->
+<header class="opener">
+  <p class="eyebrow">Part VI · Running it</p>
+  <p class="chno">22</p>
+  <h1>Observing and debugging a cluster</h1>
+  <p class="promise">Every chapter so far ended with a table of things that go wrong. This one is about the moment itself: a page at nine in the morning, a pod that won't start, won't stay up or won't answer, and a cluster with forty moving parts any of which might be the cause. It gives you a method that works the same every time, the places Kubernetes writes down what happened, and the tools for looking inside a running pod that has no shell.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Follow one method from a pod's state to the chapter that explains its cause.</li>
+      <li>Read events, conditions and logs, including the logs of a container that already died.</li>
+      <li>Debug a distroless pod with an ephemeral container, and a node with a node debug pod.</li>
+      <li>Say what metrics and control-plane logs add, and what each costs on EKS.</li>
+      <li>Triage a namespace's pods with a short program.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li>Parts II–IV: this chapter sends you back to them. <a href="#ch4">Chapter 4</a> (probes) and <a href="#ch13">Chapter 13</a> (resources) most often.</li>
+      <li>A kind cluster (<a href="#ch3">Chapter 3</a>), <code>kubectl</code> and Python 3.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>45 minutes on kind, free; EKS variant a few cents of logs</dd>
+      <dt>Provider</dt><dd>any; EKS control-plane logs</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>Tuesday 3 October 2028 is the second day of Tiago's first on-call week, and the second day of policy enforcement (<a href="#ch19">Chapter 19</a>). At 09:22 the page arrives: <em>events: rollout has not progressed for 10 minutes</em>, the alert <a href="#ch5">Chapter 5</a> added on <code>ProgressDeadlineExceeded</code>. The Fans team's event pages are fine for fans; the old pods are still serving. But the new pod is restarting, the change it carries is stuck, and Maré's on-sale is ten days away.</p>
+  <p>Tiago's first thought is the policies: they started refusing things yesterday. His second, which turns out to be the useful one, is that he doesn't know yet, and that guessing is how people lose an hour.</p>
+</aside>
+
+<!-- ======================================================== 22.1 -->
+<h2 class="sec" id="s22-1"><span class="n">22.1</span>A method, not a hunch</h2>
+
+<p class="lead">When something is broken, the temptation is to start with the thing you changed last, or the thing that broke last time. Sometimes that's right. A method is what you fall back on when it isn't, and it's faster on average because it never skips a step that would have shown the answer. For a workload, the method starts with one question: <strong>what state is the pod in?</strong> Each state points at a short list of causes, and every one of them has a chapter.</p>
+
+<figure class="wide" id="fig22-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 330" role="img" aria-labelledby="fig22-1-t fig22-1-d">
+      <title id="fig22-1-t">From a pod's state to where to look</title>
+      <desc id="fig22-1-d">A decision chart. Start: kubectl get pods. Five states branch from it. Pending with PodScheduled false: the scheduler can't place it; read the event's reasons: insufficient CPU or memory, taints, affinity, volume zones, quota; Chapters 8, 13 and 14. Waiting, ContainerCreating or a pull error: the node can't start it; image name, tag or registry permission, a missing ConfigMap or Secret, a volume that won't attach, no pod IP addresses; Chapters 2, 6, 8 and 11. CrashLoopBackOff: it starts and exits; logs of the previous container and the exit code: 137 with OOMKilled is memory, 1 or 2 is usually the application or its configuration; Chapters 4, 6 and 13. Running but not ready: a readiness probe fails; describe for the probe's message, then exec or debug; Chapters 4 and 9. Running and ready but requests fail: the path to it; Service endpoints, routes, network policies, DNS; Chapters 9, 10 and 12. For every state, first look at events and at what changed recently.</desc>
+      <defs><marker id="c22ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="node-accent" x="260" y="10" width="240" height="44" rx="5"/><text class="t-label on-accent" x="380" y="30" text-anchor="middle">kubectl get pods</text><text class="t-small on-accent" x="380" y="46" text-anchor="middle">then: events, and what changed?</text>
+      <path class="wire" d="M380 54 V74 H76 V96" marker-end="url(#c22ah)"/><path class="wire" d="M380 74 H228 V96" marker-end="url(#c22ah)"/><path class="wire" d="M380 74 V96" marker-end="url(#c22ah)"/><path class="wire" d="M380 74 H532 V96" marker-end="url(#c22ah)"/><path class="wire" d="M380 74 H684 V96" marker-end="url(#c22ah)"/>
+      <rect class="node" x="6" y="98" width="140" height="222" rx="5"/><text class="t-label" x="16" y="118">Pending</text><text class="t-small" x="16" y="134">not scheduled</text><text class="t-small" x="16" y="160">read the event:</text><text class="t-small" x="16" y="176">CPU or memory,</text><text class="t-small" x="16" y="192">taints, affinity,</text><text class="t-small" x="16" y="208">volume zone,</text><text class="t-small" x="16" y="224">quota</text><text class="t-mono" x="16" y="306">Ch. 8, 13, 14</text>
+      <rect class="node" x="158" y="98" width="140" height="222" rx="5"/><text class="t-label" x="168" y="118">Waiting</text><text class="t-small" x="168" y="134">node can't start it</text><text class="t-small" x="168" y="160">image or registry,</text><text class="t-small" x="168" y="176">missing ConfigMap</text><text class="t-small" x="168" y="192">or Secret, volume</text><text class="t-small" x="168" y="208">attach, no pod IPs</text><text class="t-mono" x="168" y="306">Ch. 2, 6, 8, 11</text>
+      <rect class="node" x="310" y="98" width="140" height="222" rx="5"/><text class="t-label" x="320" y="118">CrashLoopBackOff</text><text class="t-small" x="320" y="134">starts, then exits</text><text class="t-small" x="320" y="160">logs --previous,</text><text class="t-small" x="320" y="176">exit code:</text><text class="t-small" x="320" y="192">137 OOMKilled =</text><text class="t-small" x="320" y="208">memory; 1, 2 =</text><text class="t-small" x="320" y="224">app or its config</text><text class="t-mono" x="320" y="306">Ch. 4, 6, 13</text>
+      <rect class="node" x="462" y="98" width="140" height="222" rx="5"/><text class="t-label" x="472" y="118">Running, 0/1</text><text class="t-small" x="472" y="134">not ready</text><text class="t-small" x="472" y="160">probe message in</text><text class="t-small" x="472" y="176">describe, then</text><text class="t-small" x="472" y="192">exec or debug</text><text class="t-mono" x="472" y="306">Ch. 4, 9</text>
+      <rect class="node" x="614" y="98" width="140" height="222" rx="5"/><text class="t-label" x="624" y="118">Running, 1/1</text><text class="t-small" x="624" y="134">but requests fail</text><text class="t-small" x="624" y="160">endpoints, route,</text><text class="t-small" x="624" y="176">network policy,</text><text class="t-small" x="624" y="192">DNS</text><text class="t-mono" x="624" y="306">Ch. 9, 10, 12</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 22.1</b> Five states, five short lists. The state tells you which half of the system to stop looking at.</figcaption>
+</figure>
+
+<p>Around the chart, three habits:</p>
+<ul>
+  <li><strong>Ask what changed.</strong> A deployment, a ConfigMap, a policy, a node image, an add-on, a quota. With GitOps (<a href="#ch20">Chapter 20</a>) the deployment repository's log answers most of it; Argo CD's history and the cluster's events answer the rest.</li>
+  <li><strong>Read before you touch.</strong> Deleting a crashing pod throws away its events and its previous logs, and the replacement crashes the same way. Restarting is a fix only once you know why it helps.</li>
+  <li><strong>Limit the damage first, then find the cause.</strong> If users are affected, roll back (a revert, in GitOps) and debug the broken version in staging or in a copy. If they aren't, as on Stagedoor's Tuesday, take the time to look.</li>
+</ul>
+
+<!-- ======================================================== 22.2 -->
+<h2 class="sec" id="s22-2"><span class="n">22.2</span>Events and conditions</h2>
+
+<p>Kubernetes writes down what its controllers did and failed to do as <span class="term">events</span>: short objects with a reason, a message, the object they're about and a count. <code>kubectl describe pod</code> prints a pod's events at the bottom; <code>kubectl events --for pod/NAME</code> prints them alone; <code>kubectl events -n NAMESPACE --types=Warning</code> shows everything that went wrong in a namespace recently, which is often the fastest first look of all.</p>
+
+<pre><code>Events:
+  Type     Reason     Age                From     Message
+  ----     ------     ----               ----     -------
+  Normal   Scheduled  12m                default-scheduler  Successfully assigned fans/events-5c4b8d7f9-h2xkw to ip-10-60-41-17...
+  Normal   Pulled     12m                kubelet  Container image "...events@sha256:9a2e..." already present on machine
+  Normal   Started    11m (x5 over 12m)  kubelet  Started container events
+  Warning  BackOff    2m (x41 over 12m)  kubelet  Back-off restarting failed container events in pod events-5c4b8d7f9-h2xkw</code></pre>
+
+<p>Two things to know about events. They <strong>expire</strong>: the API server keeps them for an hour by default, so the events of a crash at 03:00 are gone by the morning unless something copied them out (an event exporter into your logging system is a small, worthwhile add-on). And they're <strong>best-effort</strong>: a busy controller may merge or drop them. They tell you what happened; they're not an audit log.</p>
+
+<p><span class="term">Conditions</span> are the other half: a pod's <code>status.conditions</code> (<code>PodScheduled</code>, <code>Initialized</code>, <code>ContainersReady</code>, <code>Ready</code>) and each container's state, last state, exit code and restart count. A node's conditions (<code>Ready</code>, <code>MemoryPressure</code>, <code>DiskPressure</code>, <code>PIDPressure</code>) say whether the kubelet is healthy and whether it's about to start evicting (<a href="#ch13">Chapter 13</a>). A Deployment's <code>Progressing</code> and <code>Available</code> are what the page at 09:22 was built on. Conditions are current state, kept as long as the object exists; events are history, kept for an hour.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Kubernetes almost always says what's wrong; it just says it in a different place for each kind of failure. Events for what a controller couldn't do, conditions and exit codes for the state, logs for what the application thought.</p>
+</div>
+
+<!-- ======================================================== 22.3 -->
+<h2 class="sec" id="s22-3"><span class="n">22.3</span>Logs, including the ones from before the crash</h2>
+
+<p>Containers write logs to standard output and standard error (<a href="#ch2">Chapter 2</a>); the kubelet keeps them on the node, rotated, while the pod exists. <code>kubectl logs</code> reads them:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 22.1 · kubectl logs, by question</caption>
+    <thead><tr><th>Question</th><th>Command</th></tr></thead>
+    <tbody>
+      <tr><td>Why did it crash last time?</td><td><code>kubectl logs POD --previous</code>: the container instance before the current one, usually the one that died</td></tr>
+      <tr><td>Which container?</td><td><code>-c NAME</code>; <code>--all-containers</code> for init and sidecar containers too</td></tr>
+      <tr><td>Only recently?</td><td><code>--since=10m</code>, <code>--tail=100</code>, <code>-f</code> to follow</td></tr>
+      <tr><td>All pods of a service?</td><td><code>kubectl logs -l app=events --prefix --max-log-requests=10</code></td></tr>
+      <tr><td>A pod that no longer exists?</td><td>not from <code>kubectl</code>: from the logging system the cluster ships to</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p><code>--previous</code> is the one people forget, and the one that matters most for a crash loop: the current container may have only just started and printed nothing yet, while the previous one printed the stack trace. Set <code>terminationMessagePolicy: FallbackToLogsOnError</code> on containers and the last lines of a failed container's log also appear in <code>kubectl describe</code>, under <em>Last State</em>, where on-call sees them without a second command.</p>
+
+<p>Node-local logs disappear with the pod and with the node, and Karpenter replaces nodes all the time (<a href="#ch15">Chapter 15</a>). So every real cluster ships logs elsewhere: a DaemonSet such as Fluent Bit reading every container's log files and sending them to CloudWatch Logs, OpenSearch, Loki or a vendor. Structured logs (JSON with a request ID, the service and the version) make the difference between searching and reading. Handbook 7 covers observability properly; for debugging, the rule is that logs you need after the pod is gone must leave the node while it's still there.</p>
+
+<!-- ======================================================== 22.4 -->
+<h2 class="sec" id="s22-4"><span class="n">22.4</span>Inside a pod with no shell</h2>
+
+<p><code>kubectl exec -it POD -- sh</code> opens a shell inside a running container, if it has one. Images built the way <a href="#ch2">Chapter 2</a> recommends often don't: distroless images have no shell, no <code>curl</code>, no <code>ps</code>. That's good for security and a problem at 09:30. Kubernetes' answer is the <span class="term">ephemeral container</span>: a temporary container added to a running pod, with your choice of image, sharing the pod's network and, with <code>--target</code>, the process namespace of one of its containers.</p>
+
+<pre><code>kubectl debug -it events-7f6d9c8b5-2kq4t --image=busybox:1.37 --target=events -- sh
+/ # wget -qO- localhost:8080/readyz          # the pod's own address and ports
+/ # ps                                       # the app's processes, thanks to --target
+/ # cat /proc/1/root/etc/events/config.yaml  # the app's filesystem, through /proc</code></pre>
+
+<p>Three details. Ephemeral containers can't be removed; they stop when you exit, and the pod carries them until it's replaced. They're subject to admission like everything else: in a namespace that enforces Pod Security <code>restricted</code> (<a href="#ch19">Chapter 19</a>), the debug container must run as non-root with no added capabilities, so use <code>--profile=restricted</code> and an image that runs as a non-root user, or <code>--custom</code> with a small security-context file. And they need their own permission, <code>pods/ephemeralcontainers</code>, which <a href="#ch17">Chapter 17</a>'s developer role grants in staging only.</p>
+
+<p>Two relatives. <code>kubectl debug POD --copy-to=POD-debug --share-processes</code> starts a <em>copy</em> of the pod you can change freely (another image, another command such as <code>sleep infinity</code> for a container that crashes too fast to inspect) without touching the real one. And <code>kubectl debug node/NAME -it --image=busybox:1.37</code> starts a pod on that node with the node's filesystem mounted at <code>/host</code>, for the kubelet's logs and the container runtime's state. It's powerful, so it's for the platform group, and on EKS a node is often better replaced than repaired.</p>
+
+<aside class="side"><b>The order of tools</b>Cheapest first: <code>get</code>, <code>describe</code>, <code>events</code>, <code>logs --previous</code>. Then <code>exec</code> or <code>debug</code> in the pod, then a copy, then the node. Each step down is slower and needs more permission; most problems end in the first two.</aside>
+
+<!-- ======================================================== 22.5 -->
+<h2 class="sec" id="s22-5"><span class="n">22.5</span>Metrics, and the control plane's own logs</h2>
+
+<p>Events and logs answer “what happened to this pod?”. Metrics answer “is this normal?”: whether checkout's latency rose at the same moment as its CPU throttling (<a href="#ch13">Chapter 13</a>), whether nodes are full, whether DNS errors started with a deployment. <code>kubectl top pods</code> and <code>kubectl top nodes</code> show current usage from metrics-server; history needs a metrics system, usually Prometheus (self-run or managed, such as Amazon Managed Service for Prometheus) with Grafana, or CloudWatch Container Insights. For services, the useful dashboards follow the four golden signals: latency, traffic, errors and saturation. For the cluster: pods Pending, restarts, throttling, node pressure, budgets at zero (<a href="#ch16">Chapter 16</a>) and the API server's request latency and errors.</p>
+
+<p>The control plane has logs too, and on a managed service they're the only view inside it. EKS can send five types to CloudWatch Logs: <code>api</code> (the API server), <code>audit</code> (who did what, when), <code>authenticator</code> (IAM to Kubernetes identity), <code>controllerManager</code> and <code>scheduler</code>. Each is off by default and billed per gigabyte ingested and stored. Audit logs are the ones most teams keep, because they answer questions nothing else can: who deleted this Secret, which service account is calling the API a thousand times a minute, when the <code>trial-diogo</code> binding of <a href="#ch17">Chapter 17</a> was last used.</p>
+
+<pre><code>fields @timestamp, user.username, objectRef.namespace, objectRef.name
+| filter verb = "delete" and objectRef.resource = "pods"
+| sort @timestamp desc
+| limit 20</code></pre>
+
+<p>That CloudWatch Logs Insights query lists the last twenty pod deletions and who made them. A busy cluster's audit log can be gigabytes a day; keep it at a retention you can justify and filter in the query, not by turning it off.</p>
+
+<div class="box box-provider">
+  <p class="label">On AKS and GKE</p>
+  <p>The method and the <code>kubectl</code> tools are identical. Control-plane logs differ in where they go: AKS sends them through diagnostic settings to Log Analytics (the <code>kube-audit</code> and <code>kube-audit-admin</code> categories, the second without read events, much smaller), and Container Insights covers metrics and container logs. GKE writes admin-activity audit logs to Cloud Logging by default, at no charge, and sends container logs there unless you turn it off; Cloud Monitoring and Managed Service for Prometheus cover metrics.</p>
+</div>
+
+<!-- ======================================================== 22.6 -->
+<h2 class="sec" id="s22-6"><span class="n">22.6</span>Lab: triage, then debug what has no shell</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 22 · Seven pods, the method, an ephemeral container</p>
+  <p><strong>You'll</strong> triage a namespace's pods with a short program that follows Figure 22.1, then break four deployments on purpose and find each cause with the method, including one in a distroless image you can only enter with <code>kubectl debug</code>. <strong>You need</strong> the kind cluster, <code>kubectl</code>, Python 3, and <code>podcheck.py</code> and <code>broken-pods.json</code> from the lab folder. <strong>Cost:</strong> nothing on kind.</p>
+  <p><strong>What was run for this book:</strong> step 1, outputs as printed. Steps 2–5 are <strong>written, not run</strong>: kind couldn't start a cluster in the environment this book was written in (<a href="#appC">Appendix C</a>); the expected outputs come from the Kubernetes documentation and will be replaced by real ones after the first full run.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>Triage.</strong> The method of <a href="#s22-1">Section 22.1</a>, as a program that reads <code>kubectl get pods -o json</code>:
+<p class="code-title"><span>podcheck.py</span><span>Python 3.8+</span></p>
+<pre><code><span class="c"># podcheck.py · Chapter 22: triage pods the way the chapter's method does, from `kubectl get pods -o json`.</span>
+<span class="c"># Usage: kubectl get pods -o json | python3 podcheck.py      or      python3 podcheck.py pods.json</span>
+import json, sys
+
+
+def diagnose(pod):
+    status, meta = pod.get("status", {}), pod["metadata"]
+    if meta.get("deletionTimestamp"):
+        return "stuck terminating", "kubectl get pod -o yaml: finalizers; is its node reachable?", "Ch. 3, 16"
+    conditions = {c["type"]: c for c in status.get("conditions", [])}
+    scheduled = conditions.get("PodScheduled", {})
+    if scheduled.get("status") == "False":
+        return "not scheduled", scheduled.get("message", "")[:70], "Ch. 13, 14"
+    for c in status.get("initContainerStatuses", []) + status.get("containerStatuses", []):
+        waiting = c.get("state", {}).get("waiting", {})
+        last = c.get("lastState", {}).get("terminated", {})
+        reason = waiting.get("reason", "")
+        if reason in ("ImagePullBackOff", "ErrImagePull"):
+            return "image can't be pulled", f"{c['image']}: name, tag or registry permission", "Ch. 2"
+        if reason == "CreateContainerConfigError":
+            return "configuration missing", waiting.get("message", "")[:70], "Ch. 6"
+        if reason == "CrashLoopBackOff" and last.get("reason") == "OOMKilled":
+            return "killed for memory", f"{c['name']}: exit 137, memory limit too low", "Ch. 13"
+        if reason == "CrashLoopBackOff":
+            return "keeps crashing", f"{c['name']}: exit {last.get('exitCode')}, read kubectl logs --previous", "Ch. 4"
+    if status.get("phase") == "Running" and conditions.get("Ready", {}).get("status") == "False":
+        return "running, not ready", "readiness probe failing: kubectl describe pod (events)", "Ch. 4, 9"
+    return "healthy", "", ""
+
+
+pods = json.load(open(sys.argv[1]) if len(sys.argv) &gt; 1 else sys.stdin)["items"]
+for pod in pods:
+    verdict, next_step, chapters = diagnose(pod)
+    print(f"{pod['metadata']['name']:&lt;30} {verdict:&lt;24} {chapters}".rstrip())
+    if next_step:
+        print(f"{'':&lt;30} -&gt; {next_step}")</code></pre>
+  Run it on the saved snapshot of seven pods (a Stagedoor namespace on a bad morning, shortened to the fields it reads):
+<pre><code>python3 podcheck.py broken-pods.json</code></pre>
+<pre><code>events-7f6d9c8b5-2kq4t         healthy
+events-5c4b8d7f9-h2xkw         keeps crashing           Ch. 4
+                               -&gt; events: exit 2, read kubectl logs --previous
+reports-28417260-x9z4q         killed for memory        Ch. 13
+                               -&gt; reports: exit 137, memory limit too low
+door-sync-6b9f7c5d8-m4tq2      image can't be pulled    Ch. 2
+                               -&gt; 111122223333.dkr.ecr.eu-west-1.amazonaws.com/door-sync:2028.10.1: name, tag or registry permission
+notifications-8d5c7b6f4-p7rn3  configuration missing    Ch. 6
+                               -&gt; secret "smtp" not found
+search-3                       not scheduled            Ch. 13, 14
+                               -&gt; 0/9 nodes are available: 3 Insufficient memory, 6 node(s) had volume n
+waitingroom-4f8c6d9b7-r2v5x    running, not ready       Ch. 4, 9
+                               -&gt; readiness probe failing: kubectl describe pod (events)</code></pre>
+  Six problems, six chapters. Note the order of the checks: a pod that isn't scheduled has no containers to inspect, so scheduling comes first; a crash is checked for <code>OOMKilled</code> before the generic case, because the fix is different. On a real cluster, pipe <code>kubectl get pods -n NAMESPACE -o json</code> into it.</li>
+  <li><strong>Break four things.</strong> In a namespace of your own:
+<pre><code>kubectl create namespace dbg
+kubectl -n dbg create deployment pull  --image=registry.k8s.io/pause:no-such-tag
+kubectl -n dbg create deployment crash --image=busybox:1.37 -- sh -c 'echo "config: CACHE_TTL=5m is not a number" &gt;&amp;2; exit 2'
+kubectl -n dbg create deployment oom   --image=busybox:1.37 -- sh -c 'tail /dev/zero'
+kubectl -n dbg set resources deployment oom --limits=memory=32Mi
+kubectl -n dbg create deployment big   --image=registry.k8s.io/pause:3.10
+kubectl -n dbg set resources deployment big --requests=cpu=64
+kubectl -n dbg get pods -o json | python3 podcheck.py</code></pre>
+  Expect, within a minute: <code>pull</code> image can't be pulled, <code>crash</code> keeps crashing (exit 2), <code>oom</code> killed for memory, <code>big</code> not scheduled (<em>Insufficient cpu</em>: no node has 64 CPUs).</li>
+  <li><strong>Find each cause the long way.</strong> For each, the first two commands of the method:
+<pre><code>kubectl -n dbg events --types=Warning
+kubectl -n dbg logs deploy/crash --previous
+kubectl -n dbg describe pod -l app=oom | grep -A4 "Last State"</code></pre>
+  Expect the <code>Failed</code> pull event naming the tag, <code>config: CACHE_TTL=5m is not a number</code> from the crashed container, and <code>Last State: Terminated, Reason: OOMKilled, Exit Code: 137</code>. Now delete one <code>crash</code> pod and run <code>logs --previous</code> on its replacement straight away: you get an error or nothing, because the new pod has no previous container yet. That's what deleting a crashing pod costs you.</li>
+  <li><strong>Debug a pod with no shell.</strong> A distroless image, a web server on port 8080, and an ephemeral container to look inside it:
+<pre><code>kubectl -n dbg create deployment web --image=gcr.io/distroless/python3-debian12:nonroot -- python3 -m http.server 8080
+kubectl -n dbg exec deploy/web -- sh                       # fails: no sh in the image
+pod=$(kubectl -n dbg get pod -l app=web -o name)
+kubectl -n dbg debug -it "$pod" --image=busybox:1.37 --target=web -- sh
+/ # wget -qO- localhost:8080 | head -3
+/ # ps
+/ # exit
+kubectl -n dbg get "$pod" -o jsonpath='{.spec.ephemeralContainers[*].name}{"\n"}'</code></pre>
+  Expect the <code>exec</code> to fail with an error saying <code>sh</code> wasn't found, the debug shell to show the directory listing's HTML and the <code>python3</code> process in <code>ps</code>, and the last command to print the ephemeral container's generated name (<code>debugger-…</code>): it stays in the pod's spec.</li>
+  <li><strong>A copy you can change.</strong> The crashing deployment dies too fast to enter; start a copy that sleeps instead:
+<pre><code>pod=$(kubectl -n dbg get pod -l app=crash -o name | head -1)
+kubectl -n dbg debug "$pod" --copy-to=crash-debug --container=busybox -- sleep 3600
+kubectl -n dbg exec -it crash-debug -- sh</code></pre>
+  You're in the same image with the same environment and volumes, free to run the start command by hand and watch it fail. Clean up: <code>kubectl delete namespace dbg</code>.</li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS (written, not yet run)</p>
+  <p>Sitting 5 (Part VI) starts here, at a Kubernetes version one below the newest, so that <a href="#ch23">Chapter 23</a> has an upgrade to do (its EKS box shows how to pick it): <code>KUBERNETES_VERSION=1.OLD ./lab-up.sh 4</code>. Repeat step 2 and step 4 (with <code>public.ecr.aws/docker/library/busybox:1.37</code>), then turn on the audit log for a few minutes and ask it a question:</p>
+<pre><code>eksctl utils update-cluster-logging --cluster hb4-lab --region eu-west-1 --enable-types audit --approve
+kubectl -n dbg delete pod -l app=crash          # something for the log to record
+# wait about five minutes, then in CloudWatch Logs Insights, log group /aws/eks/hb4-lab/cluster:
+#   fields @timestamp, user.username, objectRef.name | filter verb = "delete" and objectRef.resource = "pods"
+eksctl utils update-cluster-logging --cluster hb4-lab --region eu-west-1 --disable-types all --approve</code></pre>
+  <p>Expect your IAM role's session as <code>user.username</code>, mapped by the access entry (<a href="#ch17">Chapter 17</a>). Cost: a few megabytes of logs, well under a cent. <code>./lab-down.sh</code> deletes the log group at the end of the sitting. Keep the cluster for <a href="#ch23">Chapter 23</a>.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Add a check to <code>podcheck.py</code> for pods whose restart count is above zero but which are currently running: they crashed once and recovered, which is worth knowing before the next on-sale. (2) Set <code>terminationMessagePolicy: FallbackToLogsOnError</code> on the <code>crash</code> deployment and find its message in <code>kubectl describe</code>. (3) Break a Service on purpose, the way <a href="#ch9">Chapter 9</a>'s events service was (a selector that matches nothing), and find it from the last column of Figure 22.1: <code>kubectl get endpointslices -l kubernetes.io/service-name=NAME</code>.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: exit 2, eleven minutes</p>
+  <p>Tiago didn't start with the policies. <code>kubectl get pods -n fans</code> showed the new events pod in <code>CrashLoopBackOff</code>, so not a refusal: a refused pod never exists. <code>kubectl logs --previous</code> printed one line: <code>invalid value for CACHE_TTL: '5m' (expected seconds)</code>. The deployment repository's log showed the change that morning: Diogo's team had made the event-page cache configurable, and the generated ConfigMap of <a href="#ch6">Chapter 6</a> rolled the pods with the new value, written the way people say it rather than the way the code reads it. At 09:33, eleven minutes after the page, the Fans team merged <code>CACHE_TTL: "300"</code>; Argo CD synced, and the rollout finished. No fan saw anything: <code>maxUnavailable: 0</code> (<a href="#ch5">Chapter 5</a>) had kept every old pod serving.</p>
+  <p>Two changes followed. The events service now validates its configuration at start and prints the setting's name, the value and what it expected; and the on-call runbook's first page is now Figure 22.1, with the commands for each box. Tiago also added an event exporter to the platform's add-ons, so the 03:00 events are still there at 09:00.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s22-7"><span class="n">22.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 22.2 · Debugging the debugging: symptoms, first questions, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First question</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>No events for a pod that clearly failed</td><td>how long ago?</td><td>events expired after an hour; ship them to your logging system with an event exporter</td></tr>
+      <tr><td><code>logs --previous</code> prints nothing or an error</td><td>was the pod deleted or replaced?</td><td>a new pod has no previous container; read the old pod's logs from the logging system</td></tr>
+      <tr><td><code>kubectl debug</code> refused</td><td>what does the error name?</td><td>Pod Security <code>restricted</code> rejects a root debug container (use <code>--profile=restricted</code> and a non-root image), or RBAC lacks <code>pods/ephemeralcontainers</code></td></tr>
+      <tr><td>A pod is <code>Running</code> but nothing reaches it</td><td>is it ready, and does the Service have endpoints?</td><td>readiness failing, or a selector, port name or network policy mismatch (<a href="#ch9">Chapters 9</a>, <a href="#ch12">12</a>)</td></tr>
+      <tr><td><code>kubectl top</code> errors</td><td>is metrics-server installed and ready?</td><td>no metrics-server, or (on kind) it can't verify the kubelet's certificate</td></tr>
+      <tr><td>Control-plane logs empty</td><td>which types are enabled, and in which log group?</td><td>logging is off by default per type; <code>/aws/eks/CLUSTER/cluster</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum22">
+  <h2 class="sec" id="sum22"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Start from the pod's <strong>state</strong>: Pending, Waiting, CrashLoopBackOff, Running but not ready, or ready but failing. Each points at a short list of causes.</li>
+    <li>Ask what changed, read before you touch, and limit the damage before you hunt for the cause.</li>
+    <li><strong>Events</strong> are a controller's history, kept for an hour; <strong>conditions</strong> and exit codes are current state; <code>logs --previous</code> shows the container that died.</li>
+    <li><strong>Ephemeral containers</strong> (<code>kubectl debug --target</code>) look inside images with no shell; a debug copy lets you change a pod; a node debug pod reaches the node.</li>
+    <li>Metrics say whether something is normal; EKS control-plane logs, audit above all, say who did what. Both cost money and are worth it in production.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Event</dt><dd>A short record that a controller or the kubelet did something or failed to, kept by the API server for an hour by default.</dd>
+    <dt>Condition</dt><dd>A named true-or-false statement in an object's status, such as a pod's <code>Ready</code> or a node's <code>MemoryPressure</code>, with a reason and a message.</dd>
+    <dt>Ephemeral container</dt><dd>A temporary container added to a running pod for debugging, which can share the pod's network and a container's process namespace.</dd>
+    <dt>Exit code 137</dt><dd>A container killed by SIGKILL (128 + 9), most often by the kernel's OOM killer when it reached its memory limit.</dd>
+    <dt>Audit log</dt><dd>The API server's record of requests: who made each one, what it was about, and whether it was allowed.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does <code>kubectl logs --previous</code> often show more than <code>kubectl logs</code> for a pod in <code>CrashLoopBackOff</code>? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Because the current container has just been restarted (or is waiting in back-off) and may have printed little or nothing yet, while the previous container ran until it failed and printed the error. <code>--previous</code> reads the logs of the container instance before the current one.</p></details>
+    </li>
+    <li>
+      <p>Explain why a pod refused by an admission policy and a pod in <code>CrashLoopBackOff</code> look different to on-call. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Admission happens before the object is stored: a refused pod never exists, so there's nothing to <code>get</code>; the refusal appears as an error to whoever created it, which for a Deployment is the ReplicaSet controller, so it shows up as a <code>FailedCreate</code> event on the ReplicaSet and too few pods. A crashing pod was admitted, scheduled and started; it exists, with restarts, an exit code and logs.</p></details>
+    </li>
+    <li>
+      <p>A pod in a <code>restricted</code> namespace runs a distroless image and returns errors. Write the commands to look at its listening ports and processes. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>kubectl debug -it POD --image=IMAGE-THAT-RUNS-AS-NON-ROOT --target=CONTAINER --profile=restricted -- sh</code>, then inside: <code>netstat -ltn</code> or <code>cat /proc/net/tcp</code> for ports and <code>ps</code> for processes. The non-root image and the restricted profile satisfy Pod Security; <code>--target</code> shares the process namespace so <code>ps</code> sees the app.</p></details>
+    </li>
+    <li>
+      <p>A nightly job's pod was OOMKilled at 03:00; at 09:00 <code>kubectl describe</code> shows no events and the pod is gone. Where do you look, and what do you change? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The logging system for the container's last lines, the Job's status for failures, and metrics for its memory use before the kill. Events expired after an hour and the pod was cleaned up (TTL after finished, <a href="#ch7">Chapter 7</a>). Change: ship events with an event exporter, keep failed jobs' pods a little longer or alert on Job failure at once, and raise the memory limit from the measurement (<a href="#ch13">Chapter 13</a>).</p></details>
+    </li>
+    <li>
+      <p>Design the first page of Stagedoor's on-call runbook for “a service is failing”. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Step 0: are users affected? If yes, roll back (revert the last promotion) and say so in the incident channel. Step 1: what changed (deployment repository log, Argo CD history, platform change calendar)? Step 2: <code>kubectl get pods</code> and Figure 22.1's five states, with the commands for each. Step 3: the service's dashboard (golden signals) and the cluster dashboard (Pending pods, throttling, node pressure). Step 4: who to call: the owning team from the catalogue, the platform on-call for nodes, network and add-ons.</p></details>
+    </li>
+    <li>
+      <p>Compare <code>kubectl exec</code>, an ephemeral container and a debug copy. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p><code>exec</code> runs a command in an existing container, so it needs the tools in that image and changes nothing else. An ephemeral container brings its own image into the running pod, sharing network and optionally processes, and stays in the pod's spec until the pod is replaced. A debug copy is a new pod, changeable freely (image, command), which doesn't receive real traffic and doesn't disturb the original: the choice when the original crashes too fast or must not be touched.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/tasks/debug/debug-application/">Debug running pods and applications</a>, and <a href="https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/#ephemeral-container">ephemeral containers</a>.</li>
+    <li>Amazon EKS user guide: <a href="https://docs.aws.amazon.com/eks/latest/userguide/control-plane-logs.html">Send control plane logs to CloudWatch Logs</a>.</li>
+    <li>Google's <em>Site Reliability Engineering</em>, chapter 6, for the four golden signals.</li>
+    <li>On this shelf: Handbook 3, Chapter 20 (a troubleshooting method for a Linux server, one level down), and Handbook 7, Observability from Scratch.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch23">23 · Cluster lifecycle</a></div>
+</nav>

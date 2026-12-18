@@ -1,0 +1,159 @@
+<!-- The Rust Workshop · Book 4 · One Core, Every Screen · Chapter 5. Body only.
+     Code: rust/book4/ch05/snapshot (back-office: migration 0011 feed + trigger + advisory lock, db::catalogue_changes,
+     schedule_price, apply_scheduled_prices, the scheduler in main, tests/feed.rs; pos-protocol CatalogueChange(s);
+     pos-sync src/catalogue.rs; pos-till: migration 0006, Store::{catalogue_cursor, record_changes,
+     apply_due_changes}, sync::pull, the task's refresh; pos-till-logic: set_catalogue, add's merge fix) ·
+     outputs: rust/book4/ch05/session/catalogue.sh -->
+<header class="opener">
+  <p class="eyebrow">Part II · Sync</p>
+  <p class="chno">5</p>
+  <h1>Pulling the catalogue</h1>
+  <p class="promise">Sales flow from the till to the back office; products and prices flow the other way. This chapter gives the back office a <span class="term">change feed</span>: every product change, numbered in commit order by a database trigger, which a till reads from where it left off with a cursor. Prices can be scheduled ("90 pesos from New Year's Day, 6 a.m."), and the till applies them at that minute from what it pulled days before, with or without a network. Two bugs turned up on the way. One was a rule for changes that arrive out of time order. The other was in the till's cart, where a second cappuccino joined the first at the old price.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Build a change feed with a database trigger and a cursor.</li><li>Explain why sequence numbers need commit order, and get it.</li><li>Schedule changes ahead, so offline clients apply them on time.</li><li>Apply changes in order, and decide what an out-of-time-order change may still change.</li><li>Keep a price the customer was told when the catalogue changes under the cart.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch4">Chapter 4</a>; Book 3's <a href="../web/03-database.html">chapter 3</a> (the catalogue) and <a href="../web/19-audit.html">chapter 19</a> (triggers and advisory locks).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>1 hour: a feed and a puller</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch05/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Until now the till's catalogue was the six sample products it was born with. A manager could change a price in the back office, and the tills would go on charging the old one. They need the change, and they need it the way they need everything: without waiting for the network at the moment it matters.</p>
+
+<h2 class="sec" id="s5-1"><span class="n">5.1</span>A feed with a cursor</h2>
+<p>The back office could push changes to the tills, but it doesn't know where they are or whether they're on, and a push to a till that's off is lost. So the tills <span class="term">pull</span>, every round of <a href="#ch4">chapter 4</a>'s task, and the back office keeps what they pull from: a table with every product as it was added or changed, numbered in order. A till remembers the highest number it has, its <span class="term">cursor</span>, and asks for everything after it.</p>
+<p>A trigger fills the table, so every change is recorded whichever client made it (the API, the web app, someone in <code>psql</code>), in the change's own transaction:</p>
+{{listing rust/crates/back-office/migrations/0011_catalogue_feed.sql#feed@book4-ch05}}
+<p>The lock in the trigger is there because of a trap in numbered feeds. Postgres hands out the numbers when rows are inserted, but a reader sees a row only when its transaction commits. Two managers saving at the same moment could get 9 and 10 and commit 10 first; a till reading in between would see 10, set its cursor to 10, and never ask for 9 again. With a transaction-scoped advisory lock, writers to the feed take turns until they commit, so commit order and number order are the same. Book 3's audit trail did the same for its hash chain. Timestamps instead of numbers would be worse: clocks skew, and two changes can share a time.</p>
+<p>The migration also adds a <code>discountable</code> column to the back office's products. The till has always known which products may take a senior citizen or PWD discount; the back office never did, and the feed can't tell a till about a new product without it. The feed itself is a query and an endpoint any till can read:</p>
+{{listing rust/crates/back-office/src/db.rs#feed@book4-ch05}}
+<p>Times go out as Philippine time, like every time in the messages, and the query names the zone, <code>'Asia/Manila'</code>. The obvious alternative, <code>AT TIME ZONE '+08'</code>, is a trap: Postgres reads a bare offset as POSIX, where the sign is reversed, so <code>'+08'</code> means eight hours <em>west</em> of Greenwich.</p>
+
+<h2 class="sec" id="s5-2"><span class="n">5.2</span>Prices from a time</h2>
+<p>Price changes in a shop are often planned: new prices from the first of the month, at opening. If the back office changed its price at that minute and the tills pulled it afterwards, a till that's offline then, or just between rounds, would sell at the old price. So a scheduled price goes into the feed when it's scheduled, with the time it takes effect, and every till has it days ahead:</p>
+{{listing rust/crates/back-office/src/db.rs#schedule@book4-ch05}}
+<p>The back office's own products table catches up once a minute, from a small task in the server, and its update fires the trigger, so the feed gets the price a second time. That's harmless, because applying a change twice changes nothing.</p>
+{{listing rust/crates/back-office/src/main.rs#scheduler@book4-ch05}}
+<p>A database test runs the whole feed against Postgres: the fixture's products, an immediate price, a scheduled one, and the back office's own price staying put until the time comes:</p>
+{{listing rust/crates/back-office/tests/feed.rs#feed_test@book4-ch05}}
+
+<h2 class="sec" id="s5-3"><span class="n">5.3</span>Applying changes on time</h2>
+<p>On the till, the rule for applying changes is pure, so it goes in <code>pos-sync</code> next to the outbox's rules. Each change is a product's full state at the time it was recorded; the till keeps each product with the number of the change that last set it:</p>
+{{listing rust/crates/pos-sync/src/catalogue.rs#types@book4-ch05}}
+<p>Applying is "replace by barcode, in feed order", with one exception that writing the tests turned up. A price scheduled on the 18th for New Year's Day carries the product's name <em>as of the 18th</em>. If the product is renamed on the 19th, the rename is applied at once, and then on New Year's Day the older, scheduled change becomes due, and would bring the old name back. A change that's older than what last set the product can't undo what happened after it was recorded, so it brings only its price:</p>
+{{listing rust/crates/pos-sync/src/catalogue.rs#apply@book4-ch05}}
+{{listing rust/crates/pos-sync/src/catalogue.rs#tests@book4-ch05}}
+<p>The till's side is <a href="#ch2">chapter 2</a>'s shell again: a table for the changes it pulled, with the feed's number as its key, so a page fetched twice is harmless; and a method that reads the products and the pending changes, calls <code>apply_due</code>, and writes the result in one transaction:</p>
+{{listing rust/crates/pos-till/migrations/0006_catalogue_feed.sql#feed@book4-ch05}}
+{{listing rust/crates/pos-till/src/sync.rs#pull@book4-ch05}}
+<p>Which clock decides when a price is due? The till's <code>Clock</code> from <a href="#ch2">chapter 2</a>, the one that dates invoices, because a price is "in effect" for sales, and a sale's time is its invoice's. (<a href="#ch4">Chapter 4</a>'s retries used the machine's clock in seconds instead: those are about elapsed time, not about what the invoice says.) The background task now does both directions in each round, and hands a new catalogue to the till's state and its window:</p>
+{{listing rust/crates/pos-till/src/sync.rs#task@book4-ch05}}
+
+<h2 class="sec" id="s5-4"><span class="n">5.4</span>The price the customer was told</h2>
+<p>When a new catalogue arrives in the middle of a sale, what happens to the cart? The rule is the one a cashier would give: a product already rung up keeps the price it was rung up at, because that's the price the customer was told. <code>Till::set_catalogue</code> replaces the catalogue and leaves the cart alone:</p>
+{{listing rust/crates/pos-till-logic/src/lib.rs#set_catalogue@book4-ch05}}
+<p>Its test found a bug from Book 2. The test rings up a cappuccino at 150, changes the price to 160, and rings up another. The cart showed one line, two cappuccinos, 300.00: <code>Till::add</code> merged a product into the existing line by name, so the second cup took the old price. Before prices could change during a sale, that was the right thing to do. Now a product merges into a line only when the price matches as well, and the second cup gets a line of its own at 160. The back office needed no change: it already works a sale out from each line's own price, so a sale with the same product at two prices adds up.</p>
+
+<h2 class="sec" id="s5-5"><span class="n">5.5</span>The round trip</h2>
+<p>The session runs the back office and the till's example program from <a href="#ch4">chapter 4</a>, which gained <code>pull</code> and <code>apply</code>. A new till pulls the whole catalogue; a manager raises the cappuccino's price, schedules the ensaymada's for New Year's Day 2030, and adds a product; the till pulls again; then, with the server stopped, the till's clock is moved to just before and just after 6 a.m. on New Year's Day:</p>
+{{output ch05-catalogue}}
+<p>The first pull brings the six products the back office was seeded with (changes 1 to 6). The second brings three changes, applies two, and keeps the third: the ensaymada stays at 85. At 5:59 a.m. in 2030 nothing is due; at 6:00 the till, with no server to ask, changes the price to 90.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Let clients pull a numbered feed from a cursor, recorded by a trigger and numbered in commit order; send scheduled changes ahead with their effective time so clients apply them on time offline; apply changes in feed order, letting a change older than the product's state bring only what it was scheduled for; and never reprice what's already in the cart.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 5 · A feed and a puller</p>
+<p><strong>You'll</strong> send the catalogue to the tills. <strong>Time:</strong> about 1 hour. The finished code is <code>rust/book4/ch05/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write migration 0011</strong>: the <code>discountable</code> column, the feed table seeded with today's products, the trigger with its lock.</li>
+  <li><strong>Add the feed endpoint and scheduled prices</strong> to the back office, the scheduler task, and the database test.</li>
+  <li><strong>Add <code>CatalogueChange</code></strong> to <code>pos-protocol</code>, with a golden file.</li>
+  <li><strong>Write <code>apply_due</code></strong> in <code>pos-sync</code>, starting from the rename test.</li>
+  <li><strong>Give the till its feed table</strong>, the cursor, <code>pull</code> and <code>apply_due_changes</code>, and refresh the till's state and its window when changes apply.</li>
+  <li><strong>Write the cart test</strong> for a price change mid-sale, watch it fail, and fix <code>Till::add</code>.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Let a manager withdraw a scheduled price before it's due (the feed needs a way to say so). (2) Show the till's next scheduled change on its screen. (3) Measure how long a new till takes to pull a catalogue of 5,000 products, and change the page size if it's too slow.</p>
+
+<h2 class="sec" id="s5-6"><span class="n">5.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 5.1 · Common mistakes with a change feed</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>A "modified since" timestamp as the cursor</td><td>changes at the same instant, or from a skewed clock, are skipped</td><td>a number the database assigns</td></tr>
+<tr><td>Numbers without commit order</td><td>a change committed late is behind a reader's cursor, missed for good</td><td>one writer at a time until commit, or read only settled numbers</td></tr>
+<tr><td>Recording changes in application code</td><td>a change made another way never reaches the tills</td><td>a trigger, in the change's transaction</td></tr>
+<tr><td>Sending a scheduled change when it's due</td><td>offline or slow clients apply it late</td><td>send it ahead, with its time</td></tr>
+<tr><td>Letting a late-due change overwrite everything</td><td>an old name or VAT code comes back</td><td>only what the change was for, when it's older than the product's state</td></tr>
+<tr><td>Repricing the cart</td><td>the customer pays a price they weren't told</td><td>lines keep the price they were rung up at</td></tr>
+<tr><td><code>AT TIME ZONE '+08'</code></td><td>times sixteen hours off: POSIX offsets are reversed</td><td>a zone name: <code>'Asia/Manila'</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum5">
+  <h2 id="sum5">Summary</h2>
+  <ul>
+    <li>The back office records every product change in a numbered feed, by trigger, with an advisory lock that keeps commit order and number order the same; tills pull what's after their cursor.</li>
+    <li>Scheduled prices go into the feed ahead of time with their effective time; the back office's own table catches up once a minute.</li>
+    <li><code>pos-sync</code>'s <code>apply_due</code> applies due changes in feed order; a change older than a product's state brings only its price.</li>
+    <li>The till keeps pulled changes, applies them by its invoice clock, and refreshes its state and window; the cart keeps the prices it was rung up at, which needed a fix to how lines merge.</li>
+    <li>The session showed a new till's first pull, immediate and scheduled changes, and a 2030 price applied offline at exactly 6:00.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Change feed</dt><dd>An ordered, append-only record of changes that readers consume from where they left off.</dd>
+    <dt>Cursor</dt><dd>A reader's position in a feed: the last item it has.</dd>
+    <dt>Pull</dt><dd>The reader asks for changes, as opposed to the source pushing them.</dd>
+    <dt>Effective time</dt><dd>When a change takes effect, which may be later than when it was recorded.</dd>
+    <dt>Commit order</dt><dd>The order in which transactions become visible; not always the order they started or got their numbers.</dd>
+    <dt>Advisory lock</dt><dd>A lock on a number that the application chooses, held here until the transaction ends.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Without the advisory lock, how could a till miss a price change for good? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Two transactions get feed numbers 9 and 10, and 10 commits first. A till pulling then sees 10 but not 9, and moves its cursor to 10; when 9 commits, it's behind the cursor, and no later pull asks for it.</p></details>
+    </li>
+    <li>
+      <p>Why does the till apply a price by its invoice clock and not by the machine's clock? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>"In effect" is about sales: the price a sale gets should be the one in effect at that sale's time, which is the time on its invoice. If a demonstration freezes the invoice clock, prices should follow the same frozen time.</p></details>
+    </li>
+    <li>
+      <p>A manager schedules 90 for New Year's Day, then on the 20th changes the VAT code of the same product from V to E. What does the till show on New Year's Day, and why? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Price 90 with the VAT code E. The VAT change (newer) was applied on the 20th; the scheduled change is older than that, so when it becomes due it brings only its price.</p></details>
+    </li>
+    <li>
+      <p>A shop wants to stop selling a product. How would you add that to the feed without breaking tills that don't know about it yet? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Add an optional field (say <code>"withdrawn": true</code>, default false), which old tills ignore, and keep sending the product's full state; new tills drop withdrawn products from the screen but keep them for refunds and reports. Old tills would go on selling it, so the back office should still accept sales of it, or the shop should update tills before withdrawing products: a versioning question for chapter 12.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em>, the chapter on stream processing, on change data capture.</li>
+    <li>PostgreSQL: <a href="https://www.postgresql.org/docs/16/explicit-locking.html#ADVISORY-LOCKS">advisory locks</a>, and <a href="https://www.postgresql.org/docs/16/datatype-datetime.html#DATATYPE-TIMEZONES">time zones</a>, POSIX offsets included.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch4">4 · Offline first: the till's outbox</a></div>
+  <div><span>Next</span><a href="#ch6">6 · When the till and the server disagree</a></div>
+</nav>

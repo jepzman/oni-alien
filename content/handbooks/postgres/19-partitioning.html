@@ -1,0 +1,418 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 19. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part V · Change and scale</p>
+  <p class="chno">19</p>
+  <h1>Partitioning and archiving</h1>
+  <p class="promise">Some tables only ever grow: scans, events, logs, audit trails. Past a certain size, the questions that matter stop being "how do I index this" and become "how do I delete the old rows without hurting everyone". Partitioning splits one logical table into many physical ones by a key, usually time, and its best feature is that dropping a month of data takes a few milliseconds. This chapter measures that, and the costs that come with it.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Decide whether a table should be partitioned, and by what.</li><li>Create range partitions, and read a plan to confirm partition pruning.</li><li>Retire old data with <code>DETACH</code> and <code>DROP</code> instead of <code>DELETE</code>.</li><li>Attach a new partition without a long lock.</li><li>Name the restrictions: keys, the missing-partition error, too many partitions.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch5">Chapter 5</a> (plans), <a href="#ch10">Chapter 10</a> (dead tuples) and <a href="#ch17">Chapter 17</a> (migrations).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>40 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>partition tooling on managed services, in Section 19.7</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Thursday 18 November 2027. Two days after the Spain launch, the scans table is growing about five times faster. Javier, the door team lead, has a legal requirement from a venue chain: scan records, which identify fans, must be kept thirteen months and then deleted. His nightly job is a plain <code>DELETE FROM scans WHERE scanned_at &lt; now() - interval '13 months'</code>. Last night it ran for three hours, the replica fell behind (Chapter 15), vacuum worked on the table all morning (Chapter 10) and the table is no smaller. "Deleting is the expensive way to remove data," Sasha says. "The cheap way is to never put it in the same file as the data you're keeping."</p>
+</aside>
+
+<h2 class="sec" id="s19-1"><span class="n">19.1</span>What partitioning is, and when it helps</h2>
+<p class="lead">A <strong>partitioned table</strong> is a logical table with no storage of its own. Its rows live in <strong>partitions</strong>, ordinary tables each holding the rows whose key falls in a range (<code>RANGE</code>), a list of values (<code>LIST</code>) or a hash bucket (<code>HASH</code>). Queries and inserts go through the parent, and PostgreSQL routes them.</p>
+<p>It helps in three situations, and in no others:</p>
+<ol class="steps">
+<li><strong>Retention.</strong> Old data is removed by detaching and dropping a partition: instant, no dead tuples, no vacuum, little WAL.</li>
+<li><strong>Locality.</strong> Queries that always filter on the key read only the relevant partitions, called <strong>partition pruning</strong>, and the working set of "recent data" is physically together.</li>
+<li><strong>Maintenance.</strong> Vacuum, index builds and backups can work on one partition at a time, and old partitions can be moved to cheaper storage.</li>
+</ol>
+<p>It does <em>not</em> speed up queries that do not use the key, it does not remove the need for indexes, and it is not a first step: a 20 GB table does not need it. A rough guide: consider it when a single table passes a few hundred GB, or when you delete data by age and the delete is a problem. Partitioning adds restrictions and operational work, so the reason must be one of the three above.</p>
+
+<h2 class="sec" id="s19-2"><span class="n">19.2</span>The lab tables</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 19 · The same 6 million scans, flat and partitioned</p>
+<p><strong>You'll</strong> create <code>scans_flat</code> (one table) and <code>scans_part</code> (monthly range partitions) with identical data: 6 million scans from January to August 2027. Then you'll compare queries, retention, and what goes wrong. <strong>Cost:</strong> about 1.3 GB of disk. <strong>Clean-up:</strong> drop both tables and their partitions.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15, with parallel query turned off in the plans so that the effect of partitions is not mixed with workers. Timings come from one warm run each.</p>
+</div>
+<pre><code>\set QUIET on
+DROP TABLE IF EXISTS scans_flat, scans_part CASCADE;
+CREATE TABLE scans_flat (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  ticket_id bigint NOT NULL, scanned_at timestamptz NOT NULL, gate text NOT NULL);
+INSERT INTO scans_flat (ticket_id, scanned_at, gate)
+SELECT (random()*1000000)::bigint + 1, timestamptz '2027-01-01' + random() * interval '243 days', 'gate-' || (1 + (random()*7)::int)
+FROM generate_series(1, 6000000);
+CREATE INDEX scans_flat_at ON scans_flat (scanned_at);
+CREATE TABLE scans_part (
+  id bigint GENERATED ALWAYS AS IDENTITY,
+  ticket_id bigint NOT NULL, scanned_at timestamptz NOT NULL, gate text NOT NULL,
+  PRIMARY KEY (id, scanned_at)
+) PARTITION BY RANGE (scanned_at);
+DO $$ DECLARE m date; BEGIN
+  FOR m IN SELECT generate_series(date '2027-01-01', date '2027-08-01', interval '1 month')::date LOOP
+    EXECUTE format('CREATE TABLE scans_part_%s PARTITION OF scans_part FOR VALUES FROM (%L) TO (%L)',
+                   to_char(m,'YYYY_MM'), m, (m + interval '1 month')::date);
+  END LOOP;
+END $$;
+CREATE INDEX scans_part_at ON scans_part (scanned_at);
+INSERT INTO scans_part (id, ticket_id, scanned_at, gate) OVERRIDING SYSTEM VALUE SELECT id, ticket_id, scanned_at, gate FROM scans_flat;
+ANALYZE scans_flat; ANALYZE scans_part;
+SELECT 'flat' AS table_, pg_size_pretty(pg_total_relation_size('scans_flat')) AS size, count(*) FROM scans_flat
+UNION ALL SELECT 'partitioned (8 partitions)', pg_size_pretty(sum(pg_total_relation_size(c.oid))), (SELECT count(*) FROM scans_part)
+FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = 'scans_part'::regclass;</code></pre>
+<p>The partitioned table has one change from the flat one, and it is the first restriction: its primary key is <code>(id, scanned_at)</code>, not <code>id</code>, because a unique constraint on a partitioned table must include the partition key. Section 19.5 shows the error.</p>
+
+<h2 class="sec" id="s19-3"><span class="n">19.3</span>Pruning: reading one partition</h2>
+<pre><code>\set QUIET on
+\pset pager off
+SET max_parallel_workers_per_gather = 0;
+\o /dev/null
+SELECT count(*) FROM scans_flat WHERE scanned_at &gt;= '2027-05-10' AND scanned_at &lt; '2027-05-11';
+SELECT count(*) FROM scans_flat WHERE scanned_at &gt;= '2027-05-10' AND scanned_at &lt; '2027-05-11';
+SELECT count(*) FROM scans_part WHERE scanned_at &gt;= '2027-05-10' AND scanned_at &lt; '2027-05-11';
+SELECT count(*) FROM scans_part WHERE scanned_at &gt;= '2027-05-10' AND scanned_at &lt; '2027-05-11';
+\o
+\echo == 1. one day of scans, flat table
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS) SELECT count(*) FROM scans_flat WHERE scanned_at &gt;= '2027-05-10' AND scanned_at &lt; '2027-05-11';
+\echo == 2. the same query, partitioned table
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS) SELECT count(*) FROM scans_part WHERE scanned_at &gt;= '2027-05-10' AND scanned_at &lt; '2027-05-11';
+\echo == 3. a filter that does not mention the partition key
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF) SELECT count(*) FROM scans_part WHERE id = 123456;
+\echo == 4. the primary key must include the partition key
+CREATE TABLE scans_bad (id bigint PRIMARY KEY, scanned_at timestamptz NOT NULL) PARTITION BY RANGE (scanned_at);</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. one day of scans, flat table
+                                                                              QUERY PLAN                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate (actual rows=1 loops=1)
+   Buffers: shared read=19014 written=9
+   -&gt;  Bitmap Heap Scan on scans_flat (actual rows=24596 loops=1)
+         Recheck Cond: ((scanned_at &gt;= '2027-05-10 00:00:00+00'::timestamp with time zone) AND (scanned_at &lt; '2027-05-11 00:00:00+00'::timestamp with time zone))
+         Heap Blocks: exact=18944
+         Buffers: shared read=19014 written=9
+         -&gt;  Bitmap Index Scan on scans_flat_at (actual rows=24596 loops=1)
+               Index Cond: ((scanned_at &gt;= '2027-05-10 00:00:00+00'::timestamp with time zone) AND (scanned_at &lt; '2027-05-11 00:00:00+00'::timestamp with time zone))
+               Buffers: shared read=70
+ Planning Time: 0.055 ms
+ Execution Time: 60.172 ms
+(11 rows)
+
+== 2. the same query, partitioned table
+                                                                              QUERY PLAN                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate (actual rows=1 loops=1)
+   Buffers: shared read=5658
+   -&gt;  Bitmap Heap Scan on scans_part_2027_05 scans_part (actual rows=24596 loops=1)
+         Recheck Cond: ((scanned_at &gt;= '2027-05-10 00:00:00+00'::timestamp with time zone) AND (scanned_at &lt; '2027-05-11 00:00:00+00'::timestamp with time zone))
+         Heap Blocks: exact=5567
+         Buffers: shared read=5658
+         -&gt;  Bitmap Index Scan on scans_part_2027_05_scanned_at_idx (actual rows=24596 loops=1)
+               Index Cond: ((scanned_at &gt;= '2027-05-10 00:00:00+00'::timestamp with time zone) AND (scanned_at &lt; '2027-05-11 00:00:00+00'::timestamp with time zone))
+               Buffers: shared read=91
+ Planning Time: 0.166 ms
+ Execution Time: 19.735 ms
+(11 rows)
+
+== 3. a filter that does not mention the partition key
+                                                      QUERY PLAN                                                      
+----------------------------------------------------------------------------------------------------------------------
+ Aggregate (actual rows=1 loops=1)
+   -&gt;  Append (actual rows=1 loops=1)
+         -&gt;  Index Only Scan using scans_part_2027_01_pkey on scans_part_2027_01 scans_part_1 (actual rows=0 loops=1)
+               Index Cond: (id = 123456)
+               Heap Fetches: 0
+         -&gt;  Index Only Scan using scans_part_2027_02_pkey on scans_part_2027_02 scans_part_2 (actual rows=1 loops=1)
+               Index Cond: (id = 123456)
+               Heap Fetches: 1
+         -&gt;  Index Only Scan using scans_part_2027_03_pkey on scans_part_2027_03 scans_part_3 (actual rows=0 loops=1)
+               Index Cond: (id = 123456)
+               Heap Fetches: 0
+         -&gt;  Index Only Scan using scans_part_2027_04_pkey on scans_part_2027_04 scans_part_4 (actual rows=0 loops=1)
+               Index Cond: (id = 123456)
+               Heap Fetches: 0
+         -&gt;  Index Only Scan using scans_part_2027_05_pkey on scans_part_2027_05 scans_part_5 (actual rows=0 loops=1)
+               Index Cond: (id = 123456)
+               Heap Fetches: 0
+         -&gt;  Index Only Scan using scans_part_2027_06_pkey on scans_part_2027_06 scans_part_6 (actual rows=0 loops=1)
+               Index Cond: (id = 123456)
+               Heap Fetches: 0
+         -&gt;  Index Only Scan using scans_part_2027_07_pkey on scans_part_2027_07 scans_part_7 (actual rows=0 loops=1)
+               Index Cond: (id = 123456)
+               Heap Fetches: 0
+         -&gt;  Index Only Scan using scans_part_2027_08_pkey on scans_part_2027_08 scans_part_8 (actual rows=0 loops=1)
+               Index Cond: (id = 123456)
+               Heap Fetches: 0
+ Planning Time: 0.570 ms
+ Execution Time: 0.217 ms
+(28 rows)
+
+== 4. the primary key must include the partition key
+ERROR:  unique constraint on partitioned table must include all partitioning columns
+DETAIL:  PRIMARY KEY constraint on table "scans_bad" lacks column "scanned_at" which is part of the partition key.</code></pre>
+<ol class="steps">
+<li><strong>Pruning works.</strong> The query for one day (24,596 scans) scanned only <code>scans_part_2027_05</code>: the plan shows one partition, and the other seven do not appear.</li>
+<li><strong>Locality pays too.</strong> The flat table read <strong>19,014 buffers</strong> and took 60 ms. The partitioned table read <strong>5,658 buffers</strong> and took 20 ms, three times less work, because the day's rows sit in a table a seventh of the size, with a smaller index. (The data was loaded in id order, so in the flat table each day's rows are scattered across the whole file.) The buffer counts are the reliable number: the shared-buffer cache here is small, and the times depend on the operating system's cache.</li>
+<li><strong>A filter without the key reads every partition.</strong> <code>WHERE id = 123456</code> produced an <code>Append</code> with a primary-key index scan on <em>each of the eight partitions</em>, and the row lived in one of them (February). It still ran in 0.2 ms, because each lookup is cheap, but the work grows with the number of partitions. With 1,000 partitions this matters, as Section 19.6 shows.</li>
+<li><strong>The primary key must include the partition key:</strong> <code>unique constraint on partitioned table must include all partitioning columns</code>. A global uniqueness guarantee on <code>id</code> alone is not available. If you need it, enforce it with an identity or sequence (as here), or keep the unique constraint on a lookup table.</li>
+</ol>
+
+<h2 class="sec" id="s19-4"><span class="n">19.4</span>Retention: dropping instead of deleting</h2>
+<pre><code>\set QUIET on
+\pset pager off
+SET max_parallel_workers_per_gather = 0;
+\echo == 1. retention: remove January 2027 from the flat table
+SELECT count(*) AS january_rows FROM scans_flat WHERE scanned_at &lt; '2027-02-01' \gset
+\echo :january_rows rows to remove
+\timing on
+DELETE FROM scans_flat WHERE scanned_at &lt; '2027-02-01';
+\timing off
+SELECT n_dead_tup AS dead_tuples_left FROM pg_stat_user_tables WHERE relname = 'scans_flat' \gset
+SELECT pg_size_pretty(pg_total_relation_size('scans_flat')) AS flat_size_after_delete;
+\echo == 2. retention: remove January 2027 from the partitioned table
+\timing on
+ALTER TABLE scans_part DETACH PARTITION scans_part_2027_01;
+DROP TABLE scans_part_2027_01;
+\timing off
+SELECT count(*) AS rows_left FROM scans_part;
+\echo == 3. adding next month: ATTACH PARTITION, with and without a matching CHECK constraint
+CREATE TABLE scans_part_2027_09 (LIKE scans_part INCLUDING DEFAULTS);
+INSERT INTO scans_part_2027_09 (id, ticket_id, scanned_at, gate)
+  SELECT 6000000 + g, 1 + (random()*1000000)::bigint, timestamptz '2027-09-01' + random() * interval '29 days', 'gate-1' FROM generate_series(1, 700000) g;
+ALTER TABLE scans_part_2027_09 ADD PRIMARY KEY (id, scanned_at);
+\echo -- no CHECK constraint: PostgreSQL must scan the table to prove every row belongs
+\timing on
+ALTER TABLE scans_part ATTACH PARTITION scans_part_2027_09 FOR VALUES FROM ('2027-09-01') TO ('2027-10-01');
+\timing off
+ALTER TABLE scans_part DETACH PARTITION scans_part_2027_09;
+ALTER TABLE scans_part_2027_09 ADD CONSTRAINT sep_range CHECK (scanned_at &gt;= '2027-09-01' AND scanned_at &lt; '2027-10-01');
+\echo -- with a validated CHECK constraint that proves it
+\timing on
+ALTER TABLE scans_part ATTACH PARTITION scans_part_2027_09 FOR VALUES FROM ('2027-09-01') TO ('2027-10-01');
+\timing off</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== 1. retention: remove January 2027 from the flat table
+765800 rows to remove
+Time: 1700.487 ms (00:01.700)
+ flat_size_after_delete 
+------------------------
+ 602 MB
+(1 row)
+
+== 2. retention: remove January 2027 from the partitioned table
+Time: 1.641 ms
+Time: 56.471 ms
+ rows_left 
+-----------
+   5234200
+(1 row)
+
+== 3. adding next month: ATTACH PARTITION, with and without a matching CHECK constraint
+-- no CHECK constraint: PostgreSQL must scan the table to prove every row belongs
+Time: 216.918 ms
+-- with a validated CHECK constraint that proves it
+Time: 1.035 ms</code></pre>
+<ol class="steps">
+<li><strong>Delete from the flat table:</strong> <code>DELETE</code> of January (765,800 rows) took <strong>1.7 seconds</strong>, and afterwards the table was still <strong>602 MB</strong>. The rows are dead, not gone: the space is only reusable after vacuum (Chapter 10), the file does not shrink, and the delete wrote WAL for every row, which the replica must replay. On a table with a billion rows and several indexes, this is Javier's three-hour job.</li>
+<li><strong>Drop from the partitioned table:</strong> <code>DETACH PARTITION</code> took <strong>1.6 ms</strong> and <code>DROP TABLE</code> <strong>56 ms</strong>. The same 765,800 rows were gone, with no dead tuples and nearly no WAL. The partitioned table now holds 5,234,200 rows. (On a busy table, use <code>DETACH PARTITION … CONCURRENTLY</code>, available since PostgreSQL 14, which does not take the strong lock on the parent. I did not run that variant.)</li>
+<li><strong>Archive before you drop.</strong> A detached partition is an ordinary table: dump it with <code>pg_dump -t</code> (Chapter 13), store the file in cheap object storage, and then drop it. That is the "archiving" half of the chapter title, and it is a far better answer to "we might need it for fraud analysis" than keeping everything hot.</li>
+<li><strong>Adding a partition:</strong> attaching a ready-made table for September took <strong>217 ms</strong> when PostgreSQL had to scan its 700,000 rows to prove each belongs to the range, and <strong>1.0 ms</strong> when the table already had a validated <code>CHECK</code> constraint saying so. The same <code>NOT VALID</code>-then-<code>VALIDATE</code> idea as in Chapter 17: do the slow checking in advance, outside the lock. Build and load the table on its own, add the constraint, then attach.</li>
+</ol>
+
+<h2 class="sec" id="s19-5"><span class="n">19.5</span>What goes wrong</h2>
+<p>Nobody created October's partition, which is the commonest partitioning outage. Lab 19d reproduces it, and the default-partition escape hatch with its own problem:</p>
+<pre><code>-- what happens when nobody created next month's partition
+INSERT INTO scans_part (ticket_id, scanned_at, gate) VALUES (1, '2027-10-15 10:00+00', 'gate-1');
+-- a DEFAULT partition catches strays, at a price
+CREATE TABLE scans_part_default PARTITION OF scans_part DEFAULT;
+INSERT INTO scans_part (ticket_id, scanned_at, gate) VALUES (1, '2027-10-15 10:00+00', 'gate-1');
+SELECT tableoid::regclass AS landed_in, count(*) FROM scans_part WHERE scanned_at &gt;= '2027-10-01' GROUP BY 1;
+-- creating October now must scan the default partition for rows that belong to it
+CREATE TABLE scans_part_2027_10 PARTITION OF scans_part FOR VALUES FROM ('2027-10-01') TO ('2027-11-01');</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>ERROR:  no partition of relation "scans_part" found for row
+DETAIL:  Partition key of the failing row contains (scanned_at) = (2027-10-15 10:00:00+00).
+CREATE TABLE
+INSERT 0 1
+     landed_in      | count 
+--------------------+-------
+ scans_part_default |     1
+(1 row)
+
+ERROR:  updated partition constraint for default partition "scans_part_default" would be violated by some row</code></pre>
+<ol class="steps">
+<li><strong>No partition, no insert.</strong> A scan dated 15 October failed with <code>no partition of relation "scans_part" found for row</code>. On the first of the month, every scan-in would fail.</li>
+<li><strong>A <code>DEFAULT</code> partition catches strays</strong> (the next insert landed in <code>scans_part_default</code>), so nothing is lost. But the default partition is a trap. Now <code>CREATE TABLE … PARTITION OF … FOR VALUES FROM ('2027-10-01')</code> fails with <code>updated partition constraint for default partition would be violated by some row</code>, because the stray row belongs to the new partition. You have to move those rows out of the default partition first. Treat rows in a default partition as an alarm, and alert on its row count, instead of leaving it as a quiet dumping ground.</li>
+</ol>
+<p>Create partitions <strong>ahead of time</strong>, with a job that makes the next two or three and alerts if it cannot. The <code>pg_partman</code> extension automates creation and retention, and I did not install or run it for this chapter. Managed services often offer it, as Section 19.7 notes; a short scheduled SQL script does the same.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 19.1 · Restrictions and costs of partitioning</caption>
+<thead><tr><th>Thing</th><th>What to know</th></tr></thead>
+<tbody>
+<tr><td>Primary and unique keys</td><td>must include the partition key (Lab 19a); no global unique index on other columns</td></tr>
+<tr><td>Foreign keys</td><td>from a partitioned table to others work; <em>to</em> a partitioned table must reference its full key</td></tr>
+<tr><td>Queries without the key</td><td>visit every partition (Lab 19a, step 3)</td></tr>
+<tr><td>Indexes</td><td>created on the parent, one per partition; each is smaller, there are more of them</td></tr>
+<tr><td>Missing partition</td><td>insert errors (Lab 19d); a default partition hides it and has its own trap</td></tr>
+<tr><td>Number of partitions</td><td>planning time and memory grow with the count (Section 19.6)</td></tr>
+<tr><td>Converting an existing table</td><td>no in-place conversion: build the partitioned table, copy the data in batches (Chapter 17), swap</td></tr>
+<tr><td><code>VACUUM</code> and <code>ANALYZE</code></td><td>work per partition; statistics on the parent are not maintained by autovacuum, so run <code>ANALYZE</code> on it yourself</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s19-6"><span class="n">19.6</span>How many partitions?</h2>
+<p>More partitions are not better. The planner has to open and consider each one that is not pruned, and every partition is a table with its own catalog entries, files and indexes. Lab 19c builds a table with 1,000 daily partitions (January 2025 to September 2027), and measures planning time:</p>
+<pre><code>\set QUIET on
+\pset pager off
+DROP TABLE IF EXISTS scans_daily;
+CREATE TABLE scans_daily (id bigint, scanned_at timestamptz NOT NULL, gate text) PARTITION BY RANGE (scanned_at);
+DO $$ DECLARE d date; BEGIN
+  FOR d IN SELECT generate_series(date '2025-01-01', date '2027-09-27', interval '1 day')::date LOOP
+    EXECUTE format('CREATE TABLE scans_daily_%s PARTITION OF scans_daily FOR VALUES FROM (%L) TO (%L)', to_char(d,'YYYYMMDD'), d, d + 1);
+  END LOOP; END $$;
+SELECT count(*) AS partitions FROM pg_inherits WHERE inhparent = 'scans_daily'::regclass;
+CREATE INDEX ON scans_daily (scanned_at);
+\echo -- planning time, query WITH the partition key (pruned to one partition), run three times
+\pset format unaligned
+\pset tuples_only on
+EXPLAIN (SUMMARY ON, COSTS OFF) SELECT count(*) FROM scans_daily WHERE scanned_at &gt;= '2027-05-10' AND scanned_at &lt; '2027-05-11' \g |grep "Planning Time"
+EXPLAIN (SUMMARY ON, COSTS OFF) SELECT count(*) FROM scans_daily WHERE scanned_at &gt;= '2027-05-10' AND scanned_at &lt; '2027-05-11' \g |grep "Planning Time"
+EXPLAIN (SUMMARY ON, COSTS OFF) SELECT count(*) FROM scans_daily WHERE scanned_at &gt;= '2027-05-10' AND scanned_at &lt; '2027-05-11' \g |grep "Planning Time"
+\echo -- planning time, query WITHOUT the partition key (all partitions), three times
+EXPLAIN (SUMMARY ON, COSTS OFF) SELECT count(*) FROM scans_daily WHERE id = 42 \g |grep "Planning Time"
+EXPLAIN (SUMMARY ON, COSTS OFF) SELECT count(*) FROM scans_daily WHERE id = 42 \g |grep "Planning Time"
+EXPLAIN (SUMMARY ON, COSTS OFF) SELECT count(*) FROM scans_daily WHERE id = 42 \g |grep "Planning Time"
+\echo -- for comparison, the 8-partition table, WITH the key
+EXPLAIN (SUMMARY ON, COSTS OFF) SELECT count(*) FROM scans_part WHERE scanned_at &gt;= '2027-05-10' AND scanned_at &lt; '2027-05-11' \g |grep "Planning Time"
+EXPLAIN (SUMMARY ON, COSTS OFF) SELECT count(*) FROM scans_part WHERE scanned_at &gt;= '2027-05-10' AND scanned_at &lt; '2027-05-11' \g |grep "Planning Time"
+\pset tuples_only off
+DROP TABLE scans_daily;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>NOTICE:  table "scans_daily" does not exist, skipping
+ partitions 
+------------
+       1000
+(1 row)
+
+-- planning time, query WITH the partition key (pruned to one partition), run three times
+Planning Time: 3.662 ms
+Planning Time: 0.050 ms
+Planning Time: 0.046 ms
+-- planning time, query WITHOUT the partition key (all partitions), three times
+Planning Time: 35.118 ms
+Planning Time: 8.573 ms
+Planning Time: 7.522 ms
+-- for comparison, the 8-partition table, WITH the key
+Planning Time: 0.229 ms
+Planning Time: 0.047 ms</code></pre>
+<ul>
+<li>A query <strong>with</strong> the key, pruned to one partition of 1,000: planning took 3.7 ms the first time (cold) and <strong>0.05 ms</strong> afterwards, the same as the 8-partition table (0.23 and 0.05 ms). Pruning at plan time is cheap.</li>
+<li>A query <strong>without</strong> the key had to consider all 1,000: <strong>35 ms</strong> the first time and <strong>7.5 to 8.6 ms</strong> afterwards, for a query that executes in a fraction of a millisecond. At 300 such queries a second that is more than two cores spent planning.</li>
+</ul>
+<p>The practical rule: choose the partition width so that the table has <strong>tens to low hundreds</strong> of partitions over its retention window, partition by monthly or weekly ranges for time-series data unless daily is really needed, and make sure every hot query includes the key. Prepared statements reuse plans and pay less of the planning cost, although they have their own interaction with pruning, which I did not test.</p>
+
+<h2 class="sec" id="s19-7"><span class="n">19.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>Declarative partitioning is a feature of PostgreSQL itself, so it behaves the same everywhere and Tables 19.1 applies. What managed services add is tooling and storage. <strong><code>pg_partman</code></strong>, which creates and retires partitions on a schedule, is offered as an extension on several of them (check the current extension list for your engine and version), together with a scheduler such as <code>pg_cron</code>, which runs jobs inside the database. <strong>Storage:</strong> dropping a partition frees space for reuse by the database, but on some storage models provisioned size does not shrink, so plan capacity (Chapter 23) rather than relying on a drop to reduce your bill. <strong>Archiving</strong> a detached partition to object storage usually means <code>pg_dump</code> or <code>COPY</code> from a client or a job runner, because managed services restrict direct file access; some provide an export-to-storage feature for tables, to be checked in the current documentation. Partitions also help backups on a self-managed system, and not much on a snapshot-based managed one. The translation table is in <a href="#appB">Appendix B</a>.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: the thirteen-month rule</p>
+<p>Javier and Tiago rebuild the table over three weeks, using Chapter 17's pattern: a new partitioned table with monthly partitions (primary key on <code>(id, scanned_at)</code>), a trigger-free dual write in the door API, a batched copy at night, and a swap. Retention becomes a monthly job: dump the oldest partition to the legal archive bucket, check the dump restores (Chapter 14), detach, drop. The first drop, of October 2026, takes 61 ms. A second job creates the next three months of partitions and pages the door team if fewer than two exist. On 1 December the job is a day late by a mistaken cron time, and the page, not the missing partition, is what the team sees. The default partition is never created. The wiki line: <em>old data should leave in one piece.</em></p>
+</aside>
+
+<h2 class="sec" id="s19-8"><span class="n">19.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 19.2 · Partitioning mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Partitioning a table that is not large or not deleted by age</td><td>all the restrictions, none of the benefits</td><td>indexes and vacuum first (Chapters 6, 10)</td></tr>
+<tr><td>Deleting old rows with <code>DELETE</code> from a huge table</td><td>hours of WAL, bloat, replica lag, no space returned</td><td>detach and drop a partition</td></tr>
+<tr><td>Forgetting to create next month's partition</td><td>inserts fail on the first of the month</td><td>create ahead; alert on the count</td></tr>
+<tr><td>Using a default partition as a safety net</td><td>strays accumulate; creating the real partition fails</td><td>alert on its row count, or do without one</td></tr>
+<tr><td>Hot queries that omit the partition key</td><td>every partition is visited and planned</td><td>add the key to the query and to the API</td></tr>
+<tr><td>Daily partitions for years</td><td>thousands of partitions; slow planning</td><td>weekly or monthly; fewer partitions</td></tr>
+<tr><td>Attaching without a matching <code>CHECK</code></td><td>a full scan while holding a lock</td><td>add and validate the constraint first</td></tr>
+<tr><td>Dropping a partition nobody archived</td><td>the data is gone for good</td><td>dump, verify, then drop</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum19">
+  <h2 class="sec" id="sum19"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A partitioned table routes rows to partitions by <strong>range, list or hash</strong>. It helps with <strong>retention</strong>, <strong>locality</strong> and <strong>maintenance</strong>, and with nothing else.</li>
+    <li><strong>Pruning:</strong> a one-day query read one partition, 5,658 buffers against 19,014 on the flat table (20 ms against 60 ms). A query without the key visited all partitions.</li>
+    <li><strong>Retention:</strong> <code>DELETE</code> of 765,800 rows took 1.7 s and left the table at 602 MB; <code>DETACH</code> plus <code>DROP</code> took about 58 ms with no dead tuples.</li>
+    <li><strong>Attach</strong> took 217 ms with a scan, 1 ms with a matching validated <code>CHECK</code> constraint; prepare the constraint in advance.</li>
+    <li>The primary key must include the partition key. A missing partition fails inserts; a default partition catches strays but blocks creating the real partition until they are moved.</li>
+    <li>1,000 partitions: pruned plans cost 0.05 ms, plans without the key 7.5 to 35 ms. Keep the count to tens or low hundreds.</li>
+    <li>Create partitions ahead, archive before dropping, and alert on the number of future partitions. <code>pg_partman</code> and <code>pg_cron</code> automate it where available (not run here).</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Partitioned table</dt><dd>A logical table whose rows are stored in separate partition tables chosen by a key.</dd>
+    <dt>Partition key</dt><dd>The column or expression that decides which partition a row belongs to.</dd>
+    <dt>Partition pruning</dt><dd>The planner skipping partitions that cannot contain matching rows.</dd>
+    <dt>Range partitioning</dt><dd>Partitions that each hold a range of key values, such as one month.</dd>
+    <dt>DETACH PARTITION</dt><dd>Turning a partition back into an ordinary table, ready to dump or drop.</dd>
+    <dt>Default partition</dt><dd>A partition that receives rows no other partition accepts.</dd>
+    <dt>Retention</dt><dd>The policy for how long data is kept before it is deleted.</dd>
+    <dt>pg_partman</dt><dd>An extension that creates and removes partitions on a schedule.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why did dropping a partition take milliseconds while the equivalent <code>DELETE</code> took seconds and left the table the same size? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A drop removes a whole file, with no per-row work. A <code>DELETE</code> marks each row dead, writes WAL for each, and the space is reusable only after vacuum; the file does not shrink.</p></details>
+    </li>
+    <li>
+      <p>A query on the partitioned scans table is slow and reads every partition. What is the likeliest cause and the fix? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The query does not filter on the partition key (<code>scanned_at</code>), so nothing can be pruned. Add a range on the key to the query (and the API behind it), or provide a different access path.</p></details>
+    </li>
+    <li>
+      <p>You try <code>PRIMARY KEY (id)</code> on a table partitioned by <code>scanned_at</code> and get an error. What are your options? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Include the partition key: <code>PRIMARY KEY (id, scanned_at)</code>, and rely on a sequence or identity for uniqueness of <code>id</code>; or enforce global uniqueness elsewhere (a lookup table). A unique constraint cannot span partitions without the key.</p></details>
+    </li>
+    <li>
+      <p>On 1 December inserts start failing with <code>no partition of relation … found</code>. Give the immediate fix and the lasting one. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Immediately create the missing partition (<code>CREATE TABLE … PARTITION OF … FOR VALUES …</code>). Lastly, a job that creates the next few partitions ahead and alerts when fewer than a set number exist.</p></details>
+    </li>
+    <li>
+      <p>Why is attaching a table with a matching <code>CHECK</code> constraint nearly instant but without it took 217 ms here? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Without the constraint PostgreSQL scans the table to prove every row is inside the partition bounds. With a validated constraint that implies the bounds, it can skip the scan.</p></details>
+    </li>
+    <li>
+      <p>The team proposes daily partitions for five years of scans. Argue for or against. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Against: about 1,800 partitions make planning slow for any query that does not prune (7 to 35 ms for 1,000 here), and add catalog and maintenance overhead. Use monthly or weekly partitions unless a single day's data is huge and queries are always daily, and make queries include the key.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/ddl-partitioning.html">table partitioning</a> including its limitations and best practices.</li>
+    <li>The <code>pg_partman</code> project documentation, and your provider's list of supported extensions.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch18">18 · Major-version upgrades</a></div>
+  <div><span>Next</span><a href="#ch20">20 · Splitting a database</a></div>
+</nav>

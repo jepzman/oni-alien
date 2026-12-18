@@ -1,0 +1,678 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>The tills in the field · One Core, Every Screen</title>
+<meta name="description" content="The back office watches its tills: versions, last contact, Z readings and the e-journal&#x27;s head hash, and crash reports sent only with consent.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 4</a> · <a href="index.html">One Core, Every Screen</a></span><span>Part II · Chapter 7</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Sync</p>
+  <p class="chno">7</p>
+  <h1>The tills in the field</h1>
+  <p class="promise">A shop owner with five tills in two stores can't walk to each one to see whether it's well. So each till now sends a small <span class="term">heartbeat</span> about once a minute: its version, its clock, its outbox, how far behind the catalogue it is, and its last Z reading with the electronic journal's hash at that moment. The back office turns these into a fleet list, with a verdict for each till from rules tested on their own. The journal hash keeps a promise from Book 2: once the back office holds it, someone who rewrites the till's journal and recomputes every hash can fool the till's own check, but not the back office. Crash reports reach the back office too, only if the shop has said yes.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Choose what a client should report about itself, and what it shouldn't.</li><li>Turn raw reports into a verdict with rules a test can check.</li><li>Use a hash kept somewhere else to detect a rewritten history.</li><li>Send diagnostic data only with consent, and keep it readable locally.</li><li>Tell an offline client from an unhealthy one.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="04-outbox.html">Chapter 4</a> and <a href="06-conflicts.html">chapter 6</a>; Book 2's <a href="../desktop/15-e-journal.html">chapter 15</a> (the hash chain) and <a href="../desktop/20-logs-and-crashes.html">chapter 20</a> (crash reports).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>50 minutes: heartbeats and a fleet list</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch07/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Chapter 6's review list answers "what went wrong with the data?". This chapter answers a different question: "how are the tills?". Is Counter 2 running the new version? Did the café's till stop talking to us at noon, and has it caught up? Is anyone's clock off? Those questions are about the machines, and the machines have to tell us.</p>
+
+<h2 class="sec" id="s7-1"><span class="n">7.1</span>A heartbeat</h2>
+<p>A heartbeat is a small message a client sends on a schedule, saying it's alive and how it is. What goes in it should answer the questions a person at the back office would ask, and nothing more:</p>
+<p class="code-title"><span>crates/pos-protocol/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// What a till says about itself, about once a minute (Book 4, chapter 7).</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="m">#[cfg_attr(test, derive(ts_rs::TS), ts(export, export_to = &quot;../bindings/&quot;))]</span>
+<span class="k">pub</span> <span class="k">struct</span> Heartbeat {
+    <span class="c">/// The till&#x27;s version: &quot;0.1.0&quot;.</span>
+    <span class="k">pub</span> version: String,
+    <span class="c">/// The till&#x27;s clock, the one that dates invoices: &quot;2026-12-18 14:05&quot;.</span>
+    <span class="k">pub</span> clock: String,
+    <span class="c">/// Messages in the outbox waiting to be sent, and held for a person.</span>
+    <span class="k">pub</span> waiting: u32,
+    <span class="k">pub</span> held: u32,
+    <span class="c">/// The highest catalogue change the till has.</span>
+    <span class="m">#[cfg_attr(test, ts(type = &quot;number&quot;))]</span>
+    <span class="k">pub</span> catalogue_cursor: i64,
+    <span class="c">/// The till&#x27;s last Z reading, with the electronic journal&#x27;s hash at that moment.</span>
+    <span class="m">#[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+    <span class="m">#[cfg_attr(test, ts(optional))]</span>
+    <span class="k">pub</span> last_z: Option&lt;ZSummary&gt;,
+}
+
+<span class="c">/// A Z reading as the back office keeps it, and the e-journal&#x27;s head hash when it was taken: once the back office</span>
+<span class="c">/// has the hash, rewriting the till&#x27;s journal up to that reading can&#x27;t go unnoticed (Book 2, chapter 15).</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="m">#[cfg_attr(test, derive(ts_rs::TS), ts(export, export_to = &quot;../bindings/&quot;))]</span>
+<span class="k">pub</span> <span class="k">struct</span> ZSummary {
+    <span class="m">#[cfg_attr(test, ts(type = &quot;number&quot;))]</span>
+    <span class="k">pub</span> counter: u64,
+    <span class="k">pub</span> taken_at: String,
+    <span class="m">#[serde(default, skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+    <span class="m">#[cfg_attr(test, ts(optional, type = &quot;number&quot;))]</span>
+    <span class="k">pub</span> last_invoice: Option&lt;u64&gt;,
+    <span class="k">pub</span> grand_total: String,
+    <span class="k">pub</span> journal_hash: String,
+}
+
+<span class="c">/// A crash report, sent only if the shop has agreed to send them (Book 2, chapter 20; Book 4, chapter 7).</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]</span>
+<span class="m">#[cfg_attr(test, derive(ts_rs::TS), ts(export, export_to = &quot;../bindings/&quot;))]</span>
+<span class="k">pub</span> <span class="k">struct</span> CrashReport {
+    <span class="k">pub</span> version: String,
+    <span class="k">pub</span> report: String,
+}</code></pre>
+<p>Each field earns its place. The version answers "who's on which release?", which <a href="index.html#ch12">chapter 12</a> will need. The clock is the till's invoice clock, which <a href="06-conflicts.html">chapter 6</a> could only judge from the sales' times; now the back office sees it directly. The outbox's counts and the catalogue cursor say whether the till is keeping up. The last Z reading carries the e-journal's hash, for section 7.3. What isn't there matters as much: no sales, no amounts beyond the Z reading's grand total, no customer details. A heartbeat is about the machine.</p>
+<p>The till builds one from its own tables, and sends it from <a href="04-outbox.html">chapter 4</a>'s task every sixth round, about once a minute:</p>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// What a heartbeat reports about the till&#x27;s data (Book 4, chapter 7): the outbox&#x27;s waiting and held messages,</span>
+<span class="c">/// the catalogue cursor, and the last Z reading with the hash of its entry in the e-journal.</span>
+<span class="k">pub</span> async <span class="k">fn</span> heartbeat_facts(&amp;<span class="k">self</span>) -&gt; Result&lt;(u32, u32, i64, Option&lt;ZSummary&gt;), sqlx::Error&gt; {
+    <span class="k">let</span> (waiting, held): (i64, i64) = sqlx::query_as(
+        <span class="s">&quot;SELECT COUNT(*) FILTER (WHERE held_at IS NULL), COUNT(*) FILTER (WHERE held_at IS NOT NULL AND resolved_at IS NULL)
+         FROM outbox WHERE delivered_at IS NULL&quot;</span>,
+    )
+    .fetch_one(&amp;<span class="k">self</span>.pool)
+    .await?;
+    <span class="m">#[derive(FromRow)]</span>
+    <span class="k">struct</span> LastZ {
+        z_counter: i64,
+        taken_at: String,
+        last_invoice: Option&lt;i64&gt;,
+        new_grand_total_centavos: i64,
+        hash: Option&lt;String&gt;,
+    }
+    <span class="k">let</span> last_z: Option&lt;LastZ&gt; = sqlx::query_as(
+        <span class="s">&quot;SELECT z.z_counter, z.taken_at, z.last_invoice, z.new_grand_total_centavos,
+                (SELECT hash FROM journal j WHERE j.kind = &#x27;z-reading&#x27; AND j.at = z.taken_at
+                 ORDER BY seq DESC LIMIT 1) AS hash
+         FROM z_readings z ORDER BY z.z_counter DESC LIMIT 1&quot;</span>,
+    )
+    .fetch_optional(&amp;<span class="k">self</span>.pool)
+    .await?;
+    <span class="k">let</span> last_z = last_z.and_then(|z| {
+        <span class="k">Some</span>(ZSummary {
+            counter: z.z_counter <span class="k">as</span> u64,
+            taken_at: z.taken_at,
+            last_invoice: z.last_invoice.map(|n| n <span class="k">as</span> u64),
+            grand_total: pos_protocol::amount_text(Money::centavos(z.new_grand_total_centavos)),
+            journal_hash: z.hash?,
+        })
+    });
+    <span class="k">Ok</span>((
+        waiting <span class="k">as</span> u32,
+        held <span class="k">as</span> u32,
+        <span class="k">self</span>.catalogue_cursor().await?,
+        last_z,
+    ))
+}</code></pre>
+<p>The back office keeps the last heartbeat of each till, replacing the one before, and works out the till's <span class="term">clock skew</span> as it arrives: the till's clock minus its own, which is exact to the minute, since the heartbeat left the till a moment ago:</p>
+<p class="code-title"><span>crates/back-office/migrations/0013_field.sql</span><span>from the repository</span></p>
+<pre><code>CREATE TABLE till_status (
+    till             TEXT        PRIMARY KEY,
+    version          TEXT        NOT NULL,
+    till_clock       TEXT        NOT NULL,   -- as the till sent it, Philippine time
+    skew_seconds     INTEGER     NOT NULL,   -- its clock minus ours, when it was heard from
+    waiting          INTEGER     NOT NULL,
+    held             INTEGER     NOT NULL,
+    catalogue_cursor BIGINT      NOT NULL,
+    last_seen_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- The first hash a till reported for each Z reading. Never updated: a different report goes to journal_mismatches.
+CREATE TABLE journal_heads (
+    till          TEXT        NOT NULL,
+    z_counter     BIGINT      NOT NULL,
+    taken_at      TEXT        NOT NULL,
+    hash          TEXT        NOT NULL,
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (till, z_counter)
+);
+
+CREATE TABLE journal_mismatches (
+    till          TEXT        NOT NULL,
+    z_counter     BIGINT      NOT NULL,
+    reported_hash TEXT        NOT NULL,
+    reported_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (till, z_counter, reported_hash)
+);
+
+CREATE TABLE crash_reports (
+    id          BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    till        TEXT        NOT NULL,
+    version     TEXT        NOT NULL,
+    report      TEXT        NOT NULL,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);</code></pre>
+<h2 class="sec" id="s7-2"><span class="n">7.2</span>From reports to a verdict</h2>
+<p>Numbers aren't a verdict. Six catalogue changes behind is nothing to worry about on a till that's been offline since this morning, and a problem on one that's online and pulling. Held documents need a person whatever else is true. These are rules, and they belong in a function with no I/O, beside the other sync rules:</p>
+<p class="code-title"><span>crates/pos-sync/src/field.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// What the back office knows about one till.</span>
+<span class="m">#[derive(Debug, Clone, Default, PartialEq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Observed {
+    <span class="c">/// Seconds since its last heartbeat.</span>
+    <span class="k">pub</span> seen_seconds_ago: i64,
+    <span class="c">/// Its invoice clock minus the back office&#x27;s, in seconds: positive when the till is ahead.</span>
+    <span class="k">pub</span> skew_seconds: i64,
+    <span class="k">pub</span> waiting: u32,
+    <span class="k">pub</span> held: u32,
+    <span class="c">/// Catalogue changes the till doesn&#x27;t have yet.</span>
+    <span class="k">pub</span> feed_behind: i64,
+    <span class="c">/// Z readings whose journal hash the till now reports differently from the first time.</span>
+    <span class="k">pub</span> journal_mismatches: u32,
+    <span class="c">/// Crash reports received in the last seven days.</span>
+    <span class="k">pub</span> crashes: u32,
+}
+
+<span class="c">/// How urgently a person should look.</span>
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]</span>
+<span class="k">pub</span> <span class="k">enum</span> Level {
+    Fine,
+    Look,
+    Act,
+}
+
+<span class="c">/// The verdict, and every reason for it, most urgent first.</span>
+<span class="k">pub</span> <span class="k">fn</span> health(o: &amp;Observed) -&gt; (Level, Vec&lt;String&gt;) {
+    <span class="k">let</span> <span class="k">mut</span> found: Vec&lt;(Level, String)&gt; = Vec::new();
+    <span class="k">if</span> o.journal_mismatches &gt; 0 {
+        found.push((
+            Level::Act,
+            <span class="m">format!</span>(
+                <span class="s">&quot;the e-journal changed after {} Z reading(s) were reported&quot;</span>,
+                o.journal_mismatches
+            ),
+        ));
+    }
+    <span class="k">if</span> o.held &gt; 0 {
+        found.push((
+            Level::Act,
+            <span class="m">format!</span>(<span class="s">&quot;{} held document(s) in its outbox&quot;</span>, o.held),
+        ));
+    }
+    <span class="k">let</span> online = o.seen_seconds_ago &lt;= 30 * 60;
+    <span class="k">if</span> !online {
+        found.push((
+            Level::Look,
+            <span class="m">format!</span>(<span class="s">&quot;not heard from for {} minutes&quot;</span>, o.seen_seconds_ago / 60),
+        ));
+    }
+    <span class="k">if</span> o.skew_seconds.abs() &gt; 5 * 60 {
+        <span class="k">let</span> way = <span class="k">if</span> o.skew_seconds &gt; 0 {
+            <span class="s">&quot;ahead&quot;</span>
+        } <span class="k">else</span> {
+            <span class="s">&quot;behind&quot;</span>
+        };
+        found.push((
+            Level::Look,
+            <span class="m">format!</span>(<span class="s">&quot;its clock is {} minutes {way}&quot;</span>, o.skew_seconds.abs() / 60),
+        ));
+    }
+    <span class="c">// Waiting sales and an old catalogue are normal for a while, and only worth a look on a till that&#x27;s online.</span>
+    <span class="k">if</span> online &amp;&amp; o.waiting &gt; 20 {
+        found.push((
+            Level::Look,
+            <span class="m">format!</span>(<span class="s">&quot;{} sales waiting to be sent&quot;</span>, o.waiting),
+        ));
+    }
+    <span class="k">if</span> online &amp;&amp; o.feed_behind &gt; 0 {
+        found.push((
+            Level::Look,
+            <span class="m">format!</span>(<span class="s">&quot;{} catalogue change(s) behind&quot;</span>, o.feed_behind),
+        ));
+    }
+    <span class="k">if</span> o.crashes &gt; 0 {
+        found.push((
+            Level::Look,
+            <span class="m">format!</span>(<span class="s">&quot;{} crash report(s) this week&quot;</span>, o.crashes),
+        ));
+    }
+    found.sort_by_key(|(level, _)| std::cmp::Reverse(*level)); <span class="c">// stable: reasons keep their order within a level</span>
+    <span class="k">let</span> level = found.first().map_or(Level::Fine, |(level, _)| *level);
+    (level, found.into_iter().map(|(_, reason)| reason).collect())
+}</code></pre>
+<p class="code-title"><span>crates/pos-sync/src/field.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> a_quiet_till_is_fine() {
+    <span class="m">assert_eq!</span>(
+        health(&amp;Observed {
+            seen_seconds_ago: 40,
+            ..Observed::default()
+        }),
+        (Level::Fine, <span class="m">vec!</span>[])
+    );
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> a_rewritten_journal_comes_first() {
+    <span class="k">let</span> o = Observed {
+        seen_seconds_ago: 50 * 60,
+        journal_mismatches: 1,
+        skew_seconds: -400,
+        ..Observed::default()
+    };
+    <span class="k">let</span> (level, reasons) = health(&amp;o);
+    <span class="m">assert_eq!</span>(level, Level::Act);
+    <span class="m">assert_eq!</span>(
+        reasons[0],
+        <span class="s">&quot;the e-journal changed after 1 Z reading(s) were reported&quot;</span>
+    );
+    <span class="m">assert!</span>(reasons.contains(&amp;<span class="s">&quot;its clock is 6 minutes behind&quot;</span>.to_string()));
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> an_offline_till_isnt_blamed_for_waiting() {
+    <span class="k">let</span> o = Observed {
+        seen_seconds_ago: 3 * 3600,
+        waiting: 120,
+        feed_behind: 4,
+        ..Observed::default()
+    };
+    <span class="m">assert_eq!</span>(
+        health(&amp;o),
+        (
+            Level::Look,
+            <span class="m">vec!</span>[<span class="s">&quot;not heard from for 180 minutes&quot;</span>.to_string()]
+        )
+    );
+}</code></pre>
+<p>The third test is the one to read twice. A till that has been offline for three hours, with 120 sales waiting, gets one reason, "not heard from", and not three. Its waiting sales and old catalogue are consequences of being offline, not separate problems, and listing them would bury the one thing a person can act on. Good alerting says the cause, once.</p>
+<p>The back office's fleet list is a query for each till's facts and a call to <code>health</code>, most urgent first:</p>
+<p class="code-title"><span>crates/back-office/src/field.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[derive(Debug, Serialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> TillHealth {
+    <span class="k">pub</span> till: String,
+    <span class="k">pub</span> version: String,
+    <span class="k">pub</span> level: &amp;&#x27;<span class="k">static</span> str,
+    <span class="k">pub</span> reasons: Vec&lt;String&gt;,
+    <span class="k">pub</span> seen_seconds_ago: i64,
+}
+
+<span class="c">/// Every till that has sent a heartbeat, most urgent first.</span>
+<span class="k">pub</span> async <span class="k">fn</span> fleet(pool: &amp;PgPool) -&gt; Result&lt;Vec&lt;TillHealth&gt;, Failure&gt; {
+    <span class="k">let</span> rows = sqlx::<span class="m">query!</span>(
+        r#<span class="s">&quot;SELECT s.till, s.version, s.skew_seconds, s.waiting, s.held,
+                  EXTRACT(EPOCH FROM now() - s.last_seen_at)::bigint AS &quot;</span><span class="m">seen!</span><span class="s">&quot;,
+                  (SELECT COALESCE(MAX(seq), 0) FROM catalogue_changes) - s.catalogue_cursor AS &quot;</span><span class="m">behind!</span><span class="s">&quot;,
+                  (SELECT count(*) FROM journal_mismatches m WHERE m.till = s.till) AS &quot;</span><span class="m">mismatches!</span><span class="s">&quot;,
+                  (SELECT count(*) FROM crash_reports c
+                   WHERE c.till = s.till AND c.received_at &gt; now() - interval &#x27;7 days&#x27;) AS &quot;</span><span class="m">crashes!</span><span class="s">&quot;
+           FROM till_status s ORDER BY s.till&quot;</span>#
+    )
+    .fetch_all(pool)
+    .await?;
+    <span class="k">let</span> <span class="k">mut</span> out: Vec&lt;(Level, TillHealth)&gt; = rows
+        .into_iter()
+        .map(|r| {
+            <span class="k">let</span> observed = Observed {
+                seen_seconds_ago: r.seen,
+                skew_seconds: i64::from(r.skew_seconds),
+                waiting: r.waiting <span class="k">as</span> u32,
+                held: r.held <span class="k">as</span> u32,
+                feed_behind: r.behind,
+                journal_mismatches: r.mismatches <span class="k">as</span> u32,
+                crashes: r.crashes <span class="k">as</span> u32,
+            };
+            <span class="k">let</span> (level, reasons) = health(&amp;observed);
+            <span class="k">let</span> name = <span class="k">match</span> level {
+                Level::Fine =&gt; <span class="s">&quot;fine&quot;</span>,
+                Level::Look =&gt; <span class="s">&quot;look&quot;</span>,
+                Level::Act =&gt; <span class="s">&quot;act&quot;</span>,
+            };
+            (
+                level,
+                TillHealth {
+                    till: r.till,
+                    version: r.version,
+                    level: name,
+                    reasons,
+                    seen_seconds_ago: r.seen,
+                },
+            )
+        })
+        .collect();
+    out.sort_by_key(|(level, _)| std::cmp::Reverse(*level));
+    <span class="k">Ok</span>(out.into_iter().map(|(_, t)| t).collect())
+}</code></pre>
+<h2 class="sec" id="s7-3"><span class="n">7.3</span>The hash, off the machine</h2>
+<p>Book 2's <a href="../desktop/15-e-journal.html">chapter 15</a> chained every journal entry to the one before with SHA-256, so that changing an entry breaks every hash after it, and it ended with a warning. Someone who controls the till's database can change an entry and then <em>recompute</em> every hash after it, and the chain is perfect again. The defence it named is to keep a recent hash somewhere the person rewriting can't reach: on the printed Z reading, with the accountant, or, "as Book 4 will, to a server".</p>
+<p>Each heartbeat carries the hash of the journal entry recorded for the till's last Z reading. The back office keeps the first hash it receives for each Z reading and never changes it; a later heartbeat that reports a different hash for the same reading is recorded as a mismatch:</p>
+<p class="code-title"><span>crates/back-office/src/field.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Keeps a till&#x27;s heartbeat: its status replaces the last one, and its last Z reading&#x27;s journal hash is kept the</span>
+<span class="c">/// first time and compared every time after. A different hash for the same Z reading means the journal up to that</span>
+<span class="c">/// reading was rewritten on the till, however consistently its own hashes were recomputed.</span>
+<span class="k">pub</span> async <span class="k">fn</span> heartbeat(pool: &amp;PgPool, till: &amp;str, beat: &amp;Heartbeat) -&gt; Result&lt;(), Failure&gt; {
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO till_status (till, version, till_clock, skew_seconds, waiting, held, catalogue_cursor)
+         VALUES ($1, $2, $3, EXTRACT(EPOCH FROM (($3 || &#x27; Asia/Manila&#x27;)::timestamptz - now()))::int, $4, $5, $6)
+         ON CONFLICT (till) DO UPDATE SET version = $2, till_clock = $3, skew_seconds = EXCLUDED.skew_seconds,
+             waiting = $4, held = $5, catalogue_cursor = $6, last_seen_at = now()&quot;</span>,
+        till,
+        beat.version,
+        beat.clock,
+        beat.waiting <span class="k">as</span> i32,
+        beat.held <span class="k">as</span> i32,
+        beat.catalogue_cursor,
+    )
+    .execute(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(z) = &amp;beat.last_z {
+        sqlx::<span class="m">query!</span>(
+            <span class="s">&quot;INSERT INTO journal_heads (till, z_counter, taken_at, hash) VALUES ($1, $2, $3, $4)
+             ON CONFLICT DO NOTHING&quot;</span>,
+            till,
+            z.counter <span class="k">as</span> i64,
+            z.taken_at,
+            z.journal_hash,
+        )
+        .execute(&amp;<span class="k">mut</span> *tx)
+        .await?;
+        sqlx::<span class="m">query!</span>(
+            <span class="s">&quot;INSERT INTO journal_mismatches (till, z_counter, reported_hash)
+             SELECT $1, $2, $3 FROM journal_heads
+             WHERE till = $1 AND z_counter = $2 AND hash &lt;&gt; $3
+             ON CONFLICT DO NOTHING&quot;</span>,
+            till,
+            z.counter <span class="k">as</span> i64,
+            z.journal_hash,
+        )
+        .execute(&amp;<span class="k">mut</span> *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    <span class="k">Ok</span>(())
+}</code></pre>
+<p>To show it working, the session needs an attacker. The example program has one, kept out of the till's library: it does what anyone holding the database file can do. It drops the journal's append-only triggers, edits an invoice, recomputes every hash from that entry on with the till's own function, and puts the triggers back:</p>
+<p class="code-title"><span>crates/pos-till/examples/outbox.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// What someone with the till&#x27;s database file can do (Book 4, chapter 7): drop the journal&#x27;s append-only triggers,</span>
+<span class="c">/// change an entry, recompute every hash from there on with the till&#x27;s own function, and put the triggers back.</span>
+<span class="c">/// The till&#x27;s own check then finds nothing wrong; only a copy of a hash kept somewhere else can tell.</span>
+async <span class="k">fn</span> rewrite_journal(db: &amp;str, seq: i64, from: &amp;str, to: &amp;str) {
+    <span class="k">let</span> pool = sqlx::SqlitePool::connect(&amp;<span class="m">format!</span>(<span class="s">&quot;sqlite://{db}&quot;</span>))
+        .await
+        .expect(<span class="s">&quot;the database&quot;</span>);
+    <span class="k">let</span> triggers: Vec&lt;String&gt; = sqlx::query_scalar(
+        <span class="s">&quot;SELECT sql FROM sqlite_master WHERE type = &#x27;trigger&#x27; AND tbl_name = &#x27;journal&#x27;&quot;</span>,
+    )
+    .fetch_all(&amp;pool)
+    .await
+    .unwrap();
+    <span class="k">for</span> drop <span class="k">in</span> [
+        <span class="s">&quot;DROP TRIGGER journal_no_update&quot;</span>,
+        <span class="s">&quot;DROP TRIGGER journal_no_delete&quot;</span>,
+    ] {
+        sqlx::query(drop).execute(&amp;pool).await.unwrap();
+    }
+    sqlx::query(<span class="s">&quot;UPDATE journal SET document = replace(document, ?, ?) WHERE seq = ?&quot;</span>)
+        .bind(from)
+        .bind(to)
+        .bind(seq)
+        .execute(&amp;pool)
+        .await
+        .unwrap();
+    <span class="k">let</span> rows: Vec&lt;(i64, String, String, String)&gt; =
+        sqlx::query_as(<span class="s">&quot;SELECT seq, at, kind, document FROM journal WHERE seq &gt;= ? ORDER BY seq&quot;</span>)
+            .bind(seq)
+            .fetch_all(&amp;pool)
+            .await
+            .unwrap();
+    <span class="k">let</span> <span class="k">mut</span> prev: String =
+        sqlx::query_scalar(<span class="s">&quot;SELECT COALESCE((SELECT hash FROM journal WHERE seq = ?), ?)&quot;</span>)
+            .bind(seq - 1)
+            .bind(journal::GENESIS)
+            .fetch_one(&amp;pool)
+            .await
+            .unwrap();
+    <span class="k">for</span> (n, at, kind, document) <span class="k">in</span> rows {
+        <span class="k">let</span> hash = journal::entry_hash(&amp;prev, n, &amp;at, &amp;kind, &amp;document);
+        sqlx::query(<span class="s">&quot;UPDATE journal SET prev_hash = ?, hash = ? WHERE seq = ?&quot;</span>)
+            .bind(&amp;prev)
+            .bind(&amp;hash)
+            .bind(n)
+            .execute(&amp;pool)
+            .await
+            .unwrap();
+        prev = hash;
+    }
+    <span class="k">for</span> sql <span class="k">in</span> triggers {
+        <span class="c">// the triggers&#x27; own SQL, as SQLite stored it</span>
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&amp;pool)
+            .await
+            .unwrap();
+    }
+    <span class="m">println!</span>(<span class="s">&quot;journal entry {seq} rewritten, and every hash after it recomputed&quot;</span>);
+}</code></pre>
+<p>This is <span class="term">detection</span>, not prevention: nothing stops the edit, but it can't stay hidden. Its limit is the first report. A rewrite made before the till's first heartbeat after a Z reading changes a hash the back office never saw. That's why the paper Z reading still prints the hash, and why the till sends a heartbeat right after the reading in a real deployment.</p>
+
+<h2 class="sec" id="s7-4"><span class="n">7.4</span>Crash reports, with consent</h2>
+<p>Book 2's <a href="../desktop/20-logs-and-crashes.html">chapter 20</a> wrote a crash report to the till's log folder and sent it nowhere: "the till doesn't send anything anywhere on its own". A back office the shop runs itself is the natural place to collect them, but it's still the shop's decision. The till sends reports only if <code>settings.json</code> says <code>"send_crash_reports": true</code>, which is off unless someone turns it on; each report sent is renamed with <code>.sent</code> and stays in the folder, readable, either way:</p>
+<p class="code-title"><span>crates/pos-till/src/sync.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">impl</span> HttpUplink {
+    <span class="c">/// POSTs a JSON body to the back office and returns the status.</span>
+    <span class="k">pub</span> async <span class="k">fn</span> post(&amp;<span class="k">self</span>, path: &amp;str, body: String) -&gt; Result&lt;u16, String&gt; {
+        <span class="k">let</span> s = &amp;<span class="k">self</span>.settings;
+        <span class="k">let</span> response = <span class="k">self</span>
+            .client
+            .post(<span class="m">format!</span>(<span class="s">&quot;{}{path}&quot;</span>, s.server.trim_end_matches(&#x27;/&#x27;)))
+            .bearer_auth(&amp;s.token)
+            .header(<span class="s">&quot;content-type&quot;</span>, <span class="s">&quot;application/json&quot;</span>)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        <span class="k">Ok</span>(response.status().as_u16())
+    }
+}
+
+<span class="c">/// Tells the back office how this till is doing (Book 4, chapter 7).</span>
+<span class="k">pub</span> async <span class="k">fn</span> send_heartbeat(
+    store: &amp;Store,
+    uplink: &amp;HttpUplink,
+    now: pos_core::DateTime,
+) -&gt; Result&lt;u16, String&gt; {
+    <span class="k">let</span> (waiting, held, catalogue_cursor, last_z) =
+        store.heartbeat_facts().await.map_err(|e| e.to_string())?;
+    <span class="k">let</span> beat = Heartbeat {
+        version: <span class="k">crate</span>::VERSION.into(),
+        clock: now.to_string(),
+        waiting,
+        held,
+        catalogue_cursor,
+        last_z,
+    };
+    uplink
+        .post(
+            <span class="s">&quot;/v1/heartbeats&quot;</span>,
+            serde_json::to_string(&amp;beat).expect(<span class="s">&quot;a heartbeat serializes&quot;</span>),
+        )
+        .await
+}
+
+<span class="c">/// Sends the crash reports in `log_dir` that haven&#x27;t been sent, if the shop agreed; each sent one is renamed</span>
+<span class="c">/// with &quot;.sent&quot; on the end, and stays. Returns how many were sent.</span>
+<span class="k">pub</span> async <span class="k">fn</span> send_crash_reports(log_dir: &amp;Path, uplink: &amp;HttpUplink) -&gt; Result&lt;usize, String&gt; {
+    <span class="k">if</span> !uplink.settings.send_crash_reports {
+        <span class="k">return</span> <span class="k">Ok</span>(0); <span class="c">// no consent, nothing leaves the till</span>
+    }
+    <span class="k">let</span> <span class="k">mut</span> sent = 0;
+    <span class="k">let</span> <span class="k">mut</span> files: Vec&lt;_&gt; = std::fs::read_dir(log_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    <span class="k">for</span> path <span class="k">in</span> files {
+        <span class="k">let</span> name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        <span class="k">if</span> !name.starts_with(<span class="s">&quot;crash-&quot;</span>) || name.ends_with(<span class="s">&quot;.sent&quot;</span>) {
+            continue;
+        }
+        <span class="k">let</span> report = CrashReport {
+            version: <span class="k">crate</span>::VERSION.into(),
+            report: std::fs::read_to_string(&amp;path).map_err(|e| e.to_string())?,
+        };
+        <span class="k">let</span> status = uplink
+            .post(
+                <span class="s">&quot;/v1/crash-reports&quot;</span>,
+                serde_json::to_string(&amp;report).expect(<span class="s">&quot;a report serializes&quot;</span>),
+            )
+            .await?;
+        <span class="k">if</span> status == 201 {
+            std::fs::rename(&amp;path, log_dir.join(<span class="m">format!</span>(<span class="s">&quot;{name}.sent&quot;</span>)))
+                .map_err(|e| e.to_string())?;
+            sent += 1;
+        }
+    }
+    <span class="k">Ok</span>(sent)
+}</code></pre>
+<div class="box box-warn">
+<p class="label">Consent is the shop's policy</p>
+<p>A crash report holds a panic message, a code location and a backtrace, not sales or customers, but a shop should still decide, and record, what leaves its tills and who reads it. How the Philippines' Data Privacy Act (RA 10173) applies to a shop's own diagnostic data is for the shop's adviser, not for this book.</p>
+</div>
+
+<h2 class="sec" id="s7-5"><span class="n">7.5</span>Watching one till</h2>
+<p>The session runs the back office and the example till. The till sells two sales, takes a Z reading and sends a heartbeat; the manager reads the fleet list. Then the attacker rewrites invoice 1024's total in the journal, the till checks its own journal, and sends another heartbeat. Last, a crash report is written and sent twice, once without the shop's consent and once with it:</p>
+<pre class="output"><code>$ till till.db z &quot;2026-12-15 21:00&quot;
+Z reading 1 taken at 2026-12-15 21:00; journal b6cd777b9367fc3f
+$ till till.db heartbeat http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+heartbeat: 204
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/tills | jq -c &#x27;.[] | {till, version, level, reasons}&#x27;
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;version&quot;:&quot;0.1.0&quot;,&quot;level&quot;:&quot;look&quot;,&quot;reasons&quot;:[&quot;6 catalogue change(s) behind&quot;]}
+$ till till.db rewrite-journal 1 &quot;270.00&quot; &quot;170.00&quot;
+journal entry 1 rewritten, and every hash after it recomputed
+$ till till.db verify
+Intact { entries: 3 }
+$ till till.db heartbeat http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+heartbeat: 204
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/tills | jq -c &#x27;.[] | {level, reasons}&#x27;
+{&quot;level&quot;:&quot;act&quot;,&quot;reasons&quot;:[&quot;the e-journal changed after 1 Z reading(s) were reported&quot;,&quot;6 catalogue change(s) behind&quot;]}
+$ till till.db crash logs
+wrote logs/crash-2026-12-18-10-40.txt
+$ till till.db send-crashes logs http://127.0.0.1:3000 &quot;$(cat till.token)&quot; no
+sent 0 crash report(s)
+$ till till.db send-crashes logs http://127.0.0.1:3000 &quot;$(cat till.token)&quot; yes
+sent 1 crash report(s)
+$ ls logs
+crash-2026-12-18-10-40.txt.sent</code></pre>
+<p>After the first heartbeat, the till is only "look": six catalogue changes behind, because this example till never pulled. After the rewrite, the till's own verification says <code>Intact</code>: the attacker recomputed the chain, and to the till everything is fine. The back office, holding the hash from before, says "act". Without consent, nothing was sent; with it, one report, now renamed <code>.sent</code>.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Have each client report briefly and regularly about itself (version, clock, backlog, the last checkpoint's hash), turn the reports into verdicts with rules tested on their own that name the cause once, keep a copy of a history's hash where the history's owner can't reach it, and send diagnostics only with consent.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 7 · Heartbeats and a fleet list</p>
+<p><strong>You'll</strong> let the back office see its tills. <strong>Time:</strong> about 50 minutes. The finished code is <code>rust/book4/ch07/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add <code>Heartbeat</code>, <code>ZSummary</code> and <code>CrashReport</code></strong> to <code>pos-protocol</code>, with a golden file.</li>
+  <li><strong>Write <code>health</code></strong> in <code>pos-sync</code>, starting with the offline till's test.</li>
+  <li><strong>Add migration 0013</strong>, the heartbeat and crash-report endpoints for tills, and the fleet list for managers, with the database test for a changed hash.</li>
+  <li><strong>Have the till send heartbeats</strong> from its task, built from <code>heartbeat_facts</code>.</li>
+  <li><strong>Add consent</strong> to the till's sync settings, and send crash reports only with it.</li>
+  <li><strong>Play the attacker</strong>: rewrite the journal, verify on the till, and watch the back office.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Send a heartbeat right after each Z reading, not at the next minute. (2) Add the fleet list to the back office's web app. (3) Keep a heartbeat history and draw each till's waiting sales over a day.</p>
+
+<h2 class="sec" id="s7-6"><span class="n">7.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 7.1 · Common mistakes when watching clients</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Putting business data in heartbeats</td><td>a second, unaudited copy of sales and customers</td><td>facts about the machine only</td></tr>
+<tr><td>Alerting on every number</td><td>an offline till raises five alerts, and people stop reading them</td><td>name the cause once; consequences wait</td></tr>
+<tr><td>Verdicts written in SQL or in the page</td><td>rules nobody can test</td><td>a pure function over the facts</td></tr>
+<tr><td>Trusting a hash chain kept only where it's checked</td><td>a rewrite with recomputed hashes passes</td><td>keep a recent hash elsewhere, first report wins</td></tr>
+<tr><td>Updating the kept hash with each report</td><td>the attacker's hash replaces the honest one</td><td>keep the first; record later differences</td></tr>
+<tr><td>Sending crash reports by default</td><td>data leaves the shop without anyone deciding</td><td>off until the shop turns it on; keep a readable copy</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum7">
+  <h2 id="sum7">Summary</h2>
+  <ul>
+    <li>Each till sends a heartbeat about once a minute: version, invoice clock, outbox counts, catalogue cursor, last Z reading and its journal hash; no sales or customer data.</li>
+    <li>The back office keeps the latest heartbeat per till with its clock skew, and <code>pos-sync</code>'s <code>health</code> turns the facts into fine, look or act, naming the cause once.</li>
+    <li>The first journal hash reported for each Z reading is kept; a different later report is a mismatch, which caught a journal rewritten with recomputed hashes that the till itself called intact.</li>
+    <li>Crash reports go to the back office only with the shop's consent, and stay readable on the till, marked as sent.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Heartbeat</dt><dd>A small message a client sends regularly, saying it's alive and how it is.</dd>
+    <dt>Fleet</dt><dd>All the clients of one kind that a service looks after, such as a shop's tills.</dd>
+    <dt>Clock skew</dt><dd>How far a client's clock is from the server's, measured when a message arrives.</dd>
+    <dt>Tamper evidence</dt><dd>Making changes detectable, as opposed to impossible.</dd>
+    <dt>Trust on first report</dt><dd>Keeping the first value a client reports as the reference, and treating later differences as suspicious.</dd>
+    <dt>Consent</dt><dd>The data's owner deciding, and recording, that it may be sent.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>After the rewrite, the till's own check said <code>Intact</code>. Why, and what told the back office otherwise? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The attacker recomputed every hash after the changed entry with the till's own function, so the chain is internally consistent again. The back office had kept the hash the till reported for that Z reading before the rewrite; the new heartbeat reported a different hash for the same reading.</p></details>
+    </li>
+    <li>
+      <p>Why does an offline till get one reason and not three? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Its waiting sales and its old catalogue are consequences of being offline, and will fix themselves when it reconnects. Listing them would add noise around the one thing a person can do something about.</p></details>
+    </li>
+    <li>
+      <p>The shop's IT person suggests updating <code>journal_heads</code> with every heartbeat, "so it's always current". What do you answer? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Then an attacker's heartbeat would replace the honest hash, and the mismatch would never be seen. The first report for each Z reading is the reference; it must never change. New Z readings add new rows, so the table stays current anyway.</p></details>
+    </li>
+    <li>
+      <p>Should the heartbeat include the day's sales total, "since we have it"? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>No: the back office already gets every sale through the outbox, checked and posted. A second total in heartbeats would be an unchecked copy that disagrees whenever sales are waiting, and invites people to read the wrong number. Heartbeats describe the machine; the books come from the documents.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The Google SRE book, <a href="https://sre.google/sre-book/monitoring-distributed-systems/">monitoring distributed systems</a>: symptoms versus causes.</li>
+    <li>Bruce Schneier and John Kelsey, "Secure audit logs to support computer forensics" (1999), on hash chains and keeping their heads elsewhere.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="06-conflicts.html">6 · When the till and the server disagree</a></div>
+  <div><span>Next</span><a href="08-e-invoicing.html">8 · Electronic invoicing</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 4 · One Core, Every Screen</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

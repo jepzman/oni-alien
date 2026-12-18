@@ -1,0 +1,232 @@
+<!-- The Rust Workshop · Book 3 · Rust on the Web · Chapter 8. Body only.
+     Code: rust/book3/ch08 (a cdylib for wasm32-unknown-unknown, and js/run.mjs that loads it in Node) ·
+     outputs: rust/book3/ch08/session/*.sh -->
+<header class="opener">
+  <p class="eyebrow">Part II · Rust in the browser</p>
+  <p class="chno">8</p>
+  <h1>WebAssembly: what it is and is not</h1>
+  <p class="promise">Part II puts the back office's screens in the browser, written in Rust. Before any framework does the work for you, this chapter compiles <code>pos-core</code>'s VAT and money parsing to a WebAssembly module with no help at all, and loads it with nothing but the <code>WebAssembly</code> object every browser has. Numbers cross the boundary easily; text has to be copied through memory by hand. The module can't read a file, tell the time or touch the page unless the host gives it a function to call. That shows what Wasm can do, what it can't reach, and what it costs to download.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Say what a WebAssembly module contains: code, memory, imports and exports.</li><li>Build a Rust crate for <code>wasm32-unknown-unknown</code> and load it from JavaScript.</li><li>Pass numbers and text across the boundary by hand, and explain why text is harder.</li><li>Explain the sandbox: what a module can reach, and how a host widens it.</li><li>Measure a module's size and make it smaller.</li><li>Decide when Wasm is worth it, and when it isn't.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li>Part I is not needed for this chapter. Book 1's <a href="../ground-up/20-performance-and-unsafe.html">chapter 20</a> (unsafe code) helps with the raw pointers. Node 22 (any recent browser works too) and <code>wasm-tools</code> (<code>cargo install wasm-tools</code>).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>30 minutes: pos-core in a Wasm module</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch08</code>: a library and a JavaScript loader</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">The back office's API is done: products, prices, staff, sign-in, tests and telemetry. Now it needs screens. A manager changing a price wants to see the price with and without VAT as they type, exactly as the till will compute it. The till computes it with <code>pos-core</code>, in Rust. The question for Part II is whether the browser can run that same code, so that the rules exist in one place. WebAssembly is how it can.</p>
+
+<h2 class="sec" id="s8-1"><span class="n">8.1</span>What WebAssembly is</h2>
+<p><span class="term">WebAssembly</span> (Wasm) is a compact binary format for code, and a specification for the small virtual machine that runs it. Every current browser has that machine next to its JavaScript engine, and so do Node, Deno and standalone runtimes such as Wasmtime. A compiler such as <code>rustc</code> produces a <span class="term">module</span>, a <code>.wasm</code> file; the browser checks it, compiles it to the computer's own machine code, and runs it at close to native speed.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 8.1 · What a Wasm module holds</caption>
+<thead><tr><th>Part</th><th>What it is</th><th>In this chapter's module</th></tr></thead>
+<tbody>
+<tr><td>Functions</td><td>code over four number types: 32- and 64-bit integers and floats</td><td><code>vat_in</code>, <code>parse_money</code>, and the parts of <code>std</code> they use</td></tr>
+<tr><td>Linear memory</td><td>one resizable array of bytes, in 64 KiB pages; the module's whole heap and stack</td><td>17 pages to start</td></tr>
+<tr><td>Imports</td><td>functions (and memories, tables, globals) the host must supply when it loads the module</td><td><code>shop.log</code></td></tr>
+<tr><td>Exports</td><td>what the host may call or read</td><td>eight functions and the memory</td></tr>
+</tbody>
+</table>
+</div>
+<p>That's the whole machine. There's no file system in it, no network, no clock, no screen and no garbage-collected objects. A module computes with numbers in its memory and calls the functions it was handed. Everything else is the host's.</p>
+<div class="box box-warn">
+<p class="label">What it is not</p>
+<p>Wasm is not a replacement for JavaScript in the browser: it can't touch the page (the DOM) except by calling JavaScript. It isn't automatically faster: for most page code, the JavaScript engine is fast enough, and crossing between the two costs something. And it isn't a plugin like Flash or Java applets: it runs inside the same sandbox as the page's JavaScript, with the same permissions and fewer.</p>
+</div>
+
+<h2 class="sec" id="s8-2"><span class="n">8.2</span>Rust to Wasm, with nothing in between</h2>
+<p>Rust targets Wasm like any other platform. The target for browsers is <code>wasm32-unknown-unknown</code>: 32-bit Wasm, no particular vendor, no operating system. The chapter's crate asks for a <code>cdylib</code>, a library meant to be loaded by something that isn't Rust, which on this target is a <code>.wasm</code> module:</p>
+{{listing rust/book3/ch08/Cargo.toml}}
+<p>An exported function is an <code>extern "C"</code> function with <code>#[unsafe(no_mangle)]</code>, so its name in the module is its name in Rust. The first one wraps <code>pos-core</code>'s VAT rule, unchanged from Book 1:</p>
+{{listing rust/book3/ch08/src/lib.rs#vat}}
+<p>The session adds the target, builds the module, and lists its imports and exports with <code>wasm-tools print</code>, which turns the binary into WebAssembly's text format. Then a small JavaScript file loads the module in Node and calls everything (the output is discussed below):</p>
+{{output ch08-wasm}}
+<p>The loader is the same code a web page would run (in a page, <code>fetch</code> the file and call <code>WebAssembly.instantiateStreaming</code>). It reads the bytes, supplies the imports, and gets the exports back as JavaScript functions:</p>
+{{listing rust/book3/ch08/js/run.mjs#load}}
+
+<h2 class="sec" id="s8-3"><span class="n">8.3</span>The boundary: only numbers cross</h2>
+<p>Wasm functions take and return only numbers. <code>i64</code> arrives in JavaScript as a <code>BigInt</code>, because a JavaScript <code>Number</code> is a 64-bit float and can't hold every 64-bit integer exactly. Pass an ordinary number and the call fails, as the output shows: <code>Cannot convert 11200 to a BigInt</code>. Money in centavos is an <code>i64</code> in <code>pos-core</code> on purpose (Book 1, <a href="../ground-up/21-money.html">chapter 21</a>), so on this side of the boundary it stays a <code>BigInt</code>, not a float.</p>
+{{listing rust/book3/ch08/js/run.mjs#numbers}}
+<p>Text is harder. A JavaScript string and a Rust <code>&amp;str</code> live in different places, and the only thing they share is the module's memory. To send <code>"1,234.50"</code>, the host asks the module for room, encodes the string to UTF-8 bytes, copies them in, passes the address and the length (two numbers), and gives the room back afterwards:</p>
+{{listing rust/book3/ch08/src/lib.rs#memory}}
+{{listing rust/book3/ch08/js/run.mjs#strings}}
+<p>Every rule that Rust's type system normally checks is now a promise between two languages: the pointer is inside the memory, the length is right, the bytes are UTF-8, the room is given back once and only once. That's why both functions are <code>unsafe extern "C"</code> with a <code>Safety</code> section. Errors are no better: <code>parse_money</code> can only return a number, so "not an amount" becomes <code>i64::MIN</code>, a value no real amount comes near, and the reason (too many decimals, not a number) is lost. Structs, enums, <code>Result</code>, <code>Vec</code> and closures can't cross at all without a convention for laying them out in memory.</p>
+<div class="box box-from">
+<p class="label">Coming from C</p>
+<p>This is the C foreign-function interface with a twist: the "pointers" are offsets into the module's own byte array, not addresses in the process. JavaScript can read and write all of that array (<code>new Uint8Array(memory.buffer)</code>), but the module can't see anything outside it.</p>
+</div>
+<p>Writing this glue by hand for every function would be slow and easy to get wrong. <code>wasm-bindgen</code> generates it, both the Rust side and the JavaScript side, for strings, structs, <code>Result</code>s, closures and the browser's own objects. That is <a href="#ch9">chapter 9</a>. Doing it once by hand is how you know what the generated code does, and what it costs.</p>
+
+<h2 class="sec" id="s8-4"><span class="n">8.4</span>The sandbox</h2>
+<figure class="wide" id="fig8-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 256" role="img" aria-labelledby="fig8-1-t fig8-1-d">
+      <title id="fig8-1-t">A Wasm module inside its host</title>
+      <desc id="fig8-1-d">The host (a browser page or Node) holds the Wasm module. The module contains its code and its linear memory. The host calls the module's exports (vat_in, parse_money, alloc) and can read and write the module's memory. The module can call only its import, shop.log. The file system, network, clock and page are outside the module, reachable only by the host.</desc>
+      <defs><marker id="c8ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker></defs>
+      <rect class="priv" x="10" y="10" width="740" height="236" rx="8"/>
+      <text class="t-small" x="26" y="32">host: a browser page, or Node</text>
+      <rect class="node" x="26" y="60" width="200" height="140" rx="6"/>
+      <text class="t-label" x="126" y="86" text-anchor="middle">JavaScript</text>
+      <text class="t-small" x="40" y="114">file system · network</text>
+      <text class="t-small" x="40" y="136">clock · the page (DOM)</text>
+      <text class="t-small" x="40" y="158">fetch · storage</text>
+      <rect class="node-accent" x="420" y="50" width="310" height="156" rx="6"/>
+      <text class="t-label on-accent" x="575" y="74" text-anchor="middle">Wasm module</text>
+      <rect class="node" x="436" y="88" width="130" height="102" rx="4"/>
+      <text class="t-small" x="501" y="112" text-anchor="middle">code</text>
+      <text class="t-mono" x="501" y="136" text-anchor="middle">vat_in</text>
+      <text class="t-mono" x="501" y="156" text-anchor="middle">parse_money</text>
+      <text class="t-mono" x="501" y="176" text-anchor="middle">alloc …</text>
+      <rect class="node" x="580" y="88" width="134" height="102" rx="4"/>
+      <text class="t-small" x="647" y="112" text-anchor="middle">linear memory</text>
+      <text class="t-mono" x="647" y="140" text-anchor="middle">bytes only</text>
+      <text class="t-small" x="647" y="164" text-anchor="middle">64 KiB pages</text>
+      <path class="wire" d="M226 92H432" marker-end="url(#c8ah1)"/>
+      <text class="t-small" x="250" y="86">calls exports</text>
+      <path class="wire" d="M126 200V228H647V194" marker-end="url(#c8ah1)"/>
+      <text class="t-small" x="250" y="222">reads and writes memory</text>
+      <path class="wire" d="M432 150H230" marker-end="url(#c8ah1)"/>
+      <text class="t-small" x="250" y="144">calls imports: shop.log</text>
+    </svg>
+  </div>
+  <figcaption>Figure 8.1 · The module reaches nothing by itself. The host decides what it may call.</figcaption>
+</figure>
+<p>A Wasm module can't name an address outside its memory: every load and store is checked against the memory's size, and a bad one stops the module with a <span class="term">trap</span> instead of reading someone else's data. Its code can only call its own functions and its imports. So whatever it does, it does through functions the host chose to hand it, and the host can see every call. That's the security model, and it's why browsers can run modules from any site.</p>
+<p>The standard library compiles for <code>wasm32-unknown-unknown</code> anyway, so that ordinary crates build, but the parts that need an operating system don't work. Two exports show the two ways they fail:</p>
+{{listing rust/book3/ch08/src/lib.rs#sandbox}}
+<p><code>std::fs::read</code> returns an error ("operation not supported"), and <code>can_read_files()</code> answers 0. The same function built for Linux reads the file, as the crate's test shows; the sandbox belongs to the target, not to Rust. <code>SystemTime::now()</code> is worse: it panics. On this target a panic aborts, and an abort is Wasm's <code>unreachable</code> instruction, a trap. JavaScript sees <code>RuntimeError: unreachable</code> with no message, because the panic message had nowhere to go: there's no standard error either.</p>
+<p>The way out is an import. The crate declares a function it expects from a module called <code>shop</code>, and the host supplies it when it loads the module. The Rust side compiles the import only for Wasm, and prints instead in native builds and tests:</p>
+{{listing rust/book3/ch08/src/lib.rs#import}}
+<p>The <code>[from wasm]</code> lines in the output are the module calling back into JavaScript with an address and a length, and the JavaScript decoding the text from memory. A browser host would give a module functions for the page, the clock or the network in exactly this way; <code>web-sys</code> and <code>js-sys</code> in <a href="#ch9">chapter 9</a> are thousands of such imports, generated.</p>
+<div class="box box-from">
+<p class="label">Outside the browser: WASI</p>
+<p>For servers and command-line tools, the WebAssembly System Interface (WASI) is a standard set of imports for files, clocks and sockets, granted per directory or per socket. Rust targets it as <code>wasm32-wasip1</code> and <code>wasm32-wasip2</code>, where <code>std::fs</code> works inside the directories the runtime grants. The back office's Workers deployment in <a href="#ch21">chapter 21</a> is one place such modules run.</p>
+</div>
+
+<h2 class="sec" id="s8-5"><span class="n">8.5</span>What it costs: size</h2>
+<p>A browser downloads the module before it can run it, often on a phone. The same crate, built three ways:</p>
+{{output ch08-size}}
+<p>The debug build is 2.8 MB, almost all debugging information. A release build is 40 KB, of which 8 KB is the <code>name</code> section (function names, for stack traces). The <code>wasm-small</code> profile in the workspace's <code>Cargo.toml</code> optimises for size, links the whole program at once (<code>lto</code>), and strips the names: 31 KB, and 13 KB compressed, which is what actually crosses the network when the server compresses it. For comparison, that's smaller than most of the photographs on a shop's website.</p>
+{{listing rust/Cargo.toml#wasm_small}}
+<p>Two lessons hide in those numbers. First, <code>opt-level = "z"</code>, which is meant to be the smallest, made this module <em>larger</em> (42 KB) than <code>"s"</code>: the optimiser's choices interact, so measure both. Second, most of the 29 KB of code isn't VAT. It's the formatting machinery behind <code>format!</code> and <code>Display</code>, which <code>check_receipt</code> and <code>Money::parse</code> use, and the panic machinery. Every <code>format!</code>, <code>unwrap</code> and <code>expect</code> brings code with it. The tools that go further are <code>wasm-opt</code> from Binaryen, which shrinks a built module again, and <code>twiggy</code>, which lists what takes the space; <a href="#ch9">chapter 9</a>'s build tools run <code>wasm-opt</code> for you.</p>
+<p>Memory is the other cost. The module started with 17 pages (1.06 MiB) and finished with 18: <code>alloc</code> grew it by one page. Wasm memory can grow but never shrink, and on <code>wasm32</code> it can't pass 4 GiB. For a price form, neither matters.</p>
+
+<h2 class="sec" id="s8-6"><span class="n">8.6</span>When Wasm is worth it</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 8.2 · Reasons for and against Wasm in a web page</caption>
+<thead><tr><th>Worth it when</th><th>Not worth it when</th></tr></thead>
+<tbody>
+<tr><td>the same rules must run on the server, the till and the page (the back office's VAT and discounts)</td><td>the code is mostly moving data between forms and an API</td></tr>
+<tr><td>heavy computation: image processing, parsing large files, simulations</td><td>the page is mostly static text</td></tr>
+<tr><td>the team already writes Rust, and wants one language and one set of types</td><td>the team is a JavaScript team, with JavaScript tooling and libraries</td></tr>
+<tr><td>an existing Rust or C library has no JavaScript equivalent</td><td>a few kilobytes of download matter more than anything else</td></tr>
+</tbody>
+</table>
+</div>
+<p>The back office qualifies on the first and third counts: one VAT rule, in <code>pos-core</code>, everywhere. Chapters 9 to 12 build its screens in Rust; <a href="#ch13">chapter 13</a> comes back to the second column and shows the middle path, a JavaScript app that loads only a Wasm module for the rules.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">A Wasm module is fast, portable code in a box: it computes on numbers in its own memory and reaches the world only through the functions its host hands it.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 8 · pos-core in a Wasm module</p>
+<p><strong>You'll</strong> compile the shop's VAT rule for the browser and call it by hand. <strong>Time:</strong> about 30 minutes. The finished code is <code>rust/book3/ch08</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add the target</strong>: <code>rustup target add wasm32-unknown-unknown</code>, and install <code>wasm-tools</code>.</li>
+  <li><strong>Make a <code>cdylib</code> crate</strong> that depends on <code>pos-core</code> and exports <code>vat_in</code>; build it with <code>--target wasm32-unknown-unknown --release</code> and list its exports with <code>wasm-tools print</code>.</li>
+  <li><strong>Load it from JavaScript</strong> with <code>WebAssembly.instantiate</code> and call <code>vat_in</code> with a <code>BigInt</code>.</li>
+  <li><strong>Pass text</strong>: add <code>alloc</code>, <code>dealloc</code> and <code>parse_money</code>, and copy a string through memory.</li>
+  <li><strong>Hit the walls</strong>: try a file and the clock, then add the <code>shop.log</code> import and supply it from JavaScript.</li>
+  <li><strong>Measure</strong> the debug, release and <code>wasm-small</code> builds, with <code>opt-level</code> <code>"s"</code> and <code>"z"</code>.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Load the same module in a web page with <code>WebAssembly.instantiateStreaming(fetch(…))</code>, served by any static file server. (2) Return a parse error's reason: write the message into memory and return its address and length. (3) Build for <code>wasm32-wasip1</code> and run it with Wasmtime, granting a directory, so <code>can_read_files</code> answers 1.</p>
+
+<h2 class="sec" id="s8-7"><span class="n">8.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 8.3 · Common mistakes with a first Wasm module</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Forgetting <code>crate-type = ["cdylib"]</code></td><td>no <code>.wasm</code> file, or one with no exports</td><td><code>cdylib</code>, plus <code>rlib</code> for tests</td></tr>
+<tr><td>Forgetting <code>#[unsafe(no_mangle)]</code></td><td>the function is renamed or removed as unused</td><td><code>#[unsafe(no_mangle)] pub extern "C" fn</code></td></tr>
+<tr><td>Passing a <code>Number</code> for an <code>i64</code></td><td><code>TypeError: Cannot convert … to a BigInt</code></td><td><code>11200n</code>, or keep amounts as <code>BigInt</code> throughout</td></tr>
+<tr><td>Keeping a view of memory across calls</td><td>after the memory grows, the old <code>Uint8Array</code> is empty</td><td>make a new view from <code>memory.buffer</code> each time</td></tr>
+<tr><td>Expecting files, the clock or <code>println!</code> to work</td><td>errors, traps, or silence</td><td>imports from the host (or WASI outside the browser)</td></tr>
+<tr><td>Shipping a debug build</td><td>megabytes instead of kilobytes</td><td>a release build with a size profile, compressed</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum8">
+  <h2 id="sum8">Summary</h2>
+  <ul>
+    <li>A Wasm module is functions over numbers, one linear memory, imports and exports, run in a sandbox at close to native speed.</li>
+    <li>Rust builds one with <code>--target wasm32-unknown-unknown</code> and a <code>cdylib</code>; exports are <code>#[unsafe(no_mangle)] extern "C"</code> functions.</li>
+    <li>Only numbers cross the boundary: <code>i64</code> becomes a <code>BigInt</code>, and text is copied through memory with an address and a length.</li>
+    <li>The module can't reach files, the clock, the network or the page; the host grants each by an import, and panics become traps.</li>
+    <li>Size is the main cost: release builds, a size profile, stripped names and compression take this module from 2.8 MB to 13 KB.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>WebAssembly (Wasm)</dt><dd>A portable binary code format, and the sandboxed virtual machine that runs it, built into browsers and other hosts.</dd>
+    <dt>Module</dt><dd>A <code>.wasm</code> file: functions, memory, imports and exports.</dd>
+    <dt>Linear memory</dt><dd>A module's single array of bytes, in 64 KiB pages, readable by the host.</dd>
+    <dt>Import</dt><dd>A function the host must supply when it loads a module; the module's only way to affect the outside.</dd>
+    <dt>Export</dt><dd>A function or memory that a module offers to its host.</dd>
+    <dt>Trap</dt><dd>An error that stops a Wasm function at once, such as an out-of-bounds access or <code>unreachable</code>; the host sees an exception.</dd>
+    <dt>cdylib</dt><dd>A crate type for a library loaded by something other than Rust; on Wasm targets, a module.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does <code>vat_in(11200)</code> fail in JavaScript while <code>vat_in(11200n)</code> works? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The function takes an <code>i64</code>, which JavaScript represents as a <code>BigInt</code>. A plain number is a 64-bit float that can't represent every 64-bit integer, so the engine refuses to convert it silently.</p></details>
+    </li>
+    <li>
+      <p>Why does passing a string need <code>alloc</code> and <code>dealloc</code>, when passing a number doesn't? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Only numbers cross the boundary. Text has to be put in the module's memory first, at a place the module's allocator knows is free; the function receives its address and length. Afterwards the room has to be given back, or the memory leaks.</p></details>
+    </li>
+    <li>
+      <p>A module calls <code>std::fs::read</code> in the browser. What happens, and what would have to change for it to read a file the user chose? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>It returns an "unsupported" error: <code>wasm32-unknown-unknown</code> has no file system. The page's JavaScript would read the chosen file (with the File API) and copy its bytes into the module's memory, or give the module an import that does.</p></details>
+    </li>
+    <li>
+      <p>The back office's price screen will show VAT as the manager types. Argue for computing it with <code>pos-core</code> in Wasm rather than in JavaScript, and name one cost. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>One rule in one place: the page shows exactly what the till and the server will compute, rounding included, and a change to the rule changes all three. The costs: a download (about 13 KB compressed here, more with a framework), a build step, and a boundary to cross.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://webassembly.org/">webassembly.org</a>, and the <a href="https://webassembly.github.io/spec/">specification</a>.</li>
+    <li>MDN: <a href="https://developer.mozilla.org/en-US/docs/WebAssembly">WebAssembly concepts and the JavaScript API</a>.</li>
+    <li><a href="https://rustwasm.github.io/docs/book/">The Rust and WebAssembly book</a>, including its chapter on code size.</li>
+    <li><a href="https://github.com/bytecodealliance/wasm-tools">wasm-tools</a> and <a href="https://wasi.dev/">WASI</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch7">7 · Tracing and metrics</a></div>
+  <div><span>Next</span><a href="#ch9">9 · wasm-bindgen and calling JavaScript</a></div>
+</nav>

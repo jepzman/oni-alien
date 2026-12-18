@@ -1,0 +1,260 @@
+<!-- Handbook 6 · Cloudflare for Cloud Engineers · Chapter 7. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part II · Developer track</p>
+  <p class="chno">7</p>
+  <h1>The Workers runtime</h1>
+  <p class="promise">Workers run in isolates rather than containers or virtual machines. That one choice explains why they start almost instantly, why they run in every data centre, why the limits are what they are and what you cannot do. This chapter makes the model precise, so that you can predict what will and won't work.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain the difference between an isolate, a container and a virtual machine.</li><li>Say why cold starts are not a problem for most Workers, and what is still your responsibility.</li><li>Tell CPU time from wall time and apply that to a design.</li><li>Choose between Web APIs and Node compatibility and explain compatibility dates.</li><li>Use streaming and <code>waitUntil</code> correctly.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch6">Chapter 6</a> (your first Worker).</li><li>Python 3 for the lab timing script.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes; all of it ran locally</dd>
+      <dt>Provider</dt><dd>Cloudflare, compared with Lambda, Cloud Run and Cloud Functions</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Spokeful">
+<p class="label">At Spokeful</p>
+<p>Thursday 11 February 2027. The availability Worker has been live for two days when Bas de Wit decides it could do more. If it already has the data, why not make it return the whole sorted search? He is about to learn what a CPU limit is.</p>
+</aside>
+
+<h2 class="sec" id="s7-1"><span class="n">7.1</span>Isolates, containers and virtual machines</h2>
+<p class="lead">A Worker runs in a <span class="term">V8 isolate</span>: the same lightweight sandbox that separates the tabs of a browser. Understanding what that is, and what it is not, explains almost every limit and every advantage of the platform.</p>
+<p>On AWS Lambda and Google Cloud Run, your code runs in a container (or a micro-virtual-machine) with its own operating system process, file system and memory. Starting one takes time, so a function that has not run recently pays a <em>cold start</em>. A Worker is different: many isolates share one runtime process on a machine, each strictly separated from the others, and creating a new one is closer to opening a browser tab than booting a server.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 7.1 · Three ways to run code</caption>
+<thead><tr><th></th><th>Virtual machine</th><th>Container</th><th>V8 isolate (Workers)</th></tr></thead>
+<tbody>
+<tr><td>Isolation</td><td>hardware-level, separate kernel</td><td>operating-system level, shared kernel</td><td>language-runtime level, shared process</td></tr>
+<tr><td>Start time</td><td>seconds to minutes</td><td>hundreds of milliseconds to seconds</td><td>a few milliseconds</td></tr>
+<tr><td>Memory overhead</td><td>hundreds of MB</td><td>tens of MB</td><td>a few MB</td></tr>
+<tr><td>What you ship</td><td>a whole machine image</td><td>a container image</td><td>one JavaScript or WebAssembly module</td></tr>
+<tr><td>Can run</td><td>anything</td><td>any Linux program</td><td>code that runs in the V8 engine</td></tr>
+</tbody>
+</table>
+</div>
+<p>The last row is the trade. Isolates are cheap enough that Cloudflare can run your code in every data centre, and start it on demand, because they only run what V8 can run. You cannot launch a process, install a system package or write to a disk. <a href="#ch15">Chapter 15</a> is for the cases where you need to.</p>
+<div class="box box-key">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+<p class="big">An isolate gives you almost no start-up cost and almost no setup, in exchange for a smaller world: JavaScript, TypeScript and WebAssembly, Web-standard APIs, and a set of per-request limits.</p>
+</div>
+<h2 class="sec" id="s7-2"><span class="n">7.2</span>Cold starts, and why they barely exist</h2>
+<p>A Worker's code is loaded and compiled in an isolate when a request first needs it. Cloudflare starts that work while the visitor's TLS handshake is still in progress, so in the common case the isolate is ready by the time the request arrives. Cloudflare describes cold starts on Workers as effectively hidden in this way. Two things remain your responsibility:</p>
+<ul>
+<li><strong>Startup work in the global scope counts.</strong> Code outside your handlers (large imports, building big tables, parsing a schema) runs when the isolate starts, and there is a hard limit of <strong>one second</strong> for it. Wrangler reports the startup time when you deploy. Keep global scope for definitions and do the work in the handler.</li>
+<li><strong>State in global variables is not reliable.</strong> An isolate may serve many requests, but it may also be discarded at any time, and different requests can land in different isolates in different places. Never use a global variable as a database. A small cache of derived data is fine, as long as the Worker works correctly when the cache is empty.</li>
+</ul>
+<div class="box box-provider">
+<p class="label">On AWS and Google Cloud</p>
+<p>The nearest thing to Lambda's "provisioned concurrency" or Cloud Run's "minimum instances" is simply not needed for start-up. What you give up is the freedom to use any language or library: a Worker cannot load a native binary, and a dependency that expects the file system or a long-running process will not work.</p>
+</div>
+<h2 class="sec" id="s7-3"><span class="n">7.3</span>CPU time, wall time and what each limit means</h2>
+<p>The most useful distinction on the platform is between <strong>CPU time</strong>, the time your code actually executes, and <strong>wall time</strong>, the clock time a request takes. Waiting is free: a <code>fetch</code> to your origin that takes 400 ms, a KV read, a database query or a <code>setTimeout</code> consumes wall time but almost no CPU.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 7.2 · Limits that shape a design</caption>
+<thead><tr><th>Limit</th><th>Free</th><th>Paid</th><th>What it means</th></tr></thead>
+<tbody>
+<tr><td>CPU time per request</td><td>10 ms</td><td>30 s default, up to 5 min</td><td>parsing a large JSON document, rendering and cryptography count; waiting does not</td></tr>
+<tr><td>Memory per isolate</td><td>128 MB</td><td>128 MB</td><td>shared by every request the isolate is serving at the moment</td></tr>
+<tr><td>Subrequests per request</td><td>50 external</td><td>10,000</td><td>each <code>fetch()</code> to the internet or to a Cloudflare service</td></tr>
+<tr><td>Simultaneous open connections</td><td>6</td><td>6</td><td>a seventh outgoing connection waits for one to finish</td></tr>
+<tr><td>Worker script size</td><td>64 MiB</td><td>64 MiB</td><td>after bundling and compression, per Worker version</td></tr>
+<tr><td>Response body size</td><td>not limited by the platform</td><td>not limited by the platform</td><td>cache limits apply separately</td></tr>
+</tbody>
+</table>
+</div>
+<p>The average Worker, according to Cloudflare, uses about 2 ms of CPU per request; server-side rendering and heavy parsing typically use 10 to 20 ms. That is why the Free plan's 10 ms is fine for an API and tight for a rendered page, and why a Spokeful search endpoint that sorts 5 MB of results in JavaScript will exceed it. You can also set lower limits yourself (<code>limits.cpu_ms</code>, <code>limits.subrequests</code> in the Wrangler file) to stop a runaway Worker from running up a bill.</p>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: one subrequest limit is not another</p>
+<p>On the Free plan the 50-subrequest limit applies to requests to the internet; requests to Cloudflare services such as KV, R2 and D1 have a separate, higher limit. If a Worker fans out to dozens of calls, check which limit you are counting against.</p>
+</div>
+<h2 class="sec" id="s7-4"><span class="n">7.4</span>Web-standard APIs, Node compatibility and compatibility dates</h2>
+<p>Workers implement the APIs that browsers have: <code>fetch</code>, <code>Request</code>, <code>Response</code>, <code>URL</code>, <code>Headers</code>, <code>crypto</code>, streams, <code>TextEncoder</code>, <code>setTimeout</code> and more. Code written for the Web usually runs unchanged. Code written for Node.js usually does not, because Node-specific modules are absent unless you ask for them.</p>
+<p>The <code>nodejs_compat</code> <span class="term">compatibility flag</span> turns on a large set of Node.js APIs (for example <code>node:crypto</code>, <code>node:buffer</code>, <code>node:stream</code>), so many npm packages work. It does not turn a Worker into a Node server: there is still no real file system and no child processes, and native add-ons such as <code>sharp</code> or <code>canvas</code> will not run.</p>
+<p>Flags and the <span class="term">compatibility date</span> are how Cloudflare changes the runtime without breaking you. Your Worker declares a date; behaviour as of that date is what it gets, and new behaviour arrives only when you move the date forward. Treat that like pinning a dependency version: update it on purpose, read what changed and test.</p>
+<h2 class="sec" id="s7-5"><span class="n">7.5</span>Streaming and doing work after the response</h2>
+<p>Two features of the runtime change how you structure a handler. <strong>Streaming</strong> lets a Worker send the first bytes of a response while it is still producing the rest, and receive a large body without holding it all in memory, which is how a Worker avoids the 128 MB ceiling on big files. <code>ctx.waitUntil(promise)</code> lets the Worker send its response and carry on with background work, such as writing a log line or warming a cache, without the visitor waiting for it.</p>
+<p>Use <code>waitUntil</code> for work whose failure the visitor should not see. It is not a queue: if the work must not be lost, put it on one (<a href="#ch12">Chapter 12</a>).</p>
+<h2 class="sec" id="s7-6"><span class="n">7.6</span>Lab: see streaming, Node modules and background work</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 7 · The runtime in four routes</p>
+<p><strong>You'll</strong> run a Worker that streams a response in chunks, uses a Node module through <code>nodejs_compat</code>, does background work with <code>waitUntil</code> and calls a Web API directly. <strong>You need</strong> Node.js 20 or newer and Python 3 for the timing script. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> stop the dev server.</p>
+<p><strong>The whole lab was run</strong> locally while writing this book (Wrangler 4.170.0). Timings are from this environment and will differ on your machine. <strong>Limits are not enforced locally</strong>, so this lab shows behaviour, not limits.</p>
+</div>
+<ol class="steps">
+  <li><strong>Create a project</strong> as in <a href="#ch6">Chapter 6</a>, with this <code>wrangler.jsonc</code> (note the compatibility flag):
+<pre><code>{
+  "name": "spokeful-runtime-lab",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"]
+}</code></pre>and this Worker in <code>src/index.js</code>:
+<pre><code>import { createHash } from "node:crypto";
+
+const sleep = (ms) =&gt; new Promise((r) =&gt; setTimeout(r, ms));
+
+export default {
+  async fetch(request, env, ctx) {
+    const { pathname } = new URL(request.url);
+
+    // 1. Streaming: send each chunk as soon as it is ready.
+    if (pathname === "/stream") {
+      const { readable, writable } = new TransformStream();
+      ctx.waitUntil((async () =&gt; {
+        const w = writable.getWriter();
+        const enc = new TextEncoder();
+        for (let i = 1; i &lt;= 4; i++) {
+          await sleep(300);              // waiting costs wall time, not CPU time
+          await w.write(enc.encode(`chunk ${i}\n`));
+        }
+        await w.close();
+      })());
+      return new Response(readable, { headers: { "content-type": "text/plain" } });
+    }
+
+    // 2. A Node module, available because of the nodejs_compat flag.
+    if (pathname === "/etag") {
+      const body = JSON.stringify({ id: "1042", model: "Gazelle Chamonix" });
+      const etag = createHash("sha256").update(body).digest("hex").slice(0, 16);
+      return new Response(body, { headers: { etag: `"${etag}"` } });
+    }
+
+    // 3. Work after the response: the visitor does not wait for it.
+    if (pathname === "/after") {
+      ctx.waitUntil((async () =&gt; {
+        await sleep(500);
+        console.log("background work finished");
+      })());
+      return new Response("accepted\n", { status: 202 });
+    }
+
+    // 4. A Web-standard API with no import.
+    if (pathname === "/uuid") return new Response(crypto.randomUUID() + "\n");
+
+    return new Response("Not found\n", { status: 404 });
+  },
+};</code></pre></li>
+  <li><strong>Run it</strong> with <code>npx wrangler dev --port 8788</code>.</li>
+  <li><strong>Watch the stream arrive.</strong> This Python script prints when the headers and each chunk arrive. The Worker waits 300 ms before each chunk (waiting costs wall time, not CPU).
+<pre><code>import time, urllib.request
+t0 = time.time()
+with urllib.request.urlopen("http://localhost:8788/stream") as r:
+    print("headers received at", f"{(time.time()-t0)*1000:.0f} ms")
+    while True:
+        line = r.readline()
+        if not line: break
+        print(f"{(time.time()-t0)*1000:5.0f} ms  {line.decode().strip()}")</code></pre><p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>headers received at 42 ms
+  341 ms  chunk 1
+  641 ms  chunk 2
+  942 ms  chunk 3
+ 1251 ms  chunk 4</code></pre>The headers arrive at once, before any chunk is ready. That is streaming: the visitor starts receiving while the Worker is still working.</li>
+  <li><strong>Use a Node module.</strong>
+<pre><code>curl -si localhost:8788/etag | sed -n '1p;/^etag/Ip;$p'</code></pre><p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>HTTP/1.1 200 OK
+ETag: "783ae2dfc46cb3b8"
+{"id":"1042","model":"Gazelle Chamonix"}</code></pre>Remove <code>"nodejs_compat"</code> from the configuration and restart. The import of <code>node:crypto</code> should now fail; read the error message.</li>
+  <li><strong>See background work.</strong> <code>/after</code> returns <code>202</code> straight away; the Worker logs a line 500 ms later:
+<pre><code>curl -s -o /dev/null -w '%{http_code}\n' localhost:8788/after</code></pre><p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>202
+(the dev server's log, half a second later:)
+background work finished</code></pre></li>
+  <li><strong>Stretch.</strong> Add a route that loops 50 million times and compare its timing with a route that only waits 500 ms. Locally both succeed; on the Free plan the loop would hit the 10 ms CPU limit, and the wait would not. That is the difference this chapter is about.</li>
+</ol>
+<aside class="box box-story" aria-label="Spokeful, solved">
+<p class="label">At Spokeful: the search that ran out of CPU</p>
+<p>Bas wants the new availability Worker to sort and filter the whole search result, about 5 MB of JSON. On Thursday 11 February 2027 he deploys it, and the Free plan answers with error 1102 ("Worker exceeded resource limits") on the busiest searches. Locally it worked every time.</p>
+<p>Noor reads the metrics: the time is not spent waiting for Django, it is spent parsing and sorting. She suggests two changes. The sorting moves back to the database where it belongs; the Worker keeps only the small decision it is good at. And Spokeful moves to the Workers Paid plan, five dollars a month, which also lifts the request cap before Bike Week. "We were holding the Free plan's limits as if they were our design," Bas writes in the retro. "They were a warning."</p>
+</aside>
+<h2 class="sec" id="s7-7"><span class="n">7.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 7.3 · Runtime mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Using global variables as storage</td><td>state disappears or differs between isolates</td><td>use KV, D1, R2 or Durable Objects (Chapters 9–11)</td></tr>
+<tr><td>Heavy work in the global scope</td><td>deploy fails or startup is slow (1 second limit)</td><td>do initialisation lazily, in the handler</td></tr>
+<tr><td>Blocking on CPU-heavy parsing</td><td>CPU limit errors (1102)</td><td>move the work to the database or an origin; stream instead of buffering</td></tr>
+<tr><td>Assuming Node.js is available</td><td>imports fail</td><td>turn on <code>nodejs_compat</code> and check each package</td></tr>
+<tr><td>Using <code>waitUntil</code> for must-not-lose work</td><td>work can be cut off</td><td>use a queue or a workflow (<a href="#ch12">Chapter 12</a>)</td></tr>
+<tr><td>Letting the compatibility date drift for years</td><td>you miss fixes and eventually an upgrade is large</td><td>move the date on a schedule and test</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum7">
+  <h2 class="sec" id="sum7"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A Worker runs in a <strong>V8 isolate</strong>: a lightweight sandbox that many Workers share a process with. It starts in milliseconds, and runs only what V8 can run.</li>
+    <li>Cold starts are mostly hidden because the isolate starts during the TLS handshake. Keep global-scope work small (limit: one second) and never rely on global variables for state.</li>
+    <li><strong>CPU time</strong> (executing) is limited (10 ms Free; up to 5 minutes Paid); <strong>wall time</strong> (waiting) is effectively free. Memory is 128 MB per isolate; subrequests are 50 external on Free, 10,000 on Paid.</li>
+    <li>Workers implement Web-standard APIs. <code>nodejs_compat</code> adds many Node APIs but not a file system, processes or native add-ons.</li>
+    <li>The <strong>compatibility date</strong> pins runtime behaviour; move it deliberately.</li>
+    <li><strong>Streaming</strong> sends data as it is ready and avoids buffering; <code>ctx.waitUntil()</code> does background work after the response, but is not durable.</li>
+    <li>Limits are not enforced in local development.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>V8 isolate</dt><dd>A lightweight, sandboxed JavaScript execution environment, many of which share one runtime process.</dd>
+    <dt>Cold start</dt><dd>The delay the first time code must be loaded and started before it can handle a request.</dd>
+    <dt>CPU time</dt><dd>The time a request's code spends executing, excluding time spent waiting for I/O.</dd>
+    <dt>Wall time</dt><dd>The elapsed clock time of a request, including all waiting.</dd>
+    <dt>Subrequest</dt><dd>An outgoing <code>fetch()</code> or call to another Cloudflare service made by a Worker during a request.</dd>
+    <dt>nodejs_compat</dt><dd>A compatibility flag that enables a large set of Node.js APIs in Workers.</dd>
+    <dt>Compatibility date</dt><dd>The date that selects which version of runtime behaviour a Worker gets.</dd>
+    <dt>waitUntil</dt><dd>A method on the execution context that keeps work running after the response has been returned.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why can Cloudflare run your Worker in every data centre when AWS asks you to pick a region? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Isolates are so light (a few MB, milliseconds to start) that running and starting them on demand everywhere is cheap. A container or virtual machine per function per location would not be.</p></details>
+    </li>
+    <li>
+      <p>A Worker spends 400 ms waiting for the origin and 3 ms running its own code. Which limits does it approach? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Almost none: waiting is wall time, which is effectively free, and 3 ms is under the 10 ms Free CPU limit. The CPU limit is about executing code, not about waiting.</p></details>
+    </li>
+    <li>
+      <p>Your Worker fails to deploy with a startup-time error. What is the likely cause and fix? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Expensive work in the global scope (large imports, building tables, parsing big schemas) exceeds the one-second startup limit. Move that work into the handler or to build time.</p></details>
+    </li>
+    <li>
+      <p>When would you use <code>waitUntil</code>, and when a queue? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Use <code>waitUntil</code> for background work that the visitor shouldn't wait for and that you can afford to lose, such as an extra log line. Use a queue when the work must not be lost or needs retries.</p></details>
+    </li>
+    <li>
+      <p>A package you want imports <code>node:fs</code> to read a file. Will <code>nodejs_compat</code> make it work? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Not in the way you want. Workers have no real file system. You would have to bundle the data into the Worker, put it in R2 or KV, or pick a different library.</p></details>
+    </li>
+    <li>
+      <p>Design the split between a Worker and an origin for a search page that needs to sort 5 MB of data. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Keep sorting and filtering in the database or origin, where it is cheap, and have the Worker handle the small, per-request decision (for example availability or personalisation), or stream the data. This avoids CPU limits and holds memory low.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Cloudflare documentation: <a href="https://developers.cloudflare.com/workers/reference/how-workers-works/">how Workers works</a>, <a href="https://developers.cloudflare.com/workers/platform/limits/">limits</a>, <a href="https://developers.cloudflare.com/workers/runtime-apis/nodejs/">Node.js compatibility</a> and <a href="https://developers.cloudflare.com/workers/configuration/compatibility-dates/">compatibility dates</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch6">6 · Your first Worker</a></div>
+  <div><span>Next</span><a href="#ch8">8 · Bindings and local development</a></div>
+</nav>

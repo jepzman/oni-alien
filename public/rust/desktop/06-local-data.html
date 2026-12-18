@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Local data: SQLite and settings · Rust on the Desktop</title>
+<meta name="description" content="The till&#x27;s database from Book 1&#x27;s chapter 19, in the app&#x27;s data folder, with migrations on start and settings that survive updates.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 2</a> · <a href="index.html">Rust on the Desktop</a></span><span>Part II · Chapter 6</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · The till with Tauri</p>
+  <p class="chno">6</p>
+  <h1>Local data: SQLite and settings</h1>
+  <p class="promise">Until now, closing the till lost everything: the day's sales, and the invoice series, which started again at 1024. This chapter gives the till its own SQLite database in the app's data folder, using the same <code>sqlx</code> as Book 1's chapter 19. The catalogue, every sale and its receipt are stored, the next invoice number comes from the sales already saved, and a sale is only reported as done once it's on disk. Along the way, the TypeScript type checker catches a subtle mismatch between Rust's integers and JavaScript's numbers.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Find and use an app's data folder on each platform.</li><li>Open a SQLite database at start-up, run migrations and seed it, in Tauri's <code>setup</code>.</li><li>Use async database calls from commands, without holding locks across them.</li><li>Save a sale atomically, before answering the page.</li><li>Choose types that cross from Rust to TypeScript intact.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="05-state-and-events.html">Chapter 5</a>. Book 1's <a href="../ground-up/19-database.html">ch. 19</a> (sqlx, migrations, transactions).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>35 minutes: a till that remembers</dd>
+      <dt>Code</dt><dd><code>rust/book2/ch06/snapshot</code>: the till at the end of this chapter</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">A power cut at the shop, a laptop that restarts for updates, a cashier who closes the window by mistake. A till that forgets its sales when that happens isn't a till, and one that starts its invoice numbers again from 1024 has broken the law (Book 1, <a href="../ground-up/22-vat.html">ch. 22</a>): BIR invoice numbers must never repeat.</p>
+
+<h2 class="sec" id="s6-1"><span class="n">6.1</span>Where an app keeps its data</h2>
+<p>Every desktop platform has a folder for each app's own data, and Tauri finds it from the app's <code>identifier</code> in <code>tauri.conf.json</code> (here <code>dev.rustworkshop.till</code>):</p>
+<div class="table-wrap">
+<table>
+<caption>Table 6.1 · The till's data folder</caption>
+<thead><tr><th>Platform</th><th><code>app_data_dir()</code></th></tr></thead>
+<tbody>
+<tr><td>Linux</td><td><code>~/.local/share/dev.rustworkshop.till</code> (or under <code>$XDG_DATA_HOME</code>)</td></tr>
+<tr><td>Windows</td><td><code>C:\Users\&lt;name&gt;\AppData\Roaming\dev.rustworkshop.till</code></td></tr>
+<tr><td>macOS</td><td><code>~/Library/Application Support/dev.rustworkshop.till</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>That's where the database goes: not next to the program (an installed app usually can't write there), not in the user's documents. Change the identifier and the app forgets all its data, so choose it once.</p>
+
+<h2 class="sec" id="s6-2"><span class="n">6.2</span>The database, opened at start-up</h2>
+<p>The till's tables are a migration, applied on start by <code>sqlx::migrate!</code>, which embeds the SQL in the binary (Book 1, <a href="../ground-up/19-database.html">ch. 19</a>). Products now live in the database, with their VAT treatment as a letter and their position on the screen:</p>
+<p class="code-title"><span>crates/pos-till/migrations/0001_till.sql</span><span>from the repository</span></p>
+<pre><code>-- Book 2, chapter 6 · the till&#x27;s own database, in its app data folder. Money in centavos, as everywhere.
+CREATE TABLE products (
+    barcode        TEXT    PRIMARY KEY,
+    name           TEXT    NOT NULL,
+    price_centavos INTEGER NOT NULL CHECK (price_centavos &gt;= 0),
+    treatment      TEXT    NOT NULL CHECK (treatment IN (&#x27;V&#x27;, &#x27;E&#x27;, &#x27;Z&#x27;)),
+    discountable   INTEGER NOT NULL CHECK (discountable IN (0, 1)),
+    position       INTEGER NOT NULL
+);
+
+CREATE TABLE sales (
+    invoice_number INTEGER PRIMARY KEY,
+    sold_at        TEXT    NOT NULL,
+    total_centavos INTEGER NOT NULL,
+    receipt        TEXT    NOT NULL
+);
+
+CREATE TABLE sale_lines (
+    invoice_number  INTEGER NOT NULL REFERENCES sales (invoice_number),
+    description     TEXT    NOT NULL,
+    quantity        INTEGER NOT NULL CHECK (quantity &gt; 0),
+    amount_centavos INTEGER NOT NULL
+);</code></pre>
+<p><code>Store</code> wraps the connection pool. Opening it creates the file if needed, runs the migrations, and fills an empty catalogue with the sample shop's products:</p>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">pub</span> <span class="k">struct</span> Store {
+    pool: SqlitePool,
+}
+
+<span class="k">impl</span> Store {
+    <span class="c">/// Opens (creating if needed) the database at `url`, brings its tables up to date, and fills an empty</span>
+    <span class="c">/// catalogue with the sample shop&#x27;s products.</span>
+    <span class="k">pub</span> async <span class="k">fn</span> open(url: &amp;str) -&gt; Result&lt;Store, sqlx::Error&gt; {
+        <span class="k">let</span> options: SqliteConnectOptions = url.parse()?;
+        <span class="k">let</span> pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.create_if_missing(<span class="k">true</span>))
+            .await?;
+        sqlx::<span class="m">migrate!</span>(<span class="s">&quot;./migrations&quot;</span>).run(&amp;pool).await?;
+        <span class="k">let</span> store = Store { pool };
+        <span class="k">if</span> store.catalogue().await?.is_empty() {
+            store.seed().await?;
+        }
+        <span class="k">Ok</span>(store)
+    }</code></pre>
+<p>The till must have its state before its window can serve a single command, so the database is opened in Tauri's <code>setup</code> hook, which runs once, before the window appears. <code>setup</code> is a plain function, so it waits for the async database calls with <code>block_on</code>, which is fine here: nothing is on screen yet to freeze. The till is then built from what the database holds, and both are handed to Tauri as managed state:</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">pub</span> <span class="k">fn</span> run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            <span class="c">// The database lives in the app&#x27;s own data folder, named after its identifier.</span>
+            <span class="k">let</span> dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&amp;dir)?;
+            <span class="k">let</span> url = <span class="m">format!</span>(<span class="s">&quot;sqlite://{}&quot;</span>, dir.join(<span class="s">&quot;till.db&quot;</span>).display());
+            <span class="k">let</span> (store, catalogue, next) = tauri::async_runtime::block_on(async {
+                <span class="k">let</span> store = Store::open(&amp;url).await?;
+                <span class="k">let</span> catalogue = store.catalogue().await?;
+                <span class="k">let</span> next = store.next_invoice_number(1_024).await?;
+                <span class="k">Ok</span>::&lt;_, sqlx::Error&gt;((store, catalogue, next))
+            })?;
+            app.manage(Mutex::new(Till::from_parts(catalogue, next)));
+            app.manage(store);
+            <span class="k">Ok</span>(())
+        })
+        .invoke_handler(tauri::<span class="m">generate_handler!</span>[
+            catalogue,
+            add_to_cart,
+            scan,
+            set_quantity,
+            remove_line,
+            clear_cart,
+            checkout,
+            day_summary
+        ])
+        .run(tauri::<span class="m">generate_context!</span>())
+        .expect(<span class="s">&quot;error while running the till&quot;</span>);
+}</code></pre>
+<p><code>Till::from_parts</code> takes the catalogue as (barcode, line) pairs, read back from the database rows:</p>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The catalogue in button order, as (barcode, a line of one).</span>
+<span class="k">pub</span> async <span class="k">fn</span> catalogue(&amp;<span class="k">self</span>) -&gt; Result&lt;Vec&lt;(String, Line)&gt;, sqlx::Error&gt; {
+    <span class="m">#[derive(FromRow)]</span>
+    <span class="k">struct</span> Row {
+        barcode: String,
+        name: String,
+        price_centavos: i64,
+        treatment: String,
+        discountable: bool,
+    }
+    <span class="k">let</span> rows: Vec&lt;Row&gt; = sqlx::query_as(<span class="s">&quot;SELECT * FROM products ORDER BY position&quot;</span>)
+        .fetch_all(&amp;<span class="k">self</span>.pool)
+        .await?;
+    <span class="k">Ok</span>(rows
+        .into_iter()
+        .map(|r| {
+            <span class="k">let</span> treatment = <span class="k">match</span> r.treatment.as_str() {
+                <span class="s">&quot;E&quot;</span> =&gt; TaxTreatment::Exempt,
+                <span class="s">&quot;Z&quot;</span> =&gt; TaxTreatment::ZeroRated,
+                _ =&gt; TaxTreatment::Vatable,
+            };
+            <span class="k">let</span> <span class="k">mut</span> product = line(&amp;r.name, 1, <span class="s">&quot;0&quot;</span>, treatment, r.discountable);
+            product.unit_price = Money::centavos(r.price_centavos);
+            (r.barcode, product)
+        })
+        .collect())
+}</code></pre>
+<h2 class="sec" id="s6-3"><span class="n">6.3</span>A sale isn't done until it's saved</h2>
+<p>Checkout now has three steps, in a deliberate order: issue the invoice under the lock, <strong>save it</strong>, and only then answer the page and print. Saving is the first step that awaits, and the till's lock was already released in its block (<a href="05-state-and-events.html">Chapter 5</a>), so a slow disk holds up this one checkout, not the whole till.</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Issues the invoice, answers the page at once, and prints in the background.</span>
+<span class="m">#[tauri::command]</span>
+async <span class="k">fn</span> checkout(
+    app: AppHandle,
+    till: State&lt;&#x27;_, Mutex&lt;Till&gt;&gt;,
+    store: State&lt;&#x27;_, Store&gt;,
+) -&gt; Result&lt;CheckoutView, CommandError&gt; {
+    <span class="k">let</span> (invoice, view) = {
+        <span class="k">let</span> <span class="k">mut</span> till = till.lock().expect(<span class="s">&quot;till state poisoned&quot;</span>);
+        till.checkout(9, 42)? <span class="c">// the till uses Book 1&#x27;s sample date until chapter 12 gives it a clock</span>
+    }; <span class="c">// the lock is released here, before anything slow happens</span>
+    store
+        .save_sale(&amp;invoice, &amp;view.receipt)
+        .await
+        .map_err(CommandError::storage)?; <span class="c">// saved before we say &quot;done&quot;</span>
+    tauri::async_runtime::spawn_blocking(<span class="k">move</span> || print_receipt(&amp;app, &amp;invoice));
+    <span class="k">Ok</span>(view)
+}
+
+<span class="c">/// Stands in for the receipt printer until chapter 7: takes as long as a real one, and reports progress.</span>
+<span class="k">fn</span> print_receipt(app: &amp;AppHandle, invoice: &amp;Invoice) {
+    <span class="k">let</span> invoice_number = invoice.number_text();
+    <span class="k">let</span> _ = app.emit(
+        <span class="s">&quot;printer&quot;</span>,
+        PrinterEvent::Printing {
+            invoice_number: invoice_number.clone(),
+        },
+    );
+    std::thread::sleep(Duration::from_millis(1_500));
+    <span class="k">let</span> _ = app.emit(<span class="s">&quot;printer&quot;</span>, PrinterEvent::Printed { invoice_number });
+}</code></pre>
+<p><code>save_sale</code> writes the sale and its lines in one transaction, and the next invoice number is derived from what's saved, so it survives a restart:</p>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Saves an issued invoice and its lines, all or nothing.</span>
+<span class="k">pub</span> async <span class="k">fn</span> save_sale(&amp;<span class="k">self</span>, invoice: &amp;Invoice, receipt: &amp;str) -&gt; Result&lt;(), sqlx::Error&gt; {
+    <span class="k">let</span> <span class="k">mut</span> tx = <span class="k">self</span>.pool.begin().await?;
+    sqlx::query(<span class="s">&quot;INSERT INTO sales VALUES (?, ?, ?, ?)&quot;</span>)
+        .bind(invoice.number <span class="k">as</span> i64)
+        .bind(invoice.draft.at.to_string())
+        .bind(invoice.amounts.amount_due.as_centavos())
+        .bind(receipt)
+        .execute(&amp;<span class="k">mut</span> *tx)
+        .await?;
+    <span class="k">for</span> l <span class="k">in</span> &amp;invoice.draft.lines {
+        sqlx::query(<span class="s">&quot;INSERT INTO sale_lines VALUES (?, ?, ?, ?)&quot;</span>)
+            .bind(invoice.number <span class="k">as</span> i64)
+            .bind(&amp;l.description)
+            .bind(l.quantity)
+            .bind(l.amount().as_centavos())
+            .execute(&amp;<span class="k">mut</span> *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
+<span class="c">/// The number the next invoice gets: one more than the last saved, or the series&#x27; first number.</span>
+<span class="k">pub</span> async <span class="k">fn</span> next_invoice_number(&amp;<span class="k">self</span>, first: u64) -&gt; Result&lt;u64, sqlx::Error&gt; {
+    <span class="k">let</span> last: Option&lt;i64&gt; = sqlx::query_scalar(<span class="s">&quot;SELECT MAX(invoice_number) FROM sales&quot;</span>)
+        .fetch_one(&amp;<span class="k">self</span>.pool)
+        .await?;
+    <span class="k">Ok</span>(last.map_or(first, |n| n <span class="k">as</span> u64 + 1))
+}
+
+<span class="c">/// How many sales on `day` (YYYY-MM-DD), and their total.</span>
+<span class="k">pub</span> async <span class="k">fn</span> day_summary(&amp;<span class="k">self</span>, day: &amp;str) -&gt; Result&lt;(i64, Money), sqlx::Error&gt; {
+    <span class="k">let</span> row = sqlx::query(<span class="s">&quot;SELECT COUNT(*), COALESCE(SUM(total_centavos), 0) FROM sales WHERE substr(sold_at, 1, 10) = ?&quot;</span>)
+        .bind(day)
+        .fetch_one(&amp;<span class="k">self</span>.pool)
+        .await?;
+    <span class="k">Ok</span>((row.get(0), Money::centavos(row.get(1))))
+}</code></pre>
+<p>A test runs the whole path against an in-memory database: seeding, a sale saved, the next number, and the day's summary.</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[tokio::test]</span>
+async <span class="k">fn</span> sales_survive_in_the_store() {
+    <span class="k">let</span> store = Store::open(<span class="s">&quot;sqlite::memory:&quot;</span>).await.unwrap();
+    <span class="m">assert_eq!</span>(store.catalogue().await.unwrap().len(), 6); <span class="c">// seeded on first open</span>
+    <span class="m">assert_eq!</span>(store.next_invoice_number(1_024).await.unwrap(), 1_024);
+
+    <span class="k">let</span> <span class="k">mut</span> till = Till::from_parts(store.catalogue().await.unwrap(), 1_024);
+    till.add(0).unwrap();
+    <span class="k">let</span> (invoice, view) = till.checkout(9, 42).unwrap();
+    store.save_sale(&amp;invoice, &amp;view.receipt).await.unwrap();
+
+    <span class="m">assert_eq!</span>(store.next_invoice_number(1_024).await.unwrap(), 1_025);
+    <span class="k">let</span> (sales, total) = store.day_summary(<span class="s">&quot;2026-12-15&quot;</span>).await.unwrap();
+    <span class="m">assert_eq!</span>((sales, total.to_string()), (1, <span class="s">&quot;150.00&quot;</span>.to_string()));
+}</code></pre>
+<pre class="output"><code>$ cargo test -p pos-till 2&gt;/dev/null | grep -E &quot;^test |^test result&quot; | sort
+test export_bindings_commanderror ... ok
+test export_bindings_daysummary ... ok
+test export_bindings_errorkind ... ok
+test export_bindings_printerevent ... ok
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test tests::errors_reach_the_page_as_kind_and_message ... ok
+test tests::sales_survive_in_the_store ... ok
+test till::export_bindings_cartlineview ... ok
+test till::export_bindings_cartview ... ok
+test till::export_bindings_checkoutview ... ok
+test till::export_bindings_productview ... ok
+test till::tests::a_second_scan_raises_the_quantity ... ok
+test till::tests::checkout_numbers_the_invoice_and_empties_the_cart ... ok
+test till::tests::quantities_and_lines ... ok
+test till::tests::scans_are_checked_before_they_are_looked_up ... ok</code></pre>
+<p>And the real thing: the till started with an empty data folder, one sale made (a cappuccino and an ensaymada, invoice 0000001024), the till closed, started again, and one more sale made:</p>
+<figure class="wide" id="fig6-1">
+  <div class="fig-frame"><img src="img/ch06-after-restart.png" width="900" height="600" alt="The till after a restart. The header reads Today: 2 sales · ₱400.00, and a green chip says Printed invoice 0000001025. The receipt panel shows invoice 0000001025 for one iced coffee, ₱165.00." loading="lazy"></div>
+  <figcaption>Figure 6.1 · After a restart: the first run's ₱235.00 sale is remembered, and the new invoice is 0000001025, not 1024 again.</figcaption>
+</figure>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: a gap is still possible</p>
+<p>The number is taken from the series when the invoice is issued, and saved a moment later. If saving fails in between (a full disk), that number is used in memory but never saved, and the next sale skips it. That gap is a BIR problem. <a href="13-serial-numbers.html">Chapter 13</a> closes it by taking the number inside the same database transaction that saves the sale.</p>
+</div>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Answer "done" only after the sale is durable. The page's success message is a promise to the cashier; make it true before you make it.</p>
+</div>
+
+<h2 class="sec" id="s6-4"><span class="n">6.4</span>Integers that cross intact</h2>
+<p>The header shows today's sales from a new command. Its first version used the database's count type, <code>i64</code>, and the page's type check failed. Here is the same failure reproduced, with the generated type set back to what ts-rs produces for an <code>i64</code>:</p>
+<pre class="output"><code>$ sed -i &#x27;s/sales: number/sales: bigint/&#x27; ui/src/lib/bindings/DaySummary.ts
+$ npm run check --prefix ui
+
+&gt; pos-till-ui@0.1.0 check
+&gt; svelte-check --tsconfig ./tsconfig.json --output human
+
+~/workshop/ui/src/App.svelte:67:46
+Error: This comparison appears to be unintentional because the types &#x27;bigint&#x27; and &#x27;number&#x27; have no overlap. (ts)
+
+====================================
+svelte-check found 1 error and 0 warnings in 1 file</code></pre>
+<p><code>ts-rs</code> had generated <code>sales: bigint</code>. That's deliberate: a JavaScript <code>number</code> is a 64-bit float, exact only up to 2<sup>53</sup>, so it can't hold every <code>i64</code>, and ts-rs refuses to pretend it can. But JSON has no big integers, so what actually arrives is an ordinary number, and the generated type would have been wrong at run time. The fix is to choose a type that fits: a count of sales is a <code>u32</code>, which ts-rs maps to <code>number</code>.</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Today&#x27;s sales so far, for the till&#x27;s header.</span>
+<span class="m">#[derive(Debug, Clone, Serialize, PartialEq)]</span>
+<span class="m">#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = &quot;../ui/src/lib/bindings/&quot;)
+)]</span>
+<span class="k">pub</span> <span class="k">struct</span> DaySummary {
+    <span class="c">/// A count, so a u32: ts-rs would make an i64 a TypeScript `bigint`, but JSON delivers plain numbers.</span>
+    <span class="k">pub</span> sales: u32,
+    <span class="k">pub</span> total: String,
+}
+
+<span class="m">#[tauri::command]</span>
+async <span class="k">fn</span> day_summary(store: State&lt;&#x27;_, Store&gt;) -&gt; Result&lt;DaySummary, CommandError&gt; {
+    <span class="k">let</span> (sales, total) = store
+        .day_summary(<span class="s">&quot;2026-12-15&quot;</span>)
+        .await
+        .map_err(CommandError::storage)?;
+    <span class="k">Ok</span>(DaySummary {
+        sales: u32::try_from(sales).unwrap_or(u32::MAX),
+        total: total.to_string(),
+    })
+}</code></pre>
+<p>The same reasoning is why amounts cross as formatted strings, never as numbers of centavos the page might add up. If you ever do need a 64-bit integer in the page (an ID from another system), send it as a string, or tell ts-rs the real type with <code>#[ts(type = "number")]</code> after checking it can never exceed 2<sup>53</sup>.</p>
+
+<h2 class="sec" id="s6-5"><span class="n">6.5</span>Settings</h2>
+<p>Settings (the receipt width, the till's name, which printer to use) belong in the app's <em>config</em> folder (<code>app_config_dir()</code>), as a small JSON or TOML file the till reads at start-up and writes when they change, using serde as in Book 1's <a href="../ground-up/16-cli.html">ch. 16</a>. Tauri's <code>store</code> plugin does the same with less code. The till's settings arrive with its hardware in <a href="07-till-hardware.html">Chapter 7</a>. Keep settings separate from the database: the database is the shop's records, which must be backed up and kept; settings describe one machine.</p>
+<aside class="side"><b>Backups</b>SQLite's <code>VACUUM INTO 'backup.db'</code> writes a consistent copy while the till runs. A copy on a USB stick each night is a start; Book 4 syncs sales to the server.</aside>
+
+<div class="box box-build">
+<p class="label">Build step 6 · A till that remembers</p>
+<p><strong>You'll</strong> add the migration and <code>Store</code>, open them in <code>setup</code>, save every sale before answering, and show today's sales. <strong>Time:</strong> about 35 minutes. The finished code is <code>rust/book2/ch06/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add <code>sqlx</code></strong> to the till (the workspace's version, with SQLite) and <code>tokio</code> for async tests.</li>
+  <li><strong>Write <code>migrations/0001_till.sql</code> and <code>store.rs</code></strong> (Sections 6.2–6.3), with the in-memory test.</li>
+  <li><strong>Build the till from the database</strong> in <code>setup</code>, add <code>Store</code> to <code>checkout</code>, and add the <code>day_summary</code> command.</li>
+  <li><strong>Show today's sales</strong> in the header; regenerate the types and run <code>npm run check</code>.</li>
+  <li><strong>Try it</strong>: make a sale, close the till, start it again. Then look inside: <code>sqlite3 ~/.local/share/dev.rustworkshop.till/till.db "SELECT * FROM sales"</code> on Linux.</li>
+  <li><strong>Break it on purpose.</strong> Change <code>DaySummary::sales</code> back to <code>i64</code>, run <code>cargo test</code> and <code>npm run check</code>, and read the error from Section 6.4.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add a "Backup now" button that runs <code>VACUUM INTO</code> to a dated file in the data folder. (2) Show the last five sales with their invoice numbers. (3) Make the start number of the series (1024) a setting, refused if it's lower than the last saved invoice.</p>
+
+<h2 class="sec" id="s6-6"><span class="n">6.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 6.2 · Common mistakes with local data</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>The database next to the executable</td><td>permission errors once installed; data lost on reinstall</td><td><code>app_data_dir()</code></td></tr>
+<tr><td>Changing the app identifier</td><td>the app starts with an empty data folder</td><td>choose it once, before the first release</td></tr>
+<tr><td>Answering "paid" before saving</td><td>a crash loses a sale the cashier saw confirmed</td><td>save, then answer</td></tr>
+<tr><td>Holding the till's lock across the database call</td><td>every tap waits on the disk</td><td>release the lock first (Chapter 5)</td></tr>
+<tr><td>64-bit integers sent as JSON numbers</td><td>precision lost above 2<sup>53</sup>; generated types disagree with reality</td><td>a smaller integer type, or a string</td></tr>
+<tr><td>Settings in the sales database</td><td>machine settings travel with backups and syncs</td><td>a separate settings file in the config folder</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum6">
+  <h2 id="sum6">Summary</h2>
+  <ul>
+    <li>Tauri's <code>app_data_dir()</code> is the per-app data folder, named after the app's identifier.</li>
+    <li>Open the database in <code>setup</code>, before the window serves commands; run migrations and seed there.</li>
+    <li>Save each sale in a transaction before answering the page; derive the next invoice number from what's saved.</li>
+    <li>Pick integer types that JSON and TypeScript can carry exactly: <code>i64</code> becomes <code>bigint</code> in ts-rs for a reason.</li>
+    <li>Keep settings in the config folder, separate from the shop's records.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>App data folder</dt><dd>The per-user, per-app folder for an application's own data, found with <code>app_data_dir()</code>.</dd>
+    <dt>App identifier</dt><dd>The unique reverse-domain name of a Tauri app, which names its data and config folders.</dd>
+    <dt>setup hook</dt><dd>A function Tauri runs once at start-up, before the window is shown, to build state.</dd>
+    <dt>Seeding</dt><dd>Filling a new database with starting data, such as a catalogue.</dd>
+    <dt>bigint</dt><dd>JavaScript's arbitrary-size integer type, which ts-rs uses for 64-bit Rust integers.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is the database opened in <code>setup</code>, and why is <code>block_on</code> acceptable there? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The till's state (catalogue, next invoice number) comes from the database and must exist before any command runs. <code>setup</code> runs before the window is shown, so waiting there freezes nothing a cashier can see.</p></details>
+    </li>
+    <li>
+      <p>In what order does checkout issue, save, answer and print, and why that order? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Issue (under the lock, so the number and cart are consistent), save (so the sale is durable), answer (so "paid" is true when shown), print (slow, in the background). Answering before saving could confirm a sale that a crash then loses.</p></details>
+    </li>
+    <li>
+      <p>Why did ts-rs generate <code>bigint</code> for an <code>i64</code>, and why was that a problem here? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>JavaScript numbers are exact only up to 2<sup>53</sup>, so a full <code>i64</code> needs <code>bigint</code>. But serde_json sends integers as plain JSON numbers, which the page receives as <code>number</code>, so the type and the value disagreed, which the type checker caught. A <code>u32</code> count fits a <code>number</code> exactly.</p></details>
+    </li>
+    <li>
+      <p>Where can an invoice number still be lost in this chapter's design? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Between issuing (which takes the number in memory) and saving: if the save fails, the number was used but not stored, and the next sale skips it. Chapter 13 takes the number inside the saving transaction.</p></details>
+    </li>
+    <li>
+      <p>The till's settings and its sales: same database or not? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Not. Sales are the shop's records: backed up, kept for years, eventually synced. Settings describe one machine (its printer, its receipt width) and shouldn't travel with the records or be restored onto another till.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Tauri 2: the <a href="https://v2.tauri.app/reference/javascript/api/namespacepath/">path API</a> and the <a href="https://v2.tauri.app/plugin/store/">store plugin</a>.</li>
+    <li>SQLite: <a href="https://www.sqlite.org/lang_vacuum.html#vacuuminto">VACUUM INTO</a> for online backups.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="05-state-and-events.html">5 · State, events and background work</a></div>
+  <div><span>Next</span><a href="07-till-hardware.html">7 · The till's hardware</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 2 · Rust on the Desktop</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

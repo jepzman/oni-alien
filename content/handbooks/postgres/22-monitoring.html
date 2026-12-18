@@ -1,0 +1,314 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 22. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part VI · Running it</p>
+  <p class="chno">22</p>
+  <h1>Monitoring PostgreSQL</h1>
+  <p class="promise">PostgreSQL already counts almost everything you need to know. The skill is choosing eight numbers worth looking at, knowing what each one cannot tell you, and turning two or three of them into alerts that wake someone only when it matters. This chapter builds a one-page monitoring pack from the statistics views, runs it against three deliberate problems, and then designs the alerts.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Read <code>pg_stat_activity</code>, <code>pg_stat_database</code>, <code>pg_stat_user_tables</code>, <code>pg_stat_statements</code> and the replication and archiver views.</li><li>Find an open transaction, a lock wait and a bloated table with a query each.</li><li>Say why a 99% cache hit ratio proves little.</li><li>Distinguish metrics, logs and alerts, and design alerts on symptoms.</li><li>Choose what to collect on a managed service.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li>Chapters <a href="#ch9">9</a> (locks), <a href="#ch10">10</a> (vacuum), <a href="#ch11">11</a> (connections), <a href="#ch14">14</a> and <a href="#ch15">15</a> (backups and replicas).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>what the services collect, in Section 22.6</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Tuesday 21 March 2028. The database has had a pager alert for six months: <em>replication lag above 10 seconds</em>. It fires two or three times a night during the batch jobs, clears itself, and by January nobody gets out of bed for it. At 02:40 last Saturday it fired for a different reason, a slot holding WAL while the disk filled (Chapter 15), and the on-call engineer, who had learned to ignore it, did not look until 05:15. The disk was at 97%. Rafaela asks the question for the post-mortem: "What would you want to be told at 02:40, and what would you rather never be told?"</p>
+</aside>
+
+<h2 class="sec" id="s22-1"><span class="n">22.1</span>Metrics, logs and alerts</h2>
+<p class="lead">Three different tools answer three different questions, and mixing them up is the commonest monitoring mistake.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 22.1 · Three tools</caption>
+<thead><tr><th></th><th>Metrics</th><th>Logs</th><th>Alerts</th></tr></thead>
+<tbody>
+<tr><td>What</td><td>numbers sampled over time</td><td>events with detail</td><td>a decision to interrupt a person</td></tr>
+<tr><td>Answers</td><td>"is it getting worse?", "what changed at 14:00?"</td><td>"which query, which user, which error?"</td><td>"does a human need to act now?"</td></tr>
+<tr><td>PostgreSQL source</td><td>the <code>pg_stat_*</code> views, polled</td><td>the server log (slow statements, lock waits, checkpoints, connections: Chapter 12)</td><td>rules over metrics and log patterns</td></tr>
+<tr><td>Cost</td><td>cheap</td><td>grows with volume</td><td>the most expensive: attention</td></tr>
+</tbody>
+</table>
+</div>
+<p>PostgreSQL's statistics views are <strong>cumulative counters</strong> since the last reset (or crash). A single reading means little; the useful quantity is the <strong>rate</strong>, the difference between two samples. A collector (a Prometheus exporter, your provider's agent, or a plain script that stores readings) polls every 15 to 60 seconds and stores them, and the dashboard shows the difference.</p>
+
+<h2 class="sec" id="s22-2"><span class="n">22.2</span>A one-page pack</h2>
+<p>Eight queries cover most of what goes wrong. The lab runs all of them against a database with three problems created on purpose.</p>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 22 · Three problems, one pack</p>
+<p><strong>You'll</strong> start a normal read workload (8 <code>pgbench</code> clients), then create: a session that opened a transaction and went idle while holding a row lock, a request stuck behind it, and a table with 200,000 dead rows because autovacuum was switched off for it. Four seconds in, you run the pack. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the script re-enables autovacuum and vacuums the table.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15 (the data from earlier chapters, with <code>pg_stat_statements</code> loaded). The pack, then the script that sets up the problems:</p>
+</div>
+<pre><code>\pset pager off
+\echo '--- 1. connections: how full, and doing what'
+SELECT state, count(*), round(100.0 * count(*) / current_setting('max_connections')::int, 1) AS pct_of_max
+FROM pg_stat_activity WHERE backend_type = 'client backend' GROUP BY state ORDER BY 2 DESC;
+\echo '--- 2. transactions open longest (the ones that hold back vacuum and locks)'
+SELECT pid, state, clock_timestamp() - xact_start AS open_for, left(query, 40) AS last_query
+FROM pg_stat_activity WHERE xact_start IS NOT NULL AND pid &lt;&gt; pg_backend_pid()
+  AND clock_timestamp() - xact_start &gt; interval '2 seconds' ORDER BY xact_start LIMIT 3;
+\echo '--- 3. who is waiting for whom'
+SELECT a.pid AS waiting_pid, pg_blocking_pids(a.pid) AS blocked_by, a.wait_event_type, clock_timestamp() - a.query_start AS waiting_for, left(a.query, 38) AS query
+FROM pg_stat_activity a WHERE cardinality(pg_blocking_pids(a.pid)) &gt; 0;
+\echo '--- 4. the database in numbers (cumulative since stats reset)'
+SELECT datname, xact_commit, xact_rollback, deadlocks, temp_files, pg_size_pretty(temp_bytes) AS temp_bytes,
+       round(100.0 * blks_hit / nullif(blks_hit + blks_read, 0), 2) AS cache_hit_pct
+FROM pg_stat_database WHERE datname = 'stagedoor';
+\echo '--- 5. tables with the most dead rows'
+SELECT relname, n_live_tup, n_dead_tup, round(100.0 * n_dead_tup / nullif(n_live_tup + n_dead_tup, 0), 1) AS dead_pct,
+       coalesce(to_char(last_autovacuum, 'HH24:MI:SS'), 'never') AS last_autovacuum
+FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 3;
+\echo '--- 6. how far from transaction-id wraparound'
+SELECT datname, age(datfrozenxid) AS xid_age,
+       round(100.0 * age(datfrozenxid) / current_setting('autovacuum_freeze_max_age')::int, 1) AS pct_of_freeze_max_age
+FROM pg_database WHERE datname = 'stagedoor';
+\echo '--- 7. replication slots and the archiver'
+SELECT coalesce((SELECT string_agg(slot_name || ' active=' || active || ' retained=' || pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)), '; ') FROM pg_replication_slots), '(no slots)') AS slots;
+SELECT archived_count, failed_count, coalesce(to_char(last_failed_time, 'HH24:MI:SS'), 'never') AS last_failed FROM pg_stat_archiver;
+\echo '--- 8. the queries that cost the most in total'
+SELECT calls, round(total_exec_time::numeric) AS total_ms, round(mean_exec_time::numeric, 3) AS mean_ms, left(regexp_replace(query, '\s+', ' ', 'g'), 50) AS query
+FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = 'stagedoor') AND query NOT LIKE '%pg_stat%' ORDER BY total_exec_time DESC LIMIT 3;</code></pre>
+<pre><code># Create three ordinary problems, then ask the monitoring pack what it sees.
+psql -qc "SELECT pg_stat_statements_reset()" &gt;/dev/null
+# problem 3: a table that took two full rewrites of updates while autovacuum was switched off for it (to keep the demo short)
+psql -qc "ALTER TABLE holds_bloat SET (autovacuum_enabled = false)"
+psql -qc "UPDATE holds_bloat SET note = 'a'; UPDATE holds_bloat SET note = 'b'; ANALYZE holds_bloat"
+pgbench -n -c 8 -T 14 -f lab/ch11_tickets.sql &gt; /dev/null 2&gt;&amp;1 &amp;
+# problem 1: a session that opened a transaction, updated a row and went to lunch
+( printf 'BEGIN;\nUPDATE venues SET capacity = capacity WHERE id = 1;\n\\! sleep 12\nCOMMIT;\n' | psql -q &gt; /dev/null ) &amp;
+sleep 1
+# problem 2: a request that wants the same row and is stuck behind it
+( psql -q -c "UPDATE venues SET capacity = capacity WHERE id = 1" &gt; /dev/null ) &amp;
+sleep 4
+echo "(4 seconds into the problem)"
+psql -X -f lab/ch22_pack.sql
+wait
+psql -qc "ALTER TABLE holds_bloat RESET (autovacuum_enabled)"; psql -qc "VACUUM holds_bloat"</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>(4 seconds into the problem)
+Pager usage is off.
+--- 1. connections: how full, and doing what
+        state        | count | pct_of_max 
+---------------------+-------+------------
+ idle                |     7 |        7.0
+ active              |     3 |        3.0
+ idle in transaction |     1 |        1.0
+(3 rows)
+
+--- 2. transactions open longest (the ones that hold back vacuum and locks)
+ pid  |        state        |    open_for     |                last_query                
+------+---------------------+-----------------+------------------------------------------
+ 8810 | idle in transaction | 00:00:05.015854 | UPDATE venues SET capacity = capacity WH
+ 8823 | active              | 00:00:04.012468 | UPDATE venues SET capacity = capacity WH
+(2 rows)
+
+--- 3. who is waiting for whom
+ waiting_pid | blocked_by | wait_event_type |   waiting_for   |                 query                  
+-------------+------------+-----------------+-----------------+----------------------------------------
+        8823 | {8810}     | Lock            | 00:00:04.013146 | UPDATE venues SET capacity = capacity 
+(1 row)
+
+--- 4. the database in numbers (cumulative since stats reset)
+  datname  | xact_commit | xact_rollback | deadlocks | temp_files | temp_bytes | cache_hit_pct 
+-----------+-------------+---------------+-----------+------------+------------+---------------
+ stagedoor |     1704534 |           119 |         0 |         49 | 1079 MB    |         98.80
+(1 row)
+
+--- 5. tables with the most dead rows
+   relname   | n_live_tup | n_dead_tup | dead_pct | last_autovacuum 
+-------------+------------+------------+----------+-----------------
+ holds_bloat |     100000 |     200000 |     66.7 | never
+ fans        |          0 |          6 |    100.0 | never
+ venues      |          0 |          2 |    100.0 | never
+(3 rows)
+
+--- 6. how far from transaction-id wraparound
+  datname  | xid_age | pct_of_freeze_max_age 
+-----------+---------+-----------------------
+ stagedoor |  192744 |                   0.1
+(1 row)
+
+--- 7. replication slots and the archiver
+   slots    
+------------
+ (no slots)
+(1 row)
+
+ archived_count | failed_count | last_failed 
+----------------+--------------+-------------
+            734 |            0 | never
+(1 row)
+
+--- 8. the queries that cost the most in total
+ calls  | total_ms | mean_ms |                       query                        
+--------+----------+---------+----------------------------------------------------
+ 397730 |     2689 |   0.007 | SELECT id, seat_id FROM tickets WHERE order_id = $
+      2 |      511 | 255.663 | UPDATE holds_bloat SET note = $1
+      1 |       26 |  26.225 | ANALYZE holds_bloat
+(3 rows)</code></pre>
+<ol class="steps">
+<li><strong>Connections (query 1).</strong> 11 sessions of 100 allowed: 7 idle, 3 active and <strong>1 idle in transaction</strong>. The last is the one to look at: a session that does nothing while keeping a transaction open. A plain count would have said 11% full and healthy.</li>
+<li><strong>Open transactions (query 2).</strong> The <code>idle in transaction</code> session had been open for 5 seconds, and the stuck request for 4. In production the interesting rows are the ones open for minutes or hours: they hold back vacuum (Chapter 10) and every lock they hold (Chapter 9). The query uses <code>clock_timestamp()</code> instead of <code>now()</code>, because <code>now()</code> is frozen at the start of <em>your</em> transaction and gave a negative age to a session that began after it in my first attempt.</li>
+<li><strong>Lock waits (query 3).</strong> PID 8823 has waited 4 seconds, <code>Lock</code> wait, blocked by PID 8810: the idle-in-transaction session. Together, queries 2 and 3 are the Chapter 9 diagnosis in 20 lines: who waits, who blocks, and what the blocker last ran.</li>
+<li><strong>Database counters (query 4).</strong> 1.7 million commits, 119 rollbacks, no deadlocks, 49 temporary files totalling 1,079 MB (sorts and hashes that spilled, Chapter 12), and a cache hit ratio of <strong>98.8%</strong>. The next section says why that last number is the least useful on the page.</li>
+<li><strong>Dead rows (query 5).</strong> <code>holds_bloat</code> has 100,000 live rows and <strong>200,000 dead</strong> (66.7%) and has never been autovacuumed: the two updates, with vacuum off. This is the table-level version of Chapter 10's bloat. (The other rows show tiny numbers on small tables and zero live tuples, because that counter is an estimate that autovacuum and <code>ANALYZE</code> refresh. Rank by dead rows <em>and</em> by percentage.)</li>
+<li><strong>Transaction-id age (query 6).</strong> 192,740 transactions old, 0.1% of the freeze limit: plenty of room. This is the number whose alert must never be missed, because at 100% the database stops accepting writes (<a href="#ch24">Chapter 24</a>). It is a slow counter, so one alert at 50% and another at 75% is enough.</li>
+<li><strong>Slots and the archiver (query 7).</strong> No replication slots now, and the archiver has archived 731 segments with <strong>0 failures</strong>. These are the two checks that would have caught Stagedoor's Saturday night: a slot with a growing <code>retained</code> size, and a rising <code>failed_count</code>.</li>
+<li><strong>Top queries by total time (query 8).</strong> The ticket lookup, 388,165 calls at 0.009 ms each, was the biggest consumer of time during the lab, and a single call of the blocked update was 0.7 ms (the figure counts execution after the lock was granted, not the 4 seconds spent waiting, and that is a limit of this view). Chapter 7 uses the same view to choose what to fix.</li>
+</ol>
+
+<h2 class="sec" id="s22-3"><span class="n">22.3</span>What each number cannot tell you</h2>
+<ul>
+<li><strong>Cache hit ratio.</strong> It is the share of block requests found in <code>shared_buffers</code>. 98.8% sounds healthy, and it is nearly useless alone: a cheap index lookup repeated a million times pushes it to 99.9%, and a table scan whose pages are in the operating system's cache counts as a "read" even though it is fast. A <em>drop</em> is worth noticing; a high value proves nothing. Use it as a trend, not a target.</li>
+<li><strong>Averages hide the tail.</strong> <code>mean_exec_time</code> of 0.009 ms says nothing about the one call that took 4 seconds. Look at maximum and standard deviation in <code>pg_stat_statements</code>, and at latency percentiles measured by the application.</li>
+<li><strong>Lock waiting time is not in query time</strong> (query 8 above), so a query blocked for 4 seconds looks fast. Use the lock-wait log (<code>log_lock_waits</code>, Chapter 12) and query 3.</li>
+<li><strong>Counters reset.</strong> A crash, a restart or a call to a reset function sets them to zero. Rate calculations must handle a counter going down.</li>
+<li><strong>Estimates.</strong> <code>n_live_tup</code> and <code>n_dead_tup</code> are estimates. Use <code>pgstattuple</code> (Chapter 10) when you need exact bloat.</li>
+<li><strong>The replica's view differs.</strong> Replication lag in bytes and in seconds (Chapter 15) disagree when the primary is idle: a replica with zero byte lag can show growing time lag only if the clock is measured from the last transaction. Alert on both, with care.</li>
+</ul>
+
+<h2 class="sec" id="s22-4"><span class="n">22.4</span>Alerts worth waking for</h2>
+<p>The Stagedoor story is a lesson about alert quality. An alert that fires often and is ignored is worse than none, because it trains people to ignore the channel. Rules for alerts:</p>
+<ol class="steps">
+<li><strong>Alert on symptoms users feel and on resources about to run out, not on every cause.</strong> "Checkout is slow" or "the disk will be full in four hours" are pages. "CPU is 85%" is a graph.</li>
+<li><strong>Every page needs an action.</strong> If the response to an alert is "wait and see", it is not a page. Write the first step in the alert's text.</li>
+<li><strong>Use time and rate, not instants.</strong> "Disk will fill within 4 hours at the current rate" beats "disk above 90%". "Replication lag above 60 s for 10 minutes" beats "above 10 s".</li>
+<li><strong>Two levels:</strong> a <em>ticket</em> for things to fix in working hours, a <em>page</em> for things that will hurt before then.</li>
+<li><strong>Review every alert</strong> that fired in the last month: did anyone act? If not, change it or delete it.</li>
+</ol>
+<div class="table-wrap">
+<table>
+<caption>Table 22.2 · A starting set of PostgreSQL alerts (conventional starting points: adjust to your numbers)</caption>
+<thead><tr><th>Condition</th><th>Level</th><th>First step</th></tr></thead>
+<tbody>
+<tr><td>The database is unreachable, or the application's error rate is up</td><td>page</td><td>Chapter 24: triage order</td></tr>
+<tr><td>Free disk will run out within hours at the current growth (data or WAL volume)</td><td>page</td><td>check slots (query 7), the archiver, temp files; Chapter 24</td></tr>
+<tr><td>Replication slot retaining more than N GB, or inactive for 15 minutes</td><td>page</td><td>find the consumer; drop an abandoned slot (Chapter 15)</td></tr>
+<tr><td><code>archiver failed_count</code> rising</td><td>page</td><td>fix <code>archive_command</code>; WAL piles up (Chapter 13)</td></tr>
+<tr><td>Replication lag above 60 s for 10 minutes</td><td>ticket (page if it is your failover replica and RPO is tight)</td><td>look at the replica's load and long queries (Chapter 15)</td></tr>
+<tr><td>Connections above 80% of <code>max_connections</code>, or pooler <code>cl_waiting</code> sustained</td><td>page during on-sales, ticket otherwise</td><td>Chapter 11</td></tr>
+<tr><td>Any transaction open more than 5 or 10 minutes, especially <code>idle in transaction</code></td><td>ticket</td><td>find the client; query 2</td></tr>
+<tr><td>A lock wait longer than 30 s</td><td>page if checkout is affected</td><td>query 3; Chapter 9</td></tr>
+<tr><td>Transaction-id age above 50% of the freeze limit</td><td>ticket; page at 75%</td><td>find what blocks vacuum (Chapter 10, 24)</td></tr>
+<tr><td>Autovacuum not run on a large table for days, or dead rows above 30%</td><td>ticket</td><td>Chapter 10</td></tr>
+<tr><td>Backup older than your RPO, or the last restore drill failed</td><td>page</td><td>Chapters 13 and 14</td></tr>
+<tr><td>Deadlocks, rollbacks or temp-file volume rising against the baseline</td><td>ticket</td><td>log lines and <code>pg_stat_statements</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Tools: a <strong>Prometheus <code>postgres_exporter</code></strong> with Grafana and Alertmanager is a common open-source stack, and managed services bring their own (Section 22.6). I did not install or run any of these for this chapter; the pack above is plain SQL against the statistics views and works with any of them as a custom query.</p>
+
+<h2 class="sec" id="s22-5"><span class="n">22.5</span>Logs and the extra views</h2>
+<ul>
+<li><strong>Slow statements:</strong> <code>log_min_duration_statement</code> (Chapter 12) writes a line per slow query with its duration and text. Pair with <code>log_line_prefix</code> that includes the user, database, application and process id so lines can be joined to <code>pg_stat_activity</code>. Ship logs to somewhere searchable.</li>
+<li><strong><code>auto_explain</code></strong> can log the plan of slow statements automatically. I did not run it for this handbook; it is documented and widely used. Set a high threshold and sampling, because it adds overhead.</li>
+<li><strong><code>pg_stat_io</code></strong> (PostgreSQL 16) breaks I/O down by backend type and context. <strong><code>pg_stat_wal</code></strong> shows WAL volume, the number to watch for replication and archive growth. <strong><code>pg_stat_bgwriter</code></strong> carries checkpoint counts up to version 16 (<code>pg_stat_checkpointer</code> in 17).</li>
+<li><strong>Wait events</strong> in <code>pg_stat_activity</code> (<code>wait_event_type</code>, <code>wait_event</code>) tell you what active sessions are waiting for: <code>Lock</code> (query 3), <code>IO</code>, <code>LWLock</code>, <code>Client</code>. Sampling them every second gives a cheap "what is the database doing" profile, which managed services present as a performance dashboard.</li>
+</ul>
+
+<h2 class="sec" id="s22-6"><span class="n">22.6</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>The statistics views are the same, so the pack runs unchanged on every provider (some views and functions that need a superuser are restricted: check <code>pg_stat_statements</code> availability first, Chapter 21). On top of that each provider sells a metrics service and a query-level performance tool: AWS publishes instance metrics to CloudWatch and offers Performance Insights (a wait-event-based dashboard) and enhanced operating-system metrics; Azure and Google have comparable metric services and query-performance views. What they add that you cannot see from SQL: <strong>operating system</strong> metrics (CPU, memory, disk I/O, free storage), network, and the provider's own events (failover, maintenance, backup). What they lack is <em>your</em> definition of healthy, so alert design (Section 22.4) is still yours. Check which metrics are free and which are billed, how long they are kept, and how log files are exposed (some providers charge to store them, and some only let you read recent files). The translation table is in <a href="#appB">Appendix B</a>.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: fewer alerts, better ones</p>
+<p>Rafaela and Tiago go through the six months of pages. Of 211 alerts, 183 were the lag alert, and nobody acted on any of them. They delete it and replace it with two: slot-retained WAL above 20 GB, and lag above 60 seconds for ten minutes, which fired once in the next quarter and was a real problem. They add <em>disk will fill within 4 hours</em>, the archiver failure alert and a backup-age alert. Query 2 becomes a ticket-level alert at ten minutes. The last item is a dashboard for the on-call engineer, one page with the eight numbers of this chapter in the order of the pack, with the response written under each. Tiago's draft runbook entry for the lag alert begins: <em>Check slots first.</em> Nobody sleeps through the next slot problem; the disk never reaches 80%.</p>
+</aside>
+
+<h2 class="sec" id="s22-7"><span class="n">22.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 22.3 · Monitoring mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Alerting on causes, with low thresholds</td><td>alert fatigue; the real page is ignored</td><td>symptoms and "will run out" alerts; review monthly</td></tr>
+<tr><td>Reading cumulative counters as current values</td><td>numbers that never go down, and no sense of a change</td><td>store samples, graph rates</td></tr>
+<tr><td>Trusting the cache hit ratio</td><td>false comfort</td><td>use it as a trend; look at waits and plans</td></tr>
+<tr><td>Averages only</td><td>the slow tail is invisible</td><td>maximum, percentiles from the app, slow-query log</td></tr>
+<tr><td>No alert on the WAL archive, slots and backup age</td><td>a full disk or a missing backup is discovered late</td><td>alert on <code>pg_stat_archiver</code>, slot size and backup age</td></tr>
+<tr><td>No XID-age alert</td><td>the database stops accepting writes with no warning</td><td>ticket at 50%, page at 75%</td></tr>
+<tr><td>Using <code>now()</code> to measure session age inside a transaction</td><td>wrong or negative ages</td><td><code>clock_timestamp()</code></td></tr>
+<tr><td>Dashboards no one has a runbook for</td><td>pretty graphs, slow response</td><td>write the first step under every panel</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum22">
+  <h2 class="sec" id="sum22"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Metrics</strong> show trends, <strong>logs</strong> carry detail, <strong>alerts</strong> interrupt people. The <code>pg_stat_*</code> views are cumulative counters: store samples and graph rates.</li>
+    <li>Eight queries cover most problems: connections by state, open transactions, lock waits, database counters, dead rows, XID age, slots and the archiver, top queries.</li>
+    <li>In the lab the pack found an <strong>idle-in-transaction</strong> session (5 s), the request <strong>blocked by it</strong> (4 s), and a table with <strong>200,000 dead rows</strong> (66.7%), while the cache hit ratio read a reassuring 98.8%.</li>
+    <li>The cache hit ratio, averages, query time (which excludes lock waits) and estimated tuple counts each hide something; know what.</li>
+    <li>Alert on <strong>symptoms and on running out of something</strong>, with a rate and a duration, and a first step in the text. Review alerts monthly and delete the ones nobody acts on.</li>
+    <li>Never miss: disk filling (slots, archiver), backup age, XID age, a database that is down.</li>
+    <li>Providers add OS-level and event metrics and query dashboards; the SQL pack runs unchanged, and the alert design stays yours.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Statistics view</dt><dd>A <code>pg_stat_*</code> system view of cumulative counters and current activity.</dd>
+    <dt>Cache hit ratio</dt><dd>The share of block requests served from <code>shared_buffers</code>.</dd>
+    <dt>Wait event</dt><dd>What an active session is waiting for, shown in <code>pg_stat_activity</code>.</dd>
+    <dt>pg_stat_statements</dt><dd>An extension that keeps per-query call counts and timings.</dd>
+    <dt>Alert fatigue</dt><dd>People ignoring alerts because too many fire without needing action.</dd>
+    <dt>Symptom alert</dt><dd>An alert on what users or the business feel, not on an internal cause.</dd>
+    <dt>XID age</dt><dd>How many transactions old the oldest unfrozen row is; it must stay far below the wraparound limit.</dd>
+    <dt>Exporter</dt><dd>A small program that turns database statistics into metrics a monitoring system can scrape.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>The cache hit ratio reads 99.5% and the site is slow. Is the ratio telling you the database is fine? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>No. The ratio counts requests found in shared buffers; a million cheap lookups keep it high while a bad plan, lock waits or a saturated CPU make the site slow. Look at waits, top queries by total time and the slow-query log.</p></details>
+    </li>
+    <li>
+      <p>Which two queries from the pack would you run first when checkout hangs, and what do you look for? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Lock waits (who waits, who blocks) and open transactions (especially <code>idle in transaction</code> and the oldest one). A blocker that is idle in a transaction is the usual culprit, as in Chapter 9.</p></details>
+    </li>
+    <li>
+      <p>Why does <code>pg_stat_statements</code> make a query that waited 4 seconds for a lock look fast? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It records execution time after the lock was acquired; time waiting for a lock is not included, so the 0.7 ms execution appears in the statistics and the 4-second wait does not. The lock-wait log and <code>pg_blocking_pids</code> show it.</p></details>
+    </li>
+    <li>
+      <p>Replace "replication lag above 10 s" with a better alert and explain the difference. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>"Lag above 60 s for 10 minutes", plus a separate alert on slot-retained WAL above a size. The duration filters batch-job spikes that clear themselves, and the slot alert watches the actual disk risk.</p></details>
+    </li>
+    <li>
+      <p>Why is the transaction-id age alert a slow, two-level alert, and what does a missed one cost? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>The counter grows over days, so a ticket at 50% and a page at 75% leave time to act. Missing it can end with the database refusing writes to avoid wraparound until a long vacuum finishes (Chapter 24).</p></details>
+    </li>
+    <li>
+      <p>Design the on-call dashboard's first row. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Application error rate and latency; connections by state versus the limit; the oldest open transaction and any lock waits; free disk with its projected time to full; and the oldest backup age. Under each, the first diagnostic step.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/monitoring-stats.html">the cumulative statistics system</a> and <a href="https://www.postgresql.org/docs/16/pgstatstatements.html">pg_stat_statements</a>.</li>
+    <li>The documentation of your provider's metrics and query-performance tool, and of <code>postgres_exporter</code> if you run your own stack.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch21">21 · Managed PostgreSQL compared</a></div>
+  <div><span>Next</span><a href="#ch23">23 · Capacity planning and cost</a></div>
+</nav>

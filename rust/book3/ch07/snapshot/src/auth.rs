@@ -1,0 +1,257 @@
+//! Who is calling (chapter 5): staff signed in with a password and holding a session cookie, or a till holding a
+//! token. Passwords are hashed with Argon2id; session and till tokens are random and stored only as SHA-256.
+use std::sync::LazyLock;
+
+use argon2::Argon2;
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
+use axum::extract::FromRequestParts;
+use axum::http::header::AUTHORIZATION;
+use axum::http::request::Parts;
+use axum_extra::extract::cookie::CookieJar;
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+
+use crate::AppState;
+use crate::errors::ApiError;
+
+pub const SESSION_COOKIE: &str = "bo_session";
+
+// ANCHOR: secrets
+/// A password's Argon2id hash, as a PHC string with its own random salt: `$argon2id$v=19$m=…$…`.
+pub fn hash_password(password: &str) -> String {
+    Argon2::default()
+        .hash_password(password.as_bytes())
+        .expect("hashing a password")
+        .to_string()
+}
+
+pub fn password_matches(password: &str, stored: &str) -> bool {
+    PasswordHash::new(stored).is_ok_and(|hash| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), &hash)
+            .is_ok()
+    })
+}
+
+/// A new random token: 32 bytes from the operating system's generator, as 64 hex digits.
+pub fn new_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::fill(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// What the database keeps of a token. A fast hash is right here, unlike for passwords: the token is 256 random
+/// bits, so there's nothing to guess.
+pub fn token_hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+// ANCHOR_END: secrets
+
+// ANCHOR: caller
+/// Staff roles, in increasing power.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Cashier,
+    Manager,
+    Owner,
+}
+
+impl Role {
+    pub fn parse(text: &str) -> Option<Role> {
+        match text {
+            "cashier" => Some(Role::Cashier),
+            "manager" => Some(Role::Manager),
+            "owner" => Some(Role::Owner),
+            _ => None,
+        }
+    }
+}
+
+/// Who made the request. A handler that takes a `Caller` argument can't be reached without one: the extractor
+/// answers 401 first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caller {
+    Staff { username: String, role: Role },
+    Till { name: String },
+}
+
+impl Caller {
+    /// Refuses with 403 unless the caller is staff with at least `role`. Tills only read.
+    pub fn require(&self, role: Role) -> Result<(), ApiError> {
+        match self {
+            Caller::Staff { role: r, .. } if *r >= role => Ok(()),
+            _ => Err(ApiError::Forbidden(
+                format!("this needs a {role:?} or above").to_lowercase(),
+            )),
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Caller, ApiError> {
+        if let Some(token) = parts
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "))
+        {
+            return till(&state.pool, token).await;
+        }
+        match CookieJar::from_headers(&parts.headers).get(SESSION_COOKIE) {
+            Some(cookie) => session(&state.pool, cookie.value()).await,
+            None => Err(ApiError::Unauthorized(
+                "sign in, or send a till token".into(),
+            )),
+        }
+    }
+}
+// ANCHOR_END: caller
+
+async fn till(pool: &PgPool, token: &str) -> Result<Caller, ApiError> {
+    let name = sqlx::query_scalar!(
+        "SELECT till_name FROM till_tokens WHERE token_hash = $1 AND revoked_at IS NULL",
+        token_hash(token)
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::from(crate::db::Failure::Database(e)))?;
+    name.map(|name| Caller::Till { name })
+        .ok_or_else(|| ApiError::Unauthorized("unknown or revoked till token".into()))
+}
+
+async fn session(pool: &PgPool, token: &str) -> Result<Caller, ApiError> {
+    let row = sqlx::query!(
+        "SELECT s.username, s.role FROM sessions JOIN staff s ON s.id = sessions.staff_id
+         WHERE sessions.token_hash = $1 AND sessions.expires_at > now()",
+        token_hash(token)
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::from(crate::db::Failure::Database(e)))?;
+    let row =
+        row.ok_or_else(|| ApiError::Unauthorized("your session has ended: sign in again".into()))?;
+    let role = Role::parse(&row.role).expect("the database only holds known roles");
+    Ok(Caller::Staff {
+        username: row.username,
+        role,
+    })
+}
+
+// ANCHOR: sign_in
+/// Checks a username and password and starts an 8-hour session. Returns the new session's token, for the cookie.
+/// A wrong username and a wrong password get the same answer, so the API doesn't reveal who has an account.
+pub async fn sign_in(pool: &PgPool, username: &str, password: &str) -> Result<String, ApiError> {
+    let staff = sqlx::query!(
+        "SELECT id, password_hash FROM staff WHERE username = $1",
+        username
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::from(crate::db::Failure::Database(e)))?;
+    // With no such user, check against a dummy hash anyway, so both failures take the same time.
+    static DUMMY: LazyLock<String> = LazyLock::new(|| hash_password("no such user"));
+    let stored = staff
+        .as_ref()
+        .map_or(DUMMY.as_str(), |s| s.password_hash.as_str());
+    let matches = password_matches(password, stored);
+    let Some(staff) = staff.filter(|_| matches) else {
+        tracing::warn!(username, "sign-in refused"); // never the password, not even a wrong one
+        return Err(ApiError::Unauthorized("wrong username or password".into()));
+    };
+    tracing::info!(username, "signed in");
+    let token = new_token();
+    sqlx::query!(
+        "INSERT INTO sessions (token_hash, staff_id, expires_at) VALUES ($1, $2, now() + interval '8 hours')",
+        token_hash(&token),
+        staff.id
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| ApiError::from(crate::db::Failure::Database(e)))?;
+    Ok(token)
+}
+// ANCHOR_END: sign_in
+
+pub async fn sign_out(pool: &PgPool, token: &str) -> Result<(), ApiError> {
+    sqlx::query!(
+        "DELETE FROM sessions WHERE token_hash = $1",
+        token_hash(token)
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| ApiError::from(crate::db::Failure::Database(e)))?;
+    Ok(())
+}
+
+// ANCHOR: admin
+/// Adds a staff member (the command line uses this; there's no sign-up page).
+pub async fn add_staff(
+    pool: &PgPool,
+    username: &str,
+    password: &str,
+    role: Role,
+) -> Result<(), sqlx::Error> {
+    let role = format!("{role:?}").to_lowercase();
+    sqlx::query!(
+        "INSERT INTO staff (username, password_hash, role) VALUES ($1, $2, $3)",
+        username,
+        hash_password(password),
+        role
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Creates a till's token and returns it. It's shown once: only its hash is kept.
+pub async fn new_till_token(pool: &PgPool, till_name: &str) -> Result<String, sqlx::Error> {
+    let token = new_token();
+    sqlx::query!(
+        "INSERT INTO till_tokens (token_hash, till_name) VALUES ($1, $2)",
+        token_hash(&token),
+        till_name
+    )
+    .execute(pool)
+    .await?;
+    Ok(token)
+}
+// ANCHOR_END: admin
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ANCHOR: tests
+    #[test]
+    fn passwords_are_salted_and_verified() {
+        let (a, b) = (
+            hash_password("kapetinapay2026"),
+            hash_password("kapetinapay2026"),
+        );
+        assert!(a.starts_with("$argon2id$") && a != b); // a new salt each time
+        assert!(password_matches("kapetinapay2026", &a));
+        assert!(!password_matches("kapetinapay2025", &a));
+        assert!(!password_matches("anything", "not a hash"));
+    }
+
+    #[test]
+    fn roles_are_ordered_and_tills_only_read() {
+        let manager = Caller::Staff {
+            username: "ana".into(),
+            role: Role::Manager,
+        };
+        assert!(manager.require(Role::Cashier).is_ok() && manager.require(Role::Manager).is_ok());
+        assert!(manager.require(Role::Owner).is_err());
+        assert!(
+            Caller::Till {
+                name: "Counter 1".into()
+            }
+            .require(Role::Cashier)
+            .is_err()
+        );
+        assert_eq!(token_hash(&new_token()).len(), 64);
+    }
+    // ANCHOR_END: tests
+}

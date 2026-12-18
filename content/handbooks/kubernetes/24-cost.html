@@ -1,0 +1,395 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 24. Body only. Generated into 24-cost.html by scripts/gen_lab_appendix.py. -->
+<header class="opener">
+  <p class="eyebrow">Part VI · Running it</p>
+  <p class="chno">24</p>
+  <h1>Cost</h1>
+  <p class="promise">On ECS, each service's bill was visible: its tasks, their size, their hours. In a shared cluster the bill arrives as one line for nodes, and nobody's name is on it. This chapter takes it apart: where a cluster's money goes, why requests and not usage decide it, how to pack pods onto fewer and cheaper nodes, and how to show each team its share without starting an argument. It ends with the capacity you pay for on purpose, because the cheapest cluster is the one that falls over during an on-sale.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>List what an EKS cluster costs, and which line dominates.</li>
+      <li>Explain why requests, not usage, decide how many nodes you pay for.</li>
+      <li>Lower the bill with right-sizing, bin-packing, instance choice, Spot and Graviton, and say where each is safe.</li>
+      <li>Split a shared cluster's bill by team, with idle capacity shown honestly.</li>
+      <li>Tell waste from insurance.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch13">Chapter 13</a> (requests and limits) and <a href="#ch15">Chapter 15</a> (Karpenter and headroom), which this chapter puts a price on.</li>
+      <li>Python 3; kind with metrics-server for the cluster steps.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, a cost model and kind, free; EKS variant one Cost Explorer query, $0.01</dd>
+      <dt>Provider</dt><dd>EKS; AKS and GKE compared</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>September 2028 is the first full month with twenty-four services on EKS. On Thursday 5 October Rafaela sends the first cost report for the production cluster to the four team leads: <strong>$861</strong> for the month, of which <strong>$343</strong> is capacity nobody asked for. Inês reads her line twice: the Venues team's services used a quarter of what they reserved. Diogo replies within a minute, asking whether Fans is being charged for checkout's on-sale pods.</p>
+  <p>Sasha replies to everyone, an hour later: “Before anyone shrinks anything: Maré is in eight days.”</p>
+</aside>
+
+<!-- ======================================================== 24.1 -->
+<h2 class="sec" id="s24-1"><span class="n">24.1</span>Where the money goes</h2>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 24.1 · An EKS cluster's bill, by line (eu-west-1, on-demand prices)</caption>
+    <thead><tr><th>Line</th><th>Price</th><th>Typical share</th><th>What drives it</th></tr></thead>
+    <tbody>
+      <tr><td>Control plane</td><td>$0.10 an hour, $73 a month ($0.60 in extended support)</td><td>small, fixed</td><td>one per cluster: a reason not to run many (<a href="#ch23">Chapter 23</a>)</td></tr>
+      <tr><td>Nodes</td><td>per instance-hour: an <code>m5.large</code> is $0.107</td><td>most of it</td><td>how many, what type, on-demand or Spot; decided by pods' <strong>requests</strong></td></tr>
+      <tr><td>Data transfer</td><td>between zones about $0.01 per GB each way; through a NAT gateway about $0.05 per GB plus its hours</td><td>small to surprising</td><td>chatty services in different zones, images pulled through NAT, logs shipped out</td></tr>
+      <tr><td>Load balancers</td><td>hourly plus capacity units</td><td>small</td><td>one per Gateway or Ingress group, not per service, if shared (<a href="#ch10">Chapter 10</a>)</td></tr>
+      <tr><td>Storage</td><td>EBS per GB-month; snapshots</td><td>small</td><td>node root volumes, persistent volumes, forgotten volumes of deleted claims</td></tr>
+      <tr><td>Observability</td><td>logs ingested and stored, metrics</td><td>easy to underestimate</td><td>debug-level logs, audit logs kept forever (<a href="#ch22">Chapter 22</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Nodes are where the effort pays. Data transfer is worth one look: keeping traffic in its zone where possible (topology-aware routing on Services, VPC endpoints for ECR and S3 so image pulls don't cross a NAT gateway) removes a line that grows with traffic. The rest is housekeeping.</p>
+
+<!-- ======================================================== 24.2 -->
+<h2 class="sec" id="s24-2"><span class="n">24.2</span>Requests drive cost</h2>
+
+<p class="lead">The scheduler places pods by their <strong>requests</strong>, and Karpenter buys nodes for pods that don't fit (<a href="#ch15">Chapter 15</a>). Neither looks at what the pods actually use. So the number of nodes, and the bill, follows the sum of requests. A service that requests 500m and uses 60m costs as much as one that uses all 500m; the difference is paid for and wasted.</p>
+
+<figure class="wide" id="fig24-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 236" role="img" aria-labelledby="fig24-1-t fig24-1-d">
+      <title id="fig24-1-t">Stagedoor's September node bill, by what the money bought</title>
+      <desc id="fig24-1-d">A horizontal bar for $787 of node cost, split into three parts. Used, about $153: what the pods' measured usage at the 95th percentile would cost. Requested but unused, about $291: reserved by requests and never used, the part right-sizing recovers. Idle, $343: capacity nobody requested, of which $289 is memory and $54 CPU, because m5 nodes have four gibibytes per vCPU and Stagedoor's services ask for about one. Below the bar, the levers: right-size requests to shrink the middle part; choose node types whose shape fits the requests and let consolidation pack them to shrink the right part. The control plane's $73 is not in the bar.</desc>
+      <rect class="node-accent" x="10" y="40" width="144" height="60" rx="4"/><text class="t-label on-accent" x="20" y="64">used</text><text class="t-small on-accent" x="20" y="84">$153</text>
+      <rect class="node" x="154" y="40" width="274" height="60"/><text class="t-label" x="165" y="64">requested, unused</text><text class="t-small" x="165" y="84">$291</text>
+      <rect class="ext" x="428" y="40" width="322" height="60" rx="4"/><text class="t-label" x="439" y="64">idle: nobody requested it</text><text class="t-small" x="439" y="84">$343 ($289 memory, $54 CPU)</text>
+      <text class="t-small" x="10" y="26">September node cost, $787 (the control plane's $73 is extra)</text>
+      <path class="wire-dash" d="M154 112 V140 M428 112 V140"/>
+      <text class="t-small" x="291" y="160" text-anchor="middle">right-size requests</text><text class="t-small" x="291" y="176" text-anchor="middle">to measured use + headroom</text>
+      <text class="t-small" x="589" y="160" text-anchor="middle">node shapes that fit the requests,</text><text class="t-small" x="589" y="176" text-anchor="middle">consolidation, fewer DaemonSets</text>
+      <text class="t-small" x="82" y="160" text-anchor="middle">cheaper per hour:</text><text class="t-small" x="82" y="176" text-anchor="middle">Spot, Graviton,</text><text class="t-small" x="82" y="192" text-anchor="middle">Savings Plans</text>
+      <text class="t-small" x="380" y="222" text-anchor="middle">bar widths are to scale; the split of cost into CPU and memory follows the rule of Section 24.5</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 24.1</b> Three parts, three different levers. The middle is reservations nobody uses; the right is capacity nobody reserved.</figcaption>
+</figure>
+
+<p><strong>Right-sizing</strong> is setting requests from measurements: a high percentile of real use over a few weeks that include busy days, plus headroom (<a href="#ch13">Chapter 13</a>'s method). Do it with the owning team, not to them, and keep memory requests and limits equal for anything that matters. Tools help: the Vertical Pod Autoscaler in recommendation mode (<code>updateMode: "Off"</code>) suggests requests per container without changing anything; Goldilocks puts those suggestions on a dashboard. Don't let VPA <em>change</em> requests of services that HPA or KEDA scale on CPU: both would react to the same signal.</p>
+
+<p>Two traps. Requests tuned on a quiet month starve the service in a busy one: checkout's numbers come from on-sale days, not from September's averages. And right-sizing without packing saves nothing: pods with smaller requests on the same number of nodes leave the money in the idle column. The nodes have to go too, which is the next section.</p>
+
+<!-- ======================================================== 24.3 -->
+<h2 class="sec" id="s24-3"><span class="n">24.3</span>Bin-packing and consolidation</h2>
+
+<p>Fitting pods onto as few nodes as possible is <span class="term">bin-packing</span>. Three things decide how well a cluster does it:</p>
+<ul>
+  <li><strong>The shape of the nodes.</strong> General-purpose instances (m family) have 4 GiB of memory per vCPU; compute-optimised (c) have 2; memory-optimised (r) have 8. If your pods ask for about 1 GiB per vCPU, as Stagedoor's do, m nodes run out of CPU with most of their memory empty: that's the $289 of idle memory in Figure 24.1. Let Karpenter choose among several families and sizes (a NodePool requirement on <code>karpenter.k8s.aws/instance-category</code> of <code>c</code> and <code>m</code>) and it picks the cheapest that fits the pending pods.</li>
+  <li><strong>Consolidation.</strong> Karpenter's <code>consolidationPolicy: WhenEmptyOrUnderutilized</code> removes nodes whose pods fit elsewhere and replaces nodes with cheaper ones, continuously. It's how capacity bought for an on-sale goes away afterwards. It moves pods, so it runs within the disruption budgets of <a href="#ch16">Chapter 16</a>, set to zero around on-sales.</li>
+  <li><strong>Per-node overhead.</strong> Every node runs DaemonSets (CNI, kube-proxy, log and metrics agents) and reserves memory for the kubelet. On small nodes that overhead is a large share; on very large nodes one failure moves a lot of pods. Medium nodes with a handful of DaemonSets are usually the sweet spot.</li>
+</ul>
+
+<p>What limits packing on purpose: topology spread (<a href="#ch14">Chapter 14</a>) wants pods in every zone, so each zone needs room; PDBs and budgets slow consolidation; and priority classes keep room for critical pods. Those are worth their cost; just know they have one.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">You pay for nodes, nodes are bought for requests, and requests are a promise to keep room free. Make the promises honest, then let the autoscaler buy nodes shaped like them.</p>
+</div>
+
+<!-- ======================================================== 24.4 -->
+<h2 class="sec" id="s24-4"><span class="n">24.4</span>Cheaper hours: Spot, Graviton, commitments</h2>
+
+<p><span class="term">Spot</span> instances are spare EC2 capacity at a large discount, often 60–70%, that AWS can take back with a two-minute warning. Karpenter receives the warning (through an SQS queue of interruption events) and drains the node; the pods are rescheduled elsewhere. That suits work that can be interrupted: batch jobs that checkpoint or are idempotent (<a href="#ch7">Chapter 7</a>), stateless services with spare replicas, CI runners. It doesn't suit the pods an on-sale depends on: losing several at the wrong moment is the incident <a href="#ch16">Chapter 16</a> was about. Allow many instance types and all zones in a Spot NodePool, so one type running short doesn't stop you getting capacity.</p>
+
+<p><strong>Graviton</strong> instances (AWS's Arm processors, m7g, c7g and newer) cost less per hour than comparable x86 instances, AWS says up to 20%, and often run the same work faster. The cost is in the images: every image must be built for <code>arm64</code> too, usually as a multi-architecture image (<code>docker buildx build --platform linux/amd64,linux/arm64</code>), and native dependencies must have Arm builds. Python, Go, Java and Node services usually move without code changes. Start with batch, where a slow day costs nothing, and let Karpenter choose either architecture once every image is multi-arch.</p>
+
+<p><strong>Commitments</strong> are the last step, not the first: a Compute Savings Plan trades a one- or three-year commitment of dollars per hour for a lower price on EC2 (any family, any region, Graviton included) and Fargate. Commit to the steady baseline you're sure of <em>after</em> right-sizing and packing, never to today's waste.</p>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: the discount isn't the saving</p>
+  <p>A 70% Spot discount on a node that's half empty, or a Savings Plan bought for nine nodes when six would do, saves less than the right-sizing nobody did. Order matters: right-size, pack, then buy cheaper hours for what's left.</p>
+</div>
+
+<!-- ======================================================== 24.5 -->
+<h2 class="sec" id="s24-5"><span class="n">24.5</span>Showing each team its bill</h2>
+
+<p>Teams change what they can see. <span class="term">Showback</span> reports each team's share; <span class="term">chargeback</span> moves the money between budgets. Start with showback: it changes behaviour without the arguments that come with an invoice. Either way, the report needs rules people can check:</p>
+<ul>
+  <li><strong>A unit price.</strong> Split each node's price between its CPU and its memory, then charge each pod for what it requests. The lab uses the simplest rule, half and half; tools such as OpenCost derive the split from instance prices. A rule anyone can check beats a precise one nobody understands.</li>
+  <li><strong>Requests, or the larger of requests and use.</strong> Charging requests rewards honest requests; charging use alone rewards over-requesting.</li>
+  <li><strong>Shared costs shown separately:</strong> the control plane, add-ons, the gateway, and idle capacity. Spreading them across teams in proportion to their share is fair; hiding them makes the team lines look cheaper than the cluster is.</li>
+  <li><strong>Ownership from labels.</strong> Namespaces per team (<a href="#ch17">Chapter 17</a>) and a required <code>team</code> label (<a href="#ch19">Chapter 19</a>) mean every pod has an owner.</li>
+</ul>
+
+<p>On EKS, <strong>split cost allocation data</strong> adds per-pod costs (from requests and usage) to AWS's Cost and Usage Report, by namespace and by Kubernetes labels you choose. OpenCost (open source, in the CNCF) and Kubecost run in the cluster and show the same on a dashboard, with idle capacity as its own line.</p>
+
+<aside class="side"><b>Idle on purpose</b>Some unrequested capacity is insurance: placeholder pods holding headroom for a sudden on-sale (<a href="#ch15">Chapter 15</a>), the spare that lets a zone fail (<a href="#ch25">Chapter 25</a>), the pre-scale before a known event. Put it in the report under its own name, with an owner and a price, so the next cost review cuts the waste and keeps the insurance.</aside>
+
+<div class="box box-provider">
+  <p class="label">On AKS and GKE</p>
+  <p>The levers are the same; the names differ. AKS: Spot node pools, Arm-based VM sizes (Cobalt and Ampere), the cluster autoscaler or node auto-provisioning (built on Karpenter), and AKS cost analysis, which splits the bill by namespace. GKE: Spot VMs, Arm (Tau T2A and Axion) nodes, node auto-provisioning, GKE cost allocation by namespace and label in the billing export, and <strong>Autopilot</strong>, which bills pod requests directly instead of nodes, so there's no idle node capacity to pay for, at a higher price per unit. On AKS the control plane is free on the Free tier and paid on Standard; GKE charges a cluster fee similar to EKS's.</p>
+</div>
+
+<!-- ======================================================== 24.6 -->
+<h2 class="sec" id="s24-6"><span class="n">24.6</span>Lab: a month's bill, taken apart</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 24 · Split, right-size, re-price</p>
+  <p><strong>You'll</strong> split a month of Stagedoor's production cluster by team with a small model, see where the idle money is, and measure what right-sizing and Graviton would change; then compare requests with usage on your own cluster. <strong>You need</strong> Python 3 and <code>costcalc.py</code> from the lab folder; kind with metrics-server for steps 3–4. <strong>Cost:</strong> nothing; $0.01 on EKS.</p>
+  <p><strong>What was run for this book:</strong> steps 1–2, outputs as printed. Steps 3–4 and the EKS variant are <strong>written, not run</strong> (<a href="#appC">Appendix C</a>).</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The model.</strong> Stagedoor's production workloads with their requests and measured use, the nodes Karpenter ran, and the half-and-half pricing rule:
+<p class="code-title"><span>costcalc.py</span><span>Python 3.8+</span></p>
+<pre><code><span class="c"># costcalc.py · Chapter 24: a month of one production cluster, split by team from requests, with idle capacity</span>
+<span class="c"># on its own line; then what right-sizing and Graviton would change.</span>
+<span class="c"># Usage: python3 costcalc.py      Prices: eu-west-1 on-demand, Linux. SPOT and GRAVITON are assumptions: check yours.</span>
+import math
+
+HOURS = 730                                    <span class="c"># hours in an average month</span>
+NODE = dict(type="m5.large", price=0.107, cpu=1.93, mem=7.1)  <span class="c"># $/hour; allocatable vCPU and GiB after system reserve</span>
+CONTROL_PLANE = 0.10                           <span class="c"># $/hour, a version in standard support</span>
+SPOT = 0.35                                    <span class="c"># assumed Spot price as a share of on-demand (it varies by type and zone)</span>
+GRAVITON = 0.80                                <span class="c"># assumed price of a comparable Graviton node as a share of m5</span>
+PER_CPU = NODE["price"] / 2 / NODE["cpu"]      <span class="c"># the rule: half of a node's price for its CPU, half for its memory</span>
+PER_GIB = NODE["price"] / 2 / NODE["mem"]
+
+<span class="c"># team, workload, pods, request (vCPU, GiB), p95 use (vCPU, GiB), hours a month the pods run</span>
+WORKLOADS = [
+    ("checkout", "checkout",          6, 0.50, 0.50, 0.18, 0.30, HOURS),
+    ("checkout", "waitingroom",       3, 0.25, 0.25, 0.06, 0.12, HOURS),
+    ("checkout", "on-sale pre-scale", 34, 0.50, 0.50, 0.20, 0.30, 40),   <span class="c"># KEDA's extra pods around on-sales</span>
+    ("fans",     "app-api",           4, 0.50, 0.50, 0.12, 0.26, HOURS),
+    ("fans",     "web",               3, 0.25, 0.38, 0.07, 0.20, HOURS),
+    ("fans",     "events",            3, 0.25, 0.25, 0.05, 0.14, HOURS),
+    ("fans",     "accounts",          2, 0.25, 0.25, 0.04, 0.15, HOURS),
+    ("fans",     "notifications",     2, 0.25, 0.25, 0.02, 0.09, HOURS),
+    ("venues",   "venue-tools",       2, 0.50, 0.50, 0.06, 0.20, HOURS),
+    ("venues",   "posters",           2, 0.25, 0.25, 0.03, 0.11, HOURS),
+    ("venues",   "payouts (batch)",   1, 1.00, 0.75, 0.70, 0.60, 62),    <span class="c"># batch runs on Spot nodes (Ch. 14)</span>
+    ("venues",   "reports (batch)",   4, 1.00, 2.00, 0.80, 1.40, 90),
+    ("door",     "scan-api",          3, 0.50, 0.50, 0.09, 0.22, HOURS),
+    ("door",     "door-sync",         2, 0.25, 0.25, 0.02, 0.08, HOURS),
+    ("platform", "gateway proxies",   3, 0.50, 0.50, 0.15, 0.20, HOURS),
+    ("platform", "add-ons",           1, 2.40, 4.20, 1.10, 2.60, HOURS),  <span class="c"># Argo CD, Kyverno, KEDA, Karpenter, ESO, DNS...</span>
+]
+EXTRA_NODE_HOURS = 700    <span class="c"># on-demand nodes Karpenter added around on-sales, including the time to scale back down</span>
+SPOT_NODE_HOURS = 260     <span class="c"># Spot nodes Karpenter started for batch</span>
+
+
+def cost(cpu, mem, hours):
+    return (cpu * PER_CPU + mem * PER_GIB) * hours
+
+
+def show(title, rows, steady_nodes, node_price=1.0):
+    teams, req_cpu, req_mem = {}, 0.0, 0.0
+    for team, name, pods, rc, rm, uc, um, hours in rows:
+        price = (SPOT if "batch" in name else 1.0) * node_price
+        t = teams.setdefault(team, [0.0, 0.0])
+        t[0] += cost(rc, rm, hours) * pods * price
+        t[1] += cost(uc, um, hours) * pods * price
+        req_cpu += rc * pods * hours * PER_CPU * price
+        req_mem += rm * pods * hours * PER_GIB * price
+    on_demand_hours = steady_nodes * HOURS + EXTRA_NODE_HOURS
+    nodes = (on_demand_hours + SPOT_NODE_HOURS * SPOT) * NODE["price"] * node_price
+    capacity_half = nodes / 2                           <span class="c"># half the node money buys CPU, half memory</span>
+    control = CONTROL_PLANE * HOURS
+    print(f"\n{title}\n{'team':&lt;10}{'requested':&gt;10}{'used (p95)':&gt;12}{'unused':&gt;8}")
+    for team, (r, u) in teams.items():
+        print(f"{team:&lt;10}{'$' + format(r, '.0f'):&gt;10}{'$' + format(u, '.0f'):&gt;12}{'$' + format(r - u, '.0f'):&gt;8}")
+    print(f"{'idle':&lt;10}{'$' + format(nodes - req_cpu - req_mem, '.0f'):&gt;10}   nobody requested it: "
+          f"CPU ${capacity_half - req_cpu:.0f}, memory ${capacity_half - req_mem:.0f}")
+    print(f"{'control':&lt;10}{'$' + format(control, '.0f'):&gt;10}   EKS control plane")
+    print(f"{'total':&lt;10}{'$' + format(nodes + control, '.0f'):&gt;10}   {steady_nodes} nodes all month + "
+          f"{EXTRA_NODE_HOURS} on-demand and {SPOT_NODE_HOURS} Spot node-hours")
+    return nodes + control
+
+
+def rightsized(rows):  <span class="c"># request = p95 use + 30%, at least 0.05 vCPU and 0.0625 GiB; batch and add-ons unchanged</span>
+    out = []
+    for team, name, pods, rc, rm, uc, um, hours in rows:
+        if "batch" in name or team == "platform":
+            out.append((team, name, pods, rc, rm, uc, um, hours))
+        else:
+            out.append((team, name, pods, max(0.05, round(uc * 1.3, 2)), max(0.0625, round(um * 1.3, 2)), uc, um, hours))
+    return out
+
+
+before = show("September, as billed", WORKLOADS, 9)
+small = rightsized(WORKLOADS)
+steady_cpu = sum(w[2] * w[3] for w in small if w[7] == HOURS)   <span class="c"># pods that run all month</span>
+steady_mem = sum(w[2] * w[4] for w in small if w[7] == HOURS)
+nodes_needed = max(math.ceil(steady_cpu / (NODE["cpu"] * 0.8)), math.ceil(steady_mem / (NODE["mem"] * 0.8)), 3)
+nodes_needed += -nodes_needed % 3                               <span class="c"># the same number of nodes in each zone</span>
+print(f"\nRight-sized steady requests: {steady_cpu:.1f} vCPU, {steady_mem:.1f} GiB -&gt; {nodes_needed} nodes at 80% packing")
+after = show("Right-sized", small, nodes_needed)
+grav = show("Right-sized, on Graviton", small, nodes_needed, node_price=GRAVITON)
+print(f"\nmonth: ${before:.0f} -&gt; ${after:.0f} -&gt; ${grav:.0f}  ({1 - grav / before:.0%} less)")</code></pre>
+  The two assumptions at the top, Spot at 35% of on-demand and Graviton at 80% of m5, are typical, not quoted prices: change them to what your account actually pays.</li>
+  <li><strong>Run it.</strong>
+<pre><code>python3 costcalc.py</code></pre>
+<pre><code>September, as billed
+team       requested  used (p95)  unused
+checkout        $120         $48     $72
+fans            $118         $33     $85
+venues           $45         $12     $33
+door             $51         $11     $41
+platform        $110         $49     $61
+idle            $343   nobody requested it: CPU $54, memory $289
+control          $73   EKS control plane
+total           $861   9 nodes all month + 700 on-demand and 260 Spot node-hours
+
+Right-sized steady requests: 7.6 vCPU, 13.7 GiB -&gt; 6 nodes at 80% packing
+
+Right-sized
+team       requested  used (p95)  unused
+checkout         $62         $48     $14
+fans             $45         $33     $12
+venues           $16         $12      $4
+door             $15         $11      $4
+platform        $110         $49     $61
+idle            $305   nobody requested it: CPU $110, memory $195
+control          $73   EKS control plane
+total           $626   6 nodes all month + 700 on-demand and 260 Spot node-hours
+
+Right-sized, on Graviton
+team       requested  used (p95)  unused
+checkout         $50         $38     $11
+fans             $36         $27      $9
+venues           $13          $9      $3
+door             $12          $9      $4
+platform         $88         $39     $49
+idle            $244   nobody requested it: CPU $88, memory $156
+control          $73   EKS control plane
+total           $516   6 nodes all month + 700 on-demand and 260 Spot node-hours
+
+month: $861 -&gt; $626 -&gt; $516  (40% less)</code></pre>
+  Read it in three passes. <em>Unused</em>: every product team reserved two to four times what it used, which right-sizing turns into three fewer nodes and $235 a month. <em>Idle</em>: the biggest line in every version, and mostly memory: <code>m5</code> nodes carry 4 GiB per vCPU and these services want about 1, so memory sits empty whatever the requests; a node shape closer to the pods' (stretch goal 1) attacks that line. <em>Platform</em> doesn't shrink, because the model leaves the add-ons alone: the platform group's own right-sizing is its job, and the report should show it. Note also what the model can't see: the on-sale pre-scale is 40 hours a month of 34 extra pods, charged to checkout; whether that's checkout's cost or everyone's is a decision for the report's rules, not for arithmetic.</li>
+  <li><strong>Requests against use, on your cluster.</strong> With metrics-server installed (<a href="#ch15">Chapter 15</a>'s lab), run something that asks for far more than it uses:
+<pre><code>kubectl create namespace cost
+kubectl -n cost create deployment idle --image=registry.k8s.io/pause:3.10 --replicas=3
+kubectl -n cost set resources deployment idle --requests=cpu=300m,memory=256Mi
+sleep 60
+kubectl -n cost top pods
+kubectl describe nodes | grep -A8 "Allocated resources"</code></pre>
+  Expect <code>top</code> to show each pod at about 0–1m of CPU and under 1 MiB of memory, and each node's <em>Allocated resources</em> to include the 300m per pod: the scheduler has set aside 900m for pods that use almost nothing.</li>
+  <li><strong>The same, per namespace.</strong> Sum requests by namespace, the first column of a cost report:
+<pre><code>kubectl get pods -A -o json | python3 -c '
+import json, sys, collections
+cpu = collections.Counter()
+for p in json.load(sys.stdin)["items"]:
+    for c in p["spec"]["containers"]:
+        r = c.get("resources", {}).get("requests", {}).get("cpu", "0")
+        cpu[p["metadata"]["namespace"]] += float(r[:-1]) / 1000 if r.endswith("m") else float(r)
+for ns, v in cpu.most_common(): print(f"{ns:&lt;20} {v:5.2f} vCPU requested")'
+kubectl delete namespace cost</code></pre>
+  Expect <code>cost</code> near the top with 0.90, and <code>kube-system</code>'s requests from the control-plane pods and DNS: on a managed cluster, the control plane's share is in the fee instead.</li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS (written, not yet run)</p>
+  <p>Repeat steps 3–4 on the sitting's cluster (metrics-server as an EKS add-on, <a href="#ch13">Chapter 13</a>'s EKS box): scale the deployment up until replicas go Pending (around ten, on two <code>t3.medium</code> nodes): nodes full of reservations, almost no use. Then ask Cost Explorer what this book's EKS track has cost you this month, by service:</p>
+<pre><code>aws ce get-cost-and-usage --region us-east-1 \
+  --time-period Start=$(date +%Y-%m-01),End=$(date -d tomorrow +%Y-%m-%d) \
+  --granularity MONTHLY --metrics UnblendedCost \
+  --group-by Type=DIMENSION,Key=SERVICE \
+  --query 'ResultsByTime[0].Groups[].[Keys[0],Metrics.UnblendedCost.Amount]' --output text</code></pre>
+  <p>Expect lines for Amazon Elastic Kubernetes Service, Amazon Elastic Compute Cloud and EC2-Other (volumes, public IPv4 addresses), a few dollars at most in total, with figures up to a day old. Each Cost Explorer API request costs $0.01. (On macOS, replace <code>date -d tomorrow</code> with <code>date -v+1d</code>.) Keep the cluster for <a href="#ch25">Chapter 25</a>.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Add a compute-optimised node type to <code>costcalc.py</code> (a <code>c5.large</code> is $0.096 an hour for 2 vCPU and 4 GiB) and price the right-sized cluster on it: what happens to the memory line? (2) Change the rules so idle and platform costs are spread over the teams in proportion to their requests, and compare each team's line with the version that shows them separately: which report would you rather receive? (3) Install the Vertical Pod Autoscaler with <code>updateMode: "Off"</code> on kind and read its recommendation for step 3's deployment.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: after Maré, and not before</p>
+  <p>Sasha was right, and nobody argued: the freeze started the next day. What changed before Maré was only the report. The team leads agreed its rules on Friday 6 October: charge requests; show the control plane, add-ons and idle capacity as shared lines; put on-sale pre-scaling and the zone-loss spare (<a href="#ch25">Chapter 25</a>) under <em>insurance</em>, owned by the platform group and paid for by everyone, because every team sells through checkout. Diogo got his answer: no.</p>
+  <p>The changes went on the plan for the weeks after the on-sale: right-sizing with each team from October's measurements, on-sale days included; Karpenter's NodePool opened to c and m families; multi-arch images in the pipeline, then batch on Graviton Spot nodes, then everything once each image builds for both; a Savings Plan for the baseline in January, after three months at the new size. Inês asked for her team's right-sizing first. The report goes out on the fifth of every month.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s24-7"><span class="n">24.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 24.2 · Cost symptoms, first questions, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First question</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Requests lowered, bill unchanged</td><td>did the node count drop?</td><td>consolidation off or blocked (budgets, PDBs, pods without controllers, <code>do-not-disrupt</code> annotations)</td></tr>
+      <tr><td>Nodes mostly empty of memory, or of CPU</td><td>what's the pods' memory-per-vCPU ratio, and the nodes'?</td><td>a single instance family that doesn't match the workload; allow several</td></tr>
+      <tr><td>Data transfer line growing with traffic</td><td>which flows cross zones or a NAT gateway?</td><td>service-to-service traffic across zones, image pulls without VPC endpoints</td></tr>
+      <tr><td>Service slow after right-sizing</td><td>was it throttled or OOMKilled, and when were the numbers measured?</td><td>requests from a quiet period; measure across busy days</td></tr>
+      <tr><td>Spot batch jobs never finish</td><td>how often are their nodes interrupted?</td><td>too few instance types in the NodePool, or jobs that restart from zero; diversify and checkpoint</td></tr>
+      <tr><td>Teams dispute the report</td><td>can they reproduce their line?</td><td>an allocation rule nobody can check; publish the rule and the inputs</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum24">
+  <h2 class="sec" id="sum24"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Nodes are most of a cluster's bill; the control plane is small and fixed; data transfer and logs are worth one look.</li>
+    <li>Requests, not usage, decide how many nodes you buy. Right-size from measurements that include busy days, then make sure the nodes actually go.</li>
+    <li>Pack better with node shapes that fit the pods, Karpenter consolidation and few DaemonSets.</li>
+    <li>Buy cheaper hours last: Spot for interruptible work, Graviton once images are multi-arch, Savings Plans for the right-sized baseline.</li>
+    <li>Show each team its share with rules they can check, idle and shared costs on their own lines, and insurance named as insurance.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Right-sizing</dt><dd>Setting a workload's requests from measured use plus headroom, rather than from guesses or defaults.</dd>
+    <dt>Bin-packing</dt><dd>Placing pods so that they fill as few nodes as possible.</dd>
+    <dt>Spot instance</dt><dd>Spare EC2 capacity at a large discount that AWS can reclaim with a two-minute warning.</dd>
+    <dt>Graviton</dt><dd>AWS's Arm-based processors, offered as instance types that cost less per hour than comparable x86 types.</dd>
+    <dt>Showback</dt><dd>Reporting each team's share of shared costs without moving money; chargeback bills it to their budgets.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does a pod that requests 1 vCPU and uses 0.1 cost as much as one that uses the full vCPU? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Because the scheduler reserves the request on a node and the autoscaler buys nodes for pods' requests, not their use. The reserved 0.9 vCPU can't be given to another pod's request, so it's paid for whether or not it's used.</p></details>
+    </li>
+    <li>
+      <p>Explain why Stagedoor's idle capacity is mostly memory. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The nodes are <code>m5</code>, with 4 GiB per vCPU, while the services request about 1 GiB per vCPU. Nodes fill up on CPU requests first, leaving most of their memory unrequested. Choosing node types closer to the pods' ratio (compute-optimised c family) or letting Karpenter choose among families reduces the idle memory.</p></details>
+    </li>
+    <li>
+      <p>A team wants its stateless API on Spot to save money. What do you check before agreeing? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>That it has several replicas spread over zones and nodes, handles SIGTERM and drains within the two-minute notice, has a PDB, isn't on the critical path of an on-sale (or has on-demand capacity for its minimum), and that the Spot NodePool allows many instance types and zones. A mixed approach also works: on-demand for the minimum replicas, Spot for the rest.</p></details>
+    </li>
+    <li>
+      <p>After a right-sizing exercise, requests fell by 40% but the next month's bill fell by 3%. What happened? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The nodes didn't go: the pods take less room but are spread over the same nodes. Check whether consolidation is enabled and what blocks it: disruption budgets set to zero, PDBs that allow no eviction, pods without a controller, <code>karpenter.sh/do-not-disrupt</code> annotations, or a node group with a fixed size outside Karpenter. The money is now in the idle line.</p></details>
+    </li>
+    <li>
+      <p>Design the rules for Stagedoor's monthly cost report. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Unit prices from each node's price split between CPU and memory; each team charged for its pods' requests (or the larger of requests and use), by the <code>team</code> label; shared lines for the control plane, add-ons, gateway and idle capacity, spread in proportion or shown separately; an insurance line for pre-scaling, headroom and the zone-loss spare, owned by the platform group; data transfer and storage by tag where possible. Published with its inputs, sent monthly, with each team's unused requests highlighted as the thing it can change.</p></details>
+    </li>
+    <li>
+      <p>Compare Spot, Graviton and a Savings Plan as ways to lower the node bill. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Spot gives the biggest discount but can be reclaimed with two minutes' notice, so it fits interruptible work only. Graviton lowers the hourly price permanently with no interruption risk, but needs multi-arch images and Arm-compatible dependencies. A Savings Plan lowers the price of steady usage in exchange for a commitment, with no technical change, but locks in spending, so it comes after right-sizing. They combine: Spot or Graviton nodes for batch, Graviton on-demand for services, a Savings Plan over the baseline.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Amazon EKS best practices: <a href="https://docs.aws.amazon.com/eks/latest/best-practices/cost-opt.html">Cost optimisation</a>.</li>
+    <li><a href="https://www.opencost.io/">OpenCost</a>, and AWS's <a href="https://docs.aws.amazon.com/cur/latest/userguide/split-cost-allocation-data.html">split cost allocation data</a> for EKS.</li>
+    <li>Karpenter: <a href="https://karpenter.sh/docs/concepts/nodepools/">NodePools</a> (requirements, Spot and consolidation).</li>
+    <li>The FinOps Foundation's <a href="https://www.finops.org/framework/">FinOps framework</a>, for the organisational side.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch25">25 · Capstone: Maré Festival's on-sale end to end</a></div>
+</nav>

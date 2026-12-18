@@ -1,0 +1,174 @@
+//! The back office's database layer (chapter 3): Postgres through sqlx, with every query checked against the real
+//! schema when the crate compiles (the `query!` macros), or against the saved checks in `.sqlx/` offline.
+use pos_core::Money;
+use sqlx::PgPool;
+
+use crate::catalogue::{Product, Refused, SAMPLE, ValidProduct, api_amount, parse_price};
+
+/// A database call either refuses (the request was wrong) or fails (the database was).
+#[derive(Debug)]
+pub enum Failure {
+    Refused(Refused),
+    Database(sqlx::Error),
+}
+
+impl From<sqlx::Error> for Failure {
+    fn from(error: sqlx::Error) -> Failure {
+        Failure::Database(error)
+    }
+}
+
+impl From<Refused> for Failure {
+    fn from(refused: Refused) -> Failure {
+        Failure::Refused(refused)
+    }
+}
+
+fn product(barcode: String, name: String, price_centavos: i64, vat: String) -> Product {
+    let vat = vat.chars().next().unwrap_or('?');
+    Product {
+        barcode,
+        name,
+        price: api_amount(Money::centavos(price_centavos)),
+        vat,
+    }
+}
+
+// ANCHOR: list
+/// Escapes `%`, `_` and `\` so a search for "50%" means fifty percent, not "50 followed by anything".
+fn like_pattern(search: &str) -> String {
+    let escaped = search
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+/// Products whose name contains `search` (any case), in barcode order, one page at a time.
+pub async fn list(
+    pool: &PgPool,
+    search: Option<&str>,
+    page: i64,
+    per_page: i64,
+) -> Result<Vec<Product>, Failure> {
+    let pattern = search.map(like_pattern);
+    let rows = sqlx::query!(
+        r#"SELECT barcode, name, price_centavos, vat
+           FROM products
+           WHERE $1::text IS NULL OR name ILIKE $1
+           ORDER BY barcode
+           LIMIT $2 OFFSET $3"#,
+        pattern,
+        per_page,
+        (page.max(1) - 1) * per_page,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| product(r.barcode, r.name, r.price_centavos, r.vat))
+        .collect())
+}
+// ANCHOR_END: list
+
+pub async fn get(pool: &PgPool, barcode: &str) -> Result<Option<Product>, Failure> {
+    let row = sqlx::query!(
+        "SELECT barcode, name, price_centavos, vat FROM products WHERE barcode = $1",
+        barcode
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| product(r.barcode, r.name, r.price_centavos, r.vat)))
+}
+
+// ANCHOR: insert
+/// Adds a checked product. Uniqueness is the database's job: two clients adding the same barcode at once can't
+/// both succeed, which a "look first, then insert" check in Rust couldn't promise.
+pub async fn insert(pool: &PgPool, p: ValidProduct) -> Result<Product, Failure> {
+    let inserted = sqlx::query!(
+        r#"INSERT INTO products (barcode, name, price_centavos, vat) VALUES ($1, $2, $3, $4)
+           RETURNING barcode, name, price_centavos, vat"#,
+        p.barcode,
+        p.name,
+        p.price.as_centavos(),
+        p.vat.to_string(),
+    )
+    .fetch_one(pool)
+    .await;
+    match inserted {
+        Ok(r) => Ok(product(r.barcode, r.name, r.price_centavos, r.vat)),
+        Err(e)
+            if e.as_database_error()
+                .is_some_and(|d| d.is_unique_violation()) =>
+        {
+            Err(Refused::AlreadyExists(p.barcode).into())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+// ANCHOR_END: insert
+
+// ANCHOR: set_price
+/// Changes a price and records the change, in one transaction: both happen, or neither does.
+pub async fn set_price(pool: &PgPool, barcode: &str, price: &str) -> Result<Product, Failure> {
+    let price = parse_price(price).map_err(|e| Refused::Invalid(vec![e]))?;
+    let mut tx = pool.begin().await?;
+    // FOR UPDATE locks the row until commit, so two changes to one price can't interleave.
+    let old = sqlx::query_scalar!(
+        "SELECT price_centavos FROM products WHERE barcode = $1 FOR UPDATE",
+        barcode
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Refused::NoSuchProduct(barcode.to_string()))?;
+    let r = sqlx::query!(
+        r#"UPDATE products SET price_centavos = $2 WHERE barcode = $1
+           RETURNING barcode, name, price_centavos, vat"#,
+        barcode,
+        price.as_centavos(),
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO price_changes (barcode, old_centavos, new_centavos) VALUES ($1, $2, $3)",
+        barcode,
+        old,
+        price.as_centavos(),
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?; // dropped without commit (an error above), the transaction rolls back
+    Ok(product(r.barcode, r.name, r.price_centavos, r.vat))
+}
+// ANCHOR_END: set_price
+
+// ANCHOR: open
+/// Connects, runs the migrations that haven't run yet, and fills an empty catalogue with the sample products.
+pub async fn open(url: &str) -> Result<PgPool, sqlx::Error> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(10)
+        .connect(url)
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    let mut tx = pool.begin().await?;
+    let count = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM products"#)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count == 0 {
+        for (barcode, name, price, vat) in SAMPLE {
+            let price = Money::parse(price).expect("sample prices are valid");
+            sqlx::query!(
+                "INSERT INTO products (barcode, name, price_centavos, vat) VALUES ($1, $2, $3, $4)",
+                barcode,
+                name,
+                price.as_centavos(),
+                vat.to_string(),
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(pool)
+}
+// ANCHOR_END: open

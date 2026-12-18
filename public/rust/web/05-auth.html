@@ -1,0 +1,594 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Sign-in, sessions and tokens · Rust on the Web</title>
+<meta name="description" content="Staff accounts with hashed passwords, sessions for the web app, tokens for the tills, and roles.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 3</a> · <a href="index.html">Rust on the Web</a></span><span>Part I · Chapter 5</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part I · The server</p>
+  <p class="chno">5</p>
+  <h1>Sign-in, sessions and tokens</h1>
+  <p class="promise">Until now anyone who could reach the back office could change a price. This chapter adds the people and machines allowed to use it. Staff sign in with a password, stored only as an Argon2id hash, and get a session cookie for the web app. Each till gets a long-lived token, stored only as a SHA-256 hash and revocable. Roles decide who may change what: cashiers and tills read the catalogue, managers and the owner change it. One extractor, <code>Caller</code>, enforces it all, so a handler can't forget.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Hash and verify passwords with Argon2id, and say why tokens need a different hash.</li><li>Start sessions with secure cookies, and end them.</li><li>Issue bearer tokens to machines and revoke them.</li><li>Write an extractor that authenticates every request that names it.</li><li>Authorise by role, and explain how the cookie settings limit cross-site attacks.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="04-errors.html">Chapter 4</a>. Book 2's <a href="../desktop/08-security.html">chapter 8</a> (the threat model idea) helps.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>50 minutes: staff, sessions and till tokens</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch05/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Security code is easy to get subtly wrong</p>
+<p>This chapter uses well-reviewed crates for the cryptography and explains each choice, but it's a teaching implementation. Before running a service like this on the internet, add what's listed in Section 5.6 and have someone experienced review it.</p>
+</div>
+
+<p class="lead">The back office has two kinds of callers. People use it from a browser: the owner checking reports, a manager changing prices, a cashier looking up a product. Machines use it without anyone typing: the tills, fetching the catalogue and, in Book 4, sending their sales. People sign in; machines carry a credential they were given once.</p>
+
+<h2 class="sec" id="s5-1"><span class="n">5.1</span>Who may do what</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 5.1 · The back office's callers</caption>
+<thead><tr><th>Caller</th><th>Proves itself with</th><th>May</th></tr></thead>
+<tbody>
+<tr><td>Cashier</td><td>password, then a session cookie</td><td>read the catalogue</td></tr>
+<tr><td>Manager</td><td>password, then a session cookie</td><td>also add products and change prices</td></tr>
+<tr><td>Owner</td><td>password, then a session cookie</td><td>everything (later: staff, the books)</td></tr>
+<tr><td>Till</td><td>a bearer token in each request</td><td>read the catalogue (Book 4: send sales)</td></tr>
+</tbody>
+</table>
+</div>
+<p>The schema stores exactly what's needed to check each credential, and nothing that would let a stolen copy of the database be used to sign in:</p>
+<p class="code-title"><span>crates/back-office/migrations/0002_staff.sql</span><span>from the repository</span></p>
+<pre><code>-- Book 3, chapter 5 · who may use the back office: staff with passwords, and tills with tokens.
+CREATE TABLE staff (
+    id            BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    username      TEXT        NOT NULL UNIQUE CHECK (username ~ &#x27;^[a-z][a-z0-9._-]{2,31}$&#x27;),
+    password_hash TEXT        NOT NULL,  -- an Argon2id PHC string, never the password
+    role          TEXT        NOT NULL CHECK (role IN (&#x27;cashier&#x27;, &#x27;manager&#x27;, &#x27;owner&#x27;)),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- A signed-in browser. The cookie holds a random token; only its SHA-256 is stored, so a copy of this table
+-- can&#x27;t be used to sign in.
+CREATE TABLE sessions (
+    token_hash TEXT        PRIMARY KEY,
+    staff_id   BIGINT      NOT NULL REFERENCES staff (id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+-- A till&#x27;s long-lived token, sent as &quot;Authorization: Bearer …&quot;. Revoked, never deleted.
+CREATE TABLE till_tokens (
+    token_hash TEXT        PRIMARY KEY,
+    till_name  TEXT        NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revoked_at TIMESTAMPTZ
+);</code></pre>
+<h2 class="sec" id="s5-2"><span class="n">5.2</span>Passwords and tokens are hashed differently</h2>
+<p>A password is chosen by a person, so it's guessable: an attacker with the stored hashes can try millions of likely passwords. <span class="term">Argon2id</span> is designed to make each guess expensive, in time and in memory, and each hash gets its own random salt, so the same password never hashes the same way twice. A token is different: it's 32 bytes from the operating system's random generator, so there is nothing to guess, and a fast hash (SHA-256) is enough. Hashing it at all means a leaked copy of the <code>sessions</code> table can't be replayed.</p>
+<p class="code-title"><span>crates/back-office/src/auth.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A password&#x27;s Argon2id hash, as a PHC string with its own random salt: `$argon2id$v=19$m=…$…`.</span>
+<span class="k">pub</span> <span class="k">fn</span> hash_password(password: &amp;str) -&gt; String {
+    Argon2::default()
+        .hash_password(password.as_bytes())
+        .expect(<span class="s">&quot;hashing a password&quot;</span>)
+        .to_string()
+}
+
+<span class="k">pub</span> <span class="k">fn</span> password_matches(password: &amp;str, stored: &amp;str) -&gt; bool {
+    PasswordHash::new(stored).is_ok_and(|hash| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), &amp;hash)
+            .is_ok()
+    })
+}
+
+<span class="c">/// A new random token: 32 bytes from the operating system&#x27;s generator, as 64 hex digits.</span>
+<span class="k">pub</span> <span class="k">fn</span> new_token() -&gt; String {
+    <span class="k">let</span> <span class="k">mut</span> bytes = [0u8; 32];
+    rand::fill(&amp;<span class="k">mut</span> bytes);
+    hex::encode(bytes)
+}
+
+<span class="c">/// What the database keeps of a token. A fast hash is right here, unlike for passwords: the token is 256 random</span>
+<span class="c">/// bits, so there&#x27;s nothing to guess.</span>
+<span class="k">pub</span> <span class="k">fn</span> token_hash(token: &amp;str) -&gt; String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}</code></pre>
+<p class="code-title"><span>crates/back-office/src/auth.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> passwords_are_salted_and_verified() {
+    <span class="k">let</span> (a, b) = (
+        hash_password(<span class="s">&quot;kapetinapay2026&quot;</span>),
+        hash_password(<span class="s">&quot;kapetinapay2026&quot;</span>),
+    );
+    <span class="m">assert!</span>(a.starts_with(<span class="s">&quot;$argon2id$&quot;</span>) &amp;&amp; a != b); <span class="c">// a new salt each time</span>
+    <span class="m">assert!</span>(password_matches(<span class="s">&quot;kapetinapay2026&quot;</span>, &amp;a));
+    <span class="m">assert!</span>(!password_matches(<span class="s">&quot;kapetinapay2025&quot;</span>, &amp;a));
+    <span class="m">assert!</span>(!password_matches(<span class="s">&quot;anything&quot;</span>, <span class="s">&quot;not a hash&quot;</span>));
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> roles_are_ordered_and_tills_only_read() {
+    <span class="k">let</span> manager = Caller::Staff {
+        username: <span class="s">&quot;ana&quot;</span>.into(),
+        role: Role::Manager,
+    };
+    <span class="m">assert!</span>(manager.require(Role::Cashier).is_ok() &amp;&amp; manager.require(Role::Manager).is_ok());
+    <span class="m">assert!</span>(manager.require(Role::Owner).is_err());
+    <span class="m">assert!</span>(
+        Caller::Till {
+            name: <span class="s">&quot;Counter 1&quot;</span>.into()
+        }
+        .require(Role::Cashier)
+        .is_err()
+    );
+    <span class="m">assert_eq!</span>(token_hash(&amp;new_token()).len(), 64);
+}</code></pre>
+<h2 class="sec" id="s5-3"><span class="n">5.3</span>Signing in</h2>
+<p>Signing in checks the password and starts a session: a new random token, whose hash is stored with an expiry time. Two details are easy to miss. A wrong username and a wrong password get the same answer, so the API doesn't tell anyone which usernames exist. And when the username doesn't exist, the code still verifies against a dummy hash, so both failures take the same time; otherwise the response time alone would give away which usernames exist.</p>
+<p class="code-title"><span>crates/back-office/src/auth.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Checks a username and password and starts an 8-hour session. Returns the new session&#x27;s token, for the cookie.</span>
+<span class="c">/// A wrong username and a wrong password get the same answer, so the API doesn&#x27;t reveal who has an account.</span>
+<span class="k">pub</span> async <span class="k">fn</span> sign_in(pool: &amp;PgPool, username: &amp;str, password: &amp;str) -&gt; Result&lt;String, ApiError&gt; {
+    <span class="k">let</span> staff = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;SELECT id, password_hash FROM staff WHERE username = $1&quot;</span>,
+        username
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::from(<span class="k">crate</span>::db::Failure::Database(e)))?;
+    <span class="c">// With no such user, check against a dummy hash anyway, so both failures take the same time.</span>
+    <span class="k">static</span> DUMMY: LazyLock&lt;String&gt; = LazyLock::new(|| hash_password(<span class="s">&quot;no such user&quot;</span>));
+    <span class="k">let</span> stored = staff
+        .as_ref()
+        .map_or(DUMMY.as_str(), |s| s.password_hash.as_str());
+    <span class="k">let</span> matches = password_matches(password, stored);
+    <span class="k">let</span> <span class="k">Some</span>(staff) = staff.filter(|_| matches) <span class="k">else</span> {
+        <span class="k">return</span> <span class="k">Err</span>(ApiError::Unauthorized(<span class="s">&quot;wrong username or password&quot;</span>.into()));
+    };
+    <span class="k">let</span> token = new_token();
+    sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO sessions (token_hash, staff_id, expires_at) VALUES ($1, $2, now() + interval &#x27;8 hours&#x27;)&quot;</span>,
+        token_hash(&amp;token),
+        staff.id
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| ApiError::from(<span class="k">crate</span>::db::Failure::Database(e)))?;
+    <span class="k">Ok</span>(token)
+}</code></pre>
+<p>The handler puts the token in a cookie, and each attribute closes off one attack:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[derive(Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Credentials {
+    username: String,
+    password: String,
+}
+
+<span class="c">/// Signs in and sets the session cookie: HttpOnly (page scripts can&#x27;t read it), Secure (HTTPS only; browsers and</span>
+<span class="c">/// curl make an exception for localhost), SameSite=Lax (not sent on cross-site POSTs), gone after 8 hours.</span>
+async <span class="k">fn</span> sign_in(
+    State(state): State&lt;AppState&gt;,
+    jar: CookieJar,
+    AppJson(c): AppJson&lt;Credentials&gt;,
+) -&gt; Answer&lt;(CookieJar, StatusCode)&gt; {
+    <span class="k">let</span> token = auth::sign_in(&amp;state.pool, &amp;c.username, &amp;c.password).await?;
+    <span class="k">let</span> cookie = Cookie::build((SESSION_COOKIE, token))
+        .http_only(<span class="k">true</span>)
+        .secure(<span class="k">true</span>)
+        .same_site(SameSite::Lax)
+        .path(<span class="s">&quot;/&quot;</span>)
+        .max_age(time::Duration::hours(8));
+    <span class="k">Ok</span>((jar.add(cookie), StatusCode::NO_CONTENT))
+}
+
+async <span class="k">fn</span> sign_out(
+    State(state): State&lt;AppState&gt;,
+    jar: CookieJar,
+) -&gt; Answer&lt;(CookieJar, StatusCode)&gt; {
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(cookie) = jar.get(SESSION_COOKIE) {
+        auth::sign_out(&amp;state.pool, cookie.value()).await?;
+    }
+    <span class="k">Ok</span>((
+        jar.remove(Cookie::from(SESSION_COOKIE)),
+        StatusCode::NO_CONTENT,
+    ))
+}
+
+<span class="c">/// Who the server thinks you are.</span>
+async <span class="k">fn</span> me(caller: Caller) -&gt; Json&lt;serde_json::Value&gt; {
+    Json(<span class="k">match</span> caller {
+        Caller::Staff { username, role } =&gt; {
+            serde_json::<span class="m">json!</span>({ <span class="s">&quot;staff&quot;</span>: username, <span class="s">&quot;role&quot;</span>: <span class="m">format!</span>(<span class="s">&quot;{role:?}&quot;</span>).to_lowercase() })
+        }
+        Caller::Till { name } =&gt; serde_json::<span class="m">json!</span>({ <span class="s">&quot;till&quot;</span>: name }),
+    })
+}</code></pre>
+<div class="table-wrap">
+<table>
+<caption>Table 5.2 · What each cookie attribute does</caption>
+<thead><tr><th>Attribute</th><th>Effect</th><th>Against</th></tr></thead>
+<tbody>
+<tr><td><code>HttpOnly</code></td><td>page scripts can't read the cookie</td><td>an injected script stealing the session</td></tr>
+<tr><td><code>Secure</code></td><td>sent only over HTTPS (browsers and curl allow <code>localhost</code>)</td><td>the token read off the network</td></tr>
+<tr><td><code>SameSite=Lax</code></td><td>not sent with cross-site POSTs, PUTs and fetches</td><td>another site making the browser change a price (CSRF)</td></tr>
+<tr><td><code>Max-Age=28800</code></td><td>the browser forgets it after 8 hours, like the server</td><td>a session left open on a shared computer for days</td></tr>
+</tbody>
+</table>
+</div>
+<p>Cross-site request forgery (CSRF) gets a second guard for free from <a href="04-errors.html">Chapter 4</a>: every change needs a JSON body with <code>content-type: application/json</code>, which a plain HTML form on another site can't send, and a script on another site can't send it without the browser first asking the back office's permission (a CORS preflight), which it doesn't give.</p>
+
+<h2 class="sec" id="s5-4"><span class="n">5.4</span>One extractor for every request</h2>
+<p><code>Caller</code> is an extractor (<a href="02-routing.html">Chapter 2</a>): Axum builds it from the request before the handler runs, and if it can't, the request is answered with 401 and the handler never runs. It takes a till's bearer token or a staff member's session cookie, and looks it up:</p>
+<p class="code-title"><span>crates/back-office/src/auth.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Staff roles, in increasing power.</span>
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]</span>
+<span class="k">pub</span> <span class="k">enum</span> Role {
+    Cashier,
+    Manager,
+    Owner,
+}
+
+<span class="k">impl</span> Role {
+    <span class="k">pub</span> <span class="k">fn</span> parse(text: &amp;str) -&gt; Option&lt;Role&gt; {
+        <span class="k">match</span> text {
+            <span class="s">&quot;cashier&quot;</span> =&gt; <span class="k">Some</span>(Role::Cashier),
+            <span class="s">&quot;manager&quot;</span> =&gt; <span class="k">Some</span>(Role::Manager),
+            <span class="s">&quot;owner&quot;</span> =&gt; <span class="k">Some</span>(Role::Owner),
+            _ =&gt; <span class="k">None</span>,
+        }
+    }
+}
+
+<span class="c">/// Who made the request. A handler that takes a `Caller` argument can&#x27;t be reached without one: the extractor</span>
+<span class="c">/// answers 401 first.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">enum</span> Caller {
+    Staff { username: String, role: Role },
+    Till { name: String },
+}
+
+<span class="k">impl</span> Caller {
+    <span class="c">/// Refuses with 403 unless the caller is staff with at least `role`. Tills only read.</span>
+    <span class="k">pub</span> <span class="k">fn</span> require(&amp;<span class="k">self</span>, role: Role) -&gt; Result&lt;(), ApiError&gt; {
+        <span class="k">match</span> <span class="k">self</span> {
+            Caller::Staff { role: r, .. } <span class="k">if</span> *r &gt;= role =&gt; <span class="k">Ok</span>(()),
+            _ =&gt; <span class="k">Err</span>(ApiError::Forbidden(
+                <span class="m">format!</span>(<span class="s">&quot;this needs a {role:?} or above&quot;</span>).to_lowercase(),
+            )),
+        }
+    }
+}
+
+<span class="k">impl</span> FromRequestParts&lt;AppState&gt; <span class="k">for</span> Caller {
+    <span class="k">type</span> Rejection = ApiError;
+
+    async <span class="k">fn</span> from_request_parts(parts: &amp;<span class="k">mut</span> Parts, state: &amp;AppState) -&gt; Result&lt;Caller, ApiError&gt; {
+        <span class="k">if</span> <span class="k">let</span> <span class="k">Some</span>(token) = parts
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()?.strip_prefix(<span class="s">&quot;Bearer &quot;</span>))
+        {
+            <span class="k">return</span> till(&amp;state.pool, token).await;
+        }
+        <span class="k">match</span> CookieJar::from_headers(&amp;parts.headers).get(SESSION_COOKIE) {
+            <span class="k">Some</span>(cookie) =&gt; session(&amp;state.pool, cookie.value()).await,
+            <span class="k">None</span> =&gt; <span class="k">Err</span>(ApiError::Unauthorized(
+                <span class="s">&quot;sign in, or send a till token&quot;</span>.into(),
+            )),
+        }
+    }
+}</code></pre>
+<p>Authentication (who are you?) happens in the extractor; authorisation (may you do this?) is one line in each handler that changes something. A handler that forgets to take a <code>Caller</code> would be open, so the test checks the routes from outside rather than trusting each handler:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">type</span> Answer&lt;T&gt; = Result&lt;T, ApiError&gt;;
+
+<span class="c">// Reading needs a caller, any till or staff member: the `Caller` argument answers 401 without one.</span>
+async <span class="k">fn</span> list_products(
+    _caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Query(query): Query&lt;ListQuery&gt;,
+) -&gt; Answer&lt;Json&lt;Vec&lt;Product&gt;&gt;&gt; {
+    <span class="k">Ok</span>(Json(
+        db::list(&amp;state.pool, query.q.as_deref(), query.page, 20).await?,
+    ))
+}
+
+async <span class="k">fn</span> get_product(
+    _caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Path(barcode): Path&lt;String&gt;,
+) -&gt; Answer&lt;Json&lt;Product&gt;&gt; {
+    <span class="k">let</span> product = db::get(&amp;state.pool, &amp;barcode).await?;
+    product
+        .map(Json)
+        .ok_or_else(|| Refused::NoSuchProduct(barcode).into())
+}
+
+<span class="c">// Changing the catalogue needs a manager or the owner.</span>
+async <span class="k">fn</span> add_product(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    AppJson(new): AppJson&lt;NewProduct&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;Product&gt;)&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">let</span> valid = validate(new)?;
+    <span class="k">Ok</span>((
+        StatusCode::CREATED,
+        Json(db::insert(&amp;state.pool, valid).await?),
+    ))
+}
+
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> NewPrice {
+    price: String,
+}
+
+async <span class="k">fn</span> set_price(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Path(barcode): Path&lt;String&gt;,
+    AppJson(body): AppJson&lt;NewPrice&gt;,
+) -&gt; Answer&lt;Json&lt;Product&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">Ok</span>(Json(
+        db::set_price(&amp;state.pool, &amp;barcode, &amp;body.price).await?,
+    ))
+}</code></pre>
+<h2 class="sec" id="s5-5"><span class="n">5.5</span>Setting it up, and trying it</h2>
+<p>There's no sign-up page: the shop's staff are added by whoever runs the server, with commands on the back office's own binary. The password comes from an environment variable, not the command line, because command-line arguments are visible to other users in <code>ps</code> and saved in shell history. A till's token is printed once and never again.</p>
+<p class="code-title"><span>crates/back-office/src/auth.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Adds a staff member (the command line uses this; there&#x27;s no sign-up page).</span>
+<span class="k">pub</span> async <span class="k">fn</span> add_staff(
+    pool: &amp;PgPool,
+    username: &amp;str,
+    password: &amp;str,
+    role: Role,
+) -&gt; Result&lt;(), sqlx::Error&gt; {
+    <span class="k">let</span> role = <span class="m">format!</span>(<span class="s">&quot;{role:?}&quot;</span>).to_lowercase();
+    sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO staff (username, password_hash, role) VALUES ($1, $2, $3)&quot;</span>,
+        username,
+        hash_password(password),
+        role
+    )
+    .execute(pool)
+    .await?;
+    <span class="k">Ok</span>(())
+}
+
+<span class="c">/// Creates a till&#x27;s token and returns it. It&#x27;s shown once: only its hash is kept.</span>
+<span class="k">pub</span> async <span class="k">fn</span> new_till_token(pool: &amp;PgPool, till_name: &amp;str) -&gt; Result&lt;String, sqlx::Error&gt; {
+    <span class="k">let</span> token = new_token();
+    sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO till_tokens (token_hash, till_name) VALUES ($1, $2)&quot;</span>,
+        token_hash(&amp;token),
+        till_name
+    )
+    .execute(pool)
+    .await?;
+    <span class="k">Ok</span>(token)
+}</code></pre>
+<p>The whole flow, from an empty database (the session tokens in the output are masked):</p>
+<pre class="output"><code>$ BACK_OFFICE_PASSWORD=&#x27;ensaymada at seven&#x27; back-office add-staff ana manager
+added ana (Manager)
+$ BACK_OFFICE_PASSWORD=&#x27;pandesal at six&#x27; back-office add-staff ben cashier
+added ben (Cashier)
+$ BACK_OFFICE_PASSWORD=&#x27;short&#x27; back-office add-staff cy cashier
+Error: &quot;use a password of at least 12 characters&quot;
+$ curl -s http://127.0.0.1:3000/v1/products/4801000000016 | jq -c .
+{&quot;type&quot;:&quot;/problems/unauthorized&quot;,&quot;title&quot;:&quot;Not signed in&quot;,&quot;status&quot;:401,&quot;detail&quot;:&quot;sign in, or send a till token&quot;}
+$ curl -si -c ben.cookies http://127.0.0.1:3000/v1/sign-in -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;username&quot;:&quot;ben&quot;,&quot;password&quot;:&quot;pandesal at six&quot;}&#x27; | grep -i -E &#x27;^HTTP|^set-cookie&#x27; | sed -E &#x27;s/bo_session=[0-9a-f]{64}/bo_session=&lt;64 hex digits&gt;/&#x27;
+HTTP/1.1 204 No Content
+set-cookie: bo_session=&lt;64 hex digits&gt;; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age=28800
+$ curl -s -b ben.cookies http://127.0.0.1:3000/v1/me
+{&quot;role&quot;:&quot;cashier&quot;,&quot;staff&quot;:&quot;ben&quot;}
+$ curl -s -b ben.cookies -X PUT http://127.0.0.1:3000/v1/products/4801000000016/price -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;price&quot;:&quot;155&quot;}&#x27; | jq -c .
+{&quot;type&quot;:&quot;/problems/forbidden&quot;,&quot;title&quot;:&quot;Not allowed&quot;,&quot;status&quot;:403,&quot;detail&quot;:&quot;this needs a manager or above&quot;}
+$ curl -s -c ana.cookies http://127.0.0.1:3000/v1/sign-in -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;username&quot;:&quot;ana&quot;,&quot;password&quot;:&quot;ensaymada at seven&quot;}&#x27;
+$ curl -s -b ana.cookies -X PUT http://127.0.0.1:3000/v1/products/4801000000016/price -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;price&quot;:&quot;155&quot;}&#x27;
+{&quot;barcode&quot;:&quot;4801000000016&quot;,&quot;name&quot;:&quot;Cappuccino 12 oz&quot;,&quot;price&quot;:&quot;155.00&quot;,&quot;vat&quot;:&quot;V&quot;}
+$ curl -s -H &quot;Authorization: Bearer $(cat till.token)&quot; http://127.0.0.1:3000/v1/me
+{&quot;till&quot;:&quot;Counter 1&quot;}
+$ curl -s -H &quot;Authorization: Bearer $(cat till.token)&quot; -X PUT http://127.0.0.1:3000/v1/products/4801000000016/price -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;price&quot;:&quot;1&quot;}&#x27; | jq -c .
+{&quot;type&quot;:&quot;/problems/forbidden&quot;,&quot;title&quot;:&quot;Not allowed&quot;,&quot;status&quot;:403,&quot;detail&quot;:&quot;this needs a manager or above&quot;}
+$ curl -s http://127.0.0.1:3000/v1/sign-in -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;username&quot;:&quot;ana&quot;,&quot;password&quot;:&quot;guess&quot;}&#x27; | jq -c .
+{&quot;type&quot;:&quot;/problems/unauthorized&quot;,&quot;title&quot;:&quot;Not signed in&quot;,&quot;status&quot;:401,&quot;detail&quot;:&quot;wrong username or password&quot;}
+$ PGPASSWORD=workshop psql -h 127.0.0.1 -U workshop -d back_office_ch05 -c &#x27;SELECT username, role, left(password_hash, 31) AS password_hash FROM staff&#x27;
+ username |  role   |          password_hash          
+----------+---------+---------------------------------
+ ana      | manager | $argon2id$v=19$m=19456,t=2,p=1$
+ ben      | cashier | $argon2id$v=19$m=19456,t=2,p=1$
+(2 rows)
+$ PGPASSWORD=workshop psql -h 127.0.0.1 -U workshop -d back_office_ch05 -c &#x27;SELECT count(*) AS sessions, min(length(token_hash)) AS hash_length FROM sessions&#x27;
+ sessions | hash_length 
+----------+-------------
+        2 |          64
+(1 row)</code></pre>
+<p>Each request gets the answer Table 5.1 promises. The database holds Argon2id hashes, with the parameters visible in the PHC string, and session tokens only as 64-hex-digit hashes. The tests cover the same ground, including a forged token:</p>
+<p class="code-title"><span>crates/back-office/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[sqlx::test]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> who_may_do_what(pool: PgPool) {
+    <span class="k">let</span> price = <span class="k">Some</span>(r#<span class="s">&quot;{&quot;</span>price<span class="s">&quot;:&quot;</span>155<span class="s">&quot;}&quot;</span>#);
+    <span class="k">let</span> cappuccino = <span class="s">&quot;/v1/products/4801000000016&quot;</span>;
+    sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO products VALUES (&#x27;4801000000016&#x27;, &#x27;Cappuccino 12 oz&#x27;, 15000, &#x27;V&#x27;)&quot;</span>
+    )
+    .execute(&amp;pool)
+    .await
+    .unwrap();
+
+    <span class="k">let</span> ben = signed_in(&amp;pool, <span class="s">&quot;ben&quot;</span>, Role::Cashier).await;
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;GET&quot;</span>, cappuccino, <span class="k">None</span>, ben.clone()).await.0,
+        StatusCode::OK
+    );
+    <span class="k">let</span> (status, body) = send(&amp;pool, <span class="s">&quot;PUT&quot;</span>, &amp;<span class="m">format!</span>(<span class="s">&quot;{cappuccino}/price&quot;</span>), price, ben).await;
+    <span class="m">assert_eq!</span>(
+        (status, problem(&amp;body)[<span class="s">&quot;detail&quot;</span>].as_str()),
+        (StatusCode::FORBIDDEN, <span class="k">Some</span>(<span class="s">&quot;this needs a manager or above&quot;</span>))
+    );
+
+    <span class="k">let</span> till = auth::new_till_token(&amp;pool, <span class="s">&quot;Counter 1&quot;</span>).await.unwrap();
+    <span class="k">let</span> bearer = <span class="k">Some</span>((<span class="s">&quot;authorization&quot;</span>, <span class="m">format!</span>(<span class="s">&quot;Bearer {till}&quot;</span>)));
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;GET&quot;</span>, cappuccino, <span class="k">None</span>, bearer.clone()).await.0,
+        StatusCode::OK
+    );
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;PUT&quot;</span>, &amp;<span class="m">format!</span>(<span class="s">&quot;{cappuccino}/price&quot;</span>), price, bearer)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    <span class="k">let</span> forged = <span class="k">Some</span>((<span class="s">&quot;authorization&quot;</span>, <span class="s">&quot;Bearer 00000000&quot;</span>.to_string()));
+    <span class="m">assert_eq!</span>(
+        send(&amp;pool, <span class="s">&quot;GET&quot;</span>, cappuccino, <span class="k">None</span>, forged).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    <span class="m">assert!</span>(auth::sign_in(&amp;pool, <span class="s">&quot;ben&quot;</span>, <span class="s">&quot;wrong password&quot;</span>).await.is_err());
+    <span class="m">assert!</span>(
+        auth::sign_in(&amp;pool, <span class="s">&quot;nobody&quot;</span>, <span class="s">&quot;correct horse battery&quot;</span>)
+            .await
+            .is_err()
+    );
+}</code></pre>
+<pre class="output"><code>$ SQLX_OFFLINE=true DATABASE_URL=postgres://workshop:workshop@127.0.0.1/postgres cargo test -p back-office -- --include-ignored 2&gt;/dev/null | grep -E &quot;^test |^test result: ok. [1-9]&quot; | sort
+test auth::tests::passwords_are_salted_and_verified ... ok
+test auth::tests::roles_are_ordered_and_tills_only_read ... ok
+test catalogue::tests::amounts_go_over_the_wire_without_separators ... ok
+test catalogue::tests::every_problem_is_reported_at_once ... ok
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.65s
+test tests::a_search_for_a_wildcard_finds_only_that_character ... ok
+test tests::products_round_trip_through_the_database ... ok
+test tests::refusals_before_the_database_have_the_same_shape ... ok
+test tests::who_may_do_what ... ok</code></pre>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Slow hashes for what people choose, fast hashes for what machines generate, and one extractor that every protected route must pass through.</p>
+</div>
+
+<h2 class="sec" id="s5-6"><span class="n">5.6</span>What a production service adds</h2>
+<ul>
+  <li><strong>HTTPS everywhere</strong>, so <code>Secure</code> cookies and bearer tokens aren't readable in transit (<a href="21-deploying.html">Chapter 21</a> deploys behind TLS).</li>
+  <li><strong>Rate limits on sign-in</strong>, per username and per address, so passwords can't be guessed online at speed.</li>
+  <li><strong>Cleaning up expired sessions</strong>, and a way to sign a person out of every device.</li>
+  <li><strong>Revoking till tokens</strong> from the owner's screen (the column is there: <code>revoked_at</code>).</li>
+  <li><strong>An audit trail</strong> of who changed what (<a href="19-audit.html">Chapter 19</a>).</li>
+  <li><strong>Two-factor sign-in</strong> for the owner's account, which can see everything.</li>
+</ul>
+
+<div class="box box-build">
+<p class="label">Build step 5 · Staff, sessions and till tokens</p>
+<p><strong>You'll</strong> add accounts, sessions, tokens and roles. <strong>Time:</strong> about 50 minutes. The finished code is <code>rust/book3/ch05/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add the migration</strong>, and <code>argon2</code>, <code>rand</code>, <code>sha2</code>, <code>hex</code>, <code>time</code> and <code>axum-extra</code> (with <code>cookie</code>).</li>
+  <li><strong>Write <code>auth.rs</code></strong>: the secrets, <code>Role</code>, <code>Caller</code> and its extractor, sign-in and sign-out, and the admin functions.</li>
+  <li><strong>Add <code>Unauthorized</code> and <code>Forbidden</code></strong> to <code>ApiError</code>; give every product handler a <code>Caller</code>; add the sign-in, sign-out and <code>/me</code> routes.</li>
+  <li><strong>Add the commands</strong> to <code>main.rs</code>, then <code>cargo sqlx prepare -- --all-targets</code>.</li>
+  <li><strong>Try it</strong> as in Section 5.5, then try to change a price as each kind of caller.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) <code>POST /v1/tills/{name}/revoke</code> for the owner. (2) A scheduled clean-up of expired sessions. (3) Lock an account for 15 minutes after five wrong passwords in a row, and test it.</p>
+
+<h2 class="sec" id="s5-7"><span class="n">5.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 5.3 · Common mistakes with sign-in</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Storing passwords with SHA-256 or MD5</td><td>a leaked table is cracked quickly</td><td>Argon2id (or bcrypt or scrypt)</td></tr>
+<tr><td>Storing session or API tokens as they are</td><td>a leaked table signs anyone in</td><td>store a hash of each token</td></tr>
+<tr><td>Different messages for unknown user and wrong password</td><td>usernames can be listed</td><td>one message, and the same work either way</td></tr>
+<tr><td>A session cookie readable by scripts</td><td>one injected script steals every session</td><td><code>HttpOnly</code></td></tr>
+<tr><td>Checking roles in some handlers and not others</td><td>one forgotten check opens a route</td><td>a required extractor, and tests from outside</td></tr>
+<tr><td>Passwords as command-line arguments</td><td>visible in <code>ps</code> and shell history</td><td>environment variables or a prompt</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum5">
+  <h2 id="sum5">Summary</h2>
+  <ul>
+    <li>Staff passwords are Argon2id hashes with per-password salts; session and till tokens are random and stored as SHA-256 hashes.</li>
+    <li>Sign-in gives the same answer, in the same time, for unknown users and wrong passwords, and sets an HttpOnly, Secure, SameSite=Lax cookie.</li>
+    <li>Tills send bearer tokens; tokens can be revoked without touching staff.</li>
+    <li>The <code>Caller</code> extractor authenticates; <code>require(Role)</code> authorises.</li>
+    <li>Staff and till tokens are created from the command line, not a sign-up page.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Authentication</dt><dd>Establishing who is making a request.</dd>
+    <dt>Authorisation</dt><dd>Deciding whether that caller may do what it asks.</dd>
+    <dt>Argon2id</dt><dd>A password-hashing function designed to make guessing slow and memory-hungry.</dd>
+    <dt>Salt</dt><dd>Random data hashed with each password, so equal passwords hash differently.</dd>
+    <dt>Session</dt><dd>A server-side record that a browser has signed in, identified by a token in a cookie.</dd>
+    <dt>Bearer token</dt><dd>A secret sent in the <code>Authorization</code> header; whoever bears it is authenticated.</dd>
+    <dt>CSRF</dt><dd>Cross-site request forgery: another site making a signed-in browser send a request.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why Argon2id for passwords but SHA-256 for tokens? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Passwords are guessable, so each guess must be made expensive. Tokens are 256 random bits, so there's nothing to guess, and a fast hash is enough to stop a leaked table being replayed.</p></details>
+    </li>
+    <li>
+      <p>Why does sign-in verify a dummy hash when the username doesn't exist? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Verifying an Argon2 hash takes noticeable time. Without the dummy, an unknown username would be answered faster than a wrong password, revealing which usernames exist.</p></details>
+    </li>
+    <li>
+      <p>A till's laptop is stolen. What do you do, and what keeps working? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Revoke that till's token (set <code>revoked_at</code>); its next request gets 401. The other tills' tokens and every staff member's sign-in are unaffected.</p></details>
+    </li>
+    <li>
+      <p>A new handler <code>DELETE /v1/products/{barcode}</code> is added without a <code>Caller</code> argument. What happens, and how would you catch it? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Anyone could delete products. A test that calls every route without credentials and expects 401 catches it; so would wrapping the protected routes in a layer that requires authentication for all of them.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>OWASP cheat sheets: <a href="https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html">password storage</a>, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html">session management</a>, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html">CSRF prevention</a>.</li>
+    <li>MDN: <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Cookies">HTTP cookies</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="04-errors.html">4 · Errors, validation and API design</a></div>
+  <div><span>Next</span><a href="06-testing.html">6 · Testing a web service</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

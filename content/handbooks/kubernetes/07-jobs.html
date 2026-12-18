@@ -1,0 +1,438 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 7. Body only. Generated into 07-jobs.html by scripts/gen_lab_appendix.py. -->
+<header class="opener">
+  <p class="eyebrow">Part II · Running workloads</p>
+  <p class="chno">7</p>
+  <h1>Jobs, CronJobs and batch</h1>
+  <p class="promise">Not everything runs forever. Payouts, reports, migrations and imports run, finish and stop. Kubernetes runs them with Jobs, and on a schedule with CronJobs, and it retries them when they fail. This chapter is about the consequence nobody reads in the documentation until it bites: a job that's retried runs again, maybe twice at once, so it must be safe to run more than once.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Write a Job with the right retry, deadline and clean-up settings.</li>
+      <li>Explain why Jobs run “at least once”, and make a job idempotent.</li>
+      <li>Write a CronJob with a time zone, a concurrency policy and a starting deadline, and predict what happens to missed runs.</li>
+      <li>Run work in parallel with indexed Jobs.</li>
+      <li>Keep batch work from competing with services that take traffic.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch4">Chapter 4</a> (pod lifecycle, restart policies) and Handbook 3, Chapter 6 (the same payouts job as a systemd timer).</li>
+      <li>The lab cluster (<a href="#appC">Appendix C</a>), Docker and Python 3.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>45 minutes on kind, free; EKS variant in sitting 1 with a Spot node, a few cents</dd>
+      <dt>Provider</dt><dd>any; Spot capacity on EKS</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>The nightly payouts job, which turns each venue's ticket sales into a bank transfer (in 2026 a systemd timer on a server, Handbook 3, Chapter 6), moved to the production EKS cluster on Wednesday 26 April 2028 as a CronJob, owned by Inês Carvalho's Venues team. It creates transfer orders through the payment provider's API; the provider executes them at 09:00.</p>
+  <p>The April month-end run started at 03:00 Lisbon time on Tuesday 2 May, with a thousand venues in two countries to pay. At 03:41 the node it was running on failed a health check and EKS replaced it. Kubernetes did what the Job asked: it started a new pod, which began again from the first venue. At 08:15 Inês's daily reconciliation report showed 212 venues with two transfer orders each. The team cancelled the duplicates at 08:40, twenty minutes before the provider would have sent them.</p>
+</aside>
+
+<!-- ======================================================== 7.1 -->
+<h2 class="sec" id="s7-1"><span class="n">7.1</span>Jobs: work that finishes</h2>
+
+<p class="lead">A <span class="term">Job</span> creates pods until a given number of them finish successfully, then stops. Where a Deployment's pods are restarted whenever they exit, a Job's pods are meant to exit, with code 0 for success. That changes a few settings in the pod template, and adds a few to the Job:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 7.1 · The settings that matter in a Job</caption>
+    <thead><tr><th>Field</th><th>Default</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>restartPolicy</code> (pod)</td><td>none: must be set</td><td><code>Never</code>: a failed pod stays (for its logs) and the Job makes a new one; <code>OnFailure</code>: the container restarts in the same pod</td></tr>
+      <tr><td><code>backoffLimit</code></td><td>6</td><td>retries before the Job is marked failed; waits between them grow (10 s, 20 s, 40 s… up to six minutes)</td></tr>
+      <tr><td><code>activeDeadlineSeconds</code></td><td>none</td><td>the most the whole Job may take, retries included; then it's stopped and failed</td></tr>
+      <tr><td><code>completions</code>, <code>parallelism</code></td><td>1, 1</td><td>how many successful pods are needed, and how many may run at once (<a href="#s7-5">Section 7.5</a>)</td></tr>
+      <tr><td><code>podFailurePolicy</code></td><td>none</td><td>rules by exit code or condition: fail the Job at once on a code that retrying can't fix; don't count a pod lost to a node failure against <code>backoffLimit</code></td></tr>
+      <tr><td><code>ttlSecondsAfterFinished</code></td><td>none</td><td>delete the finished Job and its pods after this long; without it, they pile up</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Choose the retry behaviour from the kind of failure. A configuration error (a missing setting, exit code 2 by your program's convention) won't be fixed by retrying: let <code>podFailurePolicy</code> fail the Job immediately, so someone looks. A lost node or a network blip will be: retry. And give every Job an <code>activeDeadlineSeconds</code>, so a job that hangs is noticed rather than holding resources for days.</p>
+
+<!-- ======================================================== 7.2 -->
+<h2 class="sec" id="s7-2"><span class="n">7.2</span>At least once</h2>
+
+<p>Here is the property behind Stagedoor's near-miss. A Job guarantees that its work is <em>attempted until it succeeds</em>; it can't guarantee that the work is done <em>exactly once</em>. A pod can do half its work and then die: its node fails, it's evicted, it runs out of memory. The Job can't know which half, so it starts a new pod, which starts from the beginning. In rarer cases (a node that was only unreachable, not dead) two pods can even run at the same time. The Kubernetes documentation says it directly: your job should be idempotent.</p>
+
+<figure class="wide" id="fig7-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 220" role="img" aria-labelledby="fig7-1-t fig7-1-d">
+      <title id="fig7-1-t">A retried payouts job, with and without idempotency keys</title>
+      <desc id="fig7-1-d">Top row, without keys: the first pod pays venues one to four, then its node is lost. The Job starts a second pod, which pays venues one to eight. The bank's ledger has twelve payments for eight venues: four venues paid twice. Bottom row, with an idempotency key per venue and period, such as payout-2028-04-sala-ribeira: the first pod pays venues one to four and is lost; the second pod sends the same keys for venues one to four, which the bank recognises and answers already paid, then pays venues five to eight. The ledger has eight payments. Same retry, same code path, correct result.</desc>
+      <text class="t-title" x="10" y="22">Without keys</text>
+      <rect class="node" x="10" y="32" width="230" height="34" rx="4"/><text class="t-small" x="20" y="53">pod 1: pays venues 1–4 ✕ node lost</text>
+      <rect class="node" x="248" y="32" width="222" height="34" rx="4"/><text class="t-small" x="258" y="53">pod 2 (retry): pays venues 1–8</text>
+      <rect class="priv" x="480" y="32" width="270" height="34" rx="4"/><text class="t-small t-warn" x="490" y="53">ledger: 12 payments, 4 venues twice</text>
+      <text class="t-title" x="10" y="112">With an idempotency key per venue and period</text>
+      <rect class="node" x="10" y="122" width="230" height="34" rx="4"/><text class="t-small" x="20" y="143">pod 1: pays venues 1–4 ✕ node lost</text>
+      <rect class="node" x="248" y="122" width="222" height="34" rx="4"/><text class="t-small" x="258" y="143">pod 2: 1–4 “already paid”; pays 5–8</text>
+      <rect class="pub" x="480" y="122" width="270" height="34" rx="4"/><text class="t-small" x="490" y="143">ledger: 8 payments, each once</text>
+      <text class="t-mono" x="10" y="190">Idempotency-Key: payout-2028-04-sala-ribeira</text>
+      <text class="t-small" x="10" y="208">The key is derived from what the work is (venue and period), never from when or by which pod it runs.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 7.1</b> Numbers from this chapter's lab, which was run: a retry after a lost pod made twelve payments for eight venues without keys, and eight with them.</figcaption>
+</figure>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Every Job will one day run twice. Make running it twice harmless: an idempotency key per unit of work, or a record of what's done that the next attempt checks first.</p>
+</div>
+
+<p>Three ways to make a job idempotent, in order of preference: <strong>idempotency keys</strong> for calls to systems that support them (most payment APIs do: same key, same result, no second charge); <strong>a checkpoint you write in the same transaction as the work</strong> (mark each venue paid in the database as part of recording the payment, and skip marked venues); and <strong>naturally idempotent operations</strong> (“set the report for April to X” rather than “append April's report”). A lock that stops two jobs at once is useful too, but it doesn't help the retry that starts after the first pod died.</p>
+
+<!-- ======================================================== 7.3 -->
+<h2 class="sec" id="s7-3"><span class="n">7.3</span>CronJobs</h2>
+
+<p>A <span class="term">CronJob</span> creates a Job on a schedule written in cron syntax. Four fields decide how it behaves when things aren't simple:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 7.2 · CronJob settings</caption>
+    <thead><tr><th>Field</th><th>Default</th><th>Use</th></tr></thead>
+    <tbody>
+      <tr><td><code>timeZone</code></td><td>the controller's, usually UTC</td><td><code>Europe/Lisbon</code>: 03:00 means 03:00 local, summer and winter (Handbook 3's timer bug, avoided)</td></tr>
+      <tr><td><code>concurrencyPolicy</code></td><td><code>Allow</code></td><td><code>Forbid</code>: skip a run while the previous one is still going; <code>Replace</code>: stop the old one and start the new one; <code>Allow</code>: run both</td></tr>
+      <tr><td><code>startingDeadlineSeconds</code></td><td>none</td><td>if a run couldn't start on time (the controller was down, or <code>Forbid</code> skipped it), start it late only within this many seconds; otherwise count it as missed</td></tr>
+      <tr><td><code>successfulJobsHistoryLimit</code>, <code>failedJobsHistoryLimit</code></td><td>3, 1</td><td>how many finished Jobs to keep, for their logs</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>For payouts the right answers are <code>Forbid</code> (two payout runs at once is never right), a starting deadline of an hour (a run delayed by up to an hour should still happen; one delayed by a day needs a person), and <code>Europe/Lisbon</code>. <code>Forbid</code> covers overlapping <em>scheduled</em> runs only: a retry inside a Job, or a person starting one by hand with <code>kubectl create job --from=cronjob/payouts</code>, isn't stopped by it, so the job still has to be idempotent. Note also that without a starting deadline, a CronJob that has missed more than 100 schedules (say, after being suspended for a long time) refuses to start at all and logs an error.</p>
+
+<aside class="side"><b>Cron syntax</b>Five fields: minute, hour, day of month, month, day of week. <code>0 3 * * *</code> is 03:00 every day; <code>*/15 * * * *</code> every 15 minutes; <code>0 3 1 * *</code> 03:00 on the first of each month. <code>@daily</code> and <code>@hourly</code> also work.</aside>
+
+<!-- ======================================================== 7.4 -->
+<h2 class="sec" id="s7-4"><span class="n">7.4</span>Migrations and other one-off jobs</h2>
+
+<p>Database schema migrations belong in a Job, not in an init container (<a href="#ch4">Chapter 4</a>) or in the app's start-up: one pod runs them once, and a failure is visible as a failed Job rather than as every pod crash-looping. Run the Job before the new version's rollout (a pipeline step that waits for it with <code>kubectl wait --for=condition=complete job/…</code>), and keep migrations backward-compatible so old pods keep working while the new ones arrive (expand and contract, Handbook 6). Helm and Argo CD can run such Jobs as hooks at the right moment of a release (<a href="#ch20">Chapter 20</a>).</p>
+
+<!-- ======================================================== 7.5 -->
+<h2 class="sec" id="s7-5"><span class="n">7.5</span>Parallel jobs</h2>
+
+<p>With <code>completions: 10</code> and <code>parallelism: 3</code>, a Job runs pods three at a time until ten have succeeded. Pods are interchangeable unless you ask otherwise; <code>completionMode: Indexed</code> gives each one a number from 0 to <code>completions − 1</code> (in the environment variable <code>JOB_COMPLETION_INDEX</code>), so each can take its own share of the work: index 3 pays venues whose number ends in 3, say. With <code>backoffLimitPerIndex</code>, a failing share is retried on its own without failing the others. For work that arrives continuously, a queue and a scaled consumer (KEDA, <a href="#ch15">Chapter 15</a>) usually fit better than one big Job.</p>
+
+<!-- ======================================================== 7.6 -->
+<h2 class="sec" id="s7-6"><span class="n">7.6</span>Batch and on-sales share a cluster</h2>
+
+<p>The decision record in <a href="#ch1">Chapter 1</a> noted that payouts and an on-sale fought over capacity on ECS. In one cluster they can too, unless you say which matters more. Three tools, each with its own chapter: <strong>requests</strong> sized for the job (<a href="#ch13">Chapter 13</a>), so the scheduler knows what it takes; a lower <strong>priority class</strong> for batch, so that when the cluster is full, an on-sale's pods are scheduled first and batch pods wait or are preempted (<a href="#ch14">Chapter 14</a>); and separate, cheaper <strong>capacity</strong> for batch, such as Spot instances on their own node group or Karpenter pool, which an idempotent job can afford to lose (<a href="#ch15">Chapter 15</a>, <a href="#ch24">Chapter 24</a>). Idempotency is what makes the cheap capacity safe: a job that can be interrupted and run again can run where interruptions happen.</p>
+
+<!-- ======================================================== 7.7 -->
+<h2 class="sec" id="s7-7"><span class="n">7.7</span>Across providers</h2>
+
+<div class="box box-provider">
+  <p class="label">On AKS and GKE, and outside Kubernetes</p>
+  <p>Jobs and CronJobs are identical on every cluster. For batch work that doesn't need Kubernetes, the clouds have dedicated services: AWS Batch, Azure Batch and Google Cloud Batch run queued jobs on managed capacity, and EventBridge Scheduler, Logic Apps or Cloud Scheduler can start a container on a schedule (Cloud Run jobs, ECS tasks, Azure Container Apps jobs). The at-least-once rule applies to all of them.</p>
+</div>
+
+<!-- ======================================================== 7.8 -->
+<h2 class="sec" id="s7-8"><span class="n">7.8</span>Lab: a payouts job that's safe to run twice</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 7 · Retries, idempotency keys, schedules</p>
+  <p><strong>You'll</strong> reproduce Stagedoor's double payout with a pretend bank and a payouts job, first on your machine and then as a Kubernetes Job whose pod you delete mid-run; fix it with idempotency keys; then compare CronJob concurrency policies. <strong>You need</strong> Python 3, Docker, the lab cluster, and <code>bank.py</code>, <code>payouts.py</code> and <code>payouts.Dockerfile</code> from the book's lab folder. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>What was run for this book:</strong> step 1 (on the machine, outputs as printed) and the image with Docker (a killed run and a retry gave the same twelve payments). Steps 2–6 on kind are <strong>written, not yet run</strong>; their outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The double payout, without Kubernetes.</strong> The bank pays whatever it's asked to, unless it has seen the request's idempotency key before; the job pays eight venues, one a second.
+<p class="code-title"><span>bank.py</span><span>Python 3.8+</span></p>
+<pre><code><span class="c"># bank.py · Chapter 7: a pretend payment provider. POST /pay pays a venue; GET /ledger lists every payment.</span>
+<span class="c"># With an Idempotency-Key header, a repeated request is answered but not paid again, like real payment APIs.</span>
+import json, threading
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+ledger, seen, lock = [], {}, threading.Lock()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        key = self.headers.get("Idempotency-Key")
+        with lock:
+            if key and key in seen:
+                return self.reply({"status": "already paid", "payment": seen[key]})
+            payment = len(ledger) + 1
+            ledger.append(f"#{payment} {body['venue']} {body['amount']:.2f} EUR")
+            if key:
+                seen[key] = payment
+        self.reply({"status": "paid", "payment": payment})
+
+    def do_GET(self):
+        with lock:
+            text = "\n".join(ledger) + f"\n{len(ledger)} payments\n"
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(text.encode())
+
+    def reply(self, data):
+        out = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *args):
+        pass
+
+
+print("bank listening on :8080", flush=True)
+ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()</code></pre>
+<p class="code-title"><span>payouts.py</span><span>Python 3.8+</span></p>
+<pre><code><span class="c"># payouts.py · Chapter 7: pay each venue what it's owed for a period, one second per venue.</span>
+<span class="c"># USE_KEYS=1 sends an idempotency key per venue and period, so running the job twice pays nobody twice.</span>
+import json, os, time, urllib.request
+
+BANK = os.environ.get("BANK_URL", "http://bank:8080/pay")
+PERIOD = os.environ.get("PERIOD", "2028-04")
+USE_KEYS = os.environ.get("USE_KEYS") == "1"
+VENUES = {"sala-ribeira": 1840.50, "teatro-norte": 960.00, "cave-23": 412.75, "armazem-f": 2210.00,
+          "sala-sur": 1305.20, "la-nave": 2875.00, "club-tejo": 640.40, "auditorio-sol": 1990.00}
+
+for venue, amount in VENUES.items():
+    headers = {"Content-Type": "application/json"}
+    if USE_KEYS:
+        headers["Idempotency-Key"] = f"payout-{PERIOD}-{venue}"   <span class="c"># the same venue and period: the same key</span>
+    data = json.dumps({"venue": venue, "amount": amount}).encode()
+    with urllib.request.urlopen(urllib.request.Request(BANK, data, headers), timeout=10) as r:
+        print(f"{venue:&lt;14} {amount:&gt;8.2f} EUR  {json.loads(r.read())['status']}", flush=True)
+    time.sleep(1)
+print(f"payouts for {PERIOD} done", flush=True)</code></pre>
+  Run the bank, kill a payouts run after three and a half seconds (a node lost mid-job), run it again as the Job's retry would, and read the ledger:
+<pre><code>python3 bank.py &amp;
+export BANK_URL=http://127.0.0.1:8080/pay
+timeout -s KILL 3.5 python3 payouts.py
+python3 payouts.py | tail -2
+curl -s 127.0.0.1:8080/ledger | tail -3</code></pre>
+<pre><code>sala-ribeira    1840.50 EUR  paid
+teatro-norte     960.00 EUR  paid
+cave-23          412.75 EUR  paid
+armazem-f       2210.00 EUR  paid
+Killed
+auditorio-sol   1990.00 EUR  paid
+payouts for 2028-04 done
+#11 club-tejo 640.40 EUR
+#12 auditorio-sol 1990.00 EUR
+12 payments</code></pre>
+  Twelve payments for eight venues: the four paid before the kill were paid again. Now with keys, against a fresh bank:
+<pre><code>kill %1; python3 bank.py &amp;
+export USE_KEYS=1
+timeout -s KILL 3.5 python3 payouts.py
+python3 payouts.py
+curl -s 127.0.0.1:8080/ledger | tail -1</code></pre>
+<pre><code>sala-ribeira    1840.50 EUR  paid
+teatro-norte     960.00 EUR  paid
+cave-23          412.75 EUR  paid
+armazem-f       2210.00 EUR  paid
+Killed
+sala-ribeira    1840.50 EUR  already paid
+teatro-norte     960.00 EUR  already paid
+cave-23          412.75 EUR  already paid
+armazem-f       2210.00 EUR  already paid
+sala-sur        1305.20 EUR  paid
+la-nave         2875.00 EUR  paid
+club-tejo        640.40 EUR  paid
+auditorio-sol   1990.00 EUR  paid
+payouts for 2028-04 done
+8 payments</code></pre>
+  Same kill, same retry, eight payments. Stop the bank with <code>kill %1</code>. (Your shell may print the killed job differently, for example with its job number.)</li>
+  <li><strong>The image and the bank, in the cluster.</strong>
+<p class="code-title"><span>payouts.Dockerfile</span><span>Dockerfile</span></p>
+<pre><code><span class="c"># payouts.Dockerfile · the image for Chapter 7: the pretend bank and the payouts job, in one image</span>
+FROM python:3.12-slim
+RUN useradd --system --uid 10001 --no-create-home payouts
+COPY bank.py payouts.py /app/
+USER 10001
+CMD ["python3", "/app/payouts.py"]</code></pre>
+<pre><code>docker build -q -t payouts:1 -f payouts.Dockerfile .
+kind load docker-image payouts:1 --name lab
+kubectl create deployment bank --image=payouts:1 -- python3 /app/bank.py
+kubectl expose deployment bank --port=8080</code></pre></li>
+  <li><strong>A Job, and a lost pod.</strong>
+<p class="code-title"><span>payouts-job.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># payouts-job.yaml · one payouts run, retried if its pod is lost</span>
+apiVersion: batch/v1
+kind: Job
+metadata: {name: payouts-2028-04}
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: payouts
+          image: payouts:1
+          env:
+            - {name: PERIOD, value: "2028-04"}
+            - {name: USE_KEYS, value: "0"}
+          resources: {requests: {cpu: 50m, memory: 32Mi}, limits: {memory: 64Mi}}</code></pre>
+<pre><code>kubectl apply -f payouts-job.yaml
+sleep 6; kubectl delete pod -l job-name=payouts-2028-04 --wait=false     <span class="c"># "the node failed"</span>
+kubectl wait --for=condition=complete job/payouts-2028-04 --timeout=2m
+kubectl get pods -l job-name=payouts-2028-04
+kubectl exec deploy/bank -- python3 -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8080/ledger').read().decode().splitlines()[-1])"</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>job.batch/payouts-2028-04 created
+pod "payouts-2028-04-x7k2p" deleted
+job.batch/payouts-2028-04 condition met
+NAME                    READY   STATUS      RESTARTS   AGE
+payouts-2028-04-m4tqz   0/1     Completed   0          12s
+12 payments</code></pre>
+  The pod was deleted after paying some venues (how many depends on how fast it started: four or five); the Job made a new pod, which started over. Your total will be between 8 and 16; anything above 8 is a double payment. (A <code>podFailurePolicy</code> rule with <code>action: Ignore</code> on the <code>DisruptionTarget</code> condition stops pods lost to node drains and evictions from counting against <code>backoffLimit</code>.)</li>
+  <li><strong>The fix.</strong> Restart the bank (a fresh ledger), set <code>USE_KEYS</code> to <code>"1"</code> in the Job, and repeat:
+<pre><code>kubectl rollout restart deployment/bank &amp;&amp; kubectl rollout status deployment/bank
+kubectl delete job payouts-2028-04
+sed -i.bak 's/value: "0"/value: "1"/' payouts-job.yaml
+kubectl apply -f payouts-job.yaml
+sleep 6; kubectl delete pod -l job-name=payouts-2028-04 --wait=false
+kubectl wait --for=condition=complete job/payouts-2028-04 --timeout=2m
+kubectl logs -l job-name=payouts-2028-04 | grep -c "already paid"
+kubectl exec deploy/bank -- python3 -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8080/ledger').read().decode().splitlines()[-1])"</code></pre>
+  Expect a count of four or five “already paid” lines from the retry, and <code>8 payments</code>.</li>
+  <li><strong>CronJob concurrency.</strong> A job that runs for 90 seconds, scheduled every minute: the runs must overlap. First with the default policy:
+<p class="code-title"><span>slow-cron.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># slow-cron.yaml · a 90-second job every minute: how do overlapping runs behave?</span>
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: slow}
+spec:
+  schedule: "* * * * *"
+  timeZone: Europe/Lisbon
+  concurrencyPolicy: Allow
+  startingDeadlineSeconds: 30
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: slow
+              image: busybox:1.37
+              command: ["sh", "-c", "date; sleep 90"]
+              resources: {requests: {cpu: 10m, memory: 8Mi}, limits: {memory: 16Mi}}</code></pre>
+<pre><code>kubectl apply -f slow-cron.yaml
+sleep 200; kubectl get jobs</code></pre>
+  Expect three Jobs after about three minutes, two of them running at the same time (<code>Running</code>, or <code>0/1</code> completions in older <code>kubectl</code>). Now change <code>concurrencyPolicy</code> to <code>Forbid</code>, delete the Jobs (<code>kubectl delete jobs --all</code>), apply again, and wait the same time: expect never more than one running, with runs that would have overlapped skipped. <code>kubectl describe cronjob slow</code> lists the decisions in its events.</li>
+  <li><strong>Clean up</strong> (keep the cluster for <a href="#ch8">Chapter 8</a>):
+<pre><code>kubectl delete cronjob slow
+kubectl delete jobs --all
+kubectl delete deployment,service bank</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS: payouts on a Spot node (written, not yet run)</p>
+  <p>Batch work that's safe to repeat can run on Spot capacity, which AWS can take back with two minutes' notice and sells for much less. Add a one-node Spot group labelled for batch, run the Job of step 4 there, and remove the group afterwards (about $0.02 an hour while it exists). Push <code>payouts:1</code> to ECR first, as in <a href="#ch2">Lab 2</a>'s EKS box, and use its address in the Job and the bank.</p>
+<pre><code>eksctl create nodegroup --cluster hb4-lab --name batch-spot --spot \
+  --instance-types t3.medium,t3a.medium --nodes 1 --nodes-min 0 --nodes-max 1 \
+  --node-labels workload=batch --tags project=hb4-lab
+<span class="c"># in payouts-job.yaml, under template.spec:   nodeSelector: {workload: batch}</span>
+kubectl apply -f payouts-job.yaml
+kubectl get pod -l job-name=payouts-2028-04 -o wide     <span class="c"># on the Spot node</span>
+eksctl delete nodegroup --cluster hb4-lab --name batch-spot --wait</code></pre>
+  <p>Expect the pod on the Spot node. A Spot interruption would end the pod like step 3's deletion; with keys, the retry is harmless. <a href="#ch14">Chapter 14</a> adds a taint so that only batch work lands there; <a href="#ch15">Chapter 15</a> lets Karpenter choose Spot capacity by itself.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Make <code>payouts.py</code> exit with code 2 when <code>PERIOD</code> is missing, and add a <code>podFailurePolicy</code> rule <code>action: FailJob</code> for exit code 2: the Job fails at once instead of retrying three times. (2) Turn the payouts Job into an indexed Job with <code>completions: 2</code>, each index paying half the venues. (3) Trigger a CronJob by hand with <code>kubectl create job --from=cronjob/slow manual-1</code> while one is running under <code>Forbid</code>: does <code>Forbid</code> stop it?</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: once, however many times it runs</p>
+  <p>The payment provider supports idempotency keys; payouts hadn't used them. By Friday 5 May, Inês's team sends <code>payout-&lt;period&gt;-&lt;venue&gt;</code> with every transfer order and records each venue as paid in the same database transaction as the order. A dry run on staging deletes the payouts pod four times during one run; every venue is paid once.</p>
+  <p>The CronJob gets <code>timeZone: Europe/Lisbon</code>, <code>concurrencyPolicy: Forbid</code>, <code>startingDeadlineSeconds: 3600</code>, <code>activeDeadlineSeconds</code> of three hours, a <code>podFailurePolicy</code> that fails at once on the job's configuration-error exit code, and an alert on any failed or missed run. With the job safe to repeat, the platform group plans to move batch to cheaper Spot capacity (<a href="#ch15">Chapter 15</a>). Inês keeps the daily reconciliation report: it caught this one.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s7-9"><span class="n">7.9</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 7.3 · Job symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>Work done twice</td><td>the job's logs: how many pods ran?</td><td>a retry after a lost pod, or a manual run beside a scheduled one; the job isn't idempotent</td></tr>
+      <tr><td>Job failed with <code>BackoffLimitExceeded</code></td><td><code>kubectl logs job/&lt;name&gt;</code>, <code>kubectl describe job</code></td><td>every attempt failed: read the first failed pod's logs</td></tr>
+      <tr><td>Job failed with <code>DeadlineExceeded</code></td><td><code>kubectl describe job</code></td><td>it ran longer than <code>activeDeadlineSeconds</code>: slower data, or stuck</td></tr>
+      <tr><td>A CronJob didn't run</td><td><code>kubectl describe cronjob</code> (events, last schedule)</td><td><code>Forbid</code> skipped it, the starting deadline passed, <code>suspend: true</code>, or a time-zone mistake</td></tr>
+      <tr><td>Hundreds of finished pods</td><td><code>kubectl get pods --field-selector=status.phase=Succeeded</code></td><td>no <code>ttlSecondsAfterFinished</code>, or high history limits</td></tr>
+      <tr><td>A Job never finishes, pod shows <code>1/2</code></td><td><code>kubectl get pod -o jsonpath='{..containerStatuses}'</code></td><td>a sidecar written as an ordinary container keeps the pod alive; use a native sidecar (<a href="#ch4">Chapter 4</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum7">
+  <h2 class="sec" id="sum7"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A <strong>Job</strong> runs pods until enough finish successfully; set <code>restartPolicy</code>, <code>backoffLimit</code>, <code>activeDeadlineSeconds</code> and <code>ttlSecondsAfterFinished</code>, and use <code>podFailurePolicy</code> for failures retrying can't fix.</li>
+    <li>Jobs are <strong>at least once</strong>: a retried job starts over, and occasionally two run at once. Make every job <strong>idempotent</strong> with keys or checkpoints.</li>
+    <li>A <strong>CronJob</strong> needs a <code>timeZone</code>, a <code>concurrencyPolicy</code> (usually <code>Forbid</code>) and a <code>startingDeadlineSeconds</code>; <code>Forbid</code> doesn't stop retries or manual runs.</li>
+    <li>Run migrations as a Job before the rollout; parallelise with indexed Jobs; use queues for continuous work.</li>
+    <li>Keep batch from competing with on-sales: right-sized requests, lower priority, separate (often Spot) capacity, which idempotency makes safe.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Job</dt><dd>A controller that runs pods until a set number complete successfully, retrying failures up to a limit.</dd>
+    <dt>CronJob</dt><dd>A controller that creates Jobs on a cron schedule.</dd>
+    <dt>backoffLimit</dt><dd>The number of retries before a Job is marked as failed.</dd>
+    <dt>activeDeadlineSeconds</dt><dd>The longest a Job may run, retries included, before it's stopped and failed.</dd>
+    <dt>Idempotent</dt><dd>Of an operation: doing it twice has the same effect as doing it once.</dd>
+    <dt>Idempotency key</dt><dd>A unique value sent with a request so that the receiver performs it only once, however many times it's sent.</dd>
+    <dt>concurrencyPolicy</dt><dd>A CronJob setting deciding whether a new scheduled run may start while the previous one is still running: Allow, Forbid or Replace.</dd>
+    <dt>Indexed Job</dt><dd>A Job whose pods each get a completion index, so each can process its own share of the work.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Which pod <code>restartPolicy</code> values can a Job use, and what's the difference? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p><code>Never</code> and <code>OnFailure</code> (not <code>Always</code>). With <code>Never</code>, a failed container leaves its pod in place (logs kept) and the Job creates a new pod. With <code>OnFailure</code>, the kubelet restarts the container inside the same pod, so fewer pods pile up but earlier logs are only available with <code>--previous</code>. Either way, a lost pod or node means a new pod.</p></details>
+    </li>
+    <li>
+      <p>Explain why <code>concurrencyPolicy: Forbid</code> wouldn't have prevented Stagedoor's double payout. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p><code>Forbid</code> stops the CronJob from starting a new <em>scheduled</em> Job while the previous one runs. The duplicate came from a retry inside the same Job: the first pod died after paying 212 venues, and the Job started a replacement pod that began from the start. Only making the work idempotent (keys or checkpoints) prevents that.</p></details>
+    </li>
+    <li>
+      <p>Write the CronJob settings for a report that should run at 06:30 Lisbon time every Monday, never twice at once, and not at all if it can't start by 08:00. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>schedule: "30 6 * * 1"</code>, <code>timeZone: Europe/Lisbon</code>, <code>concurrencyPolicy: Forbid</code>, <code>startingDeadlineSeconds: 5400</code> (90 minutes after 06:30). Plus in the Job template: <code>activeDeadlineSeconds</code>, <code>backoffLimit</code>, <code>ttlSecondsAfterFinished</code>, and an alert on failed or missed runs.</p></details>
+    </li>
+    <li>
+      <p>A nightly CronJob hasn't run for three days. <code>kubectl describe cronjob</code> shows no recent events, and the last schedule time is three days ago. What do you check? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Whether it's suspended (<code>spec.suspend</code>); whether a Job from three days ago is still running under <code>Forbid</code> (so every run since was skipped: check <code>kubectl get jobs</code>, and add <code>activeDeadlineSeconds</code>); whether the schedule or time zone is what you think; and, if it was suspended or broken for long, whether it has missed more than 100 schedules without a starting deadline, which stops it starting at all. Then add an alert for missed runs.</p></details>
+    </li>
+    <li>
+      <p>Design the payouts job so it's safe to run on Spot capacity that can disappear at any minute. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Idempotency keys per venue and period for every transfer order, and a per-venue “paid” record written in the same transaction, so any restart continues safely. Small units of work, committed one by one. A Job with <code>restartPolicy: Never</code>, a <code>backoffLimit</code> high enough for a few interruptions, a <code>podFailurePolicy</code> that ignores disruptions (they shouldn't count as failures) and fails fast on configuration errors, and an <code>activeDeadlineSeconds</code>. The CronJob with <code>Forbid</code> and a starting deadline. <code>SIGTERM</code> handled: stop after the current venue. A node selector or toleration for the Spot pool, and alerts on failure or a late finish.</p></details>
+    </li>
+    <li>
+      <p>Compare running a schema migration as an init container with running it as a Job before the rollout. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>As an init container, every new pod runs the migration, several at once during a rollout, and a failure leaves every pod stuck in <code>Init</code>, with old and new versions mixed. As a Job, one pod runs it once; the pipeline waits for it to complete before the rollout, a failure is a single visible failed Job, and the rollout doesn't start. The Job is the better fit, with the migration written to work with both old and new code.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Kubernetes documentation: <a href="https://kubernetes.io/docs/concepts/workloads/controllers/job/">Jobs</a> (including pod failure policy and indexed Jobs) and <a href="https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/">CronJob</a>.</li>
+    <li>Stripe's engineering blog, <a href="https://stripe.com/blog/idempotency">Designing robust and predictable APIs with idempotency</a>.</li>
+    <li>On this shelf: Handbook 3, Chapter 6 (the same job as a systemd timer) and the Distributed Design Patterns notebook (Idempotent Consumer).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch8">8 · StatefulSets and storage</a></div>
+</nav>

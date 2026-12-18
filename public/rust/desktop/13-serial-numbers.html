@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Serial numbers that never skip · Rust on the Desktop</title>
+<meta name="description" content="Invoice numbers that survive crashes and restarts, and voids and returns that keep the series intact.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 2</a> · <a href="index.html">Rust on the Desktop</a></span><span>Part IV · Chapter 13</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · A BIR-ready till</p>
+  <p class="chno">13</p>
+  <h1>Serial numbers that never skip</h1>
+  <p class="promise">An invoice's serial number must be consecutive: no number used twice, none skipped. <a href="06-local-data.html">Chapter 6</a> left one way to skip a number, if the till failed between issuing an invoice and saving it. This chapter closes it by making the database the only authority on numbers, inside a transaction that either saves the sale with its number or leaves no trace. Then it adds voids, the right way to cancel an invoice: the number stays used, the sale stays on record, and the void is recorded beside it.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain how a counter in memory and a database can disagree, and which one to trust.</li><li>Take a number and save the record that uses it in one SQLite transaction.</li><li>Use a guard value whose drop rolls the work back.</li><li>Record a void without editing or deleting the sale.</li><li>Report voids apart from sales.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="12-invoice.html">Chapter 12</a>. Book 1's <a href="../ground-up/19-database.html">ch. 19</a> (transactions) and <a href="../ground-up/24-double-entry.html">ch. 24</a> (records that are never edited).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes: a gap-free series and voids</dd>
+      <dt>Code</dt><dd><code>rust/book2/ch13/</code>: the till at the end of this chapter</dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">An auditor who finds invoice 1041 followed by invoice 1043 will ask what happened to 1042. "The disk was full for a moment" is not an answer a shop wants to give. The till's job is to make sure the question never comes up.</p>
+
+<h2 class="sec" id="s13-1"><span class="n">13.1</span>Where a number could be lost</h2>
+<p>Since <a href="06-local-data.html">Chapter 6</a>, checkout went like this: the till took the next number from its <code>InvoiceSeries</code> in memory, issued the invoice, then saved it. If saving failed (a full disk, a locked file, the power), the number had been used in memory but never saved. The next sale took the number after it, and the series had a gap. The till's memory and the database both claimed to know the next number, and they could disagree.</p>
+<p>The cure is to have one authority. The database already knows the last number saved, so the next number should come from it, and the moment of taking it and the moment of saving it should be the same transaction. Either both happen, or neither does.</p>
+
+<h2 class="sec" id="s13-2"><span class="n">13.2</span>The number and the sale, in one transaction</h2>
+<p><code>begin_sale</code> starts a transaction with <code>BEGIN IMMEDIATE</code>, which takes SQLite's write lock straight away, and reads the next number inside it. Until the transaction ends, no other connection, in this program or another, can write a sale, so no one else can take the same number:</p>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Starts saving a sale: takes SQLite&#x27;s write lock (BEGIN IMMEDIATE), so no other sale can be saved meanwhile,</span>
+<span class="c">/// and reads the next invoice number inside that lock. Dropping the result without `save` rolls back: the</span>
+<span class="c">/// number was never used.</span>
+<span class="k">pub</span> async <span class="k">fn</span> begin_sale(&amp;<span class="k">self</span>, first: u64) -&gt; Result&lt;NewSale, sqlx::Error&gt; {
+    <span class="k">let</span> <span class="k">mut</span> tx = <span class="k">self</span>.pool.begin_with(<span class="s">&quot;BEGIN IMMEDIATE&quot;</span>).await?;
+    <span class="k">let</span> last: Option&lt;i64&gt; = sqlx::query_scalar(<span class="s">&quot;SELECT MAX(invoice_number) FROM sales&quot;</span>)
+        .fetch_one(&amp;<span class="k">mut</span> *tx)
+        .await?;
+    <span class="k">Ok</span>(NewSale {
+        tx,
+        number: last.map_or(first, |n| n <span class="k">as</span> u64 + 1),
+    })
+}</code></pre>
+<p>The result is a <code>NewSale</code>, holding the open transaction and its number. Its <code>save</code> writes the sale and commits. There's no "cancel" method, because it doesn't need one: an sqlx <code>Transaction</code> that's dropped without being committed is rolled back, so <em>any</em> way out of the checkout that doesn't reach <code>save</code> (a refusal, an error, a panic) gives the number back:</p>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A sale being saved: holds the database&#x27;s write lock and the number the invoice must carry.</span>
+<span class="k">pub</span> <span class="k">struct</span> NewSale {
+    tx: Transaction&lt;&#x27;<span class="k">static</span>, Sqlite&gt;,
+    number: u64,
+}
+
+<span class="k">impl</span> NewSale {
+    <span class="k">pub</span> <span class="k">fn</span> number(&amp;<span class="k">self</span>) -&gt; u64 {
+        <span class="k">self</span>.number
+    }
+
+    <span class="c">/// Saves the invoice (which must carry this sale&#x27;s number) and its lines, and releases the lock.</span>
+    <span class="k">pub</span> async <span class="k">fn</span> save(<span class="k">mut</span> <span class="k">self</span>, invoice: &amp;Invoice, receipt: &amp;str) -&gt; Result&lt;(), sqlx::Error&gt; {
+        <span class="m">assert_eq!</span>(
+            invoice.number, <span class="k">self</span>.number,
+            <span class="s">&quot;the invoice must carry the number this sale was given&quot;</span>
+        );
+        sqlx::query(<span class="s">&quot;INSERT INTO sales (invoice_number, sold_at, total_centavos, receipt) VALUES (?, ?, ?, ?)&quot;</span>)
+            .bind(invoice.number <span class="k">as</span> i64)
+            .bind(invoice.draft.at.to_string())
+            .bind(invoice.amounts.amount_due.as_centavos())
+            .bind(receipt)
+            .execute(&amp;<span class="k">mut</span> *<span class="k">self</span>.tx)
+            .await?;
+        <span class="k">for</span> l <span class="k">in</span> &amp;invoice.draft.lines {
+            sqlx::query(<span class="s">&quot;INSERT INTO sale_lines VALUES (?, ?, ?, ?)&quot;</span>)
+                .bind(invoice.number <span class="k">as</span> i64)
+                .bind(&amp;l.description)
+                .bind(l.quantity)
+                .bind(l.amount().as_centavos())
+                .execute(&amp;<span class="k">mut</span> *<span class="k">self</span>.tx)
+                .await?;
+        }
+        <span class="k">self</span>.tx.commit().await
+    }
+}</code></pre>
+<p>That's Book 1's RAII from <a href="../ground-up/13-smart-pointers.html">chapter 13</a> doing a database's job: the guard's lifetime is the transaction's. The <code>assert_eq!</code> catches the one mistake the types can't, an invoice issued with a different number from the one the transaction holds.</p>
+<p>The till's logic gets a way to issue an invoice with a number it's given, and to put an invoice's lines back in the cart if saving fails:</p>
+<p class="code-title"><span>crates/pos-till-logic/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Like `checkout`, but with the number the database gave this sale (chapter 13): the database, not the till&#x27;s</span>
+<span class="c">/// memory, is the authority on which number is next.</span>
+<span class="k">pub</span> <span class="k">fn</span> checkout_numbered(
+    &amp;<span class="k">mut</span> <span class="k">self</span>,
+    number: u64,
+    at: DateTime,
+    buyer: &amp;BuyerInput,
+    width: usize,
+) -&gt; Result&lt;(Invoice, CheckoutView), TillError&gt; {
+    <span class="k">self</span>.series = InvoiceSeries::starting_at(number);
+    <span class="k">self</span>.checkout(at, buyer, width)
+}
+
+<span class="c">/// Puts an issued invoice&#x27;s lines back in the cart: for when it couldn&#x27;t be saved, so the cashier can retry.</span>
+<span class="k">pub</span> <span class="k">fn</span> restore(&amp;<span class="k">mut</span> <span class="k">self</span>, invoice: &amp;Invoice) -&gt; CartView {
+    <span class="k">self</span>.cart = invoice.draft.lines.clone();
+    <span class="k">self</span>.cart_view()
+}</code></pre>
+<p>And the checkout command puts it together:</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Issues the invoice, answers the page at once, and prints in the background.</span>
+<span class="m">#[tauri::command]</span>
+async <span class="k">fn</span> checkout(
+    app: AppHandle,
+    till: State&lt;&#x27;_, Mutex&lt;Till&gt;&gt;,
+    store: State&lt;&#x27;_, Store&gt;,
+    settings: State&lt;&#x27;_, Settings&gt;,
+    buyer: BuyerInput,
+) -&gt; Result&lt;CheckoutView, CommandError&gt; {
+    <span class="c">// The database&#x27;s write lock, and the next number read inside it (chapter 13).</span>
+    <span class="k">let</span> sale = store
+        .begin_sale(FIRST_INVOICE)
+        .await
+        .map_err(CommandError::storage)?;
+    <span class="k">let</span> (invoice, view) = {
+        <span class="k">let</span> <span class="k">mut</span> till = till.lock().expect(<span class="s">&quot;till state poisoned&quot;</span>);
+        till.checkout_numbered(sale.number(), now(), &amp;buyer, settings.receipt_width)?
+        <span class="c">// refused? `sale` is dropped on the way out: rolled back, no number used</span>
+    }; <span class="c">// the till&#x27;s lock is released here, before anything slow happens</span>
+    <span class="k">if</span> <span class="k">let</span> <span class="k">Err</span>(error) = sale.save(&amp;invoice, &amp;view.receipt).await {
+        till.lock().expect(<span class="s">&quot;till state poisoned&quot;</span>).restore(&amp;invoice); <span class="c">// the cart comes back for a retry</span>
+        <span class="k">return</span> <span class="k">Err</span>(CommandError::storage(error));
+    } <span class="c">// saved before we say &quot;done&quot;</span>
+    <span class="k">let</span> (number, receipt, drawer) = (
+        invoice.number_text(),
+        view.receipt.clone(),
+        settings.open_drawer,
+    );
+    tauri::async_runtime::spawn_blocking(<span class="k">move</span> || print_receipt(&amp;app, number, &amp;receipt, drawer));
+    <span class="k">Ok</span>(view)
+}
+
+<span class="c">/// Sends the receipt to whichever printer the settings chose, and reports how it went.</span>
+<span class="k">fn</span> print_receipt(app: &amp;AppHandle, invoice_number: String, receipt: &amp;str, open_drawer: bool) {
+    <span class="k">let</span> _ = app.emit(
+        <span class="s">&quot;printer&quot;</span>,
+        PrinterEvent::Printing {
+            invoice_number: invoice_number.clone(),
+        },
+    );
+    <span class="k">let</span> printer = app.state::&lt;Mutex&lt;Box&lt;dyn Printer&gt;&gt;&gt;();
+    <span class="k">let</span> result = printer
+        .lock()
+        .expect(<span class="s">&quot;printer state poisoned&quot;</span>)
+        .print(&amp;escpos::receipt(receipt, open_drawer));
+    <span class="k">let</span> event = <span class="k">match</span> result {
+        <span class="k">Ok</span>(()) =&gt; PrinterEvent::Printed { invoice_number },
+        <span class="k">Err</span>(error) =&gt; PrinterEvent::Failed {
+            invoice_number,
+            reason: error.to_string(),
+        },
+    };
+    <span class="k">let</span> _ = app.emit(<span class="s">&quot;printer&quot;</span>, event);
+}</code></pre>
+<p>Follow the three ways out. If <code>pos-core</code> refuses the sale, the <code>?</code> returns early, <code>sale</code> is dropped, and the transaction rolls back. If saving fails, the transaction rolls back too, and the cart gets its lines back so the cashier can try again. Only if saving succeeds does the page hear "paid", and only then does printing start. The tests check the first case directly, by dropping a sale and making sure the next one gets the same number:</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[tokio::test]</span>
+async <span class="k">fn</span> an_abandoned_sale_uses_no_number() {
+    <span class="k">let</span> store = Store::open(<span class="s">&quot;sqlite::memory:&quot;</span>).await.unwrap();
+    <span class="k">let</span> <span class="k">mut</span> till = Till::from_parts(store.catalogue().await.unwrap(), FIRST_INVOICE);
+    <span class="k">let</span> sale = store.begin_sale(FIRST_INVOICE).await.unwrap();
+    <span class="m">assert_eq!</span>(sale.number(), 1_024);
+    drop(sale); <span class="c">// refused, or the till crashed before saving: rolled back</span>
+    <span class="m">assert_eq!</span>(sell(&amp;store, &amp;<span class="k">mut</span> till, 0).await, 1_024); <span class="c">// the same number, no gap</span>
+    <span class="m">assert_eq!</span>(sell(&amp;store, &amp;<span class="k">mut</span> till, 1).await, 1_025);
+}
+
+<span class="m">#[tokio::test]</span>
+async <span class="k">fn</span> a_void_keeps_the_number_and_is_counted_apart() {
+    <span class="k">let</span> store = Store::open(<span class="s">&quot;sqlite::memory:&quot;</span>).await.unwrap();
+    <span class="k">let</span> <span class="k">mut</span> till = Till::from_parts(store.catalogue().await.unwrap(), FIRST_INVOICE);
+    <span class="k">let</span> (first, second) = (
+        sell(&amp;store, &amp;<span class="k">mut</span> till, 0).await,
+        sell(&amp;store, &amp;<span class="k">mut</span> till, 1).await,
+    );
+
+    <span class="k">let</span> at = <span class="s">&quot;2026-12-15 09:50&quot;</span>;
+    <span class="k">let</span> void = |n, reason| store.void_sale(n, at, reason);
+    <span class="m">assert!</span>(<span class="m">matches!</span>(void(first, <span class="s">&quot; &quot;</span>).await, <span class="k">Err</span>(VoidRefused::NoReason)));
+    <span class="m">assert!</span>(<span class="m">matches!</span>(
+        void(9_999, <span class="s">&quot;typo&quot;</span>).await,
+        <span class="k">Err</span>(VoidRefused::NoSuchInvoice(9_999))
+    ));
+    void(first, <span class="s">&quot;wrong item rung up&quot;</span>).await.unwrap();
+    <span class="m">assert!</span>(<span class="m">matches!</span>(
+        void(first, <span class="s">&quot;again&quot;</span>).await,
+        <span class="k">Err</span>(VoidRefused::AlreadyVoided(_))
+    ));
+
+    <span class="k">let</span> day = store.day_summary(<span class="s">&quot;2026-12-15&quot;</span>).await.unwrap();
+    <span class="m">assert_eq!</span>(
+        (day.sales, day.total.to_string()),
+        (1, <span class="s">&quot;165.00&quot;</span>.to_string())
+    ); <span class="c">// the iced coffee, invoice 1025</span>
+    <span class="m">assert_eq!</span>(
+        (day.voids, day.voided.to_string()),
+        (1, <span class="s">&quot;150.00&quot;</span>.to_string())
+    );
+    <span class="m">assert_eq!</span>(second, 1_025);
+    <span class="m">assert_eq!</span>(sell(&amp;store, &amp;<span class="k">mut</span> till, 2).await, 1_026); <span class="c">// the voided number is never reused</span>
+}</code></pre>
+<pre class="output"><code>$ cargo test -p pos-till 2&gt;/dev/null | grep -E &quot;^test tests::|^test result: ok. [1-9]&quot; | sort
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test tests::a_void_keeps_the_number_and_is_counted_apart ... ok
+test tests::an_abandoned_sale_uses_no_number ... ok
+test tests::errors_reach_the_page_as_kind_and_message ... ok
+test tests::sales_survive_in_the_store ... ok
+test tests::the_page_may_call_only_what_its_capability_grants ... ok</code></pre>
+<aside class="side"><b>One connection</b>The till's pool has a single SQLite connection (Chapter 6), so its own sales are already one at a time. <code>BEGIN IMMEDIATE</code> also guards against a second program opening the same file, such as a backup tool or a second copy of the till started by mistake.</aside>
+
+<h2 class="sec" id="s13-3"><span class="n">13.3</span>Voids</h2>
+<p>A cashier rings up an iced coffee, the customer wanted it hot. The invoice has been issued, maybe printed. Deleting it would leave a gap; changing it would rewrite a document someone may already hold. So a void doesn't touch the sale at all. It's a fact of its own, in a table of its own, with when and why:</p>
+<p class="code-title"><span>crates/pos-till/migrations/0002_voids.sql</span><span>from the repository</span></p>
+<pre><code>-- Book 2, chapter 13 · a voided invoice keeps its number and its row in sales; the void is a fact of its own.
+CREATE TABLE voids (
+    invoice_number INTEGER PRIMARY KEY REFERENCES sales (invoice_number),
+    voided_at      TEXT    NOT NULL,
+    reason         TEXT    NOT NULL CHECK (length(trim(reason)) &gt; 0)
+);</code></pre>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Voids an issued invoice. Nothing is deleted or changed: the sale keeps its row and its number, and the void</span>
+<span class="c">/// is recorded beside it, with when and why.</span>
+<span class="k">pub</span> async <span class="k">fn</span> void_sale(&amp;<span class="k">self</span>, number: u64, at: &amp;str, reason: &amp;str) -&gt; Result&lt;(), VoidRefused&gt; {
+    <span class="k">if</span> reason.trim().is_empty() {
+        <span class="k">return</span> <span class="k">Err</span>(VoidRefused::NoReason);
+    }
+    <span class="k">let</span> <span class="k">mut</span> tx = <span class="k">self</span>.pool.begin_with(<span class="s">&quot;BEGIN IMMEDIATE&quot;</span>).await?;
+    <span class="k">let</span> (sold, voided): (i64, i64) = sqlx::query_as(
+        <span class="s">&quot;SELECT (SELECT COUNT(*) FROM sales WHERE invoice_number = ?1),
+                (SELECT COUNT(*) FROM voids WHERE invoice_number = ?1)&quot;</span>,
+    )
+    .bind(number <span class="k">as</span> i64)
+    .fetch_one(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    <span class="k">match</span> (sold, voided) {
+        (0, _) =&gt; <span class="k">return</span> <span class="k">Err</span>(VoidRefused::NoSuchInvoice(number)),
+        (_, 1) =&gt; <span class="k">return</span> <span class="k">Err</span>(VoidRefused::AlreadyVoided(number)),
+        _ =&gt; {}
+    }
+    sqlx::query(<span class="s">&quot;INSERT INTO voids (invoice_number, voided_at, reason) VALUES (?, ?, ?)&quot;</span>)
+        .bind(number <span class="k">as</span> i64)
+        .bind(at)
+        .bind(reason.trim())
+        .execute(&amp;<span class="k">mut</span> *tx)
+        .await?;
+    <span class="k">Ok</span>(tx.commit().await?)
+}</code></pre>
+<p>The checks mirror what a supervisor would ask: is there such an invoice, is it already void, and why? The day's summary then counts voided sales apart, instead of quietly leaving them out:</p>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The day&#x27;s (YYYY-MM-DD) valid sales and voids, each counted and totalled.</span>
+<span class="k">pub</span> async <span class="k">fn</span> day_summary(&amp;<span class="k">self</span>, day: &amp;str) -&gt; Result&lt;DayTotals, sqlx::Error&gt; {
+    <span class="k">let</span> row = sqlx::query(
+        <span class="s">&quot;SELECT COUNT(*) FILTER (WHERE v.invoice_number IS NULL),
+                COALESCE(SUM(s.total_centavos) FILTER (WHERE v.invoice_number IS NULL), 0),
+                COUNT(v.invoice_number),
+                COALESCE(SUM(s.total_centavos) FILTER (WHERE v.invoice_number IS NOT NULL), 0)
+         FROM sales s LEFT JOIN voids v USING (invoice_number)
+         WHERE substr(s.sold_at, 1, 10) = ?&quot;</span>,
+    )
+    .bind(day)
+    .fetch_one(&amp;<span class="k">self</span>.pool)
+    .await?;
+    <span class="k">Ok</span>(DayTotals {
+        sales: row.get(0),
+        total: Money::centavos(row.get(1)),
+        voids: row.get(2),
+        voided: Money::centavos(row.get(3)),
+    })
+}</code></pre>
+<p>This is the same principle as Book 1's ledger, where a posted entry is never edited and a mistake is corrected by a reversing entry (<a href="../ground-up/24-double-entry.html">chapter 24</a>): records only grow, so they can always be explained.</p>
+<p>A void is a new command, and <a href="08-security.html">Chapter 8</a>'s rule applies: it's added to the list in <code>build.rs</code> and granted in the capability, or the page is refused. On the page, the receipt view gets a reason field and a Void button:</p>
+<figure class="wide" id="fig13-1">
+  <div class="fig-frame"><img src="img/ch13-voided.png" width="900" height="600" alt="The till after two sales. The header reads Today: 1 sale · ₱150.00 · 1 void. The receipt panel shows invoice 0000001025 for an iced coffee, ₱165.00, and below it: Invoice 0000001025 is void. Its number stays used. A Next customer button below." loading="lazy"></div>
+  <figcaption>Figure 13.1 · Invoice 0000001025 voided with a reason. Today's count shows one sale (the ₱150 cappuccino) and one void; the next sale will be 0000001026.</figcaption>
+</figure>
+<p>The screenshot also shows a layout fix: until this chapter, a long receipt pushed the buttons below it off the bottom of the window. A flex item won't shrink below its content's height unless told it may, so the receipt now has <code>min-height: 0</code> and scrolls inside the panel.</p>
+
+<h2 class="sec" id="s13-4"><span class="n">13.4</span>Returns</h2>
+<p>A void cancels a sale at the counter, usually minutes after it happened. A return, days later, is different: the goods come back, money goes out, and the original invoice was correctly issued at the time. How a Philippine POS must document a return (a credit memo or return slip that refers to the original invoice, whether it has its own series, and how it appears in the day's readings) is a question this series has put to its CPA (question 12 in <code>docs/pos-reference.md</code>), and the till doesn't handle returns until it's answered. The design will follow the same rule as voids either way: a new record that refers to the old one, never a change to it.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">One authority for the next number, taken and used in one transaction. And never edit an issued invoice: record what happened to it instead.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 13 · A gap-free series and voids</p>
+<p><strong>You'll</strong> move numbering into the database transaction and add voids. <strong>Time:</strong> about 40 minutes. The finished code is <code>rust/book2/ch13/</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add <code>begin_sale</code> and <code>NewSale</code></strong> to the store, replacing <code>save_sale</code>, and name the columns in the <code>INSERT</code>.</li>
+  <li><strong>Add <code>checkout_numbered</code> and <code>restore</code></strong> to the logic crate, and rewrite the checkout command (Section 13.2).</li>
+  <li><strong>Write the test</strong> that drops a sale and checks the next one gets its number.</li>
+  <li><strong>Add the voids migration</strong>, <code>void_sale</code>, the new day totals, and the <code>void_invoice</code> command: declared in <code>build.rs</code>, granted in the capability.</li>
+  <li><strong>Add the void form</strong> to the receipt view, and the voids count to the header.</li>
+  <li><strong>Break it on purpose</strong>: make <code>save</code> fail (rename the <code>sales</code> table in a copy of the database) and check the cart comes back and the number isn't skipped.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Require a supervisor's PIN for voids. (2) Print a void slip for the customer. (3) List today's voids, with their reasons, in a panel.</p>
+
+<h2 class="sec" id="s13-5"><span class="n">13.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 13.1 · Common mistakes with invoice numbers</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>A counter in memory as the authority</td><td>a failed save leaves a gap; a restart can repeat a number</td><td>read the next number from the saved records, in the saving transaction</td></tr>
+<tr><td>Taking the number in one transaction and saving in another</td><td>two tills (or two clicks) can take the same number</td><td>one transaction, with the write lock held (<code>BEGIN IMMEDIATE</code>)</td></tr>
+<tr><td>Deleting a voided invoice</td><td>a gap in the series, and no record of what happened</td><td>a void record beside the sale</td></tr>
+<tr><td>Editing an issued invoice</td><td>the shop's copy no longer matches the customer's</td><td>void it and issue a new one</td></tr>
+<tr><td>Subtracting voids from sales silently</td><td>the day's figures can't be reconciled with the printed invoices</td><td>count and total voids apart</td></tr>
+<tr><td>A new command without its permission</td><td>"not allowed" in the page</td><td>declare and grant it (Chapter 8)</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum13">
+  <h2 id="sum13">Summary</h2>
+  <ul>
+    <li>The database is the only authority on the next invoice number.</li>
+    <li><code>begin_sale</code> takes the write lock and the number; <code>save</code> commits; dropping it rolls back, so no number is lost.</li>
+    <li>If saving fails, the cart is restored for a retry.</li>
+    <li>A void is a separate record with a time and a reason; the sale and its number are untouched.</li>
+    <li>Voids are reported apart from sales; returns wait for the CPA's answer, and will follow the same rule.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Gap-free series</dt><dd>A sequence of document numbers with none skipped and none repeated.</dd>
+    <dt>BEGIN IMMEDIATE</dt><dd>An SQLite transaction that takes the database's write lock when it starts, rather than at its first write.</dd>
+    <dt>Rollback on drop</dt><dd>A transaction guard that undoes its work when it goes out of scope without being committed.</dd>
+    <dt>Void</dt><dd>The cancellation of an issued invoice, recorded alongside it; the invoice and its number remain.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>In Chapter 6's design, how could a number be skipped? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The number was taken from the till's memory when the invoice was issued; if the save then failed, the memory had moved on but the database hadn't, and the next sale took the following number.</p></details>
+    </li>
+    <li>
+      <p>Why does <code>NewSale</code> have no <code>cancel</code> method? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Dropping its transaction without committing rolls it back, so every path that doesn't call <code>save</code>, including errors and panics, cancels automatically. A cancel method could be forgotten; a drop can't.</p></details>
+    </li>
+    <li>
+      <p>What would go wrong with a plain <code>BEGIN</code> instead of <code>BEGIN IMMEDIATE</code>, with two programs on one database? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>A deferred transaction takes the write lock only at its first write. Both could read the same maximum number before either writes, and both would try to use it; one would then fail on the primary key, after issuing an invoice with that number.</p></details>
+    </li>
+    <li>
+      <p>Why is a void a row in its own table rather than a column updated on the sale? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Sales are never changed after they're saved, so their history can always be trusted, and the void carries its own facts (when, why). It's the ledger's rule from Book 1: correct by adding, never by editing.</p></details>
+    </li>
+    <li>
+      <p>A cashier voids invoice 1025. What number does the next sale get, and why? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>1026. 1025 was issued and stays used; a void doesn't return a number to the series.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>SQLite: <a href="https://www.sqlite.org/lang_transaction.html">transactions</a>, deferred, immediate and exclusive.</li>
+    <li>The open questions on returns and reprints: <code>docs/pos-reference.md</code> §4.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="12-invoice.html">12 · The invoice</a></div>
+  <div><span>Next</span><a href="14-x-and-z.html">14 · X and Z readings</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 2 · Rust on the Desktop</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

@@ -1,0 +1,337 @@
+<!-- Handbook 5 · Terraform for Teams · Chapter 21. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part V · Real infrastructure</p>
+  <p class="chno">21</p>
+  <h1>Drift: detecting it and deciding what wins</h1>
+  <p class="promise">However strict the rule, the real world and the code will part company: someone fixes something in the console during an incident, an autoscaler changes a count, a platform edits a setting. That gap is drift, and it isn't a failure of discipline to have it: it's a failure to notice it, or to decide what to do next. This chapter covers how Terraform shows drift, how to check for it every night without crying wolf, and how to decide, case by case, whether the code or the world wins.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Say what causes drift, and tell drift from a change you made.</li>
+      <li>Use <code>plan</code>, <code>plan -refresh-only</code> and <code>apply -refresh-only</code>, and know what each updates.</li>
+      <li>Run a scheduled drift check that exits cleanly, reports clearly and routes the alert to a person.</li>
+      <li>Decide for each drift whether to revert it, adopt it into the code, or exclude it with <code>ignore_changes</code>, and prevent the next one.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch1">Chapter 1</a>: the break-glass rule. <a href="#ch4">Chapter 4</a>: refresh and <code>ignore_changes</code>. <a href="#ch8">Chapter 8</a>: <code>-detailed-exitcode</code>. <a href="#ch14">Chapter 14</a>: the pipeline.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>part A (a drift script, tested with a stand-in for Terraform) 20 minutes, run; part B (real drift with local files) 20 minutes, free</dd>
+      <dt>Provider</dt><dd>any; local in part B</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Friday 15 October 2027 at 21:10, in the middle of an on-sale, the checkout service stops receiving callbacks from the payment provider. Sasha's on-call engineer, using the break-glass access agreed in January, finds that the callback comes from a port the checkout security group doesn't allow, and opens it from the provider's address range in the console. Callbacks resume. Checkout sells out at 21:40. Everything works as designed: the exception was used, announced in the channel, and fixed the incident.</p>
+  <p>On Saturday at 03:00 the new nightly drift job finds the change and opens an issue, <em>“DRIFT: environments/prod/services/checkout has changes pending”</em>. The issue goes to a shared inbox. On Monday morning Rafaela is the first to read it, three days after the console edit, and sees the thing Chapter 1 promised to prevent: a real change in production that the code knows nothing about. The question for the rest of the chapter is what she does with it.</p>
+</aside>
+
+<!-- ======================================================== 21.1 -->
+<h2 class="sec" id="s21-1"><span class="n">21.1</span>What drift is, and where it comes from</h2>
+
+<p class="lead"><span class="term">Drift</span> is a difference between what the code (and state) say and what actually exists, produced by something other than Terraform. It has five common sources, and knowing which one you're looking at decides the cure.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 21.1 · Sources of drift</caption>
+    <thead><tr><th>Source</th><th>Example</th><th>Usually</th></tr></thead>
+    <tbody>
+      <tr><td><strong>A person, in the console or CLI</strong></td><td>the 15 October rule; a port opened “for an hour”</td><td>revert, or adopt if it was right</td></tr>
+      <tr><td><strong>Another system that owns the value</strong></td><td>an autoscaler's <code>desired_count</code>; a cost tool adding tags</td><td>exclude with <code>ignore_changes</code></td></tr>
+      <tr><td><strong>The platform changing a setting itself</strong></td><td>a managed service applying a minor version in its maintenance window</td><td>adopt, or ignore the attribute</td></tr>
+      <tr><td><strong>An object deleted outside</strong></td><td>someone removed a bucket policy by hand</td><td>let Terraform recreate it</td></tr>
+      <tr><td><strong>Terraform itself</strong></td><td>an apply that failed half-way, or a provider upgrade that reads an attribute differently (<a href="#ch19">Chapter 19</a>)</td><td>re-plan, then fix the cause</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Drift in itself is neutral information. The harm is in <em>not knowing</em>: a plan made against a state that has quietly diverged proposes changes you didn't intend, a rollback restores a configuration that was no longer in force, and an auditor's question gets a wrong answer. Detecting drift is the beginning of getting the code and the world back into agreement, in whichever direction is right.</p>
+
+<!-- ======================================================== 21.2 -->
+<h2 class="sec" id="s21-2"><span class="n">21.2</span>How Terraform shows it</h2>
+
+<p>Every plan starts with a refresh (<a href="#ch4">Chapter 4</a>): it reads the real objects and compares them with the state, then with the code. Terraform reports what it found in two different ways, and the difference between them is the key to this chapter.</p>
+
+<figure class="wide" id="fig21-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 260" role="img" aria-labelledby="fig21-1-t fig21-1-d">
+      <title id="fig21-1-t">Plan against refresh-only: which side moves</title>
+      <desc id="fig21-1-d">Three boxes in a row: the code, the state and reality, with the real world having drifted. Top row: an ordinary plan compares reality with the code and proposes changes to reality to make it match the code; applying it moves reality back toward the code. Bottom row: a refresh-only plan compares reality with the state and proposes to update the state to match reality; applying it records the drift in the state without changing anything real. Neither changes the code; only a person edits the code.</desc>
+      <defs><marker id="c21ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="ext" x="10" y="20" width="170" height="60" rx="5"/><text class="t-label" x="24" y="46">Code</text><text class="t-small" x="24" y="64">what you want</text>
+      <rect class="node" x="294" y="20" width="170" height="60" rx="5"/><text class="t-label" x="308" y="46">State</text><text class="t-small" x="308" y="64">what Terraform recorded</text>
+      <rect class="priv" x="580" y="20" width="170" height="60" rx="5"/><text class="t-label" x="594" y="46">Reality (drifted)</text><text class="t-small" x="594" y="64">port opened by hand</text>
+      <text class="t-title" x="10" y="112">terraform plan / apply: reality moves to match the code</text>
+      <path class="wire-accent" d="M180 140 H570" marker-end="url(#c21ah)"/><text class="t-small t-accent" x="196" y="132">the plan: close the port again (a change to real infrastructure)</text>
+      <text class="t-title" x="10" y="186">terraform plan -refresh-only / apply -refresh-only: the state moves to match reality</text>
+      <path class="wire-accent" d="M570 214 H474" marker-end="url(#c21ah)"/><text class="t-small t-accent" x="240" y="206">record the open port in the state (nothing real changes)</text>
+      <text class="t-small" x="10" y="248">Neither command edits the code. Adopting a change means a person edits the code so that a plain plan comes out empty.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 21.1</b> A plan changes reality to match the code; a refresh-only plan changes the state to match reality. The code is changed only by a person.</figcaption>
+</figure>
+
+<ul>
+  <li><code>terraform plan</code> shows drift <em>as a change Terraform would make to put things back</em>: “this security group rule will be updated in place”. With <code>-detailed-exitcode</code> it exits 2 if there's anything to do.</li>
+  <li><code>terraform plan -refresh-only</code> shows drift <em>as differences Terraform noticed in the real objects</em>: “objects have changed outside of Terraform”, with the old and new values. It proposes only to update the state. <code>terraform apply -refresh-only</code> accepts those differences into the state, changing no infrastructure.</li>
+</ul>
+
+<p>A refresh-only apply is useful in one situation: you've decided to <em>adopt</em> the real world, and you've edited the code to match it; now you want the state to agree. For the common cases a normal plan after editing the code does the same thing, because the plan's refresh updates the state in memory and the saved state follows on apply. The main use of <code>-refresh-only</code> is to <em>look</em> at what changed outside, without any proposal to undo it.</p>
+
+<!-- ======================================================== 21.3 -->
+<h2 class="sec" id="s21-3"><span class="n">21.3</span>Looking every night</h2>
+
+<p>Drift you find by chance is found late. A <strong>scheduled drift check</strong> is a pipeline job (Chapter <a href="#ch14">14</a>'s read-only role) that runs <code>plan -detailed-exitcode</code> against every directory every night, and reports. Its design has four requirements:</p>
+
+<ol class="steps">
+  <li><strong>Read-only.</strong> It uses the plan role and only plans; it never applies, so a bug in the check can't change anything.</li>
+  <li><strong>Distinguish three outcomes.</strong> Exit 0 (clean), exit 2 (drift: changes pending) and exit 1 (an error, such as no credentials, which means the check didn't run). Reporting an error as “clean” is the worst failure a monitor can have.</li>
+  <li><strong>Say <em>what</em> drifted</strong>, not only that something did: the list of resources the plan would change, in the message.</li>
+  <li><strong>Go to someone who'll read it.</strong> Not a shared inbox. A message in the team channel with the layer's owner named (from <code>CODEOWNERS</code>, Chapter <a href="#ch13">13</a>), an issue assigned to them, or a page for production. An alert that nobody owns is the Saturday-to-Monday gap.</li>
+</ol>
+
+<div class="box box-warn">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: noise kills the check</p>
+  <p>A drift job that reports something every night teaches people to ignore it. Before you turn the alert on, make the baseline <strong>clean</strong>: run the plan by hand in every directory and fix the permanent “drift” (attributes the provider rewrites every time, autoscaler-owned values without <code>ignore_changes</code>, tags another tool adds). The first week of a drift job is mostly fixing noise. After that, every alert should be a person doing something, which is the only reason it's worth reading.</p>
+</div>
+
+<!-- ======================================================== 21.4 -->
+<h2 class="sec" id="s21-4"><span class="n">21.4</span>Deciding what wins</h2>
+
+<p>When a drift alert fires, the question is never “how do I make the warning go away” but “which side was right?” Four answers, each with its own action:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 21.2 · Reverting, adopting, excluding, recreating</caption>
+    <thead><tr><th>Decision</th><th>When</th><th>What you do</th><th>Check</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Revert</strong>: the code wins</td><td>the change was a mistake, a leftover or an experiment</td><td>apply the plan (it changes reality back); say so in the channel</td><td>the next plan is empty</td></tr>
+      <tr><td><strong>Adopt</strong>: the world wins</td><td>the change was right (an emergency fix that worked), and should stay</td><td>edit the code to say what's real, as narrowly and properly as it should have been written; plan, review and merge</td><td>the plan is empty: nothing to change</td></tr>
+      <tr><td><strong>Exclude</strong>: someone else owns it</td><td>another system legitimately manages the attribute</td><td><code>ignore_changes = [attribute]</code> with a comment naming the owner</td><td>the plan no longer shows it</td></tr>
+      <tr><td><strong>Recreate or remove</strong>: the object is gone</td><td>deleted outside Terraform</td><td>recreate (apply), or delete the block if the deletion was intended (Chapter 8)</td><td>state and reality agree</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>The adopt decision deserves care, because it's the one people get wrong under pressure. An emergency fix is usually <em>broader</em> than it should be (a port open to a wide range, an administrator permission “just to see”). Adopting it means writing the narrow, correct version into the code and letting Terraform replace the broad change with it, <em>not</em> copying the console's state into the code. On 15 October the fix was right in what it opened (the callback port) and wider than needed in who it opened it to. The code gets the provider's address range; the broad rule goes.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Drift is a decision waiting to be made: revert it, adopt it properly, exclude it, or recreate it. Leaving it is the only wrong answer.</p>
+</div>
+
+<!-- ======================================================== 21.5 -->
+<h2 class="sec" id="s21-5"><span class="n">21.5</span>Preventing it, and finding who did it</h2>
+
+<p>Detection is the backstop. Prevention is cheaper:</p>
+
+<ul>
+  <li><strong>A read-only console for everyone, by default</strong> (<a href="#ch18">Chapter 18</a>), and <strong>one break-glass role</strong> whose use is alerted: a CloudTrail event on the role being assumed goes to the channel the moment it happens, so the exception is announced by the system, not by someone remembering to.</li>
+  <li><strong>Expiry on exceptions.</strong> A break-glass session is four hours, and the follow-up (adopt or revert) is a ticket opened by the alert.</li>
+  <li><strong>Find the author when a change is a surprise.</strong> CloudTrail records who changed what; a query for <code>AuthorizeSecurityGroupIngress</code> events by principals other than the pipeline roles answers “who” in a minute.</li>
+  <li><strong>Detective rules at the platform</strong> (AWS Config, <a href="#ch16">Chapter 16</a>) for the few drifts that are dangerous enough to fix automatically, such as SSH open to the world.</li>
+  <li><strong>Watch for unmanaged things.</strong> Drift detection only sees what Terraform manages. A resource created by hand and never imported is invisible to it. Tagging (<code>managed_by = "terraform"</code>, Chapter <a href="#ch13">13</a>) lets a periodic report list resources that lack the tag, and Chapter <a href="#ch7">7</a>'s import brings them in.</li>
+</ul>
+
+<!-- ======================================================== 21.6 -->
+<h2 class="sec" id="s21-6"><span class="n">21.6</span>Lab: a drift check, and real drift</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 21 · A drift script, and drift you make yourself</p>
+  <p><strong>You'll</strong> (A) save a shell script that runs a drift check and distinguishes clean, drift and error, and test it with a small stand-in program in place of Terraform; and (B) make real drift with local files and practise reading it, adopting it and reverting it. <strong>You need</strong> Bash for part A; Terraform 1.10+ and the <code>local</code> provider for part B. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>Part A was run; part B was not.</strong> The script was tested against a stand-in (<code>terraform-stub</code>) that returns the three exit codes, which tests the script's logic but not Terraform's behaviour. Part B is written, not yet run.</p>
+</div>
+
+<h3>Part A · The script</h3>
+
+<ol class="steps">
+  <li><strong>The script.</strong> In a new directory <code>lab21</code> save <code>drift-check.sh</code>:
+<p class="code-title"><span>drift-check.sh</span><span>Bash</span></p>
+<pre><code>#!/usr/bin/env bash
+# drift-check.sh DIR: plans DIR and reports drift.  Exit 0 = clean, 2 = drift, 1 = error.
+set -uo pipefail
+dir="${1:?usage: drift-check.sh DIR}"
+
+terraform -chdir="$dir" init -input=false &gt;/dev/null || { echo "ERROR: init failed in $dir" &gt;&amp;2; exit 1; }
+
+terraform -chdir="$dir" plan -input=false -lock-timeout=5m -detailed-exitcode -out=drift.tfplan &gt;drift.log 2&gt;&amp;1
+code=$?
+
+case "$code" in
+  0) echo "CLEAN: $dir matches the code" ;;
+  2) echo "DRIFT: $dir has changes pending"
+     terraform -chdir="$dir" show -no-color drift.tfplan | grep -E '^ +# ' | head -20
+     exit 2 ;;
+  *) echo "ERROR: plan failed in $dir" &gt;&amp;2
+     tail -20 drift.log &gt;&amp;2
+     exit 1 ;;
+esac</code></pre></li>
+  <li><strong>A stand-in for Terraform.</strong> To test the script's three branches without any infrastructure, save this as <code>terraform-stub</code>. It answers <code>init</code>, <code>plan</code> and <code>show</code>, and <code>STUB_PLAN_CODE</code> chooses what <code>plan</code> returns:
+<p class="code-title"><span>terraform-stub</span><span>Bash</span></p>
+<pre><code>#!/usr/bin/env bash
+# A stand-in for terraform, to test drift-check.sh without any infrastructure.
+# STUB_PLAN_CODE chooses what "plan" returns: 0 clean, 2 drift, 1 error.
+while [[ "$1" == -chdir=* ]]; do shift; done
+case "$1" in
+  init) exit 0 ;;
+  plan) [ "${STUB_PLAN_CODE:-0}" = 1 ] &amp;&amp; echo "Error: no valid credential sources found" ; exit "${STUB_PLAN_CODE:-0}" ;;
+  show) echo "  # aws_vpc_security_group_ingress_rule.bastion_ssh will be updated in-place"
+        echo "  # aws_s3_bucket_versioning.uploads will be updated in-place" ;;
+esac</code></pre></li>
+  <li><strong>Run the three cases.</strong> The stand-in is put first on the path under the name <code>terraform</code>:
+<pre><code>chmod +x drift-check.sh terraform-stub
+mkdir -p bin work &amp;&amp; cp terraform-stub bin/terraform
+for c in 0 2 1; do
+  STUB_PLAN_CODE=$c PATH=$PWD/bin:$PATH ./drift-check.sh work; echo "exit $?"
+done</code></pre>
+<p class="code-title"><span>Output</span><span>from a recorded run</span></p>
+<pre><code>$ STUB_PLAN_CODE=0 PATH=$PWD/bin:$PATH ./drift-check.sh work
+CLEAN: work matches the code
+exit 0
+
+$ STUB_PLAN_CODE=2 PATH=$PWD/bin:$PATH ./drift-check.sh work
+DRIFT: work has changes pending
+  # aws_vpc_security_group_ingress_rule.bastion_ssh will be updated in-place
+  # aws_s3_bucket_versioning.uploads will be updated in-place
+exit 2
+
+$ STUB_PLAN_CODE=1 PATH=$PWD/bin:$PATH ./drift-check.sh work
+ERROR: plan failed in work
+Error: no valid credential sources found
+exit 1</code></pre>
+  Three outcomes, three different exit codes. The third matters most: a failed plan is reported as an <em>error</em> (exit 1) with its last lines, never as “clean”. In a pipeline, exit 2 opens an issue assigned to the layer's owner and exit 1 pages whoever maintains the pipeline.</li>
+  <li><strong>Use it for real.</strong> Remove <code>bin/</code> from the path and run it against a directory of your own. In CI, give it the read-only role of Chapter 14 and a schedule (<code>on: schedule: - cron: "0 3 * * *"</code> in GitHub Actions), one matrix entry per directory.</li>
+</ol>
+
+<h3>Part B · Real drift, with files</h3>
+
+<ol class="steps" start="5">
+  <li><strong>A configuration.</strong> In <code>lab21/real</code>, with the <code>versions.tf</code> of Chapter 2:
+<pre><code>resource "local_file" "callback_rule" {
+  filename = "${path.module}/out/callback-rule.txt"
+  content  = "allow 8443 from 203.0.113.64/28\n"
+}</code></pre>
+<pre><code>terraform init &amp;&amp; terraform apply -auto-approve</code></pre></li>
+  <li><strong>Drift it by hand</strong>, as the on-call engineer did, with something too broad:
+<pre><code>echo "allow 8443 from 0.0.0.0/0" &gt; out/callback-rule.txt
+terraform plan -detailed-exitcode; echo "exit $?"
+terraform plan -refresh-only</code></pre>
+<p class="code-title"><span>Expected output (abridged)</span><span>not from a recorded run</span></p>
+<pre><code>  # local_file.callback_rule will be created        <span class="c">(a local_file whose content changed is re-created)</span>
+  …
+exit 2
+
+Note: Objects have changed outside of Terraform
+  # local_file.callback_rule has been deleted
+  …</code></pre>
+  What you see depends on the resource: the local file provider reports a changed file as a deleted one (its content no longer matches), whereas a cloud resource would show an in-place update. The shape is what matters: exit code 2 for drift, and the refresh-only plan describing what changed outside.</li>
+  <li><strong>Decide: revert.</strong> Run <code>terraform apply -auto-approve</code> and check <code>out/callback-rule.txt</code>: the broad rule is gone, the narrow one is back. <code>terraform plan -detailed-exitcode</code> now exits 0.</li>
+  <li><strong>Decide: adopt, correctly.</strong> Drift it again with <code>echo "allow 8443 from 198.51.100.0/24" &gt; out/callback-rule.txt</code> (pretend the provider's range changed and this is right). Edit the configuration so its <code>content</code> says <code>allow 8443 from 198.51.100.0/24</code> and run <code>terraform plan</code>. For a cloud resource you'd now see <code>No changes</code>. The <code>local_file</code> resource is cruder (it re-creates a file whose content changed), so you may see the identical file planned for creation instead; either way the code and the world now say the same thing and no real difference remains. This is adoption: a person edited the code.</li>
+  <li><strong>Decide: exclude.</strong> Add a value that "another system" owns, using the built-in <code>terraform_data</code>:
+<pre><code>variable "counter" { default = "0" }
+
+resource "terraform_data" "counter" {
+  input = var.counter
+  lifecycle { ignore_changes = [input] }         <span class="c"># another system updates this value</span>
+}</code></pre>
+  Apply, then run <code>terraform plan -var counter=1</code>: expect <code>No changes</code>, though the value differs from what's recorded. Think about what you've given up (<a href="#ch4">Chapter 4</a>: if someone <em>should</em> change it through Terraform, nothing tells them it hasn't happened).</li>
+  <li><strong>Clean up.</strong> <code>terraform destroy -auto-approve</code>; <code>cd ../.. &amp;&amp; rm -rf lab21</code>.</li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Add the owner lookup to the script: map the directory to a <code>CODEOWNERS</code> team and print it in the message. (2) Write the CloudTrail query (or an EventBridge rule) that alerts when <code>AuthorizeSecurityGroupIngress</code> is called by anyone but the pipeline roles. (3) Extend the nightly job to run the secret scan of Chapter 20 and the replacement check of Chapter 19 on the same plan.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: adopt it properly, then fix the gap</p>
+  <p>Rafaela reads the plan: the checkout security group has one rule the code doesn't know, <code>8443</code> from the provider's range, entered as <code>0.0.0.0/0</code> by mistake of haste. The callback port is right; the source is wrong. She asks the on-call engineer, who confirms. She edits the code to allow <code>8443</code> from the provider's documented range <code>203.0.113.64/28</code> only, plans, sees one rule replaced by a narrower one, and applies through the pipeline after the usual approval. The next night's job is clean.</p>
+  <p>The part she changes is the gap between Saturday and Monday: the drift job now posts to the checkout team's channel with the layer owner named, and a break-glass session announces itself in the channel the moment the role is assumed, with a ticket that asks for “adopt or revert” within two working days. The next drift alert (a tag added by a cost tool, in November) takes forty minutes from alert to <code>ignore_changes</code>.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s21-7"><span class="n">21.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 21.3 · Drift problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>The drift job reports changes every night</td><td>the same attribute in each report</td><td>an attribute rewritten by the provider or another tool: fix, or <code>ignore_changes</code> with a comment</td></tr>
+      <tr><td>The job says clean but you know something changed</td><td>whether the plan ran at all (logs); the object is managed</td><td>the job failed silently, or the object was never imported</td></tr>
+      <tr><td>A plan shows an update you didn't make</td><td><code>plan -refresh-only</code> to see what changed outside</td><td>drift, or a provider reading an attribute differently</td></tr>
+      <tr><td>A drift alert nobody acted on</td><td>where it went and who owns the layer</td><td>an unowned inbox: route to the layer's owner and track it to closure</td></tr>
+      <tr><td>After adopting, the plan still shows a change</td><td>the exact diff: value form, order, case</td><td>the code differs from reality in form (normalise it)</td></tr>
+      <tr><td>The check errors with credentials</td><td>the role's trust and session</td><td>OIDC role not allowed from the schedule event (<a href="#ch14">Chapter 14</a>'s <code>sub</code> for scheduled runs is the branch)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum21">
+  <h2 class="sec" id="sum21"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Drift</strong> is the gap between code or state and reality, from people, other systems, the platform, deletions or Terraform itself.</li>
+    <li>A <strong>plan</strong> shows drift as changes Terraform would make to put reality back; a <strong>refresh-only plan</strong> shows what changed outside and updates only the state. Only a person edits the code.</li>
+    <li>Run a <strong>scheduled, read-only drift check</strong>: exit 0 clean, 2 drift, 1 error; list what drifted; route to the layer's owner. Make the baseline <strong>clean</strong> first.</li>
+    <li>Decide each drift: <strong>revert</strong>, <strong>adopt</strong> (rewrite the code narrowly and properly), <strong>exclude</strong> (<code>ignore_changes</code>, with an owner), or <strong>recreate</strong>.</li>
+    <li><strong>Prevent</strong> with a read-only console, an alerting, expiring break-glass, detective rules, and tags that reveal unmanaged resources.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Drift</dt><dd>A difference between the infrastructure's real state and what Terraform's code and state describe, caused by changes made outside Terraform.</dd>
+    <dt>Refresh-only plan</dt><dd>A plan (<code>-refresh-only</code>) that reports differences between state and reality and proposes only to update the state.</dd>
+    <dt>Drift detection</dt><dd>Regularly planning without applying to find and report drift.</dd>
+    <dt>Adopting a change</dt><dd>Editing the code so that it describes a change someone made outside Terraform, so a plain plan has nothing to do.</dd>
+    <dt>Unmanaged resource</dt><dd>A real object that Terraform doesn't know about, invisible to drift detection until imported.</dd>
+    <dt>Break-glass access</dt><dd>Rarely used, alerted and time-limited access that may change things outside the pipeline in an emergency.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>What does <code>terraform apply -refresh-only</code> change? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Only Terraform's state: it records the differences found in the real objects. It changes no infrastructure and no code.</p></details>
+    </li>
+    <li>
+      <p>Why must a drift check distinguish exit codes 2 and 1? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Exit 2 means the plan ran and found drift; exit 1 means the plan failed (credentials, network, a bug), so the check did not look at all. Treating 1 as clean hides drift; treating it as drift sends people on a false chase. Each needs a different response and a different recipient.</p></details>
+    </li>
+    <li>
+      <p>An on-call engineer opened a port to <code>0.0.0.0/0</code> during an incident and it was the right port. What goes into the code? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The narrow, correct version: the port from the actual source range that needs it, written as a proper rule. A plan then shows the broad rule being replaced by the narrow one; apply through the pipeline. Don't copy the console's overly broad change into the code.</p></details>
+    </li>
+    <li>
+      <p>The nightly drift job exits 2 every night with the same autoscaler-owned value. What's wrong with leaving it? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Permanent noise teaches people to ignore the alert, so the day it reports a real change nobody reads it. Fix it with <code>ignore_changes</code> for that attribute (with a comment naming the autoscaler) so a clean baseline makes every alert mean something.</p></details>
+    </li>
+    <li>
+      <p>Compare reverting a drift with adopting it. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Reverting makes reality match the code by applying the plan: right for mistakes and leftovers, quick and safe if the change wasn't needed. Adopting makes the code match reality by editing it (usually more narrowly than the console change): right for emergency fixes that were correct, and it leaves the world as it is while restoring the code as the record. Reverting a needed fix breaks something; adopting an unreviewed one without tidying leaves a broad change.</p></details>
+    </li>
+    <li>
+      <p>Design the nightly drift job for four production layers. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A scheduled workflow with one entry per layer, using the read-only plan role; each runs <code>plan -detailed-exitcode</code> with a lock timeout and reports clean, drift (listing resources) or error; drift opens an issue and posts to the layer owner's channel (from <code>CODEOWNERS</code>); errors page the pipeline's maintainers; the baseline is made clean first; results are tracked until each is reverted, adopted or excluded.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/tutorials/state/resource-drift">Detect and manage drift</a> and <a href="https://developer.hashicorp.com/terraform/cli/commands/plan#planning-modes">planning modes</a> (<code>-refresh-only</code>).</li>
+    <li>On this shelf: Handbook 4, Chapter 20 (GitOps: drift and self-heal in Kubernetes) and the Cloud &amp; DevOps notebook (drift detection).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Terraform for Teams</a></div>
+  <div><span>Next</span><a href="#ch22">22 · Upgrades</a></div>
+</nav>

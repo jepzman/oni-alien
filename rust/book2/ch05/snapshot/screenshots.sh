@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Screenshots of the real till for Book 2, taken on a virtual display (Xvfb) with real clicks and keystrokes (xdotool).
+#   bash crates/pos-till/screenshots.sh OUT_DIR SCENARIO      e.g.  screenshots.sh content/rust/desktop/img ch04
+# Each scenario writes OUT_DIR/<scenario>-*.png. Needs: the Tauri Linux libraries, xvfb, xdotool, imagemagick.
+# Builds the web pages and the app (with the pages embedded) first.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+out="$(realpath -m "${1:?usage: screenshots.sh OUT_DIR SCENARIO}")"
+scenario="${2:?usage: screenshots.sh OUT_DIR SCENARIO}"
+mkdir -p "$out"
+(cd "$here/ui" && npm run build --silent >/dev/null)
+ws="$here/../.."
+export WEBKIT_DISABLE_DMABUF_RENDERER=1 LIBGL_ALWAYS_SOFTWARE=1
+
+# Runs the app on a fresh virtual display, then the given steps (a bash snippet), then stops it.
+with_till() {
+  local app="$1" steps="$2"
+  xvfb-run -a -s "-screen 0 900x600x24" bash -c '
+    "$0" >/dev/null 2>&1 &
+    pid=$!
+    sleep 6
+    xdotool windowmove "$(xdotool search --sync --name "Till" | head -1)" 0 0
+    sleep 1
+    shot() { import -window root "$@"; }
+    tap() { xdotool mousemove $1 $2 click 1; sleep 0.6; }
+    key_in() { xdotool type --delay 15 "$1"; xdotool key Return; sleep 0.8; }
+    eval "$1"
+    kill $pid
+  ' "$app" "$steps"
+}
+
+case "$scenario" in
+  ch03)
+    (cd "$ws" && cargo build --quiet -p pos-till)
+    cp "$ws/target/debug/pos-till" "$out/.pos-till-no-pages"
+    with_till "$out/.pos-till-no-pages" "shot -crop 900x120+0+0 '$out/ch03-till-no-dev-server.png'"
+    rm -f "$out/.pos-till-no-pages"
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    # product grid: three columns, two rows. Cappuccino twice, the ensaymada, then the bananas.
+    with_till "$ws/target/debug/pos-till" "
+      shot '$out/ch03-till-empty.png'
+      tap 100 110; tap 100 110; tap 440 110; tap 270 215
+      sleep 1; shot '$out/ch03-till-sale.png'"
+    ;;
+  ch04)
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    # The scan box has focus at start, as for a keyboard-wedge scanner.
+    with_till "$ws/target/debug/pos-till" "
+      key_in 4801000000031
+      shot '$out/ch04-misread.png'
+      key_in 4801000000030
+      tap 100 160; tap 100 160
+      xdotool mousemove 0 0; sleep 0.5
+      shot '$out/ch04-sale.png'"
+    ;;
+  ch05)
+    (cd "$ws" && cargo build --quiet -p pos-till --features custom-protocol)
+    # Four taps, then Pay (bottom right). The printer takes 1.5 s: one shot while printing, one after.
+    with_till "$ws/target/debug/pos-till" "
+      tap 100 160; tap 100 160; tap 440 160; tap 270 265
+      xdotool mousemove 780 558 click 1; sleep 0.4
+      xdotool mousemove 0 0
+      shot '$out/ch05-printing.png'
+      sleep 2.2
+      shot '$out/ch05-printed.png'"
+    ;;
+  *) echo "unknown scenario $scenario" >&2; exit 2 ;;
+esac
+echo "wrote $out/$scenario-*.png"

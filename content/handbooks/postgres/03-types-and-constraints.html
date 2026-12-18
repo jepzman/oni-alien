@@ -1,0 +1,258 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 3. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part I · How PostgreSQL works</p>
+  <p class="chno">3</p>
+  <h1>Data types and constraints that do your validation</h1>
+  <p class="promise">Every value you store passes through a type and a set of rules. Chosen well, they make whole classes of bug impossible: a negative capacity, a price in the wrong unit, a show that starts an hour early. This chapter is a guide to the types worth knowing, the five kinds of constraint, and the traps that cost real money.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Choose a type for money, time, identifiers, short codes and flexible data.</li><li>Write <code>NOT NULL</code>, <code>CHECK</code>, <code>UNIQUE</code>, foreign-key and exclusion constraints and say what each protects.</li><li>Explain why <code>timestamptz</code> is the right default and what <code>timestamp</code> loses.</li><li>Decide when <code>jsonb</code> helps and when it hides a table you should have made.</li><li>Name your constraints so error messages help.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch2">Chapter 2</a> (why the database should enforce rules).</li><li>The scratch cluster from Lab 1.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>20 minutes, run for real</dd>
+      <dt>Provider</dt><dd>none; types and constraints are the same on every managed service</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Wednesday 17 February 2027. Stagedoor is launching in Spain in a few weeks, and the first Madrid venue, a club called Sala Cobre (fictional), has been loaded for testing. Tiago, now on the venue tools team, opens the fan page for its opening night and sees that doors open at 20:00. The venue's sheet says 21:00. Leonor's 2023 schema stored <code>starts_at</code> as a plain <code>timestamp</code>, with no time zone, and the app, running on servers set to Lisbon time, quietly reads every bare time as Lisbon time. Madrid is an hour ahead of Lisbon. Sasha finds the same weakness in the 2023 table of venues: there is no rule against a capacity of zero, and a CSV import last year left a venue with the country "Portugal" in a column everyone assumed held two letters.</p>
+</aside>
+
+<h2 class="sec" id="s3-1"><span class="n">3.1</span>Why the database should say no</h2>
+<p class="lead">Validation in the application is good for friendly messages. Validation in the database is good for <em>correctness</em>, because every path to the data goes through it: the web app, the mobile API, the migration script, the analyst's one-off <code>UPDATE</code> and the next team's service that does not exist yet. A rule written once, as a type or constraint, holds for all of them.</p>
+<p>The cost is small. A <code>NOT NULL</code> or <code>CHECK</code> costs almost nothing per write, and a foreign key costs an index lookup. Chapter 4 returns to the design trade-offs; this chapter is the toolbox.</p>
+
+<h2 class="sec" id="s3-2"><span class="n">3.2</span>Types worth knowing</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 3.1 · Choosing a type</caption>
+<thead><tr><th>You store</th><th>Use</th><th>Avoid</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Money</td><td><code>numeric(10,2)</code> and a currency code, or integer cents</td><td><code>real</code>, <code>double precision</code>, <code>money</code></td><td>binary floating point cannot represent 0.10 exactly (lab, step 3)</td></tr>
+<tr><td>A moment in time</td><td><code>timestamptz</code></td><td><code>timestamp</code> (without time zone)</td><td><code>timestamptz</code> stores an unambiguous instant; <code>timestamp</code> stores a clock reading with no meaning of its own</td></tr>
+<tr><td>A date with no time (a birthday)</td><td><code>date</code></td><td>a timestamp at midnight</td><td>no time zone to get wrong</td></tr>
+<tr><td>Text of any length</td><td><code>text</code></td><td><code>varchar(255)</code> out of habit</td><td>in PostgreSQL there is no speed gain for a length limit; add a <code>CHECK</code> if the business has one</td></tr>
+<tr><td>A short fixed code (country, currency)</td><td><code>char(2)</code> or <code>text</code> plus a <code>CHECK</code></td><td>free text</td><td>the pattern check catches "Portugal"</td></tr>
+<tr><td>An internal key</td><td><code>bigint GENERATED ALWAYS AS IDENTITY</code></td><td><code>serial</code>, <code>int</code> for a table that may grow</td><td>identity is the standard form; <code>int</code> overflows at about 2.1 billion</td></tr>
+<tr><td>An id that must be unguessable or created outside the database</td><td><code>uuid</code></td><td>sequential ids in public URLs</td><td>larger, but safe to expose and to generate in many places</td></tr>
+<tr><td>A fixed set of states</td><td><code>text</code> with a <code>CHECK (status IN (…))</code></td><td>a native <code>enum</code> if the list will change often</td><td>adding a value to a check is a quick change; removing one from an enum is not possible without a rewrite</td></tr>
+<tr><td>A range of time or numbers</td><td><code>tstzrange</code>, <code>int4range</code></td><td>two columns <code>start</code> and <code>end</code></td><td>enables overlap checks (below)</td></tr>
+<tr><td>Flexible, rarely queried extra data</td><td><code>jsonb</code></td><td>jsonb for data you filter and join on</td><td>see Section 3.5</td></tr>
+</tbody>
+</table>
+</div>
+<aside class="side"><p><strong>Rule of thumb.</strong> Use <code>timestamptz</code> for <em>when something happened or will happen</em>. The name is misleading: it does not store a zone. It converts the input to UTC and stores that; the zone is applied when it is shown.</p></aside>
+
+<h2 class="sec" id="s3-3"><span class="n">3.3</span>Time: the traps that cost hours</h2>
+<p>A <code>timestamptz</code> is a point on the universal timeline. A <code>timestamp</code> without time zone is a clock reading, such as "21:00 on 14 May", that means nothing until someone says where. The Madrid bug is what happens when a clock reading is stored and the zone is assumed: the same bare 21:00 was read as Lisbon time, which is one hour later than Madrid's 21:00 (lab, step 4 shows both).</p>
+<p>A second trap is <strong>adding a day</strong>. <code>interval '1 day'</code> means "the same wall-clock time tomorrow", and <code>interval '24 hours'</code> means exactly 24 hours of elapsed time. On the night the clocks go forward, these differ by an hour, and a reminder that fires "24 hours before the show" lands at a different local time from one that fires "the day before". Choose on purpose.</p>
+<p>The habit that avoids most trouble: <strong>store instants as <code>timestamptz</code>; store the venue's time zone as a text column (<code>Europe/Madrid</code>) when you need to show local times</strong>; do conversions at the edges.</p>
+
+<h2 class="sec" id="s3-4"><span class="n">3.4</span>The five constraints</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 3.2 · What each constraint guarantees</caption>
+<thead><tr><th>Constraint</th><th>Guarantee</th><th>Stagedoor example</th></tr></thead>
+<tbody>
+<tr><td><code>NOT NULL</code></td><td>a value is always present</td><td>an order always has a fan</td></tr>
+<tr><td><code>CHECK (…)</code></td><td>a condition on one row's own columns is true</td><td><code>capacity &gt; 0</code>; <code>on_sale_at &lt; starts_at</code></td></tr>
+<tr><td><code>UNIQUE</code> / primary key</td><td>no two rows have the same value(s)</td><td>one live ticket per seat per event; one account per email</td></tr>
+<tr><td><code>FOREIGN KEY</code></td><td>a reference points at a row that exists</td><td>a ticket's <code>order_id</code> is a real order</td></tr>
+<tr><td><code>EXCLUDE</code></td><td>no two rows conflict under an operator, such as "overlap"</td><td>no two prices for the same tier at the same time</td></tr>
+</tbody>
+</table>
+</div>
+<p>A few details decide how well they work:</p>
+<ul>
+<li><strong><code>CHECK</code> sees only its own row.</strong> It cannot say "less than the sum of other rows". Use a foreign key, a trigger or <code>SERIALIZABLE</code> for that (<a href="#ch2">Chapter 2</a>).</li>
+<li><strong><code>NULL</code> passes <code>CHECK</code> and is ignored by <code>UNIQUE</code>.</strong> A check that evaluates to "unknown" is treated as satisfied, and two rows with <code>NULL</code> in a unique column do not conflict. Add <code>NOT NULL</code> if absence is not allowed.</li>
+<li><strong>A foreign key does not index the referencing column.</strong> The referenced key is indexed, because it is a primary key; the column that points at it is not. Deleting a parent row then scans the child table. Index foreign-key columns you delete by or join on (<a href="#ch6">Chapter 6</a>).</li>
+<li><strong>Name your constraints.</strong> PostgreSQL invents names such as <code>events_check</code>, which is no help in a log at 3 a.m. Write <code>CONSTRAINT on_sale_before_start CHECK (…)</code> and the error says what rule broke.</li>
+<li><strong>Exclusion constraints</strong> need an index and, for equality on ordinary columns beside a range, the <code>btree_gist</code> extension. They are the right tool for "no overlapping bookings".</li>
+</ul>
+
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 3 · Make bad data impossible</p>
+<p><strong>You'll</strong> create two small tables with every kind of constraint, try to break each one on purpose, and see the money and time traps from Sections 3.2 and 3.3. <strong>You need</strong> the scratch cluster; <code>btree_gist</code> is in the standard PostgreSQL contrib package. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> none needed.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15; the output is pasted from that run.</p>
+</div>
+<ol class="steps">
+  <li><strong>The script</strong> (<code>lab/ch03.sql</code>); run <code>psql -q -f lab/ch03.sql</code>:
+<pre><code>CREATE EXTENSION IF NOT EXISTS btree_gist;
+DROP TABLE IF EXISTS price_tiers, venues_demo CASCADE;
+CREATE TABLE venues_demo (
+  id        int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name      text NOT NULL CHECK (length(btrim(name)) &gt; 0),
+  capacity  int  NOT NULL CHECK (capacity &gt; 0),
+  country   char(2) NOT NULL CHECK (country ~ '^[A-Z]{2}$')
+);
+CREATE TABLE price_tiers (
+  venue_id   int  NOT NULL REFERENCES venues_demo(id),
+  tier       text NOT NULL,
+  price      numeric(8,2) NOT NULL CHECK (price &gt;= 0),
+  valid      tstzrange NOT NULL,
+  EXCLUDE USING gist (venue_id WITH =, tier WITH =, valid WITH &amp;&amp;)   -- no overlapping prices
+);
+INSERT INTO venues_demo (name, capacity, country) VALUES ('Sala Ribeira', 900, 'PT');
+INSERT INTO price_tiers VALUES (1, 'standing', 25.00, '[2027-01-01, 2027-03-01)');
+
+\echo --- each of these must fail
+INSERT INTO venues_demo (name, capacity, country) VALUES ('  ', 100, 'PT');
+INSERT INTO venues_demo (name, capacity, country) VALUES ('Teatro', -5, 'PT');
+INSERT INTO venues_demo (name, capacity, country) VALUES ('Teatro', 300, 'Portugal');
+INSERT INTO price_tiers VALUES (99, 'standing', 25.00, '[2027-01-01, 2027-03-01)');
+INSERT INTO price_tiers VALUES (1, 'standing', 30.00, '[2027-02-15, 2027-04-01)');
+
+\echo --- this one is fine: touches but does not overlap
+INSERT INTO price_tiers VALUES (1, 'standing', 30.00, '[2027-03-01, 2027-04-01)');
+
+\echo --- the money and time traps
+SELECT 0.1::float8 + 0.2::float8 = 0.3::float8 AS float_equal, 0.1::numeric + 0.2::numeric = 0.3::numeric AS numeric_equal;
+SET timezone = 'Europe/Lisbon';
+SELECT '2027-03-28 00:30 Europe/Lisbon'::timestamptz AS before_clocks, '2027-03-28 00:30 Europe/Lisbon'::timestamptz + interval '1 day' AS plus_one_day, '2027-03-28 00:30 Europe/Lisbon'::timestamptz + interval '24 hours' AS plus_24h;</code></pre></li>
+  <li><strong>The output:</strong>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>--- each of these must fail
+ERROR:  new row for relation "venues_demo" violates check constraint "venues_demo_name_check"
+DETAIL:  Failing row contains (2,   , 100, PT).
+ERROR:  new row for relation "venues_demo" violates check constraint "venues_demo_capacity_check"
+DETAIL:  Failing row contains (3, Teatro, -5, PT).
+ERROR:  value too long for type character(2)
+ERROR:  insert or update on table "price_tiers" violates foreign key constraint "price_tiers_venue_id_fkey"
+DETAIL:  Key (venue_id)=(99) is not present in table "venues_demo".
+ERROR:  conflicting key value violates exclusion constraint "price_tiers_venue_id_tier_valid_excl"
+DETAIL:  Key (venue_id, tier, valid)=(1, standing, ["2027-02-15 00:00:00+00","2027-04-01 00:00:00+00")) conflicts with existing key (venue_id, tier, valid)=(1, standing, ["2027-01-01 00:00:00+00","2027-03-01 00:00:00+00")).
+--- this one is fine: touches but does not overlap
+--- the money and time traps
+ float_equal | numeric_equal 
+-------------+---------------
+ f           | t
+(1 row)
+
+     before_clocks      |      plus_one_day      |        plus_24h        
+------------------------+------------------------+------------------------
+ 2027-03-28 00:30:00+00 | 2027-03-29 00:30:00+01 | 2027-03-29 01:30:00+01
+(1 row)</code></pre></li>
+  <li><strong>Read it.</strong> All five bad inserts were refused, each with a message that names the rule and shows the failing row. The sixth, a price that starts exactly where the previous one ends, was accepted, because the range <code>[2027-01-01, 2027-03-01)</code> includes its start and excludes its end, so the two do not overlap. Three more things to notice:
+    <ul>
+    <li>The country <code>Portugal</code> failed with "value too long for type character(2)" before the check could even run, which is the type doing validation for free.</li>
+    <li>Two ids were skipped. The failed inserts still took values from the identity sequence, which is not rolled back. <em>Gaps in generated ids are normal;</em> never rely on them being continuous.</li>
+    <li>The money check: <code>0.1 + 0.2 = 0.3</code> is <em>false</em> in <code>float8</code> and true in <code>numeric</code>. A total in floating point that is off by a hundred-millionth of a cent will eventually fail an equality check or an audit.</li>
+    </ul></li>
+  <li><strong>The Madrid bug, reproduced</strong> (<code>lab/ch03b.sql</code>):
+<pre><code>SET timezone = 'Europe/Lisbon';
+-- Madrid's show, stored as a bare local time (timestamp WITHOUT time zone) in a Lisbon-timezone server
+SELECT '2027-05-14 21:00'::timestamp AT TIME ZONE 'Europe/Lisbon' AS if_read_as_lisbon,
+       '2027-05-14 21:00'::timestamp AT TIME ZONE 'Europe/Madrid' AS the_real_instant;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>SET
+   if_read_as_lisbon    |    the_real_instant    
+------------------------+------------------------
+ 2027-05-14 21:00:00+01 | 2027-05-14 20:00:00+01
+(1 row)</code></pre>
+  <p>The same bare "21:00" means two different instants an hour apart, depending on which zone you assume. Stored as a <code>timestamp</code>, the database has no way to know which was meant. Stored as a <code>timestamptz</code>, it would have been converted when written, and nobody would have had to guess.</p></li>
+  <li><strong>Break it on purpose.</strong> Remove the exclusion constraint and insert two overlapping prices. Then write a query to find the overlap. Compare the work to the constraint's one line.</li>
+</ol>
+
+<h2 class="sec" id="s3-5"><span class="n">3.5</span><code>jsonb</code>: a useful tool and a common mistake</h2>
+<p><code>jsonb</code> stores a JSON document in a column, can be indexed, and can be queried with operators such as <code>-&gt;&gt;</code> and <code>@&gt;</code>. It is excellent for data whose shape varies and that you mostly read as a whole: an incoming webhook payload, a venue's custom form fields, a feature-flag profile.</p>
+<p>It becomes a problem when it holds data that you <em>filter, join, count or constrain</em>. Inside <code>jsonb</code> there are no types, no foreign keys, no <code>NOT NULL</code> and no statistics for the planner, and every row repeats every key. A useful test: <strong>if you would ever write <code>WHERE payload-&gt;&gt;'x' = …</code> in a hot query, <code>x</code> should be a column.</strong> A practical middle path is to keep the raw document in <code>jsonb</code> and copy the fields you query into real columns (a generated column can do that for you).</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: the rules move into the schema</p>
+<p>Friday 19 February 2027. Sasha writes one migration with four parts: <code>starts_at</code> becomes <code>timestamptz</code>, converted with <code>AT TIME ZONE</code> from the zone each venue is in and verified against the venues' own sheets; a new <code>venues.timezone</code> column holds <code>Europe/Lisbon</code> or <code>Europe/Madrid</code>; a <code>CHECK</code> makes <code>country</code> two capital letters; a second makes <code>capacity</code> positive. Sala Cobre's opening night now shows 21:00. Joana's request for the team's wiki becomes its second database rule: <em>"If it's a rule of the business, it belongs in the schema, with a name."</em> Chapter 17 tells how the type change itself was made without stopping the site.</p>
+</aside>
+
+<h2 class="sec" id="s3-6"><span class="n">3.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 3.3 · Types and constraints: mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Money in <code>float</code></td><td>rounding errors in totals</td><td><code>numeric</code>, or integer cents</td></tr>
+<tr><td><code>timestamp</code> for real moments</td><td>times wrong by the offset between zones</td><td><code>timestamptz</code>, with the venue's zone stored separately</td></tr>
+<tr><td>Free text for a closed set of values</td><td>"Portugal", "PT", "pt" all appear</td><td><code>CHECK</code> or a reference table</td></tr>
+<tr><td>Only application-level uniqueness</td><td>duplicates under concurrency (<a href="#ch2">Chapter 2</a>)</td><td><code>UNIQUE</code> or a unique index</td></tr>
+<tr><td>Foreign key with no index on the child column</td><td>slow deletes and joins</td><td>index the column</td></tr>
+<tr><td>Default constraint names</td><td>unreadable errors</td><td>name every constraint</td></tr>
+<tr><td>Everything in one <code>jsonb</code> column</td><td>no integrity, poor plans</td><td>real columns for what you query</td></tr>
+<tr><td>Relying on continuous generated ids</td><td>gaps appear after rollbacks and failures</td><td>treat ids as opaque</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum3">
+  <h2 class="sec" id="sum3"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Rules in the database hold for every client; rules in the application hold only for that application.</li>
+    <li>Use <code>numeric</code> for money, <code>timestamptz</code> for moments, <code>text</code> for text, identity columns for keys, and ranges for intervals.</li>
+    <li>A <code>timestamp</code> without time zone is a clock reading with no meaning of its own; the Madrid launch showed an hour's error from assuming a zone.</li>
+    <li>The five constraints: <code>NOT NULL</code>, <code>CHECK</code> (one row's own columns), <code>UNIQUE</code>, <code>FOREIGN KEY</code> and <code>EXCLUDE</code> (no conflicting rows, such as overlapping ranges).</li>
+    <li><code>NULL</code> satisfies a <code>CHECK</code> and is ignored by <code>UNIQUE</code>; a foreign key does not index the referencing column; name your constraints.</li>
+    <li>Generated ids have gaps; do not depend on them.</li>
+    <li><code>jsonb</code> is for flexible data read as a whole; fields you filter or join on belong in columns.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Constraint</dt><dd>A rule the database enforces on every write to a table.</dd>
+    <dt>Check constraint</dt><dd>A condition on the columns of a single row that must be true.</dd>
+    <dt>Foreign key</dt><dd>A column whose value must match an existing row's key in another table.</dd>
+    <dt>Exclusion constraint</dt><dd>A rule that no two rows may conflict under a chosen operator, such as overlapping time ranges.</dd>
+    <dt>Identity column</dt><dd>A column whose value is generated automatically from a sequence.</dd>
+    <dt>timestamptz</dt><dd>A timestamp type that stores a point in time, converted to UTC on input and to the session's zone on output.</dd>
+    <dt>numeric</dt><dd>An exact decimal type, suited to money.</dd>
+    <dt>Range type</dt><dd>A type holding an interval, such as <code>tstzrange</code>, with an operator for overlap.</dd>
+    <dt>jsonb</dt><dd>A binary JSON type that can be indexed and queried.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is a price stored as <code>double precision</code> risky, and what do you store instead? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Binary floating point cannot represent many decimal fractions exactly (0.1 + 0.2 is not 0.3), so totals drift and equality checks fail. Use <code>numeric(10,2)</code> with a currency code, or integer cents.</p></details>
+    </li>
+    <li>
+      <p>A show is stored as <code>timestamp '2027-05-14 21:00'</code> on a server in Lisbon time, for a venue in Madrid. What goes wrong, and what is the fix? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The bare time is read as Lisbon time, an hour later than Madrid's, so the instant is wrong by an hour. Store a <code>timestamptz</code> (converted with the venue's zone on the way in) and keep the venue's zone in its own column.</p></details>
+    </li>
+    <li>
+      <p>You write <code>CHECK (price &gt;= 0)</code> and insert a row whose price is <code>NULL</code>. What happens, and how do you stop it? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The row is accepted: a check that evaluates to unknown counts as satisfied. Add <code>NOT NULL</code> to the column.</p></details>
+    </li>
+    <li>
+      <p>Which constraint expresses "a venue cannot have two prices for the same tier at overlapping times", and what must be installed for it to compare plain columns with a range? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>An exclusion constraint using a GiST index with <code>&amp;&amp;</code> on the range and <code>=</code> on the other columns; the <code>btree_gist</code> extension allows equality on ordinary types inside a GiST index.</p></details>
+    </li>
+    <li>
+      <p>When is <code>jsonb</code> the wrong choice for a field? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>When you filter, join, count, sort or constrain on that field in regular queries. Then it deserves a real, typed column with constraints and statistics.</p></details>
+    </li>
+    <li>
+      <p>Two inserts fail and the next successful row gets id 4, not 2. Is something wrong? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>No. Sequence values are not returned on rollback, so failed or rolled-back inserts leave gaps. Treat generated ids as unique but not continuous.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/datatype.html">data types</a>, <a href="https://www.postgresql.org/docs/16/ddl-constraints.html">constraints</a>, <a href="https://www.postgresql.org/docs/16/datatype-datetime.html">date and time types</a> and <a href="https://www.postgresql.org/docs/16/rangetypes.html">range types</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch2">2 · Transactions and isolation</a></div>
+  <div><span>Next</span><a href="#ch4">4 · Schema design for an application that will grow</a></div>
+</nav>

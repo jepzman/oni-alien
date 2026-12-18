@@ -1,0 +1,273 @@
+<!-- Handbook 8 · Observability from Scratch · Chapter 19. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part V · Debugging and the cost of telemetry</p>
+  <p class="chno">19</p>
+  <h1>A debugging method</h1>
+  <p class="promise">With logs, metrics and traces in place, the work shifts from collecting to concluding. Under pressure, people guess; a method makes them narrow. This chapter gives a method with six steps, from the symptom a fan felt to a cause you have tested and a fix whose effect you can predict. It follows the incident that finally gave a cause to Chapter 1's mystery, and the lab applies each step to a set of traces with the fault built in, so you can see exactly what the data shows at each step.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Name the six steps from a symptom to a verified cause, and which signal serves each.</li><li>Compare slow requests with fast ones, span by span, and find where the extra time sits.</li><li>Find the attribute that separates the bad requests, including a combination of two.</li><li>Write hypotheses with what would disprove them, and test each against evidence.</li><li>Predict the effect of a fix before making it, and check afterwards.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch1">Chapter 1</a> (the five questions), <a href="#ch7">Chapter 7</a> (traces) and <a href="#ch16">Chapter 16</a> (segment alerts).</li><li>For the lab: Python 3.9 or newer; no packages.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes; <strong>the data is a seeded model with the cause built in</strong>, so it shows the method, not a discovery</dd>
+      <dt>Provider</dt><dd>trace analytics in the clouds and in Grafana</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Friday 9 March 2029, 10:01. For the first time since the rules went live, the pager rings for a real reason. <code>CheckoutLatencyBurnFast</code>, with the labels <code>region=ES-Madrid</code> and <code>app_version=android-5.3.0</code>: the same group, a hundred days later, on a new on-sale in Madrid. Tiago is primary on call; Rafaela, secondary, takes the lead and says what the incident method says: severity 2, roles, mitigate before diagnosing. Diogo Ramos, who owns the app, joins for the client side.</p>
+<p>There is no log export to wait for now. Tiago opens the traces for that segment: 87 slow ones in the first minutes. By 10:06 he has the picture, a payments span that makes <em>two</em> calls to the acquirer where other traces make one. By 10:11 he has the cause. At 10:14 Diogo sets a feature flag; at 10:17 the segment's p95 is back near one second. The sale sells out at 10:21. Joana, who has been watching the dashboard on her phone, sends one line: <em>"Is this the thing from November?"</em> It is. This chapter is how they got from a page to that answer in fifteen minutes.</p>
+</aside>
+
+<h2 class="sec" id="s19-1"><span class="n">19.1</span>Debugging is a search</h2>
+<p class="lead">A production problem is a question: <em>of all the things that could be making this slow, which one is?</em> You answer it by cutting the space of possibilities in half, repeatedly, with evidence. People who debug well do this on purpose. People who debug badly do something else, and the failures are common enough to list:</p>
+<ul>
+<li><strong>Anchoring.</strong> The first plausible cause ("it's probably the database") becomes the only one considered, and evidence for it is collected while evidence against is not.</li>
+<li><strong>Changing things to see what happens.</strong> Restarts and scaling are sometimes right, but if you do them first you destroy the evidence and learn nothing about the cause.</li>
+<li><strong>Staring at dashboards.</strong> A graph shows <em>that</em> something moved. It rarely shows <em>why</em>, and the more graphs you open, the more coincidences you find.</li>
+<li><strong>Averages.</strong> The mean of slow and fast requests describes neither.</li>
+</ul>
+<p>The method that replaces these has a shape you have already seen in pieces: metrics say that something is wrong, traces say where, logs say what. Each step narrows, and each leaves a note.</p>
+
+<h2 class="sec" id="s19-2"><span class="n">19.2</span>The method, in six steps</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 19.1 · From a page to a verified cause</caption>
+<thead><tr><th>Step</th><th>Question</th><th>Signal</th><th>Produces</th></tr></thead>
+<tbody>
+<tr><td><strong>1. Symptom</strong></td><td>What did the fan feel, and for how many?</td><td>the alert; metrics by segment</td><td>a precise statement: "87 Madrid fans on Android 5.3.0 wait ~4.7 s"</td></tr>
+<tr><td><strong>2. Compare</strong></td><td>What is different between slow and fast requests?</td><td>traces: time per span, spans per trace</td><td>where the extra time sits</td></tr>
+<tr><td><strong>3. Slice</strong></td><td>Which attribute values separate the bad from the good?</td><td>span attributes</td><td>the conditions under which it happens</td></tr>
+<tr><td><strong>4. Hypotheses</strong></td><td>What could explain it, and what would disprove each?</td><td>a table of evidence, from the data you already have</td><td>one explanation left standing</td></tr>
+<tr><td><strong>5. Mechanism</strong></td><td>Exactly what happened, in one request?</td><td>one trace read end to end; its logs</td><td>the causal story</td></tr>
+<tr><td><strong>6. Predict and fix</strong></td><td>If we change X, what should the data do?</td><td>the same data, recomputed</td><td>a fix with an expected effect, then a check that it happened</td></tr>
+</tbody>
+</table>
+</div>
+<p>Alongside, <strong>mitigate first</strong> when you can (<a href="#ch18">Chapter 18</a>): if a rollback or a flag is obviously safe, it does not wait for step 6. But even then you still need steps 2 to 5, because a mitigation without a cause is a guess that may fail next week.</p>
+
+<h2 class="sec" id="s19-3"><span class="n">19.3</span>Compare slow with fast</h2>
+<p class="lead">This is the single most useful move in debugging with traces, and it is simple: take the slow requests and the fast ones, and for every kind of span compare how much time it takes, and how many of it there are.</p>
+<p>For each trace, add up the time spent in each named span, then average over the slow group and over the fast group and subtract. Where the difference is large, the extra time sits. Also compare the <em>number</em> of spans of each kind per trace: a retry, a loop, an N+1 query shows up as a count that is higher in the slow group. The lab's Step 2 does it for the Madrid group:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 19.2 · Average time per span, slice against everyone else (lab output)</caption>
+<thead><tr><th>Span</th><th>Slice (ms)</th><th>Others (ms)</th><th>Extra (ms)</th><th>Per trace: slice / others</th></tr></thead>
+<tbody>
+<tr><td><code>payments acquirer.authorize</code></td><td>4,683</td><td>199</td><td><strong>4,485</strong></td><td><strong>2.0 / 1.0</strong></td></tr>
+<tr><td><code>payments POST /charge</code></td><td>4,689</td><td>205</td><td>4,485</td><td>1 / 1</td></tr>
+<tr><td><code>gateway POST /checkout</code> and <code>checkout POST /checkout</code></td><td>about 4,715</td><td>about 232</td><td>about 4,483</td><td>1 / 1</td></tr>
+<tr><td><code>checkout hold seat</code></td><td>5</td><td>5</td><td>0</td><td>1 / 1</td></tr>
+<tr><td><code>checkout SELECT orders</code></td><td>12</td><td>13</td><td>−1</td><td>1 / 1</td></tr>
+</tbody>
+</table>
+</div>
+<p>Read it from the bottom. The database and the seat hold are the same for both groups: they are cleared. The extra 4.5 seconds is entirely inside the payments service, in a span called <code>acquirer.authorize</code>, and the slice has <strong>two</strong> of them per request where the others have one. Two attempts, the first very slow, is the signature of a timeout followed by a retry. In a few minutes, the search space has shrunk from "the whole system" to one span in one service.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>Do not look for what is slow; look for what is <em>different between slow and fast</em>. Time per span and spans per trace, compared across the two groups, point at the place and often at the mechanism (a retry, a loop, a lock) in one table.</p>
+</div>
+<div class="box box-warn">
+<p class="label">{{warn}}Watch out: compare against a fair baseline</p>
+<p>If your tracing keeps slow and failed traces preferentially (tail sampling, <a href="#ch20">Chapter 20</a>), the "fast" group in your store may be a thin, biased sample. Compare with fast traces from the <em>same time and the same service</em>, and remember that counts of traces are not counts of requests. A comparison of averages is safe; a comparison of how many is not.</p>
+</div>
+
+<h2 class="sec" id="s19-4"><span class="n">19.4</span>Find the attribute that separates them</h2>
+<p>Step 2 says where. Step 3 asks <em>when</em>: under what conditions does the slow behaviour happen? Take the slow spans (here, the <code>acquirer.authorize</code> attempts that took over three seconds and failed) and, for each attribute, compare how common each value is among them with how common it is among <em>all</em> such spans. A value that is 100 per cent of the bad ones and 17 per cent of all of them is a strong signal:</p>
+<pre><code>acquirer.connection   es-madrid-1: 100.0% of the bad (base 16.6%)
+sca.version           2: 100.0% of the bad (base 19.0%)</code></pre>
+<p>Two attributes, each over-represented. But neither alone is the cause, and this is where careful debugging differs from pattern-matching. Version 2 is only 19 per cent of attempts and es-madrid-1 only 17 per cent, yet every bad attempt has <em>both</em>. The question is whether either one alone is enough. That needs a grid.</p>
+<h3>Check combinations, not single attributes</h3>
+<p>Table 19.3 is Step 4 of the lab: the median request time for each combination of acquirer connection and payload version. If a single attribute were the cause, a whole row or column would be slow. Only one cell is.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 19.3 · Median request time (ms) by connection and SCA payload version (lab output)</caption>
+<thead><tr><th>Connection</th><th>v1 payload</th><th>v2 payload</th></tr></thead>
+<tbody>
+<tr><td><code>pt-1</code></td><td>217</td><td>211</td></tr>
+<tr><td><code>es-cat-1</code></td><td>214</td><td>200</td></tr>
+<tr><td><code>es-madrid-1</code></td><td>220</td><td><strong>4,693</strong></td></tr>
+<tr><td><code>eu-1</code></td><td>223</td><td>212</td></tr>
+</tbody>
+</table>
+</div>
+<p>This is an <strong>interaction</strong>: the problem exists only where two conditions meet. It is also why a single-attribute breakdown (by region, or by app version) dilutes the problem, as in <a href="#ch1">Chapter 1</a> and <a href="#ch16">Chapter 16</a>. A real investigation often needs to look at pairs. Be careful of two traps: <strong>too many attributes</strong>, because with enough of them something will always look unusual by chance (prefer attributes with a plausible causal link); and <strong>confounding</strong>, where an attribute is over-represented only because it travels with the real cause (all the Madrid Android 5.3.0 fans are, by design, in Madrid, so "Madrid" is a tempting but wrong stopping point).</p>
+
+<h2 class="sec" id="s19-5"><span class="n">19.5</span>Hypotheses that can lose</h2>
+<p>By now you have a candidate. Before acting on it, write down the competing explanations and, for each, <strong>what observation would disprove it</strong>. This takes five minutes and prevents the worst failures. The lab's Step 4 lists them for the incident:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 19.4 · Hypotheses, and the evidence that rejects them</caption>
+<thead><tr><th>Hypothesis</th><th>If true we would see</th><th>We saw</th><th>Verdict</th></tr></thead>
+<tbody>
+<tr><td>H1 · Madrid's network or phones</td><td>time spent outside the servers</td><td>the app-side view (Chapter 9) put the time inside</td><td>rejected</td></tr>
+<tr><td>H2 · the database</td><td>slow <code>SELECT orders</code> in the slice</td><td>12 ms against 13 ms</td><td>rejected</td></tr>
+<tr><td>H3 · the payments service is slow</td><td>slow on every connection for the same Android 5.3.0 payload</td><td>fast on <code>pt-1</code>, <code>es-cat-1</code> and <code>eu-1</code> with v2</td><td>rejected</td></tr>
+<tr><td>H4 · the Madrid connection is slow</td><td>slow for iOS and web fans in Madrid too</td><td>fast with a v1 payload (220 ms)</td><td>rejected</td></tr>
+<tr><td>H5 · SCA v2 is slow</td><td>slow on other connections with v2</td><td>fast on <code>es-cat-1</code> and <code>eu-1</code></td><td>rejected</td></tr>
+<tr><td>H6 · v2 payload on the Madrid connection</td><td>slow in exactly that cell</td><td>4,693 ms, only there</td><td><strong>stands</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p>The habit to keep is the middle column. A hypothesis that cannot be disproved by anything you could observe is not an explanation. And each rejection is <strong>cheap</strong> here, because it is one more slice of data you already have: that is the return on the telemetry of the last eighteen chapters.</p>
+
+<h2 class="sec" id="s19-6"><span class="n">19.6</span>Read one trace to the end</h2>
+<p>Statistics narrow; one request shows the mechanism. Open a single slow trace from the cell and read every span:</p>
+<pre><code>payments  POST /charge          4649 ms  OK
+payments  acquirer.authorize    4014 ms  ERROR   acquirer.connection=es-madrid-1 sca.version=2 retry.count=0
+                                                 event: timeout (no 3DS v2 response from acquirer)
+payments  acquirer.authorize     629 ms  OK      acquirer.connection=es-madrid-1 sca.version=1 retry.count=1</code></pre>
+<p>Now the story is complete. The Android 5.3.0 app sends a version 2 payload. Payments routes the request through the Madrid merchant account's acquirer connection, which, it turns out, was set up for the 2027 Spain launch with version 1 and never upgraded. The acquirer does not answer a version 2 request; after four seconds payments gives up, retries with a version 1 payload, and that succeeds. The fan gets a confirmation, so <strong>the response is a 200 and no error is ever counted</strong>, which is why the error-rate panel of November stayed green. The 3 per cent of fans whose retry also failed are the errors the old dashboard had seen. And it explains the lab's odd symmetry: Madrid iOS and web fans send version 1 (fast); Barcelona Android fans send version 2 through a different connection that handles it (fast).</p>
+<p>Notice what made the story readable: the span's attributes (<code>acquirer.connection</code>, <code>sca.version</code>, <code>retry.count</code>) and an event on the failing span. They were added in <a href="#ch6">Chapter 6</a>'s spirit, by hand, by someone who thought "I will want to know which connection and which payload version". <strong>Debugging is made possible by what you chose to record in advance.</strong></p>
+
+<h2 class="sec" id="s19-7"><span class="n">19.7</span>Predict the fix, then check it</h2>
+<p>A fix is a hypothesis about the future. State what the data should do <em>before</em> you apply it. The incident had two candidate changes:</p>
+<ul>
+<li><strong>Short term:</strong> a feature flag that makes payments send a version 1 payload on <code>es-madrid-1</code> whatever the app sent. Prediction (lab Step 6), by recomputing the slice's requests without the two attempts and with one fast one: p50 from about 4,700 ms to about 210, and p95 from about 5,100 to about 220.</li>
+<li><strong>Long term:</strong> upgrade the Madrid connection to version 2 with the acquirer, so the flag can come off. That is a change with a date and an owner, in the review.</li>
+</ul>
+<p>After Diogo set the flag at 10:14, the segment's p95 returned to about one second by 10:17. (A little more than the prediction because of the minutes of requests still in flight, and because the one-second figure is a five-minute window including the earlier requests.) The point of predicting is that <strong>if the data had not moved, the hypothesis would have been wrong</strong>, and you would know in two minutes, not at the next sale.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>A cause is verified when you can <em>predict</em> what a change will do and then see it do that. Naming a cause because it fits the data is a story; predicting and confirming is evidence.</p>
+</div>
+
+<h2 class="sec" id="s19-8"><span class="n">19.8</span>The incident, as it ran</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 19.5 · Friday 9 March 2029: severity 2, 20 minutes from page to mitigation</caption>
+<thead><tr><th>Time</th><th>Event</th><th>Step</th></tr></thead>
+<tbody>
+<tr><td>10:00</td><td>on-sale opens in Madrid</td><td></td></tr>
+<tr><td>10:01</td><td>page: <code>CheckoutLatencyBurnFast</code>, region ES-Madrid, app android-5.3.0; Tiago acknowledges at 10:02</td><td>detect</td></tr>
+<tr><td>10:03</td><td>severity 2 declared; Rafaela leads, Tiago investigates, Diogo for the app, support told</td><td>roles</td></tr>
+<tr><td>10:06</td><td>traces for the segment: payments makes two acquirer calls; the first takes 4 s and times out</td><td>1, 2</td></tr>
+<tr><td>10:09</td><td>grid by connection and payload version: only <code>es-madrid-1</code> with v2 is slow</td><td>3, 4</td></tr>
+<tr><td>10:11</td><td>one trace read: timeout, then a v1 retry; cause stated in the channel</td><td>5</td></tr>
+<tr><td>10:13</td><td>prediction: the flag should bring the segment's p50 to about 0.2 s</td><td>6</td></tr>
+<tr><td>10:14</td><td>Diogo sets the flag that forces v1 on that connection</td><td>mitigate</td></tr>
+<tr><td>10:17</td><td>segment p95 back near 1 s; alert resolves at 10:23 (the short window clears)</td><td>confirm</td></tr>
+<tr><td>10:21</td><td>sold out</td><td></td></tr>
+</tbody>
+</table>
+</div>
+<p>The review the following week (<a href="#ch18">Chapter 18</a>) lists five contributing factors, not one: the 2027 setup created separate merchant accounts and connections by region; the Madrid one was never upgraded; the Android 5.3.0 app was the first client to send version 2; the retry hid the failure from error metrics, so nothing counted it; and the acquirer's sandbox accepted version 2, so staging passed. The fix has three parts: the flag now, the acquirer upgrade by 16 March, and a test that sends each payload version to each connection.</p>
+
+<h2 class="sec" id="s19-9"><span class="n">19.9</span>Lab: the method on a fault with a known cause</h2>
+<div class="box box-lab">
+<p class="label">{{labicon}}Lab 19 · Apply the six steps to 3,000 traces</p>
+<p><strong>You'll</strong> generate a file of 3,000 checkout traces from a modelled sale, with a fault built in, then run an analysis that does Steps 1 to 6 and prints what each step shows. <strong>You need</strong> Python 3.9 or newer; no packages. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> delete the data file.</p>
+<p><strong>Be clear about what this is.</strong> The traces are <strong>generated with the cause built in</strong> (a seeded model: the Madrid connection times out on version 2 payloads after four seconds and then retries). The lab is therefore a demonstration of the <em>method</em> on data where the answer is known. Nothing in it was measured on a real acquirer, the 9 March incident is part of the story, and the names (<code>es-madrid-1</code>, the 4-second timeout) are invented for this book. The "predicted" numbers in Step 6 are recomputed from the generated data, not measured after a change.</p>
+</div>
+<ol class="steps">
+  <li><strong>Generate the traces.</strong> Save as <code>ch19_traces.py</code> and run <code>python3 ch19_traces.py ch19_traces.jsonl</code> (18,087 spans in 3,000 traces):
+<pre><code>{{src:ch19_traces.py}}</code></pre></li>
+  <li><strong>Run the method.</strong> Save as <code>ch19_debug.py</code> and run <code>python3 ch19_debug.py ch19_traces.jsonl</code>:
+<pre><code>{{src:ch19_debug.py}}</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>{{out:ch19_debug.txt}}</code></pre></li>
+  <li><strong>Follow the steps.</strong> Step 1 sizes the symptom: 87 traces in the slice, p50 4.7 seconds, against 216 ms for everyone else. Step 2 is Table 19.2. Step 3 shows that every slow attempt had both attributes. Step 4 is Table 19.3 and Table 19.4. Step 5 prints the one trace. Step 6 predicts the effect of the flag.</li>
+  <li><strong>Hide the cause.</strong> Change the generator so that the fault applies to <code>sca == 2</code> on <em>any</em> connection, regenerate, and rerun. The grid in Step 4 now shows a whole column slow, and the "H5" row stands instead of "H6": the method follows the data to a different answer. Then change it to apply to <code>es-madrid-1</code> with <em>any</em> payload and see a whole row slow.</li>
+  <li><strong>Break the comparison.</strong> Keep only the slow traces (the slice) in Step 2 and compare them with nothing. Without the fast group, every span looks "long"; the difference is what matters.</li>
+  <li><strong>Write your own table.</strong> Take an incident from your own system and fill in a Table 19.4: hypotheses, what would disprove each, what you saw. If you cannot say what would disprove one, remove it.</li>
+</ol>
+
+<h2 class="sec" id="s19-10"><span class="n">19.10</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">Trace analytics in the clouds and in Grafana</p>
+<p>Several tools automate parts of Steps 2 and 3. AWS X-Ray's analytics and CloudWatch Application Signals group traces by attribute and show where latency concentrates; Azure Application Insights has performance and failure analysis; Google Cloud Trace compares latency distributions; Grafana's trace drill-down views and most commercial platforms offer "compare these slow traces with the baseline" and attribute breakdowns, often highlighting the over-represented attribute values for you. They are worth using, with two cautions from this chapter: check what sample they were given (Section 19.3), and test the one-attribute answers against combinations (Section 19.4). A tool that points at "Madrid" has found the confounder, not the cause. None of these was used in the lab, and their features change; check the current documentation.</p>
+</div>
+
+<h2 class="sec" id="s19-11"><span class="n">19.11</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 19.6 · Debugging mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Guessing a cause and acting on it</td><td>a restart that hides the evidence; the wrong fix</td><td>compare slow with fast; mitigate with a rollback or flag only when safe</td></tr>
+<tr><td>Averaging slow and fast together</td><td>no signal</td><td>compare the two groups separately</td></tr>
+<tr><td>Stopping at the first attribute that is over-represented</td><td>the confounder, not the cause</td><td>check combinations in a grid</td></tr>
+<tr><td>Hypotheses that nothing can disprove</td><td>an explanation that explains everything and so nothing</td><td>write what observation would reject each</td></tr>
+<tr><td>Comparing against a biased baseline</td><td>false differences, or none</td><td>use fast traces from the same time and service</td></tr>
+<tr><td>Not reading a single trace</td><td>a statistic without a mechanism</td><td>read one slow trace end to end</td></tr>
+<tr><td>Fixing without a prediction</td><td>you cannot tell whether the fix worked</td><td>state the expected change first, then check</td></tr>
+<tr><td>No attributes on the spans that matter</td><td>the data cannot discriminate</td><td>record the connection, version, retry count and outcome at the point of the decision</td></tr>
+<tr><td>Treating a retry that succeeds as "no error"</td><td>the slowness is invisible to error metrics</td><td>count retries; alert on latency and retry rate too</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum19">
+  <h2 class="sec" id="sum19"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Debugging is a <strong>search</strong>. Avoid anchoring, random changes, dashboard staring and averages.</li>
+    <li>The method: <strong>symptom, compare, slice, hypotheses, mechanism, predict and fix</strong>. Metrics narrow the segment, traces say where, logs say what.</li>
+    <li><strong>Compare slow with fast:</strong> time per span and spans per trace. In the lab, the extra 4.5 s sat in <code>acquirer.authorize</code>, of which the slice made two per trace.</li>
+    <li>Find the separating attribute, then test <strong>combinations</strong>: the problem was only in the cell where the Madrid connection met a version 2 payload. A single-attribute view finds a confounder.</li>
+    <li>Write <strong>hypotheses with what would disprove them</strong>; read <strong>one trace</strong> end to end for the mechanism (a timeout followed by a successful retry, so no error was ever counted).</li>
+    <li><strong>Predict</strong> the effect of a fix before applying it (p50 from 4.7 s to about 0.2 s) and check afterwards. The 9 March incident went from page to mitigation in 13 minutes (10:01 to 10:14).</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Hypothesis</dt><dd>A proposed explanation, useful only if some observation could disprove it.</dd>
+    <dt>Confounder</dt><dd>An attribute that appears related to a problem only because it travels with the real cause.</dd>
+    <dt>Interaction</dt><dd>A problem that occurs only when two conditions are present together.</dd>
+    <dt>Over-representation</dt><dd>A value being more common among bad cases than in the whole population.</dd>
+    <dt>Mechanism</dt><dd>The step-by-step causal story of one failing request.</dd>
+    <dt>Retry storm / hidden retry</dt><dd>Repeated attempts that raise latency while the final response succeeds, hiding the failure from error counts.</dd>
+    <dt>Feature flag</dt><dd>A runtime switch that changes behaviour without a release, used here as a quick mitigation.</dd>
+    <dt>Counterfactual</dt><dd>The prediction of what would have happened without a factor, used to estimate a fix's effect.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why compare slow requests with fast ones, rather than examining the slow ones alone? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Examined alone, many spans look long or odd for ordinary reasons. The difference between the two groups, in time per span and in spans per trace, isolates what is specific to the slow requests, and points at the place and often the mechanism.</p></details>
+    </li>
+    <li>
+      <p>The slice has two <code>acquirer.authorize</code> spans per trace; others have one. What does it suggest? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>A retry after a failure or timeout: the first attempt fails or times out and a second succeeds. Look at the first attempt's duration, status and events, and at what differs between the attempts.</p></details>
+    </li>
+    <li>
+      <p>Region and app version are both over-represented among slow requests. Why is that not yet a cause? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>They may be confounders that travel with the real cause. Test the combinations: here only one connection with one payload version is slow, while other regions with the same app version and the same region with other app versions are fast.</p></details>
+    </li>
+    <li>
+      <p>Write one hypothesis for a slow checkout and what would disprove it. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>For example: "the database is slow for these requests"; it would be disproved if <code>SELECT</code> spans take the same time for the slow and fast groups. A good hypothesis names an observation you can make with data you have.</p></details>
+    </li>
+    <li>
+      <p>Why predict a fix's effect before applying it? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>Because it makes the hypothesis testable: if the data does not move as predicted, the cause was wrong and you know in minutes. Without a prediction, any change followed by any improvement looks like success.</p></details>
+    </li>
+    <li>
+      <p>Why did the November dashboards show no errors for this fault, and what would show it? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The retry succeeded, so the response was a 200 and counted as success. A latency SLI (or burn rate) by segment, a retry-count metric, and traces with the retry visible would all show it.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Brendan Gregg's methodology pages (the USE method, the drill-down method); Liz Fong-Jones and others on "core analysis loop" in <em>Observability Engineering</em>; the OpenTelemetry documentation on <a href="https://opentelemetry.io/docs/concepts/signals/traces/">traces</a>.</li>
+    <li>Chapter 20 asks how much of all this telemetry you can afford to keep, and which traces to keep.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch18">18 · On-call, incidents and the review afterwards</a></div>
+  <div><span>Next</span><a href="#ch20">20 · Sampling and the cost of telemetry</a></div>
+</nav>

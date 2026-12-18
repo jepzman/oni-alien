@@ -1,0 +1,180 @@
+<!-- The Rust Workshop · Book 2 · Rust on the Desktop · Chapter 7. Body only.
+     Code: rust/book2/ch07/snapshot (the till at this chapter) · screenshots: pos-till/screenshots.sh ch07 -->
+<header class="opener">
+  <p class="eyebrow">Part II · The till with Tauri</p>
+  <p class="chno">7</p>
+  <h1>The till's hardware</h1>
+  <p class="promise">A till is more than a screen: there's a barcode scanner, a receipt printer and a cash drawer. This chapter connects the till to all three. The scanner turns out to need almost nothing. The printer gets a small command language, ESC/POS, written as plain bytes, and a <code>Printer</code> trait so the till runs the same with a real printer, a simulated one, or one in a test. The drawer opens through the printer. And when a printer is missing, the cashier sees why, while the sale stays safely saved.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Tell keyboard-wedge scanners from serial ones, and read either.</li><li>Write a receipt as ESC/POS bytes: reset, text, cut, drawer kick.</li><li>Put a device behind a trait, with a real and a simulated implementation chosen by settings.</li><li>Load settings from the app's config folder with safe defaults.</li><li>Report a hardware failure to the page without losing the sale.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch6">Chapter 6</a>. Book 1's <a href="../ground-up/10-traits.html">ch. 10</a> (traits and trait objects).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes: a till with a printer</dd>
+      <dt>Code</dt><dd><code>rust/book2/ch07/snapshot</code>: the till at the end of this chapter</dd>
+    </dl>
+  </div>
+</section>
+
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>What was and wasn't tested</p>
+<p>Everything in this chapter was run, but not on a physical printer: the bytes were checked by tests and by reading them with <code>od</code>, and the failure path was run for real. The ESC/POS commands used are the common ones from Epson's reference, which most receipt printers follow; check your printer's manual before relying on them, especially the cut and the drawer kick.</p>
+</div>
+
+<p class="lead">The shop's counter has a 58 mm thermal printer on a USB cable, a cash drawer plugged into the back of the printer, and a handheld barcode scanner. None of them has a Rust crate of its own, and none needs one.</p>
+
+<h2 class="sec" id="s7-1"><span class="n">7.1</span>The scanner: already done</h2>
+<p>Most barcode scanners sold for shops are <span class="term">keyboard-wedge</span> scanners: to the computer they're a USB keyboard. Scanning a barcode types its digits, very fast, followed by Enter. That's why <a href="#ch4">Chapter 4</a>'s scan box already works with a real scanner: it's a text field that submits on Enter and keeps the focus. The till checks the digits before looking them up (the EAN-13 check digit from Book 1's <a href="../ground-up/04-structs-and-enums.html">ch. 4</a>), because a fast typist and a misread both produce plausible-looking numbers.</p>
+<p>Two things are worth knowing. The scanner types into whatever has the focus, so the page must keep the scan box focused after every tap and every dialog (Chapter 4's <code>focus()</code> calls). And the suffix (Enter, Tab or nothing) is set on the scanner itself, usually by scanning a configuration barcode from its manual.</p>
+<p>Some scanners can instead act as a <span class="term">serial</span> device (often a "virtual COM port" over USB): they send the digits as bytes on a port the program opens, and nothing reaches the keyboard. That suits a till with no text field in front, and it's read in Rust with the <code>serialport</code> crate: open the port, read lines on a background thread, and emit each barcode to the page as an event, exactly like the printer events of <a href="#ch5">Chapter 5</a>. The till sticks with keyboard-wedge, which needs no drivers and no permissions.</p>
+
+<h2 class="sec" id="s7-2"><span class="n">7.2</span>ESC/POS: a printer's language in bytes</h2>
+<p>Receipt printers don't need a page description language. You send them text, and a few control sequences that start with the <code>ESC</code> (0x1B) or <code>GS</code> (0x1D) byte. This command set, <span class="term">ESC/POS</span>, was defined by Epson and is followed, more or less, by almost every receipt printer. The till needs four things:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 7.1 · The ESC/POS commands the till uses</caption>
+<thead><tr><th>Command</th><th>Bytes</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>ESC @</code></td><td><code>1B 40</code></td><td>reset the printer to its defaults</td></tr>
+<tr><td>text, <code>LF</code></td><td>ASCII, <code>0A</code></td><td>print a line</td></tr>
+<tr><td><code>GS V 66 n</code></td><td><code>1D 56 42 00</code></td><td>feed to the cutter and cut (partial cut)</td></tr>
+<tr><td><code>ESC p m t1 t2</code></td><td><code>1B 70 00 19 FA</code></td><td>pulse drawer pin 2 for 25 × 2 ms, then rest 250 × 2 ms</td></tr>
+</tbody>
+</table>
+</div>
+<p>As Rust, it's a few constants and one function that builds a <code>Vec&lt;u8&gt;</code>:</p>
+{{listing rust/crates/pos-till/src/hardware.rs#escpos@book2-ch07}}
+<p>The printer understands bytes, not Unicode. Its default character table is a single-byte code page (usually code page 437, from the original IBM PC), so a character outside ASCII would print as whatever that code page puts at that byte. The till replaces it with <code>?</code> instead. The receipts from <code>pos-core</code> are ASCII on purpose (they write <code>TOTAL 300.00</code>, not <code>₱300.00</code>); a shop that needs ñ chooses a code page with <code>ESC t n</code> and encodes to it.</p>
+<p>The example program writes a short receipt's bytes to standard output, and <code>od</code> shows them, 16 per line, with the printable ones on the right:</p>
+{{output ch07-escpos}}
+<p>Reading it is the best way to learn ESC/POS: <code>1b 40</code> to start, the text with <code>0a</code> after each line, and at the end the cut, <code>1d 56 42 00</code>, and the drawer kick, <code>1b 70 00 19 fa</code>. Eighty-nine bytes for a receipt.</p>
+<aside class="side"><b>The drawer</b>A cash drawer has no computer connection of its own. It plugs into the printer's RJ11/RJ12 "DK" port, and <code>ESC p</code> makes the printer send a short 24 V pulse that releases the drawer's latch. That's why the drawer opens <em>after</em> the receipt: it's the last thing in the print job.</aside>
+
+<h2 class="sec" id="s7-3"><span class="n">7.3</span>A printer behind a trait</h2>
+<p>The till must run in three situations: at the shop with a real printer, on a developer's laptop with none, and in tests. So it doesn't talk to "the printer"; it talks to anything that implements a small trait (Book 1, <a href="../ground-up/10-traits.html">ch. 10</a>):</p>
+{{listing rust/crates/pos-till/src/hardware.rs#trait@book2-ch07}}
+<p><code>DevicePrinter</code> writes to a path. On Linux, a USB receipt printer appears as <code>/dev/usb/lp0</code> (the user needs to be in the <code>lp</code> group); a serial printer is a port such as <code>/dev/ttyUSB0</code> or <code>COM3</code>. It opens with <code>create(false)</code>: if the printer is unplugged, the path doesn't exist and opening fails, where the default would have quietly created an ordinary file and "printed" into it. <code>SimulatedPrinter</code> takes as long as a real printer and keeps the last job, which is what the earlier chapters' fake printer was, now behind the same trait.</p>
+<p><code>Printer: Send</code> is there because the printer is shared state: the till stores a <code>Mutex&lt;Box&lt;dyn Printer&gt;&gt;</code>, and a <code>Mutex&lt;T&gt;</code> can be shared between threads only if <code>T</code> is <code>Send</code>. Without the bound, <code>app.manage</code> refuses it, because a printing job runs on a background thread.</p>
+<p>Printing itself barely changed from <a href="#ch5">Chapter 5</a>. It still runs on a blocking background thread, it still emits <code>Printing</code> and then <code>Printed</code>, and now it emits <code>Failed</code>, with the reason, when the printer returns an error:</p>
+{{listing rust/crates/pos-till/src/lib.rs#print@book2-ch07}}
+<p>The tests check the bytes, the device printer's write, and its error when the device is gone:</p>
+{{listing rust/crates/pos-till/src/hardware.rs#tests@book2-ch07}}
+{{output ch07-till-tests}}
+<p>On Windows and macOS, a USB printer is normally installed with the manufacturer's driver and reached through the system's print queue, not as a file. Raw bytes still get through: on macOS, a CUPS queue printed with <code>lp -o raw</code>; on Windows, the spooler's "RAW" data type, or the virtual COM port many receipt printers offer. Network printers are simpler everywhere: they listen on TCP port 9100 and print whatever bytes arrive. Each of these is one more <code>impl Printer</code>; nothing else in the till changes.</p>
+
+<h2 class="sec" id="s7-4"><span class="n">7.4</span>Settings choose the hardware</h2>
+<p>Which printer, and how wide the paper is, depends on the machine, so it's a setting, in the config folder that <a href="#ch6">Chapter 6</a> set aside for them:</p>
+{{listing rust/crates/pos-till/src/hardware.rs#settings@book2-ch07}}
+<p><code>#[serde(default)]</code> fills any missing field from <code>Default</code>, so a settings file can name just the printer, and an older file still loads after a new setting is added. A missing or unreadable file gives the defaults: the simulated printer, 32 columns, drawer on. The settings are read in <code>setup</code>, and the printer they name becomes managed state:</p>
+{{listing rust/crates/pos-till/src/lib.rs#run@book2-ch07}}
+<p>The receipt width reaches <code>pos-core</code>'s renderer through <code>till.checkout</code>, so the same till prints 32 columns on 58 mm paper and 42 or 48 on 80 mm. A small command tells the page what it's connected to:</p>
+{{listing rust/crates/pos-till/src/lib.rs#hardware_info@book2-ch07}}
+
+<h2 class="sec" id="s7-5"><span class="n">7.5</span>When the printer isn't there</h2>
+<p>Printers run out of paper, get unplugged and jam. The till's rule from <a href="#ch6">Chapter 6</a> pays off here: the sale is saved before printing starts, so a failed print is a missing piece of paper, not a missing sale. The page shows the failure in red, with the operating system's reason:</p>
+<figure class="wide" id="fig7-1">
+  <div class="fig-frame"><img src="img/ch07-printer-failed.png" width="900" height="600" alt="The till with a settings file naming /dev/usb/lp9. The header reads: Today: 1 sale · ₱235.00 · printer at /dev/usb/lp9, 32 columns. A red chip says: Invoice 0000001024 not printed: No such file or directory (os error 2). The receipt panel on the right shows the invoice." loading="lazy"></div>
+  <figcaption>Figure 7.1 · A settings file names a printer that isn't plugged in. The sale is counted in "Today", the receipt is on screen, and the cashier is told it wasn't printed.</figcaption>
+</figure>
+<p>The receipt is still on screen, and in the database (Chapter 6 saved its text with the sale), so a reprint is a matter of sending it again once the printer is back. Whether a reprinted invoice must say it's a copy is one of the questions this series has listed for the CPA (<code>docs/pos-reference.md</code>); until that's answered, the till doesn't reprint.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Hardware fails as data, not as a crash. The trait returns an <code>io::Result</code>, the event carries the reason, and the page decides how to show it.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 7 · A till with a printer</p>
+<p><strong>You'll</strong> write the ESC/POS bytes, put the printer behind a trait, load settings, and show failures. <strong>Time:</strong> about 40 minutes. The finished code is <code>rust/book2/ch07/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>hardware.rs</code></strong>: the <code>escpos</code> module, the <code>Printer</code> trait with its two printers, and <code>Settings</code>, with the three tests.</li>
+  <li><strong>Manage the printer</strong> in <code>setup</code> from the settings, and change <code>print_receipt</code> to use it and emit <code>Failed</code>.</li>
+  <li><strong>Pass the receipt width</strong> from the settings to <code>till.checkout</code>, and add the <code>hardware_info</code> command.</li>
+  <li><strong>Show it in the page</strong>: the printer in the header, and a red chip for <code>failed</code>. Regenerate the types and run <code>npm run check</code>.</li>
+  <li><strong>Look at the bytes</strong>: <code>cargo run -p pos-till --example escpos | od -A d -t x1z</code>.</li>
+  <li><strong>Break it on purpose.</strong> Write <code>{ "printer": "/dev/usb/lp9" }</code> to <code>settings.json</code> in the config folder (<code>~/.config/dev.rustworkshop.till/</code> on Linux), start the till and make a sale.</li>
+  <li><strong>With a real printer</strong> (optional): set <code>"printer"</code> to its device, such as <code>/dev/usb/lp0</code>, and check the cut and the drawer.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) A <code>NetworkPrinter</code> that sends the bytes to port 9100 with <code>std::net::TcpStream</code>, with a timeout. (2) A "Test printer" button that prints a short page. (3) Print the shop's name in double size: <code>GS ! 0x11</code> before the line and <code>GS ! 0x00</code> after.</p>
+
+<h2 class="sec" id="s7-6"><span class="n">7.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 7.2 · Common mistakes with till hardware</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Sending UTF-8 to the printer</td><td>₱ and ñ print as two or three odd characters</td><td>ASCII, or encode to the code page chosen with <code>ESC t</code></td></tr>
+<tr><td>Opening the device with <code>create(true)</code></td><td>an unplugged printer becomes an ordinary file that "prints" silently</td><td><code>create(false)</code>, so a missing device is an error</td></tr>
+<tr><td>Printing on the command's thread</td><td>the till freezes while the printer works</td><td>a background thread and events (Chapter 5)</td></tr>
+<tr><td>Printing before saving</td><td>a crash after printing leaves a receipt with no recorded sale</td><td>save, then print</td></tr>
+<tr><td>Ignoring the print result</td><td>the cashier believes a receipt came out</td><td>report <code>Failed</code> with the reason</td></tr>
+<tr><td>A hard-coded device path</td><td>works on one machine only</td><td>a setting, with a simulated default</td></tr>
+<tr><td>The scan box losing focus</td><td>scans type into the wrong place, or nowhere</td><td>refocus after every action</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum7">
+  <h2 id="sum7">Summary</h2>
+  <ul>
+    <li>Keyboard-wedge scanners type the barcode and Enter, so a focused text field is enough; serial scanners are read from a port on a background thread.</li>
+    <li>ESC/POS is bytes: <code>ESC @</code> to reset, text with line feeds, <code>GS V</code> to cut, <code>ESC p</code> to open the drawer through the printer.</li>
+    <li>Put each device behind a small trait, with a simulated implementation for development and tests.</li>
+    <li>Settings choose the device; <code>#[serde(default)]</code> keeps old and partial settings files loading.</li>
+    <li>Save first, print second, and report print failures to the page with their reason.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Keyboard-wedge scanner</dt><dd>A barcode scanner that presents itself as a keyboard and types what it scans.</dd>
+    <dt>Serial device</dt><dd>A device read and written as a byte stream on a port, such as <code>/dev/ttyUSB0</code> or <code>COM3</code>.</dd>
+    <dt>ESC/POS</dt><dd>Epson's command set for receipt printers, followed by most of them: control sequences starting with ESC or GS.</dd>
+    <dt>Code page</dt><dd>The table that maps single bytes to characters in a printer.</dd>
+    <dt>Drawer kick</dt><dd>The pulse a receipt printer sends on its DK port to open a cash drawer.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why did the till need no new code to work with a keyboard-wedge scanner? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The scanner types the digits and Enter into whatever has the focus. Chapter 4's scan box is a focused text field that submits on Enter, so a scan is the same as typing a barcode.</p></details>
+    </li>
+    <li>
+      <p>In the <code>od</code> output, which bytes open the cash drawer, and why do they come last? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>1b 70 00 19 fa</code>: ESC p, pin 2, 50 ms on, 500 ms off. The drawer is wired to the printer, which handles commands in order, so the drawer opens once the receipt is printed and cut.</p></details>
+    </li>
+    <li>
+      <p>Why must <code>Printer</code> require <code>Send</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It's stored as <code>Mutex&lt;Box&lt;dyn Printer&gt;&gt;</code> in Tauri's managed state and used from a background thread. Managed state must be <code>Send + Sync</code>, and a <code>Mutex&lt;T&gt;</code> is only that if <code>T</code> is <code>Send</code>.</p></details>
+    </li>
+    <li>
+      <p>The printer fails. What has and hasn't happened to the sale? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The invoice was issued and saved, with its receipt text, before printing started, and the page has shown it. Only the paper is missing; the cashier sees why.</p></details>
+    </li>
+    <li>
+      <p>The shop buys a network printer. What changes in the till? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>One new <code>impl Printer</code> that writes the bytes to port 9100 over TCP, and a way for the settings to name it (for example <code>"tcp://192.168.1.50:9100"</code>). The receipt, the events and the page are unchanged.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Epson's <a href="https://download4.epson.biz/sec_pubs/pos/reference_en/escpos/index.html">ESC/POS command reference</a>.</li>
+    <li>The <a href="https://docs.rs/serialport">serialport</a> crate, for serial scanners and printers.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch6">6 · Local data: SQLite and settings</a></div>
+  <div><span>Next</span><a href="#ch8">8 · Security: capabilities and the IPC boundary</a></div>
+</nav>

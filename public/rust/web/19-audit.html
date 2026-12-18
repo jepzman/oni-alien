@@ -1,0 +1,645 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Books of accounts and the audit trail · Rust on the Web</title>
+<meta name="description" content="The books the BIR expects, exports for the accountant, and a trail of who changed what.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 3</a> · <a href="index.html">Rust on the Web</a></span><span>Part III · Chapter 19</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · The books</p>
+  <p class="chno">19</p>
+  <h1>Books of accounts and the audit trail</h1>
+  <p class="promise">The last chapter of Part III makes the books answerable. The accountant gets the books themselves, the general journal, the general ledger and the sales book, as files any spreadsheet opens. And the owner gets an audit trail: who changed what and when, for every change to the tables that matter. Triggers record it, so no code path can forget it, and each record is chained to the one before by a SHA-256 hash. Even someone with the power to switch the triggers off can't change the past without the change showing.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Name the books a Philippine corporation keeps, and export them as CSV.</li><li>Build a general ledger with balances brought and carried forward.</li><li>Record every change with database triggers, and tell them who's acting with a transaction-local setting.</li><li>Keep secrets out of an audit trail.</li><li>Chain records by hash, and verify the chain in Rust.</li><li>Say what an audit trail can and can't prove.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="14-ledger.html">Chapters 14</a> to <a href="18-tax-returns.html">18</a>. Book 2, <a href="../desktop/15-e-journal.html">chapter 15</a>, built the till's hash-chained journal.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>50 minutes: books and the trail</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch19/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Every figure the back office produces comes from its journal and the tills' documents. That's convincing to someone who trusts the program. An accountant, an auditor or the BIR doesn't have to: they'll ask to see the books themselves, and how the program makes sure that what's in them wasn't changed after the fact. This chapter answers both.</p>
+
+<h2 class="sec" id="s19-1"><span class="n">19.1</span>Books of accounts</h2>
+<p>The Tax Code requires a corporation to keep books of accounts: at least a journal and a ledger, and in practice subsidiary books for sales, purchases, cash receipts and cash disbursements. They can be kept by hand, in loose-leaf form, or in a computer system, each with its own registration with the BIR, and kept for years after the period they cover.</p>
+<div class="box box-warn">
+<p class="label">To verify</p>
+<p>Which books a small shop must keep, how books in a computer system are registered with the BIR, in what form they're printed or submitted, and the retention period after the EOPT Act are CPA question 18 in <code>docs/pos-reference.md</code>. The exports below are the books' content; their registration is the shop's to arrange with its accountant.</p>
+</div>
+<p>The back office already holds everything the books contain. The <span class="term">general journal</span> is the journal: every entry in order. Each line is a row, so the accountant can sort, filter or import it:</p>
+<p class="code-title"><span>crates/back-office/src/books.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The general journal: every entry of the period in order, one row per line.</span>
+<span class="k">pub</span> async <span class="k">fn</span> general_journal(pool: &amp;PgPool, from: Date, to: Date) -&gt; Result&lt;String, Failure&gt; {
+    <span class="k">let</span> <span class="k">mut</span> rows = <span class="m">vec!</span>[
+        [
+            <span class="s">&quot;date&quot;</span>,
+            <span class="s">&quot;entry&quot;</span>,
+            <span class="s">&quot;memo&quot;</span>,
+            <span class="s">&quot;source&quot;</span>,
+            <span class="s">&quot;posted_by&quot;</span>,
+            <span class="s">&quot;account&quot;</span>,
+            <span class="s">&quot;account_name&quot;</span>,
+            <span class="s">&quot;debit&quot;</span>,
+            <span class="s">&quot;credit&quot;</span>,
+        ]
+        .map(String::from)
+        .to_vec(),
+    ];
+    <span class="k">for</span> e <span class="k">in</span> ledger::entries(pool, <span class="k">None</span>, <span class="k">Some</span>(from), <span class="k">Some</span>(to)).await? {
+        <span class="k">for</span> l <span class="k">in</span> e.lines {
+            rows.push(<span class="m">vec!</span>[
+                e.date.clone(),
+                e.id.to_string(),
+                e.memo.clone(),
+                e.source.clone(),
+                e.posted_by.clone(),
+                l.account,
+                l.name,
+                l.debit.unwrap_or_default(),
+                l.credit.unwrap_or_default(),
+            ]);
+        }
+    }
+    <span class="k">Ok</span>(csv_text(rows))
+}</code></pre>
+<p>The <span class="term">general ledger</span> is the same lines grouped by account, each account starting from its balance <em>brought forward</em> from before the period and ending with the balance <em>carried forward</em>, with a running balance on every line. That's the form an accountant reads to follow one account, such as the cash, through a month:</p>
+<p class="code-title"><span>crates/back-office/src/books.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The general ledger: for each account with activity, its balance brought forward, every line of the period with</span>
+<span class="c">/// a running balance (debits less credits), and the balance carried forward.</span>
+<span class="k">pub</span> async <span class="k">fn</span> general_ledger(pool: &amp;PgPool, from: Date, to: Date) -&gt; Result&lt;String, Failure&gt; {
+    <span class="k">let</span> lines = sqlx::<span class="m">query!</span>(
+        r#<span class="s">&quot;SELECT a.code, a.name, e.entry_date::text AS &quot;</span><span class="m">date!</span><span class="s">&quot;, e.id, e.memo,
+                  l.debit_centavos, l.credit_centavos,
+                  (e.entry_date &lt; $1::text::date) AS &quot;</span><span class="m">before!</span><span class="s">&quot;
+           FROM journal_lines l
+           JOIN journal_entries e ON e.id = l.entry_id
+           JOIN accounts a ON a.code = l.account_code
+           WHERE e.entry_date &lt;= $2::text::date
+           ORDER BY a.code, e.entry_date, e.id, l.line_no&quot;</span>#,
+        date_text(from),
+        date_text(to),
+    )
+    .fetch_all(pool)
+    .await?;
+    <span class="k">let</span> <span class="k">mut</span> rows = <span class="m">vec!</span>[
+        [
+            <span class="s">&quot;account&quot;</span>,
+            <span class="s">&quot;account_name&quot;</span>,
+            <span class="s">&quot;date&quot;</span>,
+            <span class="s">&quot;entry&quot;</span>,
+            <span class="s">&quot;memo&quot;</span>,
+            <span class="s">&quot;debit&quot;</span>,
+            <span class="s">&quot;credit&quot;</span>,
+            <span class="s">&quot;balance&quot;</span>,
+        ]
+        .map(String::from)
+        .to_vec(),
+    ];
+    <span class="k">let</span> <span class="k">mut</span> i = 0;
+    <span class="k">while</span> i &lt; lines.len() {
+        <span class="k">let</span> (code, name) = (lines[i].code.clone(), lines[i].name.clone());
+        <span class="k">let</span> <span class="k">mut</span> balance = 0;
+        <span class="k">let</span> <span class="k">mut</span> in_period = Vec::new();
+        <span class="k">while</span> i &lt; lines.len() &amp;&amp; lines[i].code == code {
+            <span class="k">let</span> l = &amp;lines[i];
+            <span class="k">if</span> l.before {
+                balance += l.debit_centavos - l.credit_centavos;
+            } <span class="k">else</span> {
+                in_period.push(l);
+            }
+            i += 1;
+        }
+        <span class="k">let</span> money = |c: i64| api_amount(Money::centavos(c));
+        <span class="k">let</span> row = |date: String,
+                   entry: String,
+                   memo: &amp;str,
+                   debit: String,
+                   credit: String,
+                   balance: i64| {
+            <span class="m">vec!</span>[
+                code.clone(),
+                name.clone(),
+                date,
+                entry,
+                memo.to_string(),
+                debit,
+                credit,
+                money(balance),
+            ]
+        };
+        rows.push(row(
+            date_text(from),
+            String::new(),
+            <span class="s">&quot;Brought forward&quot;</span>,
+            String::new(),
+            String::new(),
+            balance,
+        ));
+        <span class="k">for</span> l <span class="k">in</span> in_period {
+            balance += l.debit_centavos - l.credit_centavos;
+            <span class="k">let</span> (debit, credit) = (amount(l.debit_centavos), amount(l.credit_centavos));
+            rows.push(row(
+                l.date.clone(),
+                l.id.to_string(),
+                &amp;l.memo,
+                debit,
+                credit,
+                balance,
+            ));
+        }
+        rows.push(row(
+            date_text(to),
+            String::new(),
+            <span class="s">&quot;Carried forward&quot;</span>,
+            String::new(),
+            String::new(),
+            balance,
+        ));
+    }
+    <span class="k">Ok</span>(csv_text(rows))
+}</code></pre>
+<p>The <span class="term">sales book</span> lists every invoice and credit memo with the breakdown as printed, worked out again with <code>pos-core</code>, like the returns of <a href="18-tax-returns.html">chapter 18</a>. Credit memos are negative, so the columns add up to the period's sales:</p>
+<p class="code-title"><span>crates/back-office/src/books.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The sales book: every invoice and credit memo of the period, with its breakdown as printed, in date order.</span>
+<span class="k">pub</span> async <span class="k">fn</span> sales_book(pool: &amp;PgPool, from: Date, to: Date) -&gt; Result&lt;String, Failure&gt; {
+    <span class="k">let</span> docs = sqlx::<span class="m">query!</span>(
+        r#<span class="s">&quot;SELECT s.sold_on::text AS &quot;</span><span class="m">date!</span><span class="s">&quot;, &#x27;invoice&#x27; AS &quot;</span><span class="m">kind!</span><span class="s">&quot;, s.till, s.invoice_no AS &quot;</span><span class="m">number!</span><span class="s">&quot;,
+                  s.document, NULL::text AS sale_document
+           FROM till_sales s WHERE s.sold_on BETWEEN $1::text::date AND $2::text::date
+           UNION ALL
+           SELECT r.refunded_on::text, &#x27;credit memo&#x27;, r.till, r.memo_no, r.document, s.document
+           FROM till_refunds r JOIN till_sales s USING (till, invoice_no)
+           WHERE r.refunded_on BETWEEN $1::text::date AND $2::text::date
+           ORDER BY 1, 3, 2 DESC, 4&quot;</span>#,
+        date_text(from),
+        date_text(to),
+    )
+    .fetch_all(pool)
+    .await?;
+    <span class="k">let</span> <span class="k">mut</span> rows = <span class="m">vec!</span>[
+        [
+            <span class="s">&quot;date&quot;</span>,
+            <span class="s">&quot;document&quot;</span>,
+            <span class="s">&quot;till&quot;</span>,
+            <span class="s">&quot;number&quot;</span>,
+            <span class="s">&quot;buyer_tin&quot;</span>,
+            <span class="s">&quot;buyer&quot;</span>,
+            <span class="s">&quot;vatable_sales&quot;</span>,
+            <span class="s">&quot;vat&quot;</span>,
+            <span class="s">&quot;vat_exempt&quot;</span>,
+            <span class="s">&quot;zero_rated&quot;</span>,
+            <span class="s">&quot;discount&quot;</span>,
+            <span class="s">&quot;amount&quot;</span>,
+        ]
+        .map(String::from)
+        .to_vec(),
+    ];
+    <span class="k">for</span> d <span class="k">in</span> docs {
+        <span class="k">let</span> (sale, sign) = <span class="k">match</span> &amp;d.sale_document {
+            <span class="k">None</span> =&gt; (
+                serde_json::from_str::&lt;Sale&gt;(d.document.as_deref().unwrap_or_default())
+                    .expect(<span class="s">&quot;valid&quot;</span>),
+                1,
+            ),
+            <span class="k">Some</span>(original) =&gt; {
+                <span class="k">let</span> sale: Sale = serde_json::from_str(original).expect(<span class="s">&quot;stored sales are valid&quot;</span>);
+                <span class="k">let</span> refund: Refund =
+                    serde_json::from_str(d.document.as_deref().unwrap_or_default())
+                        .expect(<span class="s">&quot;stored refunds are valid&quot;</span>);
+                <span class="k">let</span> lines = refund
+                    .lines
+                    .iter()
+                    .map(|r| {
+                        <span class="k">let</span> sold = sale
+                            .lines
+                            .iter()
+                            .find(|l| l.barcode == r.barcode)
+                            .expect(<span class="s">&quot;checked when posted&quot;</span>);
+                        SaleLine {
+                            quantity: r.quantity,
+                            ..sold.clone()
+                        }
+                    })
+                    .collect();
+                (Sale { lines, ..sale }, -1)
+            }
+        };
+        <span class="k">let</span> b = breakdown_of(&amp;sale)?;
+        <span class="k">let</span> signed = |m: Money| api_amount(Money::centavos(sign * m.as_centavos()));
+        rows.push(<span class="m">vec!</span>[
+            d.date,
+            d.kind,
+            d.till.unwrap_or_default(),
+            <span class="m">format!</span>(<span class="s">&quot;{:010}&quot;</span>, d.number),
+            sale.buyer
+                .as_ref()
+                .map(|b| b.tin.clone())
+                .unwrap_or_default(),
+            sale.buyer
+                .as_ref()
+                .map(|b| b.name.clone())
+                .unwrap_or_default(),
+            signed(b.vatable_sales),
+            signed(b.vat_amount),
+            signed(b.vat_exempt_sales),
+            signed(b.zero_rated_sales),
+            signed(b.less_discount),
+            signed(b.amount_due),
+        ]);
+    }
+    <span class="k">Ok</span>(csv_text(rows))
+}</code></pre>
+<p>One route serves the three files, with a file name for the download:</p>
+<p class="code-title"><span>crates/back-office/src/server.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// `/v1/books/general-journal.csv?from=…&amp;to=…`, and the same for `general-ledger.csv` and `sales-book.csv`.</span>
+async <span class="k">fn</span> book_csv(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Path(book): Path&lt;String&gt;,
+    Query(period): Query&lt;Period&gt;,
+) -&gt; Answer&lt;([(axum::http::HeaderName, String); 2], String)&gt; {
+    <span class="k">use</span> axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    caller.require(Role::Manager)?;
+    <span class="k">let</span> from = required(Period::date(&amp;period.from, <span class="s">&quot;from&quot;</span>)?, <span class="s">&quot;from&quot;</span>)?;
+    <span class="k">let</span> to = required(Period::date(&amp;period.to, <span class="s">&quot;to&quot;</span>)?, <span class="s">&quot;to&quot;</span>)?;
+    <span class="k">let</span> text = <span class="k">match</span> book.as_str() {
+        <span class="s">&quot;general-journal.csv&quot;</span> =&gt; books::general_journal(&amp;state.pool, from, to).await?,
+        <span class="s">&quot;general-ledger.csv&quot;</span> =&gt; books::general_ledger(&amp;state.pool, from, to).await?,
+        <span class="s">&quot;sales-book.csv&quot;</span> =&gt; books::sales_book(&amp;state.pool, from, to).await?,
+        _ =&gt; <span class="k">return</span> <span class="k">Err</span>(ApiError::NotFound(<span class="m">format!</span>(<span class="s">&quot;there is no book {book}&quot;</span>))),
+    };
+    <span class="k">let</span> file = <span class="m">format!</span>(
+        <span class="s">&quot;attachment; filename=\&quot;{}-{from}-{to}.csv\&quot;&quot;</span>,
+        book.trim_end_matches(<span class="s">&quot;.csv&quot;</span>)
+    );
+    <span class="k">Ok</span>((
+        [
+            (CONTENT_TYPE, <span class="s">&quot;text/csv; charset=utf-8&quot;</span>.into()),
+            (CONTENT_DISPOSITION, file),
+        ],
+        text,
+    ))
+}
+
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Limit {
+    <span class="m">#[serde(default = &quot;twenty&quot;)]</span>
+    limit: i64,
+}
+
+<span class="k">fn</span> twenty() -&gt; i64 {
+    20
+}
+
+<span class="c">/// The audit trail and its check are the owner&#x27;s: they show what everyone else did.</span>
+async <span class="k">fn</span> audit_trail(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Query(q): Query&lt;Limit&gt;,
+) -&gt; Answer&lt;Json&lt;Vec&lt;audit::Change&gt;&gt;&gt; {
+    caller.require(Role::Owner)?;
+    <span class="k">Ok</span>(Json(
+        audit::trail(&amp;state.pool, q.limit.clamp(1, 500)).await?,
+    ))
+}
+
+async <span class="k">fn</span> verify_audit(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+) -&gt; Answer&lt;Json&lt;audit::Verification&gt;&gt; {
+    caller.require(Role::Owner)?;
+    <span class="k">Ok</span>(Json(audit::verify(&amp;state.pool).await?))
+}</code></pre>
+<h2 class="sec" id="s19-2"><span class="n">19.2</span>An audit trail written by the database</h2>
+<p>Parts of the back office already keep history. The ledger is append-only (<a href="14-ledger.html">chapter 14</a>), and price changes have their own table (<a href="03-database.html">chapter 3</a>). But the catalogue, staff and tokens can change, and "who did this, and when?" should have one answer for all of them. An <span class="term">audit trail</span> records each change: who, what, which row, before and after.</p>
+<p>Writing it from the application is fragile: every function that changes something must remember to, and a fix typed into <code>psql</code> wouldn't. So the database writes it, with an <code>AFTER</code> trigger on each table that matters. The trigger can't be forgotten, and it catches changes from any program:</p>
+<p class="code-title"><span>crates/back-office/migrations/0008_audit.sql</span><span>from the repository</span></p>
+<pre><code>CREATE TABLE audit_log (
+    id        BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    at        TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    actor     TEXT        NOT NULL,   -- the application&#x27;s user, or the database user when it didn&#x27;t say
+    action    TEXT        NOT NULL,   -- INSERT, UPDATE or DELETE
+    subject   TEXT        NOT NULL,   -- the table
+    key       TEXT        NOT NULL,   -- which row: a barcode, a username, an entry number
+    old_row   TEXT,                   -- the row before, as JSON, without secrets
+    new_row   TEXT,                   -- the row after
+    prev_hash TEXT        NOT NULL,
+    hash      TEXT        NOT NULL    -- SHA-256 of prev_hash and this row&#x27;s fields
+);
+
+CREATE FUNCTION refuse_audit_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION &#x27;the audit trail is append-only: % refused&#x27;, TG_OP;
+END $$;
+
+CREATE TRIGGER audit_log_append_only BEFORE UPDATE OR DELETE ON audit_log
+    FOR EACH ROW EXECUTE FUNCTION refuse_audit_change();
+CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON audit_log
+    FOR EACH STATEMENT EXECUTE FUNCTION refuse_audit_change();</code></pre>
+<p class="code-title"><span>crates/back-office/migrations/0008_audit.sql</span><span>from the repository</span></p>
+<pre><code>-- One function for every audited table; its argument names the column that identifies a row. The actor is a
+-- transaction-local setting the application sets (`SELECT set_config(&#x27;app.actor&#x27;, &#x27;ana&#x27;, true)`); a change made
+-- without it, from psql say, is still recorded, under the database user&#x27;s name.
+CREATE FUNCTION audit_change() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    old_text TEXT;
+    new_text TEXT;
+    row_key  TEXT;
+    who      TEXT;
+    prev     TEXT;
+BEGIN
+    PERFORM pg_advisory_xact_lock(19019);  -- one writer at a time, so the chain has one order
+    IF TG_OP &lt;&gt; &#x27;INSERT&#x27; THEN old_text := (to_jsonb(OLD) - &#x27;password_hash&#x27; - &#x27;token_hash&#x27;)::text; END IF;
+    IF TG_OP &lt;&gt; &#x27;DELETE&#x27; THEN new_text := (to_jsonb(NEW) - &#x27;password_hash&#x27; - &#x27;token_hash&#x27;)::text; END IF;
+    row_key := coalesce((CASE WHEN TG_OP &lt;&gt; &#x27;DELETE&#x27; THEN to_jsonb(NEW) END) -&gt;&gt; TG_ARGV[0],
+                        (CASE WHEN TG_OP &lt;&gt; &#x27;INSERT&#x27; THEN to_jsonb(OLD) END) -&gt;&gt; TG_ARGV[0]);
+    who := coalesce(nullif(current_setting(&#x27;app.actor&#x27;, true), &#x27;&#x27;), &#x27;database user &#x27; || session_user);
+    SELECT hash INTO prev FROM audit_log ORDER BY id DESC LIMIT 1;
+    prev := coalesce(prev, repeat(&#x27;0&#x27;, 64));
+    INSERT INTO audit_log (actor, action, subject, key, old_row, new_row, prev_hash, hash)
+    VALUES (who, TG_OP, TG_TABLE_NAME, row_key, old_text, new_text, prev,
+            encode(sha256(convert_to(concat_ws(chr(31), prev, who, TG_OP, TG_TABLE_NAME, row_key,
+                                               coalesce(old_text, &#x27;&#x27;), coalesce(new_text, &#x27;&#x27;)), &#x27;UTF8&#x27;)), &#x27;hex&#x27;));
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER audit_products AFTER INSERT OR UPDATE OR DELETE ON products
+    FOR EACH ROW EXECUTE FUNCTION audit_change(&#x27;barcode&#x27;);
+CREATE TRIGGER audit_staff AFTER INSERT OR UPDATE OR DELETE ON staff
+    FOR EACH ROW EXECUTE FUNCTION audit_change(&#x27;username&#x27;);
+CREATE TRIGGER audit_till_tokens AFTER INSERT OR UPDATE OR DELETE ON till_tokens
+    FOR EACH ROW EXECUTE FUNCTION audit_change(&#x27;till_name&#x27;);
+CREATE TRIGGER audit_journal_entries AFTER INSERT ON journal_entries
+    FOR EACH ROW EXECUTE FUNCTION audit_change(&#x27;id&#x27;);
+CREATE TRIGGER audit_closed_periods AFTER INSERT ON closed_periods
+    FOR EACH ROW EXECUTE FUNCTION audit_change(&#x27;month&#x27;);
+CREATE TRIGGER audit_cash_counts AFTER INSERT ON cash_counts
+    FOR EACH ROW EXECUTE FUNCTION audit_change(&#x27;till&#x27;);
+CREATE TRIGGER audit_stock_counts AFTER INSERT ON stock_movements
+    FOR EACH ROW WHEN (NEW.kind = &#x27;count&#x27;) EXECUTE FUNCTION audit_change(&#x27;barcode&#x27;);
+CREATE TRIGGER audit_certificates AFTER INSERT ON withholding_certificates
+    FOR EACH ROW EXECUTE FUNCTION audit_change(&#x27;invoice_no&#x27;);</code></pre>
+<p>Four details carry the design. Rows are stored as JSON with <code>to_jsonb</code>, minus the password and token hashes: an audit trail is read by people who shouldn't see secrets, even hashed ones. One function serves every table, with the identifying column as its argument. An advisory lock makes audited writes take turns, so the chain has a single order; for a small shop's back office the cost is invisible. And the actor comes from a setting.</p>
+
+<h2 class="sec" id="s19-3"><span class="n">19.3</span>Who is acting</h2>
+<p>The database knows its own user, the application's role, but not that Ana clicked the button. The application tells it, with a <span class="term">transaction-local setting</span>:</p>
+<p class="code-title"><span>crates/back-office/src/audit.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Names the person (or till) this transaction acts for. The audit trigger reads it; it lasts until the transaction</span>
+<span class="c">/// ends, so it can&#x27;t leak into another request on the same pooled connection.</span>
+<span class="k">pub</span> async <span class="k">fn</span> act_as(tx: &amp;<span class="k">mut</span> Transaction&lt;&#x27;_, Postgres&gt;, actor: &amp;str) -&gt; Result&lt;(), Failure&gt; {
+    sqlx::query(<span class="s">&quot;SELECT set_config(&#x27;app.actor&#x27;, $1, true)&quot;</span>)
+        .bind(actor)
+        .execute(&amp;<span class="k">mut</span> **tx)
+        .await?;
+    <span class="k">Ok</span>(())
+}</code></pre>
+<p><code>set_config(…, true)</code> lasts until the transaction ends. That matters with a connection pool: the next request on the same connection starts without it, so Ana's name can't end up on Ben's change. <code>db::insert</code> and <code>db::set_price</code> now take the actor and run in a transaction to set it; <code>ledger::post_in</code> sets it from <code>posted_by</code>, which covers every posting of chapters 15 to 18; the command-line tools name themselves. A change made with no actor set, by a script or in <code>psql</code>, is still recorded, under the database user's name.</p>
+
+<h2 class="sec" id="s19-4"><span class="n">19.4</span>A chain that shows tampering</h2>
+<p>The trail's table refuses updates and deletes, like the ledger. But a database superuser can switch a trigger off. Book 2's till faced the same problem with its electronic journal (<a href="../desktop/15-e-journal.html">chapter 15</a>) and used the same answer: each record stores the hash of the one before and its own hash over that and its fields. Changing a record changes its hash; fixing the hash breaks the next record's link; and so on to the end. Rust recomputes the chain with the <code>sha2</code> crate and reports the first record that doesn't follow:</p>
+<p class="code-title"><span>crates/back-office/src/audit.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[derive(Debug, Clone, PartialEq, Serialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Verification {
+    <span class="k">pub</span> changes: i64,
+    <span class="k">pub</span> intact: bool,
+    <span class="c">/// The first change whose hash doesn&#x27;t follow from its fields and the change before it.</span>
+    <span class="m">#[serde(skip_serializing_if = &quot;Option::is_none&quot;)]</span>
+    <span class="k">pub</span> first_broken: Option&lt;i64&gt;,
+}
+
+<span class="c">/// The hash the trigger computes, in Rust: SHA-256 over the previous hash and the change&#x27;s fields, separated by</span>
+<span class="c">/// the unit separator character, in hex.</span>
+<span class="k">pub</span> <span class="k">fn</span> hash(prev: &amp;str, fields: [&amp;str; 6]) -&gt; String {
+    <span class="k">let</span> <span class="k">mut</span> text = String::from(prev);
+    <span class="k">for</span> field <span class="k">in</span> fields {
+        text.push(&#x27;\u{1f}&#x27;);
+        text.push_str(field);
+    }
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+<span class="c">/// Walks the whole trail: each change must name the hash before it and hash to its own. An edit made with the</span>
+<span class="c">/// trigger switched off, or a deleted row, breaks the chain from that point on.</span>
+<span class="k">pub</span> async <span class="k">fn</span> verify(pool: &amp;PgPool) -&gt; Result&lt;Verification, Failure&gt; {
+    <span class="k">let</span> rows = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;SELECT id, actor, action, subject, key, old_row, new_row, prev_hash, hash FROM audit_log ORDER BY id&quot;</span>
+    )
+    .fetch_all(pool)
+    .await?;
+    <span class="k">let</span> <span class="k">mut</span> prev = <span class="s">&quot;0&quot;</span>.repeat(64);
+    <span class="k">let</span> <span class="k">mut</span> first_broken = <span class="k">None</span>;
+    <span class="k">for</span> r <span class="k">in</span> &amp;rows {
+        <span class="k">let</span> fields = [
+            r.actor.as_str(),
+            r.action.as_str(),
+            r.subject.as_str(),
+            r.key.as_str(),
+            r.old_row.as_deref().unwrap_or(<span class="s">&quot;&quot;</span>),
+            r.new_row.as_deref().unwrap_or(<span class="s">&quot;&quot;</span>),
+        ];
+        <span class="k">if</span> r.prev_hash != prev || r.hash != hash(&amp;prev, fields) {
+            first_broken = <span class="k">Some</span>(r.id);
+            break;
+        }
+        prev = r.hash.clone();
+    }
+    <span class="k">Ok</span>(Verification {
+        changes: rows.len() <span class="k">as</span> i64,
+        intact: first_broken.is_none(),
+        first_broken,
+    })
+}</code></pre>
+<p class="code-title"><span>crates/back-office/src/audit.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[sqlx::test(fixtures(path = &quot;fixtures&quot;, scripts(&quot;products&quot;)))]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> the_trail_names_who_and_shows_tampering(pool: PgPool) {
+    <span class="k">crate</span>::db::set_price(&amp;pool, <span class="s">&quot;4801000000016&quot;</span>, <span class="s">&quot;155&quot;</span>, <span class="s">&quot;ana&quot;</span>)
+        .await
+        .unwrap();
+    <span class="k">let</span> last = trail(&amp;pool, 1).await.unwrap().pop().unwrap();
+    <span class="m">assert_eq!</span>(
+        (last.actor.as_str(), last.action.as_str(), last.key.as_str()),
+        (<span class="s">&quot;ana&quot;</span>, <span class="s">&quot;UPDATE&quot;</span>, <span class="s">&quot;4801000000016&quot;</span>)
+    );
+    <span class="m">assert!</span>(last.old_row.unwrap().contains(<span class="s">&quot;\&quot;price_centavos\&quot;: 15000&quot;</span>));
+    <span class="c">// Rust&#x27;s hash agrees with the trigger&#x27;s, row after row.</span>
+    <span class="m">assert!</span>(verify(&amp;pool).await.unwrap().intact);
+
+    <span class="c">// Someone with the power to switch the trigger off rewrites who did it.</span>
+    sqlx::raw_sql(
+        <span class="s">&quot;ALTER TABLE audit_log DISABLE TRIGGER audit_log_append_only;
+         UPDATE audit_log SET actor = &#x27;olive&#x27; WHERE actor = &#x27;ana&#x27;;
+         ALTER TABLE audit_log ENABLE TRIGGER audit_log_append_only;&quot;</span>,
+    )
+    .execute(&amp;pool)
+    .await
+    .unwrap();
+    <span class="k">let</span> check = verify(&amp;pool).await.unwrap();
+    <span class="m">assert_eq!</span>((check.intact, check.first_broken), (<span class="k">false</span>, <span class="k">Some</span>(last.id)));
+}</code></pre>
+<p>Be clear about what this proves. It shows that the trail was changed and where. It doesn't stop someone who can rewrite the <em>whole</em> chain from the altered row onwards, hashes included. Against that, the latest hash must be kept somewhere the database's administrator can't reach: printed on each month's closing report, sent to the accountant, or stored with an outside service. Book 2's till printed its head hash on every Z reading for the same reason.</p>
+
+<h2 class="sec" id="s19-5"><span class="n">19.5</span>Trying it</h2>
+<p>The session runs a fortnight: the opening entries, a delivery, Ana raising the cappuccino to ₱155, three till documents, and a count of the bananas. Ana downloads the books: the first lines of the journal, the cash account in the ledger from the 15th, and the sales book, with its download headers. She asks for the audit trail and is refused. Olive reads it, summarized by who did what, finds Ana's price change with its old and new price, and verifies the chain. Then someone with the database password edits the trail: refused, then done with the trigger switched off. Olive verifies again:</p>
+<pre class="output"><code>$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/books/general-journal.csv?from=2026-12-01&amp;to=2026-12-31&#x27; | head -n 9
+date,entry,memo,source,posted_by,account,account_name,debit,credit
+2026-12-01,1,Opening: capital paid into the bank,manual,olive,1020,Cash in bank,500000.00,
+2026-12-01,1,Opening: capital paid into the bank,manual,olive,3010,Owner&#x27;s capital,,500000.00
+2026-12-01,2,Change float for Counter 1,manual,olive,1010,Cash on hand,2000.00,
+2026-12-01,2,Change float for Counter 1,manual,olive,1020,Cash in bank,,2000.00
+2026-12-01,3,Stock received: Marikina Market OR-88,stock receipt,ana,1200,Inventory,1800.00,
+2026-12-01,3,Stock received: Marikina Market OR-88,stock receipt,ana,1020,Cash in bank,,1800.00
+2026-12-15,4,&quot;Sale: Counter 1, invoice 0000001025&quot;,sale,till Counter 1,1010,Cash on hand,515.00,
+2026-12-15,4,&quot;Sale: Counter 1, invoice 0000001025&quot;,sale,till Counter 1,4010,&quot;Sales, VATable&quot;,,352.68
+$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/books/general-ledger.csv?from=2026-12-15&amp;to=2026-12-31&#x27; | grep -E &#x27;^(account|1010)&#x27;
+account,account_name,date,entry,memo,debit,credit,balance
+1010,Cash on hand,2026-12-15,,Brought forward,,,2000.00
+1010,Cash on hand,2026-12-15,4,&quot;Sale: Counter 1, invoice 0000001025&quot;,515.00,,2515.00
+1010,Cash on hand,2026-12-15,6,&quot;Sale: Counter 1, invoice 0000001026&quot;,3950.00,,6465.00
+1010,Cash on hand,2026-12-15,7,&quot;Refund: Counter 1, credit memo 0000000001 for invoice 0000001025&quot;,,155.00,6310.00
+1010,Cash on hand,2026-12-31,,Carried forward,,,6310.00
+$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/books/sales-book.csv?from=2026-12-01&amp;to=2026-12-31&#x27;
+date,document,till,number,buyer_tin,buyer,vatable_sales,vat,vat_exempt,zero_rated,discount,amount
+2026-12-15,invoice,Counter 1,0000001025,,,352.68,42.32,120.00,0.00,0.00,515.00
+2026-12-15,invoice,Counter 1,0000001026,987-654-321-00000,Cafe Uno Inc.,3526.79,423.21,0.00,0.00,0.00,3950.00
+2026-12-15,credit memo,Counter 1,0000000001,,,-138.39,-16.61,0.00,0.00,0.00,-155.00
+$ curl -s -D - -o /dev/null -b ana.cookies &#x27;http://127.0.0.1:3000/v1/books/sales-book.csv?from=2026-12-01&amp;to=2026-12-31&#x27; | grep -i &#x27;^content-&#x27;
+content-type: text/csv; charset=utf-8
+content-disposition: attachment; filename=&quot;sales-book-2026-12-01-2026-12-31.csv&quot;
+content-length: 371
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/audit | jq -c &#x27;{status, detail}&#x27;
+{&quot;status&quot;:403,&quot;detail&quot;:&quot;only the owner may do this&quot;}
+$ curl -s -b olive.cookies &#x27;http://127.0.0.1:3000/v1/audit?limit=100&#x27; | jq -r &#x27;group_by(.actor + &quot; &quot; + .action + &quot; &quot; + .subject)[] | &quot;\(length) × \(.[0].actor): \(.[0].action) \(.[0].subject)&quot;&#x27;
+2 × ana: INSERT journal_entries
+1 × ana: INSERT stock_movements
+1 × ana: UPDATE products
+2 × command line: INSERT staff
+1 × command line: INSERT till_tokens
+6 × database user workshop: INSERT products
+2 × olive: INSERT journal_entries
+4 × till Counter 1: INSERT journal_entries
+$ curl -s -b olive.cookies &#x27;http://127.0.0.1:3000/v1/audit?limit=100&#x27; | jq -c &#x27;.[] | select(.subject == &quot;products&quot; and .action == &quot;UPDATE&quot;) | {id, actor, key, old: (.old_row | fromjson | .price_centavos), new: (.new_row | fromjson | .price_centavos)}&#x27;
+{&quot;id&quot;:13,&quot;actor&quot;:&quot;ana&quot;,&quot;key&quot;:&quot;4801000000016&quot;,&quot;old&quot;:15000,&quot;new&quot;:15500}
+$ curl -s -b olive.cookies http://127.0.0.1:3000/v1/audit/verify | jq -c
+{&quot;changes&quot;:19,&quot;intact&quot;:true}
+$ PGPASSWORD=workshop psql -q -h 127.0.0.1 -U workshop -d back_office_ch19 -c &quot;UPDATE audit_log SET actor = &#x27;olive&#x27; WHERE actor = &#x27;ana&#x27;&quot;
+ERROR:  the audit trail is append-only: UPDATE refused
+CONTEXT:  PL/pgSQL function refuse_audit_change() line 3 at RAISE
+$ PGPASSWORD=workshop psql -q -h 127.0.0.1 -U workshop -d back_office_ch19 -c &quot;ALTER TABLE audit_log DISABLE TRIGGER audit_log_append_only&quot; -c &quot;UPDATE audit_log SET actor = &#x27;olive&#x27; WHERE actor = &#x27;ana&#x27;&quot; -c &quot;ALTER TABLE audit_log ENABLE TRIGGER audit_log_append_only&quot;
+$ curl -s -b olive.cookies http://127.0.0.1:3000/v1/audit/verify | jq -c
+{&quot;changes&quot;:19,&quot;intact&quot;:false,&quot;first_broken&quot;:12}</code></pre>
+<p>The CSV files are plain: quoted where a memo contains a comma, amounts without separators so a spreadsheet reads them as numbers. The ledger's cash card starts from the ₱2,000 float brought forward and ends at ₱6,310 carried forward, the same figure the balance sheet would show. The audit summary accounts for every change: the six sample products seeded by the server at its first start, under the database user, because no one was acting; the staff and the till token added from the command line; Olive's and Ana's entries; and the till's postings. The edit made with the trigger off is invisible in the table, but not to <code>verify</code>, which points at change 12, Ana's first.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Give the accountant the books as data, let the database record every change with the actor the application names, and chain the records so that rewriting history shows.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 19 · Books and the trail</p>
+<p><strong>You'll</strong> make the books answerable. <strong>Time:</strong> about 50 minutes. The finished code is <code>rust/book3/ch19/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>books.rs</code></strong>: the general journal, the general ledger with brought and carried forward, and the sales book, with the <code>csv</code> crate.</li>
+  <li><strong>Write the migration</strong>: <code>audit_log</code>, its append-only triggers, <code>audit_change</code>, and a trigger per audited table. Try it in <code>psql</code>, with and without <code>app.actor</code>.</li>
+  <li><strong>Write <code>audit.rs</code></strong>: <code>act_as</code>, <code>trail</code> and <code>verify</code>; call <code>act_as</code> wherever audited tables change.</li>
+  <li><strong>Add the routes</strong>: the books for managers, the trail and its check for the owner.</li>
+  <li><strong>Tamper on purpose</strong> as a superuser, and watch <code>verify</code> find it.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Print the trail's latest hash on the month's reports page, and check it against the trail later. (2) Audit sign-ins, refused ones included, without logging passwords. (3) Export all three books for a month as one ZIP file.</p>
+
+<h2 class="sec" id="s19-6"><span class="n">19.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 19.1 · Common mistakes with books and audit trails</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Auditing from the application only</td><td>a forgotten call, or a fix in <code>psql</code>, leaves no trace</td><td>triggers in the database</td></tr>
+<tr><td>A session-wide actor setting on pooled connections</td><td>one person's name on another's change</td><td><code>set_config(…, true)</code>: this transaction only</td></tr>
+<tr><td>Whole rows in the trail</td><td>password and token hashes in a log many people read</td><td>strip secrets in the trigger</td></tr>
+<tr><td>Believing append-only triggers are enough</td><td>a superuser switches them off and edits</td><td>a hash chain, verified, with the head kept elsewhere</td></tr>
+<tr><td>Exporting amounts with thousands separators</td><td>spreadsheets read them as text</td><td>plain decimals in data files</td></tr>
+<tr><td>A ledger export without balances brought forward</td><td>running balances start from zero mid-year</td><td>the balance before the period, then the lines</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum19">
+  <h2 id="sum19">Summary</h2>
+  <ul>
+    <li>The back office exports the general journal, the general ledger (with balances brought and carried forward) and the sales book as CSV; their registration with the BIR is to verify.</li>
+    <li>Triggers write the audit trail for every audited table, with the row before and after, without secrets.</li>
+    <li>The application names the actor with a transaction-local setting; changes without one are recorded under the database user.</li>
+    <li>Each audit record is hash-chained to the one before; Rust verifies the chain and finds the first altered record.</li>
+    <li>A chain shows tampering but doesn't prevent a full rewrite: keep the head hash somewhere else too.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Books of accounts</dt><dd>The journal, the ledger and the subsidiary books a business keeps and must show the tax authority.</dd>
+    <dt>General ledger</dt><dd>The journal's lines grouped by account, with running balances.</dd>
+    <dt>Balance brought forward</dt><dd>An account's balance at the start of a period, carried from the period before.</dd>
+    <dt>Audit trail</dt><dd>A record of who changed what and when, kept so it can't be quietly altered.</dd>
+    <dt>Transaction-local setting</dt><dd>A Postgres setting made with <code>set_config(…, true)</code>, which ends with the transaction.</dd>
+    <dt>Hash chain</dt><dd>Records that each include the hash of the one before, so a change to one breaks every link after it.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why are the audit records written by triggers rather than by the Rust functions that change the data? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A trigger runs for every change to its table, from any program or person, so none can be forgotten or bypassed by code. The application only supplies the actor's name.</p></details>
+    </li>
+    <li>
+      <p>Why is the actor set with <code>set_config('app.actor', …, true)</code> and not once when the connection opens? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Connections are pooled and shared by requests. A setting on the connection would carry one person's name into the next request; a transaction-local one ends with the transaction.</p></details>
+    </li>
+    <li>
+      <p>The session's tamperer changed every row where the actor was Ana. Why does <code>verify</code> report only change 12? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>It stops at the first record whose hash doesn't follow from its fields. Change 12 was the first row altered; every later link is suspect from there, and one starting point is what an investigation needs.</p></details>
+    </li>
+    <li>
+      <p>The owner asks whether the hash chain means no one can ever change the past. What do you tell her, and what would you add? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>No: it means a change shows, unless someone rewrites every hash from that point on, which a database administrator could. Keep the latest hash outside the database (on each month's report, with the accountant), and run the application with a role that can't disable triggers (Part IV).</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL: <a href="https://www.postgresql.org/docs/16/functions-admin.html">set_config</a> and <a href="https://www.postgresql.org/docs/16/plpgsql-trigger.html">trigger functions in PL/pgSQL</a>.</li>
+    <li>Book 2, <a href="../desktop/15-e-journal.html">chapter 15</a>: the till's own hash-chained journal.</li>
+    <li><code>docs/pos-reference.md</code>, §4: question 18.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="18-tax-returns.html">18 · Tax returns data</a></div>
+  <div><span>Next</span><a href="20-containers.html">20 · Containers for Rust</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

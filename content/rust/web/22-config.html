@@ -1,0 +1,143 @@
+<!-- The Rust Workshop · Book 3 · Rust on the Web · Chapter 22. Body only.
+     Code: rust/book3/ch22/snapshot (src/config.rs; main.rs `config` and `revoke-old-till-tokens`; deploy/ with
+     secrets) · outputs: rust/book3/ch22/session/config.sh (needs dockerd for the Compose part) -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Shipping</p>
+  <p class="chno">22</p>
+  <h1>Configuration and secrets</h1>
+  <p class="promise">The back office has read its settings from scattered environment variables since chapter 1, with defaults buried in the code. This chapter gathers them into one typed <code>Config</code>, read from layers that override each other: defaults, a file, the environment. A misspelt or malformed setting now stops the server at start, with a message that says which setting and where its bad value came from, and <code>back-office config</code> shows where every value comes from. The database password stops travelling through environment variables, and becomes a secret: a file, mounted only where it's needed, behind a type that never prints it. Finally, the chapter rotates two secrets without downtime: a till's token, and the server's database password.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Load typed configuration from defaults, a TOML file and the environment, with figment.</li><li>Refuse unknown and malformed settings at start, with useful errors.</li><li>Keep secrets out of environment variables, images and logs.</li><li>Use Docker secrets and systemd credentials.</li><li>Rotate a till token and a database password without downtime.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch21">Chapter 21</a>: the two database roles and the deployment files this chapter changes.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>45 minutes: one config, real secrets</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch22/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Count the places the back office read its settings at the end of chapter 21: <code>DATABASE_URL</code> in <code>main</code>, <code>BACK_OFFICE_ADDR</code> a few lines later, <code>BACK_OFFICE_MIGRATE</code>, <code>BACK_OFFICE_SITE</code> deep in the router, <code>LOG_FORMAT</code> in telemetry, the pool size hard-coded as 10. A typo in any of them was silently ignored in favour of a default. And the database password sat in an environment variable, visible to <code>docker inspect</code>, to <code>/proc</code>, and to any crash report that dumps the environment.</p>
+
+<h2 class="sec" id="s22-1"><span class="n">22.1</span>One typed configuration</h2>
+<p>Every setting goes into one struct, with its type and meaning. The address is a <code>SocketAddr</code>, so "localhost:three" can't get past loading; the log format is an enum, not a string compared somewhere. <code>deny_unknown_fields</code> turns a misspelt key into an error instead of an ignored line:</p>
+{{listing rust/crates/back-office/src/config.rs#config@book3-ch22}}
+<p>The values come from <span class="term">layers</span>, each overriding the one before: the defaults above; a TOML file, if <code>BACK_OFFICE_CONFIG</code> names one, for settings that belong with a deployment; then environment variables, for what differs per machine or per container. <span class="term">figment</span> merges them, remembers which layer every value came from, and puts that in its errors:</p>
+{{listing rust/crates/back-office/src/config.rs#layers@book3-ch22}}
+<p>The old variable names keep working (<code>DATABASE_URL</code> and <code>LOG_FORMAT</code> are merged in by their own names), so the deployment files of chapters 20 and 21 need no change to use it. And because the layers know their sources, a command can say what the server would run with and why:</p>
+{{listing rust/crates/back-office/src/config.rs#describe@book3-ch22}}
+
+<h2 class="sec" id="s22-2"><span class="n">22.2</span>Secrets</h2>
+<p>A <span class="term">secret</span> is any value that gives access: the database password (inside the database URL), the till tokens, the signing key of Book 2's updates. Environment variables are a poor place for them. They're inherited by every child process, shown by <code>docker inspect</code> to anyone who can run it, readable in <code>/proc/&lt;pid&gt;/environ</code>, and often included in crash reports and debugging dumps.</p>
+<p>A file is better. It can be mounted into one container only, readable by one user only, and kept out of the image and the process's environment. Docker and Kubernetes provide secrets as files under <code>/run/secrets</code>; systemd's <code>LoadCredential=</code> provides them in <code>$CREDENTIALS_DIRECTORY</code>. The back office reads the database URL from <code>DATABASE_URL_FILE</code> or from systemd's directory, and a file beats a variable when both are set.</p>
+<p>Once read, a secret must not leak through the program's own output. A <code>Secret</code> type prints <code>[redacted]</code> for <code>Debug</code> and <code>Display</code>, so a configuration logged in full at start, or a struct in an error message, shows nothing; the only way to the value is <code>expose()</code>, one easy word to search the code for:</p>
+{{listing rust/crates/back-office/src/config.rs#secret@book3-ch22}}
+{{listing rust/crates/back-office/src/config.rs#tests@book3-ch22}}
+<p>The Compose deployment gets its secrets from files that a script generates: random passwords, and the URLs built from them, in a folder only its owner can open, never committed. The files themselves are readable, because Compose mounts them into containers whose processes run as other users; the first version made them owner-only, and Postgres quietly got empty passwords while the server couldn't read its URL. That's also why a secret file that's named but unreadable is now an error that says so. Each service mounts only the secrets it needs: Postgres the three passwords, the migration the owner's URL, the server the app's URL.</p>
+{{listing rust/crates/back-office/deploy/make-secrets.sh#make_secrets@book3-ch22}}
+
+<h2 class="sec" id="s22-3"><span class="n">22.3</span>Rotating secrets</h2>
+<p>Secrets leak: a laptop is lost, a cashier leaves, a log was too verbose. <span class="term">Rotation</span> replaces a secret with a new one, and a good rotation has no moment at which nothing works. For a till's token, that means an overlap. Issue a new token while the old one still works, give it to the till, then revoke the old one. A new command does the last step:</p>
+<pre><code>back-office new-till-token "Counter 1"          # the till now has two valid tokens
+back-office revoke-old-till-tokens "Counter 1"  # once it uses the new one</code></pre>
+<p>Revoked tokens are marked, not deleted, so the audit trail of <a href="#ch19">chapter 19</a> can still name them. The database password works the same way in principle: set a new password for <code>back_office_app</code>, update the secret file, and restart the server. Connections already open keep working until they close, and the graceful restart of <a href="#ch20">chapter 20</a> lets requests in flight finish. With several instances, restart them one at a time.</p>
+
+<h2 class="sec" id="s22-4"><span class="n">22.4</span>Trying it</h2>
+<p>The session asks <code>back-office config</code> what it would run with: from the defaults and one variable, then with a TOML file and a variable that overrides it. It tries a malformed address, a misspelt key and no database at all. It reads the URL from a file, and shows the configuration as the server logs it at start. Then it rotates Counter 1's token, and the app role's password: the server, restarted with the old file, can't connect, and with the new one it can. Last, the Compose stack runs with generated secrets, and <code>docker inspect</code> shows what's visible in the container's environment:</p>
+{{output ch22-config}}
+<p>Every setting shows its source, so "why is the pool 20?" has an answer: the environment variable beat the file's 8. The three bad configurations stop the server before it does anything, each naming the setting and where the bad value came from. They print as sentences because <code>main</code> now prints its error with <code>Display</code> and exits with status 1; it used to return the error, which Rust prints with <code>Debug</code> as a nest of structs. In the start-up log the database URL is <code>[redacted]</code>. During the token rotation both tokens worked until the old one was revoked; after the password change the old URL failed at start, and the new one connected. In the Compose stack, the container's environment holds only the path of the secret file, not the password, and the server inside reports that its URL came from that file.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Read every setting into one typed struct from layered sources that refuse mistakes at start; keep secrets in files mounted only where needed, behind a type that never prints them; and rotate them with an overlap.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 22 · One config, real secrets</p>
+<p><strong>You'll</strong> make the back office's settings explicit and its secrets safe. <strong>Time:</strong> about 45 minutes. The finished code is <code>rust/book3/ch22/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>config.rs</code></strong>: <code>Secret</code>, <code>Config</code>, the layers and <code>describe</code>; test them with figment's <code>Jail</code>.</li>
+  <li><strong>Use it everywhere</strong>: <code>main</code>, the log format, the pool size, the site path (a field of <code>AppState</code> now), and add the <code>config</code> command.</li>
+  <li><strong>Move the deployments to secrets</strong>: <code>make-secrets.sh</code> and Compose's <code>secrets:</code>; <code>LoadCredential=</code> in the unit.</li>
+  <li><strong>Add <code>revoke-old-till-tokens</code></strong>, and rotate a till's token and the app role's password.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Reload the TOML file on SIGHUP for settings that can change while running. (2) Read secrets from a secrets manager (Vault, a cloud provider's) at start. (3) Refuse to start if the secret file is readable by other users.</p>
+
+<h2 class="sec" id="s22-5"><span class="n">22.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 22.1 · Common mistakes with configuration and secrets</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td><code>env::var</code> calls spread through the code</td><td>no one knows every setting or its default</td><td>one typed struct, loaded once</td></tr>
+<tr><td>Ignoring unknown keys</td><td>a typo silently means the default</td><td><code>deny_unknown_fields</code></td></tr>
+<tr><td>Secrets in environment variables or <code>ENV</code></td><td>visible in <code>docker inspect</code>, <code>/proc</code> and crash dumps</td><td>files: Docker secrets, systemd credentials</td></tr>
+<tr><td>Secrets in the repository or the image</td><td>every clone and every pull has them</td><td>generated at deploy time, kept out of version control</td></tr>
+<tr><td>Logging the configuration as plain strings</td><td>the password in every log copy</td><td>a <code>Secret</code> type that prints <code>[redacted]</code></td></tr>
+<tr><td>Revoking before the replacement is in place</td><td>the till stops working until someone notices</td><td>issue, switch, then revoke</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum22">
+  <h2 id="sum22">Summary</h2>
+  <ul>
+    <li><code>Config</code> holds every setting, typed; figment loads it from defaults, a TOML file and the environment, later layers winning.</li>
+    <li>Unknown and malformed settings stop the server at start, with the setting and its source named; <code>back-office config</code> shows every value's source.</li>
+    <li>The database URL comes from a file (<code>DATABASE_URL_FILE</code> or systemd's credentials), and <code>Secret</code> prints as <code>[redacted]</code>.</li>
+    <li>Compose mounts generated secret files only into the services that need them.</li>
+    <li>Rotation overlaps: a new till token before the old is revoked; a new database password, then a graceful restart.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Configuration layers</dt><dd>Sources of settings merged in order, each overriding the ones before.</dd>
+    <dt>figment</dt><dd>A Rust configuration library that merges providers and tracks where each value came from.</dd>
+    <dt>Secret</dt><dd>A value that grants access, such as a password, token or key.</dd>
+    <dt>Docker secret</dt><dd>A secret provided to a container as a file under <code>/run/secrets</code>.</dd>
+    <dt>systemd credential</dt><dd>A secret file systemd provides to one service, in <code>$CREDENTIALS_DIRECTORY</code>.</dd>
+    <dt>Rotation</dt><dd>Replacing a secret with a new one, ideally with an overlap so nothing stops working.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>The file says <code>pool_size = 8</code> and the environment says <code>BACK_OFFICE_POOL_SIZE=20</code>. Which wins, and how would you find out on a running deployment? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>20: the environment is the later layer. <code>back-office config</code> on that machine (or in the container) shows the value and its source.</p></details>
+    </li>
+    <li>
+      <p>Why is a password in a file safer than in an environment variable, when both are on the same machine? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A file can be readable by one user and mounted into one container; an environment variable is inherited by child processes, shown by <code>docker inspect</code>, readable in <code>/proc</code>, and often dumped into crash reports and support bundles.</p></details>
+    </li>
+    <li>
+      <p>A developer adds <code>tracing::info!(?config)</code>. Does that leak the password, and why not? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>No: <code>database_url</code> is a <code>Secret</code>, whose <code>Debug</code> prints <code>[redacted]</code>. Only <code>expose()</code> gives the value, and that call is easy to find and review.</p></details>
+    </li>
+    <li>
+      <p>Counter 2's laptop is stolen. Write the steps to cut it off without stopping Counter 1, and say what the audit trail will show. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Issue a new token for Counter 2 (for its replacement laptop), then run <code>revoke-old-till-tokens "Counter 2"</code> at once, which revokes every older token, including the stolen laptop's; there's no overlap to wait for this time. Counter 1's tokens are untouched. The audit trail shows the new token as an insert and the revocation as an update to <code>till_tokens</code>, both by "command line", with their times</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://docs.rs/figment">figment</a>: providers, profiles and metadata.</li>
+    <li>Docker: <a href="https://docs.docker.com/compose/how-tos/use-secrets/">secrets in Compose</a>; systemd: <a href="https://systemd.io/CREDENTIALS/">credentials</a>.</li>
+    <li>The <a href="https://12factor.net/config">twelve-factor app</a> on configuration, and why secrets deserve more than it says.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch21">21 · Deploying</a></div>
+  <div><span>Next</span><a href="#ch23">23 · Load, profiling and tuning</a></div>
+</nav>
