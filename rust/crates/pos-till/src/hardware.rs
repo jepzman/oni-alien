@@ -93,6 +93,8 @@ pub struct Settings {
     pub receipt_width: usize,
     /// Pulse the cash drawer after printing each receipt.
     pub open_drawer: bool,
+    /// Where to send sales (Book 4, chapter 4); none: keep them in the outbox.
+    pub sync: Option<crate::sync::SyncSettings>,
 }
 
 impl Default for Settings {
@@ -101,6 +103,7 @@ impl Default for Settings {
             printer: "simulated".into(),
             receipt_width: 32,
             open_drawer: true,
+            sync: None,
         }
     }
 }

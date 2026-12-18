@@ -11,6 +11,7 @@ pub mod hardware;
 pub mod journal;
 pub mod readings;
 pub mod store;
+pub mod sync;
 use hardware::{Printer, Settings, escpos};
 use pos_core::invoice::DateTime;
 /// The till's logic, shared with the egui and Slint tills (chapter 9 moved it out of this crate).
@@ -193,12 +194,29 @@ async fn checkout(
         .begin_sale(FIRST_INVOICE)
         .await
         .map_err(CommandError::storage)?;
-    let (invoice, view) = {
+    let (invoice, view, message) = {
         let mut till = till.lock().expect("till state poisoned");
-        till.checkout_numbered(sale.number(), clock.now(), &buyer, settings.receipt_width)?
+        let (invoice, view) =
+            till.checkout_numbered(sale.number(), clock.now(), &buyer, settings.receipt_width)?;
         // refused? `sale` is dropped on the way out: rolled back, no number used
+        // ANCHOR: message
+        // The sale as the back office will receive it (Book 4, chapters 3 and 4), saved with the sale itself.
+        match till.sale_message(&invoice, "cash") {
+            Ok(sale) => {
+                let json = serde_json::to_string(&sale).expect("a sale's message serializes");
+                (invoice, view, json)
+            }
+            Err(error) => {
+                till.restore(&invoice);
+                return Err(CommandError {
+                    kind: ErrorKind::InvoiceRefused,
+                    message: error.to_string(),
+                });
+            }
+        }
+        // ANCHOR_END: message
     }; // the till's lock is released here, before anything slow happens
-    if let Err(error) = sale.save(&invoice, &view.receipt).await {
+    if let Err(error) = sale.save(&invoice, &view.receipt, &message).await {
         till.lock().expect("till state poisoned").restore(&invoice); // the cart comes back for a retry
         return Err(CommandError::storage(error));
     } // saved before we say "done"
@@ -583,11 +601,22 @@ pub fn run() {
                 Ok::<_, sqlx::Error>((store, catalogue, next))
             })?;
             app.manage(Mutex::new(Till::from_parts(catalogue, next)));
+            let outbox = store.outbox();
             app.manage(store);
             // Settings live in the config folder; the printer they name becomes managed state too.
             let settings = Settings::load(&app.path().app_config_dir()?.join("settings.json"));
             app.manage(Mutex::new(settings.printer()));
             log::info!("till {version} started; {}", settings.printer().describe());
+            // ANCHOR: start_sync
+            // Book 4, chapter 4: the outbox's sender, for as long as the till runs.
+            match settings.sync.clone() {
+                Some(sync) => {
+                    log::info!("sending sales to {}", sync.server);
+                    tauri::async_runtime::spawn(sync::run(outbox, sync::HttpUplink::new(sync)));
+                }
+                None => log::info!("no \"sync\" in settings.json: sales stay in the outbox"),
+            }
+            // ANCHOR_END: start_sync
             app.manage(settings);
             Ok(())
         })
@@ -640,7 +669,7 @@ mod tests {
         let (invoice, view) = till
             .checkout_numbered(sale.number(), at, &Default::default(), 32)
             .unwrap();
-        sale.save(&invoice, &view.receipt).await.unwrap();
+        sale.save(&invoice, &view.receipt, "{}").await.unwrap();
         invoice.number
     }
 

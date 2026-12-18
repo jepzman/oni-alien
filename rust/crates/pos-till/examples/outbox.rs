@@ -1,0 +1,74 @@
+//! The till's outbox without its window (Book 4, chapter 4): the real store, the real till logic and the real HTTP
+//! uplink, driven from the command line, so a terminal session can show what the background task does.
+//!     cargo run -p pos-till --example outbox -- till.db sell 3
+//!     cargo run -p pos-till --example outbox -- till.db send http://127.0.0.1:3000 "$(cat till.token)"
+//!     cargo run -p pos-till --example outbox -- till.db status
+//! `forget N` marks a delivered sale as waiting again, as if the back office's answer had been lost; `tamper N`
+//! changes a waiting sale's amount, as a bug would.
+use pos_core::sample::at;
+use pos_sync::drain;
+use pos_till_lib::store::Store;
+use pos_till_lib::sync::{self, HttpUplink, SyncSettings};
+use pos_till_lib::till::{BuyerInput, Till};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let store = Store::open(&format!("sqlite://{}", args[0]))
+        .await
+        .expect("the till's database");
+    match args[1..] {
+        ["sell", n] => {
+            for i in 0..n.parse::<usize>().expect("a number of sales") {
+                let catalogue = store.catalogue().await.expect("the catalogue");
+                let next = store.next_invoice_number(1_024).await.expect("a number");
+                let mut till = Till::from_parts(catalogue, next);
+                till.add(i % 4).unwrap();
+                till.add(4).unwrap();
+                let sale = store.begin_sale(1_024).await.expect("the write lock");
+                let (invoice, view) = till
+                    .checkout_numbered(
+                        sale.number(),
+                        at(9, 42 + i as u8),
+                        &BuyerInput::default(),
+                        32,
+                    )
+                    .expect("an invoice");
+                let message =
+                    serde_json::to_string(&till.sale_message(&invoice, "cash").unwrap()).unwrap();
+                sale.save(&invoice, &view.receipt, &message)
+                    .await
+                    .expect("saved");
+                println!("sold {}  {}", invoice.number_text(), view.total);
+            }
+        }
+        ["send", server, token] => {
+            let settings = SyncSettings {
+                server: server.into(),
+                name: "till-1".into(),
+                token: token.into(),
+            };
+            let (mut outbox, mut uplink) = (store.outbox(), HttpUplink::new(settings));
+            // a fixed jitter, so the output is the same each time
+            let round = drain(&mut outbox, &mut uplink, sync::unix_now(), || 0.5).await;
+            println!("{round:?}");
+        }
+        ["status"] => {}
+        ["forget", n] => store
+            .outbox_forget(n.parse().unwrap())
+            .await
+            .expect("updated"),
+        ["tamper", n] => store
+            .outbox_tamper(n.parse().unwrap())
+            .await
+            .expect("updated"),
+        _ => panic!("usage: see the top of examples/outbox.rs"),
+    }
+    for line in sync::describe(store.outbox().pool_ref())
+        .await
+        .expect("the outbox")
+    {
+        println!("  {line}");
+    }
+}

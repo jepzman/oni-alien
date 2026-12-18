@@ -177,6 +177,35 @@ impl Store {
     }
     // ANCHOR_END: readings
 
+    /// The outbox, for the task that sends it (Book 4, chapter 4).
+    pub fn outbox(&self) -> crate::sync::SqliteOutbox {
+        crate::sync::SqliteOutbox {
+            pool: self.pool.clone(),
+        }
+    }
+
+    /// For demonstrations (examples/outbox.rs): a delivered sale waits again, as if its answer had been lost.
+    pub async fn outbox_forget(&self, number: u64) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE outbox SET delivered_at = NULL, answer = NULL, due_at = 0 WHERE number = ?",
+        )
+        .bind(number as i64)
+        .execute(&self.pool)
+        .await
+        .map(drop)
+    }
+
+    /// For demonstrations: a waiting sale's message claims a different amount, as a bug would make it.
+    pub async fn outbox_tamper(&self, number: u64) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE outbox SET body = json_set(body, '$.amount_due', '1.00') WHERE number = ? AND delivered_at IS NULL",
+        )
+        .bind(number as i64)
+        .execute(&self.pool)
+        .await
+        .map(drop)
+    }
+
     /// The pool itself, for tests that go behind the store's back (chapter 15's tampering test).
     #[cfg(test)]
     pub(crate) fn pool(&self) -> &SqlitePool {
@@ -310,8 +339,15 @@ impl NewSale {
         self.number
     }
 
-    /// Saves the invoice (which must carry this sale's number) and its lines, and releases the lock.
-    pub async fn save(mut self, invoice: &Invoice, receipt: &str) -> Result<(), sqlx::Error> {
+    /// Saves the invoice (which must carry this sale's number) and its lines, puts `message` (the sale as the back
+    /// office receives it) in the outbox, and releases the lock: one transaction, so a recorded sale is always a
+    /// sale to send (Book 4, chapter 4).
+    pub async fn save(
+        mut self,
+        invoice: &Invoice,
+        receipt: &str,
+        message: &str,
+    ) -> Result<(), sqlx::Error> {
         assert_eq!(
             invoice.number, self.number,
             "the invoice must carry the number this sale was given"
@@ -350,6 +386,13 @@ impl NewSale {
             receipt,
         )
         .await?;
+        // ANCHOR: outbox_insert
+        sqlx::query("INSERT INTO outbox (kind, number, body) VALUES ('sale', ?, ?)")
+            .bind(invoice.number as i64)
+            .bind(message)
+            .execute(&mut *self.tx)
+            .await?;
+        // ANCHOR_END: outbox_insert
         self.tx.commit().await
     }
 }

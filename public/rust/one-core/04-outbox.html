@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Offline first: the till&#x27;s outbox · One Core, Every Screen</title>
+<meta name="description" content="Sales queued in the same transaction that records them, and sent by a background task that retries without ever sending twice.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 4</a> · <a href="index.html">One Core, Every Screen</a></span><span>Part II · Chapter 4</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Sync</p>
+  <p class="chno">4</p>
+  <h1>Offline first: the till's outbox</h1>
+  <p class="promise">A till that stops selling when the internet drops is worse than no till. So this one never waits for the network. Each sale's message for the back office goes into an <span class="term">outbox</span> table, in the same transaction that records the sale. A background task sends what's waiting, oldest first, and decides from each answer whether the message arrived, should be tried again after a growing, jittered wait, or was refused and must wait for a person. The rules live in a new crate with no I/O, tested against fakes. The till plugs in SQLite and HTTP. Then the chapter runs it against a real back office: three sales sold offline, delivered when the server comes back, a lost answer resent without a duplicate, and a broken sale held while the next one goes through.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain why "save, then send" loses messages, and how an outbox doesn't.</li><li>Combine at-least-once delivery with an idempotent receiver.</li><li>Decide from an HTTP answer whether to retry, and how long to wait.</li><li>Write async ports whose futures are <code>Send</code>, and test them with fakes.</li><li>Keep messages in order without letting one bad message block the rest.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="02-pure-core.html">Chapters 2</a> and <a href="03-protocol.html">3</a>; Book 3's <a href="../web/15-posting.html">chapter 15</a>, the receiving side; Book 2's <a href="../desktop/13-serial-numbers.html">chapter 13</a>, how the till saves a sale.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Build step</dt><dd>1 hour: an outbox and its sender</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch04/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Book 3 built the back office's side of a sale: an endpoint that checks the till's arithmetic, posts the sale once, and answers 200 if it had already posted it (<a href="../web/15-posting.html">chapter 15</a>). The till's side was left for now, because it's the harder half. The till must keep selling with no network, for an hour or a day, and every sale it records must reach the books exactly once, through dropped connections, crashed servers, a till switched off mid-send, and answers that never arrive.</p>
+
+<h2 class="sec" id="s4-1"><span class="n">4.1</span>Two writes, one transaction</h2>
+<p>The obvious designs both fail. Send the sale before recording it, and every network problem stops the till, which is the one thing it mustn't do. Record it, then send it, and a crash between the two loses the message: the sale is in the till's database and on the customer's receipt, but the back office never hears of it. This is the <span class="term">dual write</span> problem, and the fix is to make one of the writes local. The till already saves each sale in one SQLite transaction (Book 2, <a href="../desktop/13-serial-numbers.html">chapter 13</a>); the message for the back office now goes into the same transaction, as a row in a new table:</p>
+<p class="code-title"><span>crates/pos-till/migrations/0005_outbox.sql</span><span>from the repository</span></p>
+<pre><code>CREATE TABLE outbox (
+    id           INTEGER PRIMARY KEY,
+    kind         TEXT    NOT NULL CHECK (kind IN (&#x27;sale&#x27;, &#x27;refund&#x27;)),
+    number       INTEGER NOT NULL,
+    body         TEXT    NOT NULL,                -- the JSON, exactly as it will be sent, every time
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    due_at       INTEGER NOT NULL DEFAULT 0,      -- Unix seconds; 0: now
+    last_error   TEXT,
+    delivered_at TEXT,                            -- with the status in `answer`
+    held_at      TEXT,
+    answer       TEXT,
+    UNIQUE (kind, number)
+);</code></pre>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust">sqlx::query(<span class="s">&quot;INSERT INTO outbox (kind, number, body) VALUES (&#x27;sale&#x27;, ?, ?)&quot;</span>)
+    .bind(invoice.number <span class="k">as</span> i64)
+    .bind(message)
+    .execute(&amp;<span class="k">mut</span> *<span class="k">self</span>.tx)
+    .await?;</code></pre>
+<p>Either both the sale and its message are saved, or neither is. The message is built at checkout with <a href="03-protocol.html">chapter 3</a>'s <code>sale_message</code>, and stored as the exact JSON that will be sent, so every retry sends the same bytes:</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">// The sale as the back office will receive it (Book 4, chapters 3 and 4), saved with the sale itself.</span>
+<span class="k">match</span> till.sale_message(&amp;invoice, <span class="s">&quot;cash&quot;</span>) {
+    <span class="k">Ok</span>(sale) =&gt; {
+        <span class="k">let</span> json = serde_json::to_string(&amp;sale).expect(<span class="s">&quot;a sale&#x27;s message serializes&quot;</span>);
+        (invoice, view, json)
+    }
+    <span class="k">Err</span>(error) =&gt; {
+        till.restore(&amp;invoice);
+        <span class="k">return</span> <span class="k">Err</span>(CommandError {
+            kind: ErrorKind::InvoiceRefused,
+            message: error.to_string(),
+        });
+    }
+}</code></pre>
+<p>Sending is someone else's job now, a background task that reads the table. That's the <span class="term">outbox pattern</span>, and nothing about the sale waits for it.</p>
+
+<h2 class="sec" id="s4-2"><span class="n">4.2</span>At least once, exactly once</h2>
+<p>The sender can't know whether a message arrived when the answer is lost: the request may have failed on the way out, or the back office may have posted the sale and crashed before answering. All it can do is send again. That makes delivery <span class="term">at least once</span>: never lost, sometimes repeated. Repeats are harmless only because Book 3 made the receiver <span class="term">idempotent</span>: a sale is identified by its till and invoice number, and the same sale sent twice is posted once, the second time answered 200 instead of 201. At least once plus an idempotent receiver is the practical form of "exactly once".</p>
+<p>The decisions, what to do with each answer and how long to wait, are <a href="02-pure-core.html">chapter 2</a>'s kind of code, and live in a crate of their own, <code>pos-sync</code>, with no I/O. A message is plain data:</p>
+<p class="code-title"><span>crates/pos-sync/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// What a message is: a sale or a refund, sent to its own endpoint.</span>
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">enum</span> Kind {
+    Sale,
+    Refund,
+}
+
+<span class="k">impl</span> Kind {
+    <span class="c">/// The back office&#x27;s endpoint for this kind of document (Book 3, chapter 15).</span>
+    <span class="k">pub</span> <span class="k">fn</span> path(<span class="k">self</span>) -&gt; &amp;&#x27;<span class="k">static</span> str {
+        <span class="k">match</span> <span class="k">self</span> {
+            Kind::Sale =&gt; <span class="s">&quot;/v1/sales&quot;</span>,
+            Kind::Refund =&gt; <span class="s">&quot;/v1/refunds&quot;</span>,
+        }
+    }
+}
+
+<span class="c">/// One message waiting in the outbox.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Message {
+    <span class="k">pub</span> id: i64,
+    <span class="k">pub</span> kind: Kind,
+    <span class="c">/// The document&#x27;s number: the invoice or credit memo number.</span>
+    <span class="k">pub</span> number: u64,
+    <span class="c">/// The JSON body, written when the sale was recorded and never changed: a retry sends the same bytes.</span>
+    <span class="k">pub</span> body: String,
+    <span class="c">/// How many times it has been sent without being delivered.</span>
+    <span class="k">pub</span> attempts: u32,
+    <span class="c">/// When it may be sent (Unix seconds): 0 for a new message, later after each failed attempt.</span>
+    <span class="k">pub</span> due_at: u64,
+}
+
+<span class="c">/// What the network said: an HTTP status and body, or no answer at all.</span>
+<span class="m">#[derive(Debug, Clone, PartialEq)]</span>
+<span class="k">pub</span> <span class="k">enum</span> Reply {
+    Answered { status: u16, body: String },
+    NoAnswer(String),
+}</code></pre>
+<p>Every answer gets one of three verdicts. The line between "retry" and "hold" is whether the problem is in the message or around it:</p>
+<p class="code-title"><span>crates/pos-sync/src/policy.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// What to do after sending a message.</span>
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">enum</span> Verdict {
+    <span class="c">/// The back office has it: 201 posted now, or 200 posted by an earlier attempt whose answer was lost.</span>
+    Delivered,
+    <span class="c">/// Nothing is wrong with the message: try again later.</span>
+    Retry,
+    <span class="c">/// The back office refused the message itself; the same bytes will be refused again. A person must look.</span>
+    Hold,
+}
+
+<span class="k">pub</span> <span class="k">fn</span> verdict(reply: &amp;Reply) -&gt; Verdict {
+    <span class="k">match</span> reply {
+        Reply::NoAnswer(_) =&gt; Verdict::Retry,
+        Reply::Answered { status, .. } =&gt; <span class="k">match</span> status {
+            200 | 201 =&gt; Verdict::Delivered,
+            <span class="c">// Not about this message: the server is busy or failing (408, 429, 5xx), or the till&#x27;s token was</span>
+            <span class="c">// revoked or rotated (401, 403), which a person fixes in the settings while the sales wait.</span>
+            401 | 403 | 408 | 429 | 500..=599 =&gt; Verdict::Retry,
+            <span class="c">// About this message: malformed, refused or in conflict (400, 404, 409, 415, 422 and the rest).</span>
+            _ =&gt; Verdict::Hold,
+        },
+    }
+}</code></pre>
+<div class="table-wrap">
+<table>
+<caption>Table 4.1 · Answers, and what the till does with them</caption>
+<thead><tr><th>Answer</th><th>Means</th><th>Verdict</th></tr></thead>
+<tbody>
+<tr><td>201, 200</td><td>posted now; posted by an earlier attempt</td><td>delivered</td></tr>
+<tr><td>no answer, 408, 429, 5xx</td><td>the network or the server is down, slow or busy</td><td>retry</td></tr>
+<tr><td>401, 403</td><td>the till's token was revoked or rotated (Book 3, <a href="../web/22-config.html">chapter 22</a>)</td><td>retry: a person fixes the settings, the sales wait</td></tr>
+<tr><td>400, 409, 415, 422 …</td><td>the back office refused this message</td><td>hold: the same bytes will be refused again</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s4-3"><span class="n">4.3</span>Waiting well</h2>
+<p>Retrying at once, in a loop, is how a hundred tills turn a server's brief outage into a long one. The wait grows with each attempt (<span class="term">exponential backoff</span>), up to a cap, and each till takes a random part of it (<span class="term">jitter</span>), so tills that lost the network at the same moment don't all come back at the same moment:</p>
+<p class="code-title"><span>crates/pos-sync/src/policy.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Seconds to wait before attempt `attempts + 1`: 5 s, then doubling, capped at 15 minutes; `jitter` (0 to 1) keeps</span>
+<span class="c">/// between half and all of that, so a hundred tills that lost the network together come back spread out.</span>
+<span class="k">pub</span> <span class="k">fn</span> backoff(attempts: u32, jitter: f64) -&gt; u64 {
+    <span class="k">const</span> FIRST: u64 = 5;
+    <span class="k">const</span> CAP: u64 = 15 * 60;
+    <span class="k">let</span> full = FIRST
+        .saturating_mul(1 &lt;&lt; attempts.saturating_sub(1).min(20))
+        .min(CAP);
+    <span class="k">let</span> jitter = jitter.clamp(0.0, 1.0);
+    (full <span class="k">as</span> f64 * (0.5 + jitter / 2.0)).round() <span class="k">as</span> u64
+}</code></pre>
+<p>The jitter is a parameter, a number from 0 to 1, not a call to a random number generator inside the function, for the reason <a href="02-pure-core.html">chapter 2</a> gave: the function stays pure, and the tests choose the numbers.</p>
+
+<h2 class="sec" id="s4-4"><span class="n">4.4</span>Draining the outbox</h2>
+<p>The sender needs to read and update the outbox and to send, so those are ports: two traits the till implements with SQLite and HTTP, and the tests with a <code>Vec</code> and a script. Their methods are async, because the till's implementations are, and that raised a question the first version didn't answer. Clippy's <code>async_fn_in_trait</code> lint pointed out that a trait written with <code>async fn</code> can't promise its futures are <code>Send</code>, and the till runs the sender with <code>tokio::spawn</code> on a multi-threaded runtime, which requires exactly that. So the trait spells out the return type, and implementations still write <code>async fn</code>:</p>
+<p class="code-title"><span>crates/pos-sync/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Where messages wait: the till&#x27;s SQLite table, or a Vec in a test. The methods return futures that are `Send`,</span>
+<span class="c">/// so a program can drain the outbox on a background task of a multi-threaded runtime; an implementation can</span>
+<span class="c">/// still write them as `async fn`.</span>
+<span class="k">pub</span> <span class="k">trait</span> Outbox {
+    <span class="c">/// Every message neither delivered nor held, oldest first, whether due or not.</span>
+    <span class="k">fn</span> waiting(&amp;<span class="k">mut</span> <span class="k">self</span>) -&gt; <span class="k">impl</span> Future&lt;Output = Vec&lt;Message&gt;&gt; + Send;
+    <span class="k">fn</span> delivered(&amp;<span class="k">mut</span> <span class="k">self</span>, id: i64, status: u16) -&gt; <span class="k">impl</span> Future&lt;Output = ()&gt; + Send;
+    <span class="k">fn</span> retry_at(
+        &amp;<span class="k">mut</span> <span class="k">self</span>,
+        id: i64,
+        attempts: u32,
+        at: u64,
+        error: &amp;str,
+    ) -&gt; <span class="k">impl</span> Future&lt;Output = ()&gt; + Send;
+    <span class="c">/// Stops trying: the server refused the message itself, so sending the same bytes again can&#x27;t help.</span>
+    <span class="k">fn</span> hold(&amp;<span class="k">mut</span> <span class="k">self</span>, id: i64, status: u16, problem: &amp;str) -&gt; <span class="k">impl</span> Future&lt;Output = ()&gt; + Send;
+}
+
+<span class="c">/// How messages leave: HTTP to the back office, or a script in a test.</span>
+<span class="k">pub</span> <span class="k">trait</span> Uplink {
+    <span class="k">fn</span> send(&amp;<span class="k">mut</span> <span class="k">self</span>, message: &amp;Message) -&gt; <span class="k">impl</span> Future&lt;Output = Reply&gt; + Send;
+}</code></pre>
+<p>One round of sending:</p>
+<p class="code-title"><span>crates/pos-sync/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// One round: sends the waiting messages oldest first, until one isn&#x27;t due yet at `now` or must be retried. Later</span>
+<span class="c">/// messages wait behind it, so they reach the back office in the order they were recorded (a refund after its</span>
+<span class="c">/// sale), and when the network or the server is down only one message finds out. `jitter` gives a number from 0</span>
+<span class="c">/// to 1 for each retry, so that tills that failed together don&#x27;t retry together.</span>
+<span class="k">pub</span> async <span class="k">fn</span> drain(
+    outbox: &amp;<span class="k">mut</span> <span class="k">impl</span> Outbox,
+    uplink: &amp;<span class="k">mut</span> <span class="k">impl</span> Uplink,
+    now: u64,
+    <span class="k">mut</span> jitter: <span class="k">impl</span> FnMut() -&gt; f64,
+) -&gt; Round {
+    <span class="k">let</span> <span class="k">mut</span> round = Round::default();
+    <span class="k">for</span> message <span class="k">in</span> outbox.waiting().await {
+        <span class="k">if</span> message.due_at &gt; now {
+            break;
+        }
+        <span class="k">let</span> reply = uplink.send(&amp;message).await;
+        <span class="k">match</span> (verdict(&amp;reply), reply) {
+            (Verdict::Delivered, Reply::Answered { status, .. }) =&gt; {
+                outbox.delivered(message.id, status).await;
+                round.delivered += 1;
+            }
+            (Verdict::Hold, Reply::Answered { status, body }) =&gt; {
+                outbox.hold(message.id, status, &amp;body).await;
+                round.held += 1;
+            }
+            (_, reply) =&gt; {
+                <span class="k">let</span> attempts = message.attempts + 1;
+                <span class="k">let</span> error = <span class="k">match</span> reply {
+                    Reply::Answered { status, .. } =&gt; <span class="m">format!</span>(<span class="s">&quot;HTTP {status}&quot;</span>),
+                    Reply::NoAnswer(error) =&gt; error,
+                };
+                <span class="k">let</span> at = now + backoff(attempts, jitter());
+                outbox.retry_at(message.id, attempts, at, &amp;error).await;
+                round.retrying += 1;
+                break;
+            }
+        }
+    }
+    round
+}</code></pre>
+<p>Order matters: a refund must never reach the back office before its sale. The first version asked the outbox for the messages <em>due</em> now, and its own test caught the bug: a message waiting for its retry was skipped, and the one recorded after it was sent first. So the outbox returns every waiting message oldest first, and the round stops at the first that isn't due. A message that must be retried ends the round for the same reason, and because if the network is down, the next one would fail too. A <em>held</em> message doesn't block anything: it's out of the queue, waiting for a person (<a href="index.html#ch6">chapter 6</a>).</p>
+<p>The tests replace both ports with fakes, and exercise each rule without a database or a network:</p>
+<p class="code-title"><span>crates/pos-sync/src/tests.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[tokio::test]</span>
+async <span class="k">fn</span> a_lost_network_stops_the_round_and_keeps_the_order() {
+    <span class="k">let</span> <span class="k">mut</span> outbox = Memory::with_sales(&amp;[1_024, 1_025, 1_026]);
+    <span class="k">let</span> <span class="k">mut</span> net = Script {
+        replies: <span class="m">vec!</span>[answered(201), Reply::NoAnswer(<span class="s">&quot;connection refused&quot;</span>.into())],
+        sent: <span class="m">vec!</span>[],
+    };
+    <span class="k">let</span> round = drain(&amp;<span class="k">mut</span> outbox, &amp;<span class="k">mut</span> net, 1_000, || 0.0).await;
+    <span class="m">assert_eq!</span>(
+        round,
+        Round {
+            delivered: 1,
+            retrying: 1,
+            held: 0
+        }
+    );
+    <span class="m">assert_eq!</span>(net.sent, [1_024, 1_025]); <span class="c">// 1_026 wasn&#x27;t tried: it would have failed too</span>
+    <span class="m">assert_eq!</span>(
+        outbox.states(),
+        [<span class="s">&quot;delivered&quot;</span>, <span class="s">&quot;retry at 1003: connection refused&quot;</span>, <span class="s">&quot;waiting&quot;</span>]
+    );
+
+    <span class="c">// Too early: 1_025 isn&#x27;t due yet, and 1_026 waits behind it, so nothing goes out of order.</span>
+    <span class="k">let</span> <span class="k">mut</span> net = Script {
+        replies: <span class="m">vec!</span>[],
+        sent: <span class="m">vec!</span>[],
+    };
+    <span class="k">let</span> early = drain(&amp;<span class="k">mut</span> outbox, &amp;<span class="k">mut</span> net, 1_001, || 0.0).await;
+    <span class="m">assert_eq!</span>((early, net.sent), (Round::default(), <span class="m">vec!</span>[]));
+
+    <span class="c">// The network is back; 1_025&#x27;s first answer had been lost, so the back office says 200: already posted.</span>
+    <span class="k">let</span> <span class="k">mut</span> net = Script {
+        replies: <span class="m">vec!</span>[answered(200), answered(201)],
+        sent: <span class="m">vec!</span>[],
+    };
+    <span class="k">let</span> round = drain(&amp;<span class="k">mut</span> outbox, &amp;<span class="k">mut</span> net, 1_003, || 0.0).await;
+    <span class="m">assert_eq!</span>((round.delivered, net.sent), (2, <span class="m">vec!</span>[1_025, 1_026]));
+}
+
+<span class="m">#[tokio::test]</span>
+async <span class="k">fn</span> a_refused_sale_is_held_and_the_rest_go_on() {
+    <span class="k">let</span> <span class="k">mut</span> outbox = Memory::with_sales(&amp;[1_024, 1_025]);
+    <span class="k">let</span> <span class="k">mut</span> net = Script {
+        replies: <span class="m">vec!</span>[answered(422), answered(201)],
+        sent: <span class="m">vec!</span>[],
+    };
+    <span class="k">let</span> round = drain(&amp;<span class="k">mut</span> outbox, &amp;<span class="k">mut</span> net, 1_000, || 0.0).await;
+    <span class="m">assert_eq!</span>(
+        round,
+        Round {
+            delivered: 1,
+            retrying: 0,
+            held: 1
+        }
+    );
+    <span class="m">assert_eq!</span>(outbox.states(), [<span class="s">&quot;held: 422&quot;</span>, <span class="s">&quot;delivered&quot;</span>]);
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> every_answer_has_a_verdict() {
+    <span class="m">assert_eq!</span>(verdict(&amp;answered(201)), Verdict::Delivered);
+    <span class="m">assert_eq!</span>(verdict(&amp;answered(200)), Verdict::Delivered);
+    <span class="k">for</span> status <span class="k">in</span> [401, 403, 408, 429, 500, 502, 503] {
+        <span class="m">assert_eq!</span>(verdict(&amp;answered(status)), Verdict::Retry, <span class="s">&quot;{status}&quot;</span>);
+    }
+    <span class="k">for</span> status <span class="k">in</span> [400, 404, 409, 415, 422] {
+        <span class="m">assert_eq!</span>(verdict(&amp;answered(status)), Verdict::Hold, <span class="s">&quot;{status}&quot;</span>);
+    }
+}
+
+<span class="m">proptest!</span> {
+    <span class="c">/// Waits grow with each attempt, never pass 15 minutes, and jitter keeps at least half of the wait.</span>
+    <span class="m">#[test]</span>
+    <span class="k">fn</span> backoff_grows_to_a_cap(attempts <span class="k">in</span> 1u32..60, jitter <span class="k">in</span> 0.0f64..=1.0) {
+        <span class="k">let</span> wait = backoff(attempts, jitter);
+        <span class="k">let</span> full = backoff(attempts, 1.0);
+        <span class="m">prop_assert!</span>(full &lt;= 900);
+        <span class="m">prop_assert!</span>(wait * 2 &gt;= full &amp;&amp; wait &lt;= full);
+        <span class="m">prop_assert!</span>(backoff(attempts + 1, 1.0) &gt;= full);
+    }
+}</code></pre>
+<h2 class="sec" id="s4-5"><span class="n">4.5</span>The till's adapters</h2>
+<p>The till's side is a module of adapters. The SQLite outbox maps rows to <code>Message</code>s and back; the HTTP uplink posts the body with the till's token, and with a request id that names the till, the kind and the number, <code>till-1-sale-1025</code>, as Book 3's <a href="../web/07-tracing.html">chapter 7</a> promised, so one sale can be followed through both programs' logs:</p>
+<p class="code-title"><span>crates/pos-till/src/sync.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The uplink port, over HTTP to the back office.</span>
+<span class="k">pub</span> <span class="k">struct</span> HttpUplink {
+    client: reqwest::Client,
+    settings: SyncSettings,
+}
+
+<span class="k">impl</span> HttpUplink {
+    <span class="k">pub</span> <span class="k">fn</span> new(settings: SyncSettings) -&gt; HttpUplink {
+        <span class="c">// reqwest is built without a crypto provider (as the updater plugin builds it), and rustls refuses to make</span>
+        <span class="c">// a TLS connection until the program installs one; installing it twice is harmless.</span>
+        <span class="m">#[expect(
+            deprecated,
+            reason = &quot;ring lacks post-quantum key exchange, but it&#x27;s what the updater already compiles; aws-lc-rs \
+                      would add a C library to every till build&quot;
+        )]</span>
+        <span class="k">let</span> _ = rustls::crypto::ring::default_provider().install_default();
+        <span class="k">let</span> client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15)) <span class="c">// a request that hangs is a request that failed</span>
+            .build()
+            .expect(<span class="s">&quot;an HTTP client&quot;</span>);
+        HttpUplink { client, settings }
+    }
+}
+
+<span class="k">impl</span> Uplink <span class="k">for</span> HttpUplink {
+    async <span class="k">fn</span> send(&amp;<span class="k">mut</span> <span class="k">self</span>, message: &amp;Message) -&gt; Reply {
+        <span class="k">let</span> s = &amp;<span class="k">self</span>.settings;
+        <span class="k">let</span> request = <span class="k">self</span>
+            .client
+            .post(<span class="m">format!</span>(
+                <span class="s">&quot;{}{}&quot;</span>,
+                s.server.trim_end_matches(&#x27;/&#x27;),
+                message.kind.path()
+            ))
+            .bearer_auth(&amp;s.token)
+            .header(<span class="s">&quot;content-type&quot;</span>, <span class="s">&quot;application/json&quot;</span>)
+            <span class="c">// The same id in the till&#x27;s log and the back office&#x27;s (Book 3, chapter 7): till-1-sale-1025.</span>
+            .header(
+                <span class="s">&quot;x-request-id&quot;</span>,
+                <span class="m">format!</span>(<span class="s">&quot;{}-{}-{}&quot;</span>, s.name, kind_name(message.kind), message.number),
+            )
+            .body(message.body.clone());
+        <span class="k">match</span> request.send().await {
+            <span class="k">Ok</span>(response) =&gt; {
+                <span class="k">let</span> status = response.status().as_u16();
+                Reply::Answered {
+                    status,
+                    body: response.text().await.unwrap_or_default(),
+                }
+            }
+            <span class="k">Err</span>(error) =&gt; Reply::NoAnswer(error.without_url().to_string()),
+        }
+    }
+}</code></pre>
+<p>The first run of this code against an HTTPS server panicked: the till's reqwest is compiled without a cryptography provider for rustls, because that's how the updater plugin compiles it, and rustls won't make a TLS connection until the program installs one. The till installs <code>ring</code>, which it already compiles, rather than adding <code>aws-lc-rs</code>, a C library, to every build on three systems. Plain-HTTP tests would never have found that.</p>
+<p>Sending happens in Rust, so the till's page still has no network access at all. Book 2's <a href="../desktop/08-security.html">chapter 8</a> asked what to change in the page's security policy when the till started talking to a server, and its answer's second half is what happened: nothing, because the page doesn't do the talking. The task itself is a loop, started when the till starts if <code>settings.json</code> says where to send:</p>
+<p class="code-title"><span>crates/pos-till/src/sync.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Unix seconds now: retry times are about elapsed time, so they use the machine&#x27;s clock, never the fixed</span>
+<span class="c">/// demonstration clock that dates invoices (chapter 2).</span>
+<span class="k">pub</span> <span class="k">fn</span> unix_now() -&gt; u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+<span class="c">/// A number from 0 to 1 for the backoff&#x27;s jitter: the clock&#x27;s nanoseconds. Enough to spread tills apart; nothing</span>
+<span class="c">/// depends on it being unpredictable.</span>
+<span class="k">pub</span> <span class="k">fn</span> jitter() -&gt; f64 {
+    <span class="k">let</span> nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    f64::from(nanos % 1_000) / 1_000.0
+}
+
+<span class="c">/// Drains the outbox every 10 seconds, for as long as the till runs.</span>
+<span class="k">pub</span> async <span class="k">fn</span> run(<span class="k">mut</span> outbox: SqliteOutbox, <span class="k">mut</span> uplink: HttpUplink) {
+    <span class="k">loop</span> {
+        <span class="k">let</span> round = pos_sync::drain(&amp;<span class="k">mut</span> outbox, &amp;<span class="k">mut</span> uplink, unix_now(), jitter).await;
+        <span class="k">if</span> round != pos_sync::Round::default() {
+            log::<span class="m">info!</span>(
+                <span class="s">&quot;outbox: {} delivered, {} held, {} to retry&quot;</span>,
+                round.delivered,
+                round.held,
+                round.retrying
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}</code></pre>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">// Book 4, chapter 4: the outbox&#x27;s sender, for as long as the till runs.</span>
+<span class="k">match</span> settings.sync.clone() {
+    <span class="k">Some</span>(sync) =&gt; {
+        log::<span class="m">info!</span>(<span class="s">&quot;sending sales to {}&quot;</span>, sync.server);
+        tauri::async_runtime::spawn(sync::run(outbox, sync::HttpUplink::new(sync)));
+    }
+    <span class="k">None</span> =&gt; log::<span class="m">info!</span>(<span class="s">&quot;no \&quot;sync\&quot; in settings.json: sales stay in the outbox&quot;</span>),
+}</code></pre>
+<p>Retry times use the machine's clock in seconds, never <a href="02-pure-core.html">chapter 2</a>'s <code>Clock</code>: that one dates invoices, and can be frozen for a demonstration, which would freeze the retries too. Two clocks for two questions.</p>
+
+<h2 class="sec" id="s4-6"><span class="n">4.6</span>The whole trip</h2>
+<p>The session runs a real back office on Postgres and an example program (<code>examples/outbox.rs</code>) that drives the till's real store, logic and uplink without its window. It sells three sales with the server down, tries to send, starts the server, and sends again. Then it plays two accidents: a delivered sale whose answer is "lost" (marked waiting again), and a sale whose message a bug has changed:</p>
+<pre class="output"><code>$ till till.db sell 3
+sold 0000001024  270.00
+sold 0000001025  285.00
+sold 0000001026  205.00
+  sale 0000001024  attempts 0  waiting
+  sale 0000001025  attempts 0  waiting
+  sale 0000001026  attempts 0  waiting
+$ till till.db send http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+Round { delivered: 0, retrying: 1, held: 0 }
+  sale 0000001024  attempts 1  waiting: error sending request
+  sale 0000001025  attempts 0  waiting
+  sale 0000001026  attempts 0  waiting
+$ till till.db send http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+Round { delivered: 3, retrying: 0, held: 0 }
+  sale 0000001024  attempts 1  delivered (201)
+  sale 0000001025  attempts 0  delivered (201)
+  sale 0000001026  attempts 0  delivered (201)
+$ PGPASSWORD=workshop psql -h 127.0.0.1 -U workshop -d back_office_b4ch04 -Atc &quot;SELECT till, invoice_no FROM till_sales ORDER BY invoice_no&quot;
+Counter 1|1024
+Counter 1|1025
+Counter 1|1026
+$ grep -c &#x27;till-1-sale-1025&#x27; server.log
+2
+$ till till.db forget 1025
+  sale 0000001024  attempts 1  delivered (201)
+  sale 0000001025  attempts 0  waiting
+  sale 0000001026  attempts 0  delivered (201)
+$ till till.db send http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+Round { delivered: 1, retrying: 0, held: 0 }
+  sale 0000001024  attempts 1  delivered (201)
+  sale 0000001025  attempts 0  delivered (200)
+  sale 0000001026  attempts 0  delivered (201)
+$ till till.db sell 2
+sold 0000001027  270.00
+sold 0000001028  285.00
+  sale 0000001024  attempts 1  delivered (201)
+  sale 0000001025  attempts 0  delivered (200)
+  sale 0000001026  attempts 0  delivered (201)
+  sale 0000001027  attempts 0  waiting
+  sale 0000001028  attempts 0  waiting
+$ till till.db tamper 1027
+  sale 0000001024  attempts 1  delivered (201)
+  sale 0000001025  attempts 0  delivered (200)
+  sale 0000001026  attempts 0  delivered (201)
+  sale 0000001027  attempts 0  waiting
+  sale 0000001028  attempts 0  waiting
+$ till till.db send http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+Round { delivered: 1, retrying: 0, held: 1 }
+  sale 0000001024  attempts 1  delivered (201)
+  sale 0000001025  attempts 0  delivered (200)
+  sale 0000001026  attempts 0  delivered (201)
+  sale 0000001027  attempts 0  held: 422 {&quot;type&quot;:&quot;/problems/invalid&quot;,&quot;title&quot;:&quot;Invalid request&quot;,&quot;status&quot;:422,&quot;detail&quot;:&quot;1 field(s) need attention&quot;,&quot;errors&quot;:[{&quot;field&quot;:&quot;amount_due&quot;,&quot;message&quot;:&quot;the till charged 1.00, but the lines come to 270.00&quot;}]}
+  sale 0000001028  attempts 0  delivered (201)
+$ PGPASSWORD=workshop psql -h 127.0.0.1 -U workshop -d back_office_b4ch04 -Atc &quot;SELECT count(*) FROM till_sales&quot;
+4</code></pre>
+<p>Read it from the top. With no server, only 1024 was tried; 1025 and 1026 waited behind it. Five seconds later all three were delivered, and the back office has them, under the till's name. Two requests carried <code>till-1-sale-1025</code>: the delivery, and the resend after the "lost" answer, which got 200 and posted nothing. The tampered 1027 was refused with the back office's own explanation and held, and 1028 went through. Four sales in the books, none twice, none missing.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Record the message in the same transaction as the sale, send it later from a background task, retry what failed around the message with growing, jittered waits, hold what the server refused, and let an idempotent receiver turn "at least once" into "exactly once".</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 4 · An outbox and its sender</p>
+<p><strong>You'll</strong> make the till keep and send its sales. <strong>Time:</strong> about 1 hour. The finished code is <code>rust/book4/ch04/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Create <code>pos-sync</code></strong> with <code>Message</code>, <code>Reply</code>, the verdict and the backoff, and test them.</li>
+  <li><strong>Add the ports and <code>drain</code></strong>, with a <code>Vec</code> outbox and a scripted uplink; write the "network lost" and "refused" tests first.</li>
+  <li><strong>Add the <code>outbox</code> migration</strong> and write the message in <code>NewSale::save</code>'s transaction.</li>
+  <li><strong>Write the adapters</strong>: <code>SqliteOutbox</code>, <code>HttpUplink</code> (with the provider installed), and the loop.</li>
+  <li><strong>Start the sender</strong> from the till's setup when <code>settings.json</code> has a <code>"sync"</code> part, with the back office's address, a name and a till token.</li>
+  <li><strong>Run the session's story</strong> by hand: sell offline, start the server, lose an answer, break a message.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Show the outbox on the till's screen: how many sales are waiting, and the oldest one's age. (2) Send the outbox when the network comes back, rather than at the next tick, by waking the task from a "send now" command. (3) Store the till token in the operating system's keychain instead of <code>settings.json</code>.</p>
+
+<h2 class="sec" id="s4-7"><span class="n">4.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 4.2 · Common mistakes with an outbox</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Sending inside the sale</td><td>no network, no sales</td><td>an outbox, sent in the background</td></tr>
+<tr><td>Saving, then sending</td><td>a crash between them loses the message</td><td>the message in the sale's transaction</td></tr>
+<tr><td>Rebuilding the message at each retry</td><td>a retry that differs from the first attempt</td><td>store the bytes once</td></tr>
+<tr><td>Retrying everything</td><td>a refused message retried forever, blocking or flooding</td><td>retry only what isn't about the message; hold the rest</td></tr>
+<tr><td>Retrying at once, in step</td><td>every till hammers a recovering server together</td><td>exponential backoff with jitter</td></tr>
+<tr><td>Sending whatever is due</td><td>a refund overtakes its sale</td><td>oldest first; stop at the first that must wait</td></tr>
+<tr><td>A receiver that isn't idempotent</td><td>every lost answer becomes a duplicate sale</td><td>a natural key (till and number), and 200 for a repeat</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum4">
+  <h2 id="sum4">Summary</h2>
+  <ul>
+    <li>The dual-write problem: a sale and its message must be saved together; the outbox table, in the sale's transaction, does it.</li>
+    <li>A background task sends the outbox; delivery is at least once, and Book 3's idempotent endpoint makes repeats harmless.</li>
+    <li>Answers about the network or the till's credentials are retried with exponential backoff and jitter; answers about the message are held for a person.</li>
+    <li><code>pos-sync</code> holds the rules and the drain over two ports with <code>Send</code> futures; fakes test it without I/O.</li>
+    <li>The till's adapters are SQLite and HTTP, with request ids that cross both programs' logs; the session showed offline sales, a lost answer and a refused message ending in four sales, none twice.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Offline first</dt><dd>Designed to work fully without the network, and to catch up when it's back.</dd>
+    <dt>Dual write</dt><dd>Writing to two places (a database and a server) with no way to make both succeed or both fail.</dd>
+    <dt>Outbox pattern</dt><dd>Writing a message to a local table in the same transaction as the change it describes, and sending it from there.</dd>
+    <dt>At-least-once delivery</dt><dd>Delivery that never loses a message but may repeat it.</dd>
+    <dt>Idempotent receiver</dt><dd>A receiver for which getting a message twice has the same effect as getting it once.</dd>
+    <dt>Exponential backoff</dt><dd>Waiting longer after each failed attempt, by a constant factor, up to a cap.</dd>
+    <dt>Jitter</dt><dd>A random part of each wait, so that clients that failed together don't retry together.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>The till crashes after committing a sale but before the sender wakes up. What happens to the sale's message? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Nothing is lost: the message was committed with the sale, so it's in the outbox when the till starts again, and the sender sends it on its first round.</p></details>
+    </li>
+    <li>
+      <p>Why is 401 retried while 422 is held? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>401 says the till's credentials are wrong, revoked or rotated, which a person fixes in the settings; the message itself is fine and will be accepted then. 422 says the message is wrong; sending the same bytes again gets the same answer.</p></details>
+    </li>
+    <li>
+      <p>The back office is down for 20 minutes. Roughly how many requests does one till make, and why not one every 10 seconds? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Eight or nine: the waits are 5, 10, 20, 40, 80, 160, 320 and 640 seconds before jitter, each cut to between half and all of that, plus up to 10 seconds until the next tick; and each time only the oldest waiting message is tried, since a failure ends the round. The ticks in between find nothing due, so they send nothing.</p></details>
+    </li>
+    <li>
+      <p>A held sale stays in the till's outbox. Its refund, recorded later, is sent and refused (no such sale). What should happen, and where would you build it? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>The refund depends on the held sale, so it should be held with it rather than refused on its own; and both need a person to look at the sale, fix it or record a correction, and release them in order. That's chapter 6's subject: quarantine and a review screen in the back office.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Chris Richardson, <a href="https://microservices.io/patterns/data/transactional-outbox.html">transactional outbox</a>.</li>
+    <li>AWS Architecture Blog, <a href="https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/">exponential backoff and jitter</a>.</li>
+    <li>The Rust Reference on <a href="https://doc.rust-lang.org/reference/items/traits.html#async-fn">async functions in traits</a>; rustls's documentation on <a href="https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html">crypto providers</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="03-protocol.html">3 · One wire format</a></div>
+  <div><span>Next</span><a href="index.html#ch5">5 · Pulling the catalogue</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 4 · One Core, Every Screen</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

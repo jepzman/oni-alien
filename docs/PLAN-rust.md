@@ -565,6 +565,20 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   of back-office.yml (golden tests + `git diff --exit-code` on the bindings); its path filter adds pos-protocol and
   pos-till-logic. till.yml is quoted whole by Book 2 ch. 21: don't edit it for Book 4 until ch. 13. The golden
   files failed on Windows (CRLF checkout): `.gitattributes` pins them `text eol=lf`; the chapter tells it.
+- **Book 4, ch. 4** (2026-12-18, "Offline first: the till's outbox"). New crate `crates/pos-sync` (no deps): `Message`
+  (with `due_at`), `Reply`, `Kind::path`, ports `Outbox` (`waiting`/`delivered`/`retry_at`/`hold`) and `Uplink`
+  (`send`), written as `fn … -> impl Future + Send` (clippy's async_fn_in_trait; the till spawns the task), `drain`
+  (oldest first; stops at the first message not due or to retry), `policy::{verdict, backoff}` (200/201 delivered;
+  none/401/403/408/429/5xx retry; other statuses hold; 5 s doubling to 15 min, jitter keeps 50–100 %); tests with a
+  Vec outbox and a scripted uplink (the first version's `due(now)` sent out of order: caught by its own test).
+  pos-till: migration `0005_outbox.sql`; `NewSale::save(invoice, receipt, message)` inserts the outbox row in the
+  sale's transaction; checkout builds the message with `sale_message` ("cash": the till takes only cash);
+  `src/sync.rs`: `SyncSettings` (settings.json "sync": server, name, token), `SqliteOutbox`, `HttpUplink` (request
+  id `till-1-sale-1025`, 15 s timeout), `run` (every 10 s), `describe`; reqwest 0.13 `rustls-no-provider` like the
+  updater, so `rustls::crypto::ring::default_provider().install_default()` (deprecated for lacking post-quantum;
+  `#[expect]` with a reason) — without it HTTPS panicked. `examples/outbox.rs` drives store + logic + uplink for the
+  session (sell / send / status / forget / tamper). Session `outbox.sh`: back office on Postgres DB
+  `back_office_b4ch04`, offline sales, delivery, a lost answer (200), a tampered sale held (422).
 
 ### How a Rust Workshop chapter is built
 
