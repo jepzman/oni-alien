@@ -37,7 +37,11 @@ pub fn crash_report(
 
 /// Replaces Rust's panic handling: write a crash report to `dir`, log it, then stop the till. A till that has hit
 /// a bug doesn't carry on in a state nobody planned for; what it saved is safe, and it restarts clean.
-pub fn install_panic_hook(dir: PathBuf, version: String, now: fn() -> String) {
+pub fn install_panic_hook(
+    dir: PathBuf,
+    version: String,
+    now: impl Fn() -> String + Send + Sync + 'static,
+) {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let at = now();

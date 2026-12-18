@@ -2,6 +2,7 @@
 //! so it can be tested like any other Rust code, and shared by the Tauri, egui and Slint tills (Book 2, Part III).
 //! (Chapters 3–8 kept this file as src/till.rs inside pos-till; chapter 9 moved it into a crate of its own.)
 pub mod clock;
+pub mod readings;
 
 use pos_core::invoice::{BuyerDetails, DateTime, Tin};
 use pos_core::render::render;

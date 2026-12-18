@@ -1,4 +1,5 @@
 //! The till's clock: invoices are dated in Philippine time, whatever time zone the machine is set to.
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pos_core::invoice::{Date, DateTime};
@@ -40,6 +41,41 @@ pub fn parse(text: &str) -> Option<DateTime> {
 }
 // ANCHOR_END: clock
 
+// ANCHOR: port
+/// Where the time comes from: a port (Book 4, chapter 2). Code that needs "now" asks a `Clock`, and each program
+/// plugs in an adapter: the system's clock on a till, a fixed one in tests and demonstrations.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime;
+}
+
+/// The machine's clock, in Philippine time.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> DateTime {
+        philippine_time(SystemTime::now())
+    }
+}
+
+/// A clock stopped at one minute.
+pub struct FixedClock(pub DateTime);
+
+impl Clock for FixedClock {
+    fn now(&self) -> DateTime {
+        self.0
+    }
+}
+
+/// The till's clock for a setting such as TILL_CLOCK: fixed at that minute if it reads as one, the system's if
+/// it's unset or doesn't. (A setting that doesn't parse is ignored rather than fatal: the till must still sell.)
+pub fn from_setting(setting: Option<&str>) -> Arc<dyn Clock> {
+    match setting.and_then(parse) {
+        Some(at) => Arc::new(FixedClock(at)),
+        None => Arc::new(SystemClock),
+    }
+}
+// ANCHOR_END: port
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,6 +99,18 @@ mod tests {
         );
         assert_eq!(parse("2026-02-30 09:42"), None);
         assert_eq!(parse("today"), None);
+    }
+
+    #[test]
+    fn a_fixed_clock_is_used_only_for_a_time_it_can_read() {
+        assert_eq!(
+            from_setting(Some("2026-12-15 09:42")).now().to_string(),
+            "2026-12-15 09:42"
+        );
+        let real = philippine_time(SystemTime::now()).date;
+        for setting in [None, Some("yesterday")] {
+            assert!(from_setting(setting).now().date >= real); // the system's clock
+        }
     }
     // ANCHOR_END: tests
 }

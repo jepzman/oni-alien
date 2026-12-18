@@ -543,6 +543,15 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `Date` and `DateTime` (outside Book 1's live-quoted anchors); till-logic `clock::parse`, back-office
   `ledger::parse_date` and `posting::parse_at` call it. Whole-workspace clippy -D warnings and `cargo test --workspace`
   pass. Book 1 quotes `pos-core` live (no snapshots): keep its anchors' contents unchanged.
+- **Book 4, ch. 2** (2026-12-18, "Keeping the core free of I/O"). `pos-till/src/readings.rs` moved to
+  `pos-till-logic/src/readings.rs` (pos-till keeps a `pub use`), with a pure `reading(kind, at, Closed, &[Sold],
+  hash)`; `Store::period` became its shell (queries `Closed` and the rows; sums now in Rust). Tests: two unit tests
+  and a proptest (grand total grows by net; net + voided = all totals: the first version without that line passed a
+  planted bug). `Clock` port in `pos-till-logic/src/clock.rs` (`SystemClock`, `FixedClock`, `from_setting`); the
+  Tauri till manages `TillClock(Arc<dyn Clock>)`, chosen once from TILL_CLOCK; `install_panic_hook` takes a
+  closure. Session `core.sh`: package counts (pos-till 310, pos-till-logic 11), the tests, a `sed`-planted bug and
+  proptest's shrunk input (stable: `grep -A5`, since the "successes" line varies). The "before" listing quotes
+  `store.rs#period@book2-ch20` (Book 2's last snapshot is ch. 20). Stretch goals leave the egui/Slint tills' clocks.
 
 ### How a Rust Workshop chapter is built
 

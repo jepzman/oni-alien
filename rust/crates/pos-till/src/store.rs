@@ -4,8 +4,10 @@ use pos_core::sample::line;
 use pos_core::{Invoice, Line, Money, TaxTreatment};
 
 use crate::journal::{self, Check};
-use crate::readings::{self, Reading, ReadingKind};
-use sqlx::sqlite::{Sqlite, SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions};
+use crate::readings::{self, Closed, Reading, ReadingKind, Sold};
+use sqlx::sqlite::{
+    Sqlite, SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions, SqliteRow,
+};
 use sqlx::{FromRow, Row, Transaction};
 
 // ANCHOR: open
@@ -231,71 +233,67 @@ impl Store {
 }
 
 // ANCHOR: period
-/// The figures since the last Z reading: every sale with a higher invoice number than its last.
+/// The shell around `readings::reading`: reads where the last Z reading left off, every invoice since, and the
+/// journal's head; the arithmetic is done in pos-till-logic (Book 4, chapter 2).
 async fn period(
     conn: &mut SqliteConnection,
     kind: ReadingKind,
     at: &str,
 ) -> Result<Reading, sqlx::Error> {
-    let (counter, last_invoice, grand_total): (Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT z_counter, last_invoice, new_grand_total_centavos FROM z_readings ORDER BY z_counter DESC LIMIT 1",
-    )
-    .fetch_optional(&mut *conn)
-    .await?
-    .unwrap_or((None, None, None));
-    // after a Z reading with no sales, carry on from the last Z reading that had some
-    let since: i64 = match last_invoice {
-        Some(n) => n,
-        None => {
-            sqlx::query_scalar("SELECT COALESCE(MAX(last_invoice), 0) FROM z_readings")
-                .fetch_one(&mut *conn)
-                .await?
-        }
-    };
-    let row = sqlx::query(
-        "SELECT MIN(s.invoice_number), MAX(s.invoice_number),
-                COUNT(*) FILTER (WHERE v.invoice_number IS NULL),
-                COALESCE(SUM(s.gross_centavos)      FILTER (WHERE v.invoice_number IS NULL), 0),
-                COALESCE(SUM(s.vatable_centavos)    FILTER (WHERE v.invoice_number IS NULL), 0),
-                COALESCE(SUM(s.vat_centavos)        FILTER (WHERE v.invoice_number IS NULL), 0),
-                COALESCE(SUM(s.exempt_centavos)     FILTER (WHERE v.invoice_number IS NULL), 0),
-                COALESCE(SUM(s.zero_rated_centavos) FILTER (WHERE v.invoice_number IS NULL), 0),
-                COALESCE(SUM(s.discount_centavos)   FILTER (WHERE v.invoice_number IS NULL), 0),
-                COALESCE(SUM(s.total_centavos)      FILTER (WHERE v.invoice_number IS NULL), 0),
-                COUNT(v.invoice_number),
-                COALESCE(SUM(s.total_centavos)      FILTER (WHERE v.invoice_number IS NOT NULL), 0)
+    let closed = closed(&mut *conn).await?;
+    let rows = sqlx::query(
+        "SELECT s.invoice_number, v.invoice_number IS NOT NULL, s.gross_centavos, s.vatable_centavos,
+                s.vat_centavos, s.exempt_centavos, s.zero_rated_centavos, s.discount_centavos, s.total_centavos
          FROM sales s LEFT JOIN voids v USING (invoice_number)
-         WHERE s.invoice_number > ?",
+         WHERE s.invoice_number > ? ORDER BY s.invoice_number",
     )
-    .bind(since)
-    .fetch_one(&mut *conn)
+    .bind(closed.covered_up_to as i64)
+    .fetch_all(&mut *conn)
     .await?;
+    let money = |row: &SqliteRow, i| Money::centavos(row.get(i));
+    let sold: Vec<Sold> = rows
+        .iter()
+        .map(|row| Sold {
+            number: row.get::<i64, _>(0) as u64,
+            voided: row.get(1),
+            gross: money(row, 2),
+            vatable: money(row, 3),
+            vat: money(row, 4),
+            exempt: money(row, 5),
+            zero_rated: money(row, 6),
+            discount: money(row, 7),
+            total: money(row, 8),
+        })
+        .collect();
     let journal_hash: Option<String> =
         sqlx::query_scalar("SELECT hash FROM journal ORDER BY seq DESC LIMIT 1")
             .fetch_optional(&mut *conn)
             .await?;
-    let money = |i| Money::centavos(row.get(i));
-    let old_grand_total = Money::centavos(grand_total.unwrap_or(0));
-    let first: Option<i64> = row.get(0);
-    let last: Option<i64> = row.get(1);
-    Ok(Reading {
+    Ok(readings::reading(
         kind,
-        taken_at: at.to_string(),
-        z_counter: counter.unwrap_or(0) as u64 + 1,
-        invoices: first.zip(last).map(|(f, l)| (f as u64, l as u64)),
-        sales: row.get(2),
-        gross: money(3),
-        vatable: money(4),
-        vat: money(5),
-        exempt: money(6),
-        zero_rated: money(7),
-        discounts: money(8),
-        net: money(9),
-        voids: row.get(10),
-        voided: money(11),
-        old_grand_total,
-        new_grand_total: old_grand_total + money(9),
-        journal_hash: journal_hash.map(|h| h[..16].to_string()),
+        at,
+        closed,
+        &sold,
+        journal_hash.as_deref(),
+    ))
+}
+
+/// Where the last Z reading left off. Invoice numbers only grow, so the highest one any Z reading covered is
+/// where the period starts, even after a Z reading on a day with no sales.
+async fn closed(conn: &mut SqliteConnection) -> Result<Closed, sqlx::Error> {
+    let last: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT z_counter, new_grand_total_centavos FROM z_readings ORDER BY z_counter DESC LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    let covered: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(last_invoice), 0) FROM z_readings")
+        .fetch_one(&mut *conn)
+        .await?;
+    let (counter, grand_total) = last.unwrap_or((0, 0));
+    Ok(Closed {
+        z_counter: counter as u64,
+        covered_up_to: covered as u64,
+        grand_total: Money::centavos(grand_total),
     })
 }
 // ANCHOR_END: period

@@ -1,6 +1,6 @@
 //! The till as a Tauri app. The commands are thin: each locks the till's state, calls one method of
 //! `Till`, and returns what the screen needs, or an error the screen can show.
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -16,6 +16,7 @@ use pos_core::invoice::DateTime;
 /// The till's logic, shared with the egui and Slint tills (chapter 9 moved it out of this crate).
 pub use pos_till_logic as till;
 use store::Store;
+use till::clock::Clock;
 use till::{BuyerInput, CartView, CheckoutView, ProductView, Till, TillError};
 
 // ANCHOR: command_error
@@ -157,13 +158,22 @@ pub enum PrinterEvent {
 const FIRST_INVOICE: u64 = 1_024;
 
 // ANCHOR: now
-/// Now, in Philippine time. Setting TILL_CLOCK="2026-12-15 09:42" stops the clock at that minute: for screenshots
+/// The till's clock, as managed state: an adapter plugged into pos-till-logic's `Clock` port (Book 4, chapter 2).
+/// Chosen once at start: the system's, or a fixed one when TILL_CLOCK="2026-12-15 09:42" is set, for screenshots
 /// and demonstrations only, never on a till that issues real invoices.
-fn now() -> DateTime {
-    std::env::var("TILL_CLOCK")
-        .ok()
-        .and_then(|text| till::clock::parse(&text))
-        .unwrap_or_else(|| till::clock::philippine_time(std::time::SystemTime::now()))
+#[derive(Clone)]
+struct TillClock(Arc<dyn Clock>);
+
+impl TillClock {
+    fn from_env() -> TillClock {
+        TillClock(till::clock::from_setting(
+            std::env::var("TILL_CLOCK").ok().as_deref(),
+        ))
+    }
+
+    fn now(&self) -> DateTime {
+        self.0.now()
+    }
 }
 // ANCHOR_END: now
 
@@ -175,6 +185,7 @@ async fn checkout(
     till: State<'_, Mutex<Till>>,
     store: State<'_, Store>,
     settings: State<'_, Settings>,
+    clock: State<'_, TillClock>,
     buyer: BuyerInput,
 ) -> Result<CheckoutView, CommandError> {
     // The database's write lock, and the next number read inside it (chapter 13).
@@ -184,7 +195,7 @@ async fn checkout(
         .map_err(CommandError::storage)?;
     let (invoice, view) = {
         let mut till = till.lock().expect("till state poisoned");
-        till.checkout_numbered(sale.number(), now(), &buyer, settings.receipt_width)?
+        till.checkout_numbered(sale.number(), clock.now(), &buyer, settings.receipt_width)?
         // refused? `sale` is dropped on the way out: rolled back, no number used
     }; // the till's lock is released here, before anything slow happens
     if let Err(error) = sale.save(&invoice, &view.receipt).await {
@@ -253,9 +264,12 @@ pub struct DaySummary {
 }
 
 #[tauri::command]
-async fn day_summary(store: State<'_, Store>) -> Result<DaySummary, CommandError> {
+async fn day_summary(
+    store: State<'_, Store>,
+    clock: State<'_, TillClock>,
+) -> Result<DaySummary, CommandError> {
     let day = store
-        .day_summary(&now().date.to_string())
+        .day_summary(&clock.now().date.to_string())
         .await
         .map_err(CommandError::storage)?;
     Ok(DaySummary {
@@ -271,6 +285,7 @@ async fn day_summary(store: State<'_, Store>) -> Result<DaySummary, CommandError
 #[tauri::command]
 async fn void_invoice(
     store: State<'_, Store>,
+    clock: State<'_, TillClock>,
     number: String,
     reason: String,
 ) -> Result<(), CommandError> {
@@ -279,7 +294,7 @@ async fn void_invoice(
         message: format!("{number:?} is not an invoice number"),
     })?;
     store
-        .void_sale(n, &now().to_string(), &reason)
+        .void_sale(n, &clock.now().to_string(), &reason)
         .await
         .map_err(|refused| CommandError {
             kind: ErrorKind::VoidRefused,
@@ -308,9 +323,10 @@ pub struct ReadingView {
 async fn x_reading(
     store: State<'_, Store>,
     settings: State<'_, Settings>,
+    clock: State<'_, TillClock>,
 ) -> Result<ReadingView, CommandError> {
     let reading = store
-        .x_reading(&now().to_string())
+        .x_reading(&clock.now().to_string())
         .await
         .map_err(CommandError::storage)?;
     Ok(ReadingView {
@@ -324,9 +340,10 @@ async fn x_reading(
 async fn z_reading(
     store: State<'_, Store>,
     settings: State<'_, Settings>,
+    clock: State<'_, TillClock>,
 ) -> Result<ReadingView, CommandError> {
     let (reading, text) = store
-        .z_reading(&now().to_string(), settings.receipt_width)
+        .z_reading(&clock.now().to_string(), settings.receipt_width)
         .await
         .map_err(CommandError::storage)?;
     log::info!(
@@ -417,6 +434,7 @@ fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, CommandErro
 async fn install_blocker(
     till: &Mutex<Till>,
     store: &Store,
+    clock: &TillClock,
 ) -> Result<Option<&'static str>, CommandError> {
     if !till
         .lock()
@@ -428,7 +446,7 @@ async fn install_blocker(
         return Ok(Some("a sale is open"));
     }
     let closed = store
-        .day_closed(&now().date.to_string())
+        .day_closed(&clock.now().date.to_string())
         .await
         .map_err(CommandError::storage)?;
     Ok((!closed).then_some("today's Z reading hasn't been taken yet"))
@@ -440,12 +458,13 @@ async fn check_update(
     app: AppHandle,
     till: State<'_, Mutex<Till>>,
     store: State<'_, Store>,
+    clock: State<'_, TillClock>,
 ) -> Result<UpdateInfo, CommandError> {
     let found = updater(&app)?.check().await.map_err(|error| CommandError {
         kind: ErrorKind::Update,
         message: format!("update check failed: {error}"),
     })?;
-    let blocker = install_blocker(&till, &store).await?;
+    let blocker = install_blocker(&till, &store, &clock).await?;
     Ok(UpdateInfo {
         current: app.package_info().version.to_string(),
         available: found.as_ref().map(|u| u.version.clone()),
@@ -463,12 +482,13 @@ async fn install_update(
     app: AppHandle,
     till: State<'_, Mutex<Till>>,
     store: State<'_, Store>,
+    clock: State<'_, TillClock>,
 ) -> Result<(), CommandError> {
     let refuse = |message: String| CommandError {
         kind: ErrorKind::Update,
         message,
     };
-    if let Some(blocker) = install_blocker(&till, &store).await? {
+    if let Some(blocker) = install_blocker(&till, &store, &clock).await? {
         return Err(refuse(format!("not now: {blocker}")));
     }
     let update = updater(&app)?
@@ -545,7 +565,12 @@ pub fn run() {
         .setup(|app| {
             let version = app.package_info().version.to_string();
             let log_dir = app.path().app_log_dir()?;
-            diagnostics::install_panic_hook(log_dir.clone(), version.clone(), || now().to_string());
+            let clock = TillClock::from_env();
+            let panic_clock = clock.clone();
+            diagnostics::install_panic_hook(log_dir.clone(), version.clone(), move || {
+                panic_clock.now().to_string()
+            });
+            app.manage(clock);
             app.manage(LogDir(log_dir));
             // The database lives in the app's own data folder, named after its identifier.
             let dir = app.path().app_data_dir()?;
