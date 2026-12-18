@@ -563,7 +563,8 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `posting::breakdown` (dev-dependency on pos-till-logic). ts-rs bindings in `pos-protocol/bindings/`, with
   `#[ts(type = "number")]` on u64/i64 (ts-rs's default `bigint` is wrong for JSON). CI: a `protocol` job at the end
   of back-office.yml (golden tests + `git diff --exit-code` on the bindings); its path filter adds pos-protocol and
-  pos-till-logic. till.yml is quoted whole by Book 2 ch. 21: don't edit it for Book 4 until ch. 13.
+  pos-till-logic. till.yml is quoted whole by Book 2 ch. 21: don't edit it for Book 4 until ch. 13. The golden
+  files failed on Windows (CRLF checkout): `.gitattributes` pins them `text eol=lf`; the chapter tells it.
 
 ### How a Rust Workshop chapter is built
 
