@@ -5,7 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::sync::Arc;
 
 use pos_core::Line;
-use pos_protocol::CatalogueChanges;
+use std::path::{Path, PathBuf};
+
+use pos_protocol::{CatalogueChanges, CrashReport, Heartbeat};
 use pos_sync::{Kind, Message, Outbox, Reply, Uplink};
 use pos_till_logic::clock::Clock;
 
@@ -26,6 +28,10 @@ pub struct SyncSettings {
     /// The till token the back office issued (Book 3, chapter 5). It lives in the till's own config folder, which
     /// only the till's user account can read.
     pub token: String,
+    /// Whether the shop agreed to send crash reports to its back office (Book 2, chapter 20): off unless the shop
+    /// turns it on, and the reports stay in the log folder, readable, either way.
+    #[serde(default)]
+    pub send_crash_reports: bool,
 }
 // ANCHOR_END: settings
 
@@ -229,6 +235,90 @@ pub async fn pull(store: &Store, uplink: &HttpUplink) -> Result<usize, String> {
 }
 // ANCHOR_END: pull
 
+// ANCHOR: field
+impl HttpUplink {
+    /// POSTs a JSON body to the back office and returns the status.
+    pub async fn post(&self, path: &str, body: String) -> Result<u16, String> {
+        let s = &self.settings;
+        let response = self
+            .client
+            .post(format!("{}{path}", s.server.trim_end_matches('/')))
+            .bearer_auth(&s.token)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        Ok(response.status().as_u16())
+    }
+}
+
+/// Tells the back office how this till is doing (Book 4, chapter 7).
+pub async fn send_heartbeat(
+    store: &Store,
+    uplink: &HttpUplink,
+    now: pos_core::DateTime,
+) -> Result<u16, String> {
+    let (waiting, held, catalogue_cursor, last_z) =
+        store.heartbeat_facts().await.map_err(|e| e.to_string())?;
+    let beat = Heartbeat {
+        version: crate::VERSION.into(),
+        clock: now.to_string(),
+        waiting,
+        held,
+        catalogue_cursor,
+        last_z,
+    };
+    uplink
+        .post(
+            "/v1/heartbeats",
+            serde_json::to_string(&beat).expect("a heartbeat serializes"),
+        )
+        .await
+}
+
+/// Sends the crash reports in `log_dir` that haven't been sent, if the shop agreed; each sent one is renamed
+/// with ".sent" on the end, and stays. Returns how many were sent.
+pub async fn send_crash_reports(log_dir: &Path, uplink: &HttpUplink) -> Result<usize, String> {
+    if !uplink.settings.send_crash_reports {
+        return Ok(0); // no consent, nothing leaves the till
+    }
+    let mut sent = 0;
+    let mut files: Vec<_> = std::fs::read_dir(log_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    for path in files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !name.starts_with("crash-") || name.ends_with(".sent") {
+            continue;
+        }
+        let report = CrashReport {
+            version: crate::VERSION.into(),
+            report: std::fs::read_to_string(&path).map_err(|e| e.to_string())?,
+        };
+        let status = uplink
+            .post(
+                "/v1/crash-reports",
+                serde_json::to_string(&report).expect("a report serializes"),
+            )
+            .await?;
+        if status == 201 {
+            std::fs::rename(&path, log_dir.join(format!("{name}.sent")))
+                .map_err(|e| e.to_string())?;
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+// ANCHOR_END: field
+
 // ANCHOR: task
 /// Unix seconds now: retry times are about elapsed time, so they use the machine's clock, never the fixed
 /// demonstration clock that dates invoices (chapter 2).
@@ -254,10 +344,20 @@ pub async fn run(
     store: Store,
     mut uplink: HttpUplink,
     clock: Arc<dyn Clock>,
+    log_dir: PathBuf,
     refresh: impl Fn(Vec<(String, Line)>) + Send + 'static,
 ) {
     let mut outbox = store.outbox();
-    loop {
+    for round in 0u64.. {
+        // Book 4, chapter 7: a heartbeat, and any crash reports the shop agreed to send, about once a minute.
+        if round % 6 == 0 {
+            if let Err(error) = send_heartbeat(&store, &uplink, clock.now()).await {
+                log::debug!("heartbeat: not sent: {error}");
+            }
+            if let Err(error) = send_crash_reports(&log_dir, &uplink).await {
+                log::debug!("crash reports: not sent: {error}");
+            }
+        }
         let round = pos_sync::drain(&mut outbox, &mut uplink, unix_now(), jitter).await;
         if round != pos_sync::Round::default() {
             log::info!(

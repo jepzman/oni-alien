@@ -12,6 +12,9 @@ pub mod journal;
 pub mod readings;
 pub mod store;
 pub mod sync;
+
+/// The till's version, from its Cargo.toml: in heartbeats and crash reports (Book 4, chapter 7).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 use hardware::{Printer, Settings, escpos};
 use pos_core::invoice::DateTime;
 /// The till's logic, shared with the egui and Slint tills (chapter 9 moved it out of this crate).
@@ -623,10 +626,12 @@ pub fn run() {
                         let _ = handle.emit("catalogue-changed", ());
                     };
                     let clock = app.state::<TillClock>().0.clone();
+                    let log_dir = app.state::<LogDir>().0.clone();
                     tauri::async_runtime::spawn(sync::run(
                         sync_store,
                         sync::HttpUplink::new(sync),
                         clock,
+                        log_dir,
                         refresh,
                     ));
                 }

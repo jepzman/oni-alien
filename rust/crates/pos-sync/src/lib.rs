@@ -5,6 +5,7 @@
 //! implemented by the till with SQLite and HTTP, and in the tests by fakes. The `catalogue` module is the other
 //! direction (chapter 5): the back office's product changes, applied by the till when they take effect.
 pub mod catalogue;
+pub mod field;
 pub mod policy;
 pub mod review;
 

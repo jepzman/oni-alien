@@ -8,7 +8,9 @@ use pos_core::{
     Buyer, BuyerDetails, Discount, DiscountKind, InvoiceDraft, InvoiceSeries, TaxTreatment, Tin,
     VatStatus,
 };
-use pos_protocol::{CatalogueChange, CatalogueChanges, Posted, Refund, RefundLine, Sale};
+use pos_protocol::{
+    CatalogueChange, CatalogueChanges, Heartbeat, Posted, Refund, RefundLine, Sale, ZSummary,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -138,6 +140,26 @@ fn a_page_of_the_catalogue_feed() {
         ],
     };
     golden("catalogue-changes", &page);
+}
+
+#[test]
+fn a_heartbeat() {
+    let z = ZSummary {
+        counter: 3,
+        taken_at: "2026-12-15 21:00".into(),
+        last_invoice: Some(1_025),
+        grand_total: "555.00".into(),
+        journal_hash: "9f2c".repeat(16),
+    };
+    let beat = Heartbeat {
+        version: "0.1.0".into(),
+        clock: "2026-12-15 21:05".into(),
+        waiting: 0,
+        held: 1,
+        catalogue_cursor: 9,
+        last_z: Some(z),
+    };
+    golden("heartbeat", &beat);
 }
 
 /// A message from before a field existed still reads, with the field's default: how optional fields are added.

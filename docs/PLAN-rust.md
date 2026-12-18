@@ -604,6 +604,18 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   restored till (cp of till.db) reissues 1026 (409, held), a 2031 sale (flagged), a tampered 1028 (422, gap), then
   resolve on both sides. CPA question 19 (reused numbers after a restore; gaps). book.py topic "a review screen" became
   "a review list" (the screen is a stretch goal).
+- **Book 4, ch. 7** (2026-12-18, "The tills in the field"). pos-protocol `Heartbeat` (version, invoice clock,
+  waiting, held, catalogue_cursor, last_z: `ZSummary` with the journal hash of the Z reading's entry) and
+  `CrashReport`, golden `heartbeat.json`. pos-sync `field::{Observed, Level, health}` (act: journal mismatch, held;
+  look: unseen > 30 min, skew > 5 min, and only when online: > 20 waiting, feed behind; crashes this week).
+  back-office migration `0013_field.sql` (`till_status`, `journal_heads` first report kept, `journal_mismatches`,
+  `crash_reports`), `src/field.rs` (`heartbeat` upsert + skew via 'Asia/Manila', `crash_report`, `fleet`), routes
+  `POST /v1/heartbeats`, `POST /v1/crash-reports` (tills), `GET /v1/tills` (managers), `tests/field.rs`. pos-till
+  `VERSION`, `Store::heartbeat_facts`, `sync::{send_heartbeat, send_crash_reports}` (only with
+  `sync.send_crash_reports: true`; files renamed `.sent`), `run(…, log_dir, refresh)` sends both every 6th round.
+  Example: `z`, `heartbeat`, `verify`, `rewrite-journal SEQ FROM TO` (drops the journal triggers, recomputes the
+  chain, restores them; uses `sqlx::AssertSqlSafe` for the stored trigger SQL), `crash`, `send-crashes … yes|no`.
+  Session `field.sh` (DB `back_office_b4ch07`): look (6 behind) → rewrite → till says Intact → back office says act.
 
 ### How a Rust Workshop chapter is built
 

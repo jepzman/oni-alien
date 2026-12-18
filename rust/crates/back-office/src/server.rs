@@ -3,7 +3,7 @@
 //! browser build of the crate leaves it out.
 use crate::auth::{self, Caller, Role, SESSION_COOKIE};
 use crate::{
-    audit, books, catalogue, db, errors, inventory, ledger, posting, reports, review, taxes,
+    audit, books, catalogue, db, errors, field, inventory, ledger, posting, reports, review, taxes,
     telemetry,
 };
 use axum::extract::{Path, Query, State};
@@ -48,6 +48,10 @@ pub fn app(state: AppState) -> Router {
         // Book 4, chapter 6: what a person should look at, and their decisions.
         .route("/review", get(review))
         .route("/review/{id}/resolve", post(resolve))
+        // Book 4, chapter 7: the tills in the field.
+        .route("/heartbeats", post(heartbeat))
+        .route("/crash-reports", post(crash_report))
+        .route("/tills", get(tills))
         .route("/sign-in", post(sign_in))
         .route("/sign-out", post(sign_out))
         .route("/me", get(me))
@@ -447,6 +451,38 @@ fn refused(
     error
 }
 // ANCHOR_END: refused
+
+// ANCHOR: field_handlers
+/// A till's heartbeat. Tills only: a person has no heartbeat.
+async fn heartbeat(
+    caller: Caller,
+    State(state): State<AppState>,
+    AppJson(beat): AppJson<pos_protocol::Heartbeat>,
+) -> Answer<StatusCode> {
+    let till = till_name(&caller)?;
+    field::heartbeat(&state.pool, till, &beat).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn crash_report(
+    caller: Caller,
+    State(state): State<AppState>,
+    AppJson(report): AppJson<pos_protocol::CrashReport>,
+) -> Answer<StatusCode> {
+    let till = till_name(&caller)?;
+    field::crash_report(&state.pool, till, &report).await?;
+    tracing::warn!(till, version = %report.version, "a till sent a crash report");
+    Ok(StatusCode::CREATED)
+}
+
+async fn tills(
+    caller: Caller,
+    State(state): State<AppState>,
+) -> Answer<Json<Vec<field::TillHealth>>> {
+    caller.require(Role::Manager)?;
+    Ok(Json(field::fleet(&state.pool).await?))
+}
+// ANCHOR_END: field_handlers
 
 // ANCHOR: review_handlers
 async fn review(

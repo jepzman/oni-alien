@@ -15,6 +15,7 @@ use pos_till_lib::store::Store;
 use pos_till_lib::sync::{self, HttpUplink, SyncSettings};
 use pos_till_lib::till::clock::philippine_time;
 use pos_till_lib::till::{BuyerInput, Till};
+use pos_till_lib::{VERSION, diagnostics, journal};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -55,6 +56,7 @@ async fn main() {
                 server: server.into(),
                 name: "till-1".into(),
                 token: token.into(),
+                send_crash_reports: false,
             };
             let (mut outbox, mut uplink) = (store.outbox(), HttpUplink::new(settings));
             // a fixed jitter, so the output is the same each time
@@ -67,6 +69,7 @@ async fn main() {
                 server: server.into(),
                 name: "till-1".into(),
                 token: token.into(),
+                send_crash_reports: false,
             };
             let pulled = sync::pull(&store, &HttpUplink::new(settings))
                 .await
@@ -78,6 +81,68 @@ async fn main() {
             return apply(&store, now).await;
         }
         ["apply", now] => return apply(&store, now).await,
+        // Chapter 7: the tills in the field.
+        ["z", at] => {
+            let (reading, _) = store.z_reading(at, 32).await.expect("a Z reading");
+            println!(
+                "Z reading {} taken at {at}; journal {}",
+                reading.z_counter,
+                reading.journal_hash.unwrap_or_default()
+            );
+            return;
+        }
+        ["heartbeat", server, token] => {
+            let settings = SyncSettings {
+                server: server.into(),
+                name: "till-1".into(),
+                token: token.into(),
+                send_crash_reports: false,
+            };
+            let now = philippine_time(std::time::SystemTime::now());
+            let status = sync::send_heartbeat(&store, &HttpUplink::new(settings), now)
+                .await
+                .expect("sent");
+            println!("heartbeat: {status}");
+            return;
+        }
+        ["verify"] => {
+            println!("{:?}", store.verify_journal().await.expect("the journal"));
+            return;
+        }
+        ["rewrite-journal", seq, from, to] => {
+            return rewrite_journal(args[0], seq.parse().unwrap(), from, to).await;
+        }
+        ["crash", dir] => {
+            let report = diagnostics::crash_report(
+                VERSION,
+                "2026-12-18 10:40",
+                "the printer went away",
+                "src/hardware.rs:91:14",
+                "(backtrace)",
+            );
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(dir).join("crash-2026-12-18-10-40.txt"),
+                report,
+            )
+            .unwrap();
+            println!("wrote {dir}/crash-2026-12-18-10-40.txt");
+            return;
+        }
+        ["send-crashes", dir, server, token, consent] => {
+            let settings = SyncSettings {
+                server: server.into(),
+                name: "till-1".into(),
+                token: token.into(),
+                send_crash_reports: consent == "yes",
+            };
+            let sent =
+                sync::send_crash_reports(std::path::Path::new(dir), &HttpUplink::new(settings))
+                    .await
+                    .expect("sent");
+            println!("sent {sent} crash report(s)");
+            return;
+        }
         ["resolve", n, note] => {
             let done = store
                 .resolve_held(n.parse().unwrap(), note)
@@ -126,3 +191,65 @@ async fn apply(store: &Store, now: &str) {
         );
     }
 }
+
+// ANCHOR: rewrite
+/// What someone with the till's database file can do (Book 4, chapter 7): drop the journal's append-only triggers,
+/// change an entry, recompute every hash from there on with the till's own function, and put the triggers back.
+/// The till's own check then finds nothing wrong; only a copy of a hash kept somewhere else can tell.
+async fn rewrite_journal(db: &str, seq: i64, from: &str, to: &str) {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{db}"))
+        .await
+        .expect("the database");
+    let triggers: Vec<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'journal'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for drop in [
+        "DROP TRIGGER journal_no_update",
+        "DROP TRIGGER journal_no_delete",
+    ] {
+        sqlx::query(drop).execute(&pool).await.unwrap();
+    }
+    sqlx::query("UPDATE journal SET document = replace(document, ?, ?) WHERE seq = ?")
+        .bind(from)
+        .bind(to)
+        .bind(seq)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rows: Vec<(i64, String, String, String)> =
+        sqlx::query_as("SELECT seq, at, kind, document FROM journal WHERE seq >= ? ORDER BY seq")
+            .bind(seq)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let mut prev: String =
+        sqlx::query_scalar("SELECT COALESCE((SELECT hash FROM journal WHERE seq = ?), ?)")
+            .bind(seq - 1)
+            .bind(journal::GENESIS)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    for (n, at, kind, document) in rows {
+        let hash = journal::entry_hash(&prev, n, &at, &kind, &document);
+        sqlx::query("UPDATE journal SET prev_hash = ?, hash = ? WHERE seq = ?")
+            .bind(&prev)
+            .bind(&hash)
+            .bind(n)
+            .execute(&pool)
+            .await
+            .unwrap();
+        prev = hash;
+    }
+    for sql in triggers {
+        // the triggers' own SQL, as SQLite stored it
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    println!("journal entry {seq} rewritten, and every hash after it recomputed");
+}
+// ANCHOR_END: rewrite

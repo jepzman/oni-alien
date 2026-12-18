@@ -125,6 +125,51 @@ pub struct CatalogueChanges {
 }
 // ANCHOR_END: catalogue
 
+// ANCHOR: heartbeat
+/// What a till says about itself, about once a minute (Book 4, chapter 7).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export, export_to = "../bindings/"))]
+pub struct Heartbeat {
+    /// The till's version: "0.1.0".
+    pub version: String,
+    /// The till's clock, the one that dates invoices: "2026-12-18 14:05".
+    pub clock: String,
+    /// Messages in the outbox waiting to be sent, and held for a person.
+    pub waiting: u32,
+    pub held: u32,
+    /// The highest catalogue change the till has.
+    #[cfg_attr(test, ts(type = "number"))]
+    pub catalogue_cursor: i64,
+    /// The till's last Z reading, with the electronic journal's hash at that moment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_z: Option<ZSummary>,
+}
+
+/// A Z reading as the back office keeps it, and the e-journal's head hash when it was taken: once the back office
+/// has the hash, rewriting the till's journal up to that reading can't go unnoticed (Book 2, chapter 15).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export, export_to = "../bindings/"))]
+pub struct ZSummary {
+    #[cfg_attr(test, ts(type = "number"))]
+    pub counter: u64,
+    pub taken_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub last_invoice: Option<u64>,
+    pub grand_total: String,
+    pub journal_hash: String,
+}
+
+/// A crash report, sent only if the shop has agreed to send them (Book 2, chapter 20; Book 4, chapter 7).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export, export_to = "../bindings/"))]
+pub struct CrashReport {
+    pub version: String,
+    pub report: String,
+}
+// ANCHOR_END: heartbeat
+
 // ANCHOR: amount
 /// An amount as the messages write it: "1234.50", with no thousands separator and no peso sign.
 pub fn amount_text(m: Money) -> String {

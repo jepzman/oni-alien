@@ -2,7 +2,7 @@
 //! Holds the catalogue, every sale and its receipt, and so the next invoice number.
 use pos_core::sample::line;
 use pos_core::{DateTime, Invoice, Line, Money, TaxTreatment};
-use pos_protocol::CatalogueChange;
+use pos_protocol::{CatalogueChange, ZSummary};
 use pos_sync::catalogue::{Change, Item, apply_due};
 
 use crate::journal::{self, Check};
@@ -183,6 +183,50 @@ impl Store {
             pool: self.pool.clone(),
         }
     }
+
+    // ANCHOR: facts
+    /// What a heartbeat reports about the till's data (Book 4, chapter 7): the outbox's waiting and held messages,
+    /// the catalogue cursor, and the last Z reading with the hash of its entry in the e-journal.
+    pub async fn heartbeat_facts(&self) -> Result<(u32, u32, i64, Option<ZSummary>), sqlx::Error> {
+        let (waiting, held): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*) FILTER (WHERE held_at IS NULL), COUNT(*) FILTER (WHERE held_at IS NOT NULL AND resolved_at IS NULL)
+             FROM outbox WHERE delivered_at IS NULL",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        #[derive(FromRow)]
+        struct LastZ {
+            z_counter: i64,
+            taken_at: String,
+            last_invoice: Option<i64>,
+            new_grand_total_centavos: i64,
+            hash: Option<String>,
+        }
+        let last_z: Option<LastZ> = sqlx::query_as(
+            "SELECT z.z_counter, z.taken_at, z.last_invoice, z.new_grand_total_centavos,
+                    (SELECT hash FROM journal j WHERE j.kind = 'z-reading' AND j.at = z.taken_at
+                     ORDER BY seq DESC LIMIT 1) AS hash
+             FROM z_readings z ORDER BY z.z_counter DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let last_z = last_z.and_then(|z| {
+            Some(ZSummary {
+                counter: z.z_counter as u64,
+                taken_at: z.taken_at,
+                last_invoice: z.last_invoice.map(|n| n as u64),
+                grand_total: pos_protocol::amount_text(Money::centavos(z.new_grand_total_centavos)),
+                journal_hash: z.hash?,
+            })
+        });
+        Ok((
+            waiting as u32,
+            held as u32,
+            self.catalogue_cursor().await?,
+            last_z,
+        ))
+    }
+    // ANCHOR_END: facts
 
     // ANCHOR: resolve
     /// A person has dealt with a held message (Book 4, chapter 6): it's kept, with their note, and stops waiting
