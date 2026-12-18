@@ -5,6 +5,7 @@ use pos_core::invoice::Breakdown;
 use pos_core::{
     DateTime, Discount, DiscountKind, InvoiceDraft, Line, Money, TaxRules, TaxTreatment, VatStatus,
 };
+use pos_protocol::Posted;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -13,77 +14,16 @@ use crate::db::Failure;
 use crate::ledger::{self, ValidEntry, date_text, parse_date};
 
 // ANCHOR: documents
-/// A sale as a till sends it, after printing the invoice. Amounts are text, as everywhere in the API.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Sale {
-    pub invoice: u64,
-    /// When it was rung up, in Philippine time: "2026-12-15 09:42".
-    pub at: String,
-    pub lines: Vec<SaleLine>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discount: Option<SaleDiscount>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub buyer: Option<SaleBuyer>,
-    /// "cash", "card" or "e-wallet".
-    pub paid_with: String,
-    /// What the till charged, to be checked against the back office's own sum.
-    pub amount_due: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SaleLine {
-    pub barcode: String,
-    pub quantity: u32,
-    pub unit_price: String,
-    /// "V", "E" or "Z", as printed on the invoice.
-    pub vat: String,
-    pub discountable: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SaleDiscount {
-    /// "senior" or "pwd".
-    pub kind: String,
-    pub holder_name: String,
-    pub id_no: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SaleBuyer {
-    pub name: String,
-    pub address: String,
-    pub tin: String,
-}
-
-/// A refund: a credit memo for some of the lines of one sale, by barcode and quantity.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Refund {
-    pub memo: u64,
-    pub invoice: u64,
-    pub at: String,
-    pub lines: Vec<RefundLine>,
-    pub paid_with: String,
-    pub amount: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RefundLine {
-    pub barcode: String,
-    pub quantity: u32,
-}
+/// The documents a till sends: since Book 4, chapter 3, defined once in pos-protocol for the till and the back
+/// office alike. Re-exported here so the rest of the back office keeps its paths.
+pub use pos_protocol::{Refund, RefundLine, Sale, SaleBuyer, SaleDiscount, SaleLine};
 // ANCHOR_END: documents
 
-/// What a posting answers: the document, its entry, and whether this request posted it or found it posted.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Posted {
-    pub till: String,
-    pub number: u64,
-    pub entry: i64,
-    pub amount: String,
-    /// The cost of sales (or of returns) entry, when tracked stock moved (chapter 16).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cost_entry: Option<i64>,
-    #[serde(skip)]
+/// What a posting did: the answer for the till (pos-protocol's `Posted`), and whether this request posted the
+/// document (201) or found it posted already (200), which only the server needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Posting {
+    pub posted: Posted,
     pub new: bool,
 }
 
@@ -247,7 +187,7 @@ pub fn refund_lines(b: &Breakdown, paid_to: &str) -> Vec<(String, Money, Money)>
 // ANCHOR: post_sale
 /// Posts a till's sale, once. The same sale sent again gets the first posting back; a different sale under a used
 /// invoice number is refused, because invoice numbers are never reused (Book 2, chapter 13).
-pub async fn post_sale(pool: &PgPool, till: &str, sale: Sale) -> Result<Posted, Failure> {
+pub async fn post_sale(pool: &PgPool, till: &str, sale: Sale) -> Result<Posting, Failure> {
     let b = breakdown(&sale)?;
     let account = paid_to(&sale.paid_with)?;
     let document = serde_json::to_string(&sale).expect("a Sale always serializes");
@@ -270,12 +210,14 @@ pub async fn post_sale(pool: &PgPool, till: &str, sale: Sale) -> Result<Posted, 
             .into());
         }
         let amount = api_amount(b.amount_due);
-        return Ok(Posted {
-            till: till.into(),
-            number: sale.invoice,
-            entry: earlier.entry_id,
-            amount,
-            cost_entry: None,
+        return Ok(Posting {
+            posted: Posted {
+                till: till.into(),
+                number: sale.invoice,
+                entry: earlier.entry_id,
+                amount,
+                cost_entry: None,
+            },
             new: false,
         });
     }
@@ -306,12 +248,14 @@ pub async fn post_sale(pool: &PgPool, till: &str, sale: Sale) -> Result<Posted, 
     let cost_entry =
         crate::inventory::issue_for_sale(&mut tx, till, sale.invoice, at.date, &sale.lines).await?;
     tx.commit().await?;
-    Ok(Posted {
-        till: till.into(),
-        number: sale.invoice,
-        entry: entry_id,
-        amount: api_amount(b.amount_due),
-        cost_entry,
+    Ok(Posting {
+        posted: Posted {
+            till: till.into(),
+            number: sale.invoice,
+            entry: entry_id,
+            amount: api_amount(b.amount_due),
+            cost_entry,
+        },
         new: true,
     })
 }
@@ -320,7 +264,7 @@ pub async fn post_sale(pool: &PgPool, till: &str, sale: Sale) -> Result<Posted, 
 // ANCHOR: post_refund
 /// Posts a credit memo for lines of an earlier sale. Each line must have been on that sale, in at least the
 /// quantity returned, counting earlier refunds; the amount is worked out from the sale's own prices and discount.
-pub async fn post_refund(pool: &PgPool, till: &str, refund: Refund) -> Result<Posted, Failure> {
+pub async fn post_refund(pool: &PgPool, till: &str, refund: Refund) -> Result<Posting, Failure> {
     let account = paid_to(&refund.paid_with)?;
     let at = parse_at(&refund.at)?;
     let document = serde_json::to_string(&refund).expect("a Refund always serializes");
@@ -339,7 +283,7 @@ pub async fn post_refund(pool: &PgPool, till: &str, refund: Refund) -> Result<Po
         }
         let amount = api_amount(Money::centavos(earlier.amount_centavos));
         let (number, entry) = (refund.memo, earlier.entry_id);
-        return Ok(Posted { till: till.into(), number, entry, amount, cost_entry: None, new: false });
+        return Ok(Posting { posted: Posted { till: till.into(), number, entry, amount, cost_entry: None }, new: false });
     }
     let sold = sqlx::query_scalar!(
         "SELECT document FROM till_sales WHERE till = $1 AND invoice_no = $2",
@@ -457,12 +401,14 @@ pub async fn post_refund(pool: &PgPool, till: &str, refund: Refund) -> Result<Po
     )
     .await?;
     tx.commit().await?;
-    Ok(Posted {
-        till: till.into(),
-        number: refund.memo,
-        entry: entry_id,
-        amount: api_amount(b.amount_due),
-        cost_entry,
+    Ok(Posting {
+        posted: Posted {
+            till: till.into(),
+            number: refund.memo,
+            entry: entry_id,
+            amount: api_amount(b.amount_due),
+            cost_entry,
+        },
         new: true,
     })
 }
@@ -729,8 +675,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            (first.new, again.new, again.entry),
-            (true, false, first.entry)
+            (first.new, again.new, again.posted.entry),
+            (true, false, first.posted.entry)
         );
         // The same invoice number with different contents: refused, numbers are never reused.
         let other = Sale {
@@ -756,7 +702,7 @@ mod tests {
         let back = post_refund(&pool, "Counter 1", refund(1, 1, "150"))
             .await
             .unwrap();
-        assert_eq!(back.amount, "150.00");
+        assert_eq!(back.posted.amount, "150.00");
         let Err(Failure::Refused(Refused::Invalid(e))) =
             post_refund(&pool, "Counter 1", refund(2, 2, "300")).await
         else {

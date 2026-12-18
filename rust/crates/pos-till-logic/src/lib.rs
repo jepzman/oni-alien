@@ -8,6 +8,7 @@ use pos_core::invoice::{BuyerDetails, DateTime, Tin};
 use pos_core::render::render;
 use pos_core::sample::{SampleShop, at, line, shop};
 use pos_core::{Buyer, Invoice, InvoiceDraft, InvoiceSeries, Line, TaxTreatment, VatStatus};
+use pos_protocol::Sale;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -140,6 +141,15 @@ pub enum TillError {
     BadTin(String),
 }
 // ANCHOR_END: errors
+
+/// Why an invoice can't be turned into the back office's message.
+#[derive(Debug, Error, PartialEq)]
+pub enum MessageError {
+    #[error("{0:?} is on the invoice but not in the till's catalogue")]
+    NotInCatalogue(String),
+    #[error(transparent)]
+    Protocol(#[from] pos_protocol::MessageError),
+}
 
 struct Product {
     barcode: String,
@@ -329,6 +339,26 @@ impl Till {
     }
     // ANCHOR_END: numbered
 
+    // ANCHOR: message
+    /// The message the back office receives for an invoice this till issued (Book 4, chapter 3). The invoice's
+    /// lines carry the products' names, so the till looks their barcodes up in its own catalogue.
+    pub fn sale_message(&self, invoice: &Invoice, paid_with: &str) -> Result<Sale, MessageError> {
+        let barcodes = invoice
+            .draft
+            .lines
+            .iter()
+            .map(|line| {
+                self.catalogue
+                    .iter()
+                    .find(|p| p.line.description == line.description)
+                    .map(|p| p.barcode.clone())
+                    .ok_or_else(|| MessageError::NotInCatalogue(line.description.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Sale::from_invoice(invoice, &barcodes, paid_with)?)
+    }
+    // ANCHOR_END: message
+
     pub fn clear(&mut self) -> CartView {
         self.cart.clear();
         self.cart_view()
@@ -370,6 +400,28 @@ impl Default for Till {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sale_message_names_the_products_by_barcode() {
+        let mut till = Till::new();
+        till.add(0).unwrap();
+        till.add(4).unwrap(); // a cappuccino and bananas
+        let (invoice, _) = till
+            .checkout(at(9, 42), &BuyerInput::default(), 32)
+            .unwrap();
+        let sale = till.sale_message(&invoice, "cash").unwrap();
+        let codes: Vec<_> = sale
+            .lines
+            .iter()
+            .map(|l| (l.barcode.as_str(), l.vat.as_str()))
+            .collect();
+        assert_eq!(codes, [("4801000000016", "V"), ("4802000000051", "E")]);
+        assert_eq!(sale.amount_due, "270.00");
+        assert_eq!(
+            (sale.invoice, sale.at.as_str()),
+            (1_024, "2026-12-15 09:42")
+        );
+    }
 
     #[test]
     fn a_second_scan_raises_the_quantity() {

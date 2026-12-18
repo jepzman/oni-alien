@@ -36,13 +36,7 @@ pub struct NewProduct {
 /// Money as the API writes it: "1150.00", no thousands separator, so programs can read it back with one parse.
 /// (`Money`'s own display, "1,150.00", is for people: receipts and screens.)
 pub fn api_amount(m: Money) -> String {
-    let c = m.as_centavos();
-    format!(
-        "{}{}.{:02}",
-        if c < 0 { "-" } else { "" },
-        c.abs() / 100,
-        c.abs() % 100
-    )
+    pos_protocol::amount_text(m) // one text format for amounts, shared with the tills (Book 4, chapter 3)
 }
 
 /// Why the back office refused a change.

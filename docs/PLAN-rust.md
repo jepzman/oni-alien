@@ -552,6 +552,18 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   closure. Session `core.sh`: package counts (pos-till 310, pos-till-logic 11), the tests, a `sed`-planted bug and
   proptest's shrunk input (stable: `grep -A5`, since the "successes" line varies). The "before" listing quotes
   `store.rs#period@book2-ch20` (Book 2's last snapshot is ch. 20). Stretch goals leave the egui/Slint tills' clocks.
+- **Book 4, ch. 3** (2026-12-18, "One wire format"). New crate `crates/pos-protocol` (workspace member and
+  dependency): `Sale`, `SaleLine`, `SaleDiscount`, `SaleBuyer`, `Refund`, `RefundLine`, `Posted` (moved from
+  back-office `posting.rs`, unchanged JSON), `amount_text` (was `catalogue::api_amount`, which now calls it),
+  `Sale::from_invoice(&Invoice, &[barcode], paid_with)`, `MessageError`. back-office re-exports the messages;
+  `Posting { posted, new }` keeps the 200/201 flag server-side. `Till::sale_message` (pos-till-logic) looks barcodes
+  up by line description in the till's catalogue (assumes unique names: a stretch goal). Golden files in
+  `pos-protocol/tests/golden/` (`UPDATE_GOLDEN=1 cargo test -p pos-protocol` rewrites them), built from invoices
+  pos-core issues. `back-office/tests/contract.rs`: the till's message and every golden sale pass
+  `posting::breakdown` (dev-dependency on pos-till-logic). ts-rs bindings in `pos-protocol/bindings/`, with
+  `#[ts(type = "number")]` on u64/i64 (ts-rs's default `bigint` is wrong for JSON). CI: a `protocol` job at the end
+  of back-office.yml (golden tests + `git diff --exit-code` on the bindings); its path filter adds pos-protocol and
+  pos-till-logic. till.yml is quoted whole by Book 2 ch. 21: don't edit it for Book 4 until ch. 13.
 
 ### How a Rust Workshop chapter is built
 

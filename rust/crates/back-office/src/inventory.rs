@@ -522,7 +522,7 @@ mod tests {
             amount_due: "1185".into(),
         };
         let posted = post_sale(&pool, "Counter 1", sale).await.unwrap();
-        assert!(posted.cost_entry.is_some());
+        assert!(posted.posted.cost_entry.is_some());
         let refund = Refund {
             memo: 1,
             invoice: 1,

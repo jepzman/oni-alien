@@ -361,47 +361,47 @@ fn till_name(caller: &Caller) -> Result<&str, ApiError> {
 }
 
 /// 201 when this request posted the document, 200 when it had been posted already.
-fn created(posted: posting::Posted) -> (StatusCode, Json<posting::Posted>) {
-    let status = if posted.new {
+fn created(posting: posting::Posting) -> (StatusCode, Json<pos_protocol::Posted>) {
+    let status = if posting.new {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
-    (status, Json(posted))
+    (status, Json(posting.posted))
 }
 
 async fn post_sale(
     caller: Caller,
     State(state): State<AppState>,
     AppJson(sale): AppJson<posting::Sale>,
-) -> Answer<(StatusCode, Json<posting::Posted>)> {
+) -> Answer<(StatusCode, Json<pos_protocol::Posted>)> {
     let till = till_name(&caller)?;
-    let posted = posting::post_sale(&state.pool, till, sale).await?;
+    let posting = posting::post_sale(&state.pool, till, sale).await?;
     tracing::info!(
         till,
-        invoice = posted.number,
-        entry = posted.entry,
-        new = posted.new,
+        invoice = posting.posted.number,
+        entry = posting.posted.entry,
+        new = posting.new,
         "sale posted"
     );
-    Ok(created(posted))
+    Ok(created(posting))
 }
 
 async fn post_refund(
     caller: Caller,
     State(state): State<AppState>,
     AppJson(refund): AppJson<posting::Refund>,
-) -> Answer<(StatusCode, Json<posting::Posted>)> {
+) -> Answer<(StatusCode, Json<pos_protocol::Posted>)> {
     let till = till_name(&caller)?;
-    let posted = posting::post_refund(&state.pool, till, refund).await?;
+    let posting = posting::post_refund(&state.pool, till, refund).await?;
     tracing::info!(
         till,
-        memo = posted.number,
-        entry = posted.entry,
-        new = posted.new,
+        memo = posting.posted.number,
+        entry = posting.posted.entry,
+        new = posting.new,
         "refund posted"
     );
-    Ok(created(posted))
+    Ok(created(posting))
 }
 
 async fn post_cash_count(
