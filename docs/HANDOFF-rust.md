@@ -107,6 +107,9 @@ Screenshots (Book 2): `bash rust/crates/pos-till/screenshots.sh content/rust/des
 - Only `main` can be pushed (tags get HTTP 403): that's why chapters use committed snapshots, not git tags.
 - An open old PR (jepzman/oni-alien#73) has `main` as its head, so pushes also start `pull_request` runs, which
   cancel each other; check the `push` run.
+- GitHub's Actions cache is 10 GB per repository, shared by every workflow. The Back office image job's Docker layers
+  (`type=gha,mode=max`, Book 3 ch. 24) can evict the Pages workflow's PDF cache when `Cargo.lock` changes; a cold
+  render of every PDF takes ~27 min, so the PDF step's timeout is 50 min (it was 30, and timed out on 2026-12-18).
 - macOS runners are sometimes unavailable ("not acquired by Runner"): re-run with
   `gh api -X POST repos/jepzman/oni-alien/actions/runs/<id>/rerun-failed-jobs`.
 - sqlx: with `DATABASE_URL` set at build time the macros check online (an empty DB fails); use `SQLX_OFFLINE=true`
