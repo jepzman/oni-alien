@@ -9,6 +9,7 @@ use sqlx::PgPool;
 /// Starts the back office on a free port (port 0 asks the system for one) and returns its base URL.
 /// The server runs on a background task and stops when the test's runtime does.
 async fn spawn(pool: PgPool) -> String {
+    back_office::einvoice::install_crypto_provider(); // for the test's own reqwest clients (Book 4, chapter 8)
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(

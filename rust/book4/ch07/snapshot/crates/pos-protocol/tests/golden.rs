@@ -9,7 +9,8 @@ use pos_core::{
     VatStatus,
 };
 use pos_protocol::{
-    CatalogueChange, CatalogueChanges, Heartbeat, Posted, Refund, RefundLine, Sale, ZSummary,
+    CatalogueChange, CatalogueChanges, EInvoice, Heartbeat, Posted, Refund, RefundLine, Sale,
+    ZSummary,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -160,6 +161,26 @@ fn a_heartbeat() {
         last_z: Some(z),
     };
     golden("heartbeat", &beat);
+}
+
+#[test]
+fn an_e_invoice() {
+    let sale = sale(Buyer::Consumer, None, "cash");
+    let e = EInvoice {
+        seller_tin: "123-456-789-00000".into(),
+        till: "Counter 1".into(),
+        invoice: sale.invoice,
+        issued_at: sale.at.clone(),
+        buyer: None,
+        lines: sale.lines.clone(),
+        vatable_sales: "267.86".into(),
+        vat: "32.14".into(),
+        vat_exempt_sales: "120.00".into(),
+        zero_rated_sales: "0.00".into(),
+        discount: "0.00".into(),
+        amount_due: sale.amount_due.clone(),
+    };
+    golden("einvoice", &e);
 }
 
 /// A message from before a field existed still reads, with the field's default: how optional fields are added.

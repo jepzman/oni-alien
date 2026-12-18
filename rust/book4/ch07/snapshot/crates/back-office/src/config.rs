@@ -57,6 +57,10 @@ pub struct Config {
     pub log_format: LogFormat,
     /// How many database connections the server keeps open (chapter 23 tunes it).
     pub pool_size: u32,
+    /// Where to send e-invoices, and the file with the key to sign them (Book 4, chapter 8). Without both, they
+    /// wait in the outbox.
+    pub einvoice_endpoint: Option<String>,
+    pub einvoice_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +79,8 @@ impl Default for Config {
             migrate: true,
             log_format: LogFormat::Text,
             pool_size: 10,
+            einvoice_endpoint: None,
+            einvoice_key: None,
         }
     }
 }
