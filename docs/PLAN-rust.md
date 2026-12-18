@@ -528,6 +528,21 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   (install, psql, sqlx-cli, types incl. dates as text since the workspace's sqlx has no date feature, the SQL
   features by chapter, roles, error messages); C setup (tools and versions by part, commands, how the book was made,
   what isn't replayed, the `ch08-wasm` musl difference). No new code or sessions.
+- **Book 4, ch. 1** (2026-12-18, "Three programs, one workspace"). Tooling: `rust_snapshot.py book4-chNN` copies
+  the root `Cargo.toml`, `Cargo.lock` and every crate in `rust/crates/` to `rust/book4/chNN/snapshot/` (laid out as
+  `rust/`); listings `@book4-chNN` resolve paths under `rust/` there; `rust_outputs.py` replays Book 4 sessions in
+  `system_workspace()` (snapshot copied; pos-till's icons, ui/node_modules, ui/dist, gen and Slint's fonts linked).
+  Code: workspace sqlx names no driver (pos-till adds "sqlite", back-office "postgres"; back-office alone 325 → 322
+  packages, no libsqlite3-sys: 37 s of release build, 269,376 lines of C). `snapshot_workspace()` (Books 2–3 replays)
+  puts "sqlite" back into its copy of the root manifest, because Book 2's till snapshots inherit it; book1/ch19 names
+  it itself. `[workspace.dependencies]` gains pos-core, pos-till-logic, sha2 (now 0.11; a 0.10 remains via Leptos's
+  wasm_split macros). `[workspace.lints]`: rust unsafe_code = "deny" (not forbid: Slint's generated code has
+  `#[allow(unsafe_code)]`), unexpected_cfgs (qnx, moved from back-office), clippy dbg_macro/todo/print_stderr warn;
+  the seven system crates opt in, chapter crates don't. Slint's `include_modules!` sits in `mod generated` with
+  `#[allow(clippy::todo)]`; both `main`s `#[expect(clippy::print_stderr, reason = …)]`. pos-core gains `FromStr` for
+  `Date` and `DateTime` (outside Book 1's live-quoted anchors); till-logic `clock::parse`, back-office
+  `ledger::parse_date` and `posting::parse_at` call it. Whole-workspace clippy -D warnings and `cargo test --workspace`
+  pass. Book 1 quotes `pos-core` live (no snapshots): keep its anchors' contents unchanged.
 
 ### How a Rust Workshop chapter is built
 

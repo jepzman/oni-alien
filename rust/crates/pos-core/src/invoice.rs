@@ -9,6 +9,7 @@
 //! against the BIR's own text.
 
 use std::fmt;
+use std::str::FromStr;
 
 use crate::Money;
 use crate::tax::{TaxRules, TaxTreatment, VatStatus};
@@ -103,6 +104,42 @@ impl fmt::Display for DateTime {
         write!(f, "{} {:02}:{:02}", self.date, self.hour, self.minute)
     }
 }
+
+// ANCHOR: from_str
+/// "2026-12-31" → a `Date`, the way `Display` writes it; 31 February is refused. The till and the back office
+/// each had a copy of this until Book 4, chapter 1 moved it here.
+impl FromStr for Date {
+    type Err = InvoiceError;
+
+    fn from_str(text: &str) -> Result<Date, InvoiceError> {
+        let bad = || InvoiceError::BadDate(text.to_string());
+        let mut parts = text.trim().splitn(3, '-');
+        let mut next = || parts.next().ok_or_else(bad);
+        let (year, month, day) = (next()?, next()?, next()?);
+        Date::new(
+            year.parse().map_err(|_| bad())?,
+            month.parse().map_err(|_| bad())?,
+            day.parse().map_err(|_| bad())?,
+        )
+    }
+}
+
+/// "2026-12-15 09:42" → a `DateTime`, as invoices print it.
+impl FromStr for DateTime {
+    type Err = InvoiceError;
+
+    fn from_str(text: &str) -> Result<DateTime, InvoiceError> {
+        let bad = || InvoiceError::BadDate(text.to_string());
+        let (date, time) = text.trim().split_once(' ').ok_or_else(bad)?;
+        let (hour, minute) = time.split_once(':').ok_or_else(bad)?;
+        DateTime::new(
+            date.parse()?,
+            hour.parse().map_err(|_| bad())?,
+            minute.parse().map_err(|_| bad())?,
+        )
+    }
+}
+// ANCHOR_END: from_str
 
 // ---------------------------------------------------------------------------------------------------------------
 // Who is selling, on what machine, with which software
@@ -459,6 +496,35 @@ impl InvoiceDraft {
 mod tests {
     use super::*;
     use crate::tax::TaxTreatment::*;
+
+    #[test]
+    fn dates_read_back_what_they_write() {
+        let at = DateTime::new(Date::new(2028, 2, 29).unwrap(), 9, 5).unwrap();
+        assert_eq!(at.to_string().parse::<DateTime>().unwrap(), at);
+        assert_eq!(
+            " 2026-12-31 ".parse::<Date>().unwrap(),
+            Date::new(2026, 12, 31).unwrap()
+        );
+        for bad in [
+            "2026-02-29",
+            "2026-13-01",
+            "2026-12",
+            "31/12/2026",
+            "2026-12-31-1",
+            "-1-12-31",
+            "",
+        ] {
+            assert!(bad.parse::<Date>().is_err(), "{bad:?} was accepted");
+        }
+        for bad in [
+            "2026-12-15",
+            "2026-12-15 24:00",
+            "2026-12-15 9h42",
+            "2026-12-15 09:42:10",
+        ] {
+            assert!(bad.parse::<DateTime>().is_err(), "{bad:?} was accepted");
+        }
+    }
 
     fn line(
         description: &str,

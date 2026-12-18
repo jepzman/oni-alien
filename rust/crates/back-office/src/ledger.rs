@@ -68,20 +68,9 @@ pub struct ValidEntry {
     pub lines: Vec<(String, Money, Money)>,
 }
 
-/// "2026-12-31" → a `pos_core::Date`, which refuses 31 February.
+/// "2026-12-31" → a `pos_core::Date`, which refuses 31 February (pos-core's parser since Book 4).
 pub fn parse_date(text: &str) -> Option<Date> {
-    let mut parts = text.trim().splitn(3, '-').map(str::parse::<u32>);
-    let (y, m, d) = (
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-    );
-    Date::new(
-        u16::try_from(y).ok()?,
-        u8::try_from(m).ok()?,
-        u8::try_from(d).ok()?,
-    )
-    .ok()
+    text.parse().ok()
 }
 
 /// Checks a new entry and reports every problem at once, as chapter 4's `validate` does for products.

@@ -10,6 +10,11 @@ use back_office::{AppState, app, db};
 ///   back-office new-till-token <till name>                      (prints the token once)
 #[cfg(feature = "ssr")]
 #[tokio::main]
+// ANCHOR: expect
+#[expect(
+    clippy::print_stderr,
+    reason = "the one place the server reports an error to whoever started it"
+)]
 async fn main() {
     // Errors as sentences (Display), not as Rust structs (Debug), and a failing exit status (chapter 22).
     if let Err(error) = run().await {
@@ -17,6 +22,7 @@ async fn main() {
         std::process::exit(1);
     }
 }
+// ANCHOR_END: expect
 
 #[cfg(feature = "ssr")]
 async fn run() -> Result<(), Box<dyn std::error::Error>> {

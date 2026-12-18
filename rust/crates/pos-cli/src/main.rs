@@ -17,6 +17,10 @@ use pos_core::{
 const USAGE: &str =
     "usage: pos invoice [--width N] [--senior] [--business] [--non-vat] [--journal]";
 
+#[expect(
+    clippy::print_stderr,
+    reason = "the one place the tool reports an error to its user"
+)]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {

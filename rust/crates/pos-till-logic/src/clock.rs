@@ -34,19 +34,9 @@ fn civil_from_days(days: u64) -> (u16, u8, u8) {
     (year, month, day)
 }
 
-/// Reads "YYYY-MM-DD HH:MM", the way invoices print the date and time.
+/// Reads "YYYY-MM-DD HH:MM", the way invoices print the date and time (pos-core's parser since Book 4).
 pub fn parse(text: &str) -> Option<DateTime> {
-    let (date, time) = text.trim().split_once(' ')?;
-    let mut d = date.split('-').map(str::parse::<u32>);
-    let (year, month, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let (hour, minute) = time.split_once(':')?;
-    let date = Date::new(
-        year.try_into().ok()?,
-        month.try_into().ok()?,
-        day.try_into().ok()?,
-    )
-    .ok()?;
-    DateTime::new(date, hour.parse().ok()?, minute.parse().ok()?).ok()
+    text.parse().ok()
 }
 // ANCHOR_END: clock
 

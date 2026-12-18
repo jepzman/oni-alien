@@ -7,7 +7,15 @@ use pos_till_logic::clock::philippine_time;
 use pos_till_logic::{BuyerInput, CartView, Till, TillError};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-slint::include_modules!(); // TillWindow, TillData, TillActions, Product, CartLine, from ui/till.slint
+// TillWindow, TillData, TillActions, Product, CartLine, from ui/till.slint. Code that Slint generates has todo!()s
+// for features the till doesn't use, so the workspace's todo lint is relaxed for it alone (Book 4, chapter 1).
+// ANCHOR: generated
+#[allow(clippy::todo)]
+mod generated {
+    slint::include_modules!();
+}
+use generated::*;
+// ANCHOR_END: generated
 
 // ANCHOR: show
 /// Copies the cart into the screen's properties; Slint redraws whatever depends on them.

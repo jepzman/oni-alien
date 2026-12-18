@@ -8,6 +8,8 @@ Copies the source files only: no node_modules, no built pages, no generated sche
 Chapters quote a snapshot with {{listing rust/crates/pos-till/<file>#anchor@book2-ch03}}.
 From chapter 9 the till's logic and its other screens are crates of their own; those that exist are copied to
 rust/book2/chNN/crates/<name>/ and quoted the same way: {{listing rust/crates/pos-till-egui/src/main.rs#x@book2-ch09}}.
+Book 4 changes the whole system, so book4-chNN copies the workspace's Cargo.toml and Cargo.lock and every crate in
+rust/crates/ to rust/book4/chNN/snapshot/, laid out as rust/ is: {{listing rust/Cargo.toml#lints@book4-ch01}}.
 """
 import shutil
 import sys
@@ -32,8 +34,29 @@ def copy_source(src, dest):
         shutil.copy2(f, dest / rel)
 
 
+def snapshot_system(chapter):
+    """Book 4: the workspace's manifest and lock file and every crate, as rust/ lays them out."""
+    dest = ROOT / "rust" / "book4" / chapter / "snapshot"
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    for name in ("Cargo.toml", "Cargo.lock"):
+        shutil.copy2(ROOT / "rust" / name, dest / name)
+    for crate in sorted(CRATES.iterdir()):
+        if crate.is_dir():
+            copy_source(crate, dest / "crates" / crate.name)
+    (dest / "README.md").write_text(
+        f"# The system at the end of Book 4, chapter {int(chapter[2:])}\n\n"
+        "A copy of the workspace's `Cargo.toml` and `Cargo.lock` and of every crate in `rust/crates`, as they compiled "
+        "at the end of this chapter, for reading and for the book's listings. It isn't built on its own: the live "
+        "code is in `rust/`.\n", encoding="utf-8")
+    print(f"wrote {dest.relative_to(ROOT)} ({sum(1 for _ in dest.rglob('*') if _.is_file())} files)")
+
+
 def main(ref):
     book, chapter = ref.split("-")  # book2-ch03
+    if book == "book4":
+        return snapshot_system(chapter)
     dest = ROOT / "rust" / book / chapter / "snapshot"
     app = MAIN[book]
     copy_source(CRATES / app, dest)

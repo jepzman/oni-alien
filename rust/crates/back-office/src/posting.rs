@@ -102,11 +102,7 @@ fn parse_at(text: &str) -> Result<DateTime, Refused> {
             format!("{text:?} is not a time like 2026-12-15 09:42"),
         )
     };
-    let (date, time) = text.trim().split_once(' ').ok_or_else(bad)?;
-    let (h, m) = time.split_once(':').ok_or_else(bad)?;
-    let date = parse_date(date).ok_or_else(bad)?;
-    let (h, m) = (h.parse().map_err(|_| bad())?, m.parse().map_err(|_| bad())?);
-    DateTime::new(date, h, m).map_err(|_| bad())
+    text.parse().map_err(|_| bad())
 }
 
 fn parse_amount(field: &'static str, text: &str) -> Result<Money, Refused> {

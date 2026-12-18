@@ -225,8 +225,14 @@ def listing(spec):
     path, _, anchor = spec.partition("#")
     if ref:  # a committed snapshot of the till: rust/book2/chNN/snapshot/ (scripts/rust_snapshot.py)
         book_no, chapter = ref.split("-")
-        crate, rel = Path(path).relative_to("rust/crates").parts[0], Path(*Path(path).parts[3:])
-        if crate == {"book2": "pos-till", "book3": "back-office"}[book_no]:  # the book's app (rust_snapshot.MAIN)
+        if book_no == "book4":  # the whole system, laid out as rust/ is: rust/book4/chNN/snapshot/<path under rust/>
+            snap = ROOT / "rust" / book_no / chapter / "snapshot" / Path(path).relative_to("rust")
+            crate = rel = None
+        else:
+            crate, rel = Path(path).relative_to("rust/crates").parts[0], Path(*Path(path).parts[3:])
+        if crate is None:
+            pass
+        elif crate == {"book2": "pos-till", "book3": "back-office"}[book_no]:  # the book's app (rust_snapshot.MAIN)
             snap = ROOT / "rust" / book_no / chapter / "snapshot" / rel
         else:  # the till's other crates, from chapter 9: rust/book2/chNN/crates/<name>/
             snap = ROOT / "rust" / book_no / chapter / "crates" / crate / rel

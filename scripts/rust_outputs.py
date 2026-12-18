@@ -33,7 +33,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST = ROOT / "rust"
-BOOKS = {"book1": "ground-up", "book2": "desktop", "book3": "web"}  # rust/<folder> → content/rust/<key>
+BOOKS = {"book1": "ground-up", "book2": "desktop", "book3": "web", "book4": "one-core"}  # rust/<folder> → content/rust/<key>
 
 
 # Parts of cargo's and the runtime's output that change on every run: timings, the thread id in a panic, and the
@@ -72,6 +72,14 @@ def snapshot_workspace(snapshot, app="pos-till"):
                 continue
             if entry.name == "Cargo.lock":
                 shutil.copy(entry, ws / entry.name)  # cargo may rewrite it
+            elif entry.name == "Cargo.toml":
+                # Books 2 and 3's crates were written when the workspace's sqlx dependency named the SQLite driver;
+                # Book 4, chapter 1 moved it into the till's own manifest, so their snapshots get it back here.
+                text = entry.read_text(encoding="utf-8")
+                old = 'features = ["runtime-tokio", "macros", "migrate"] }'
+                assert old in text, "the workspace's sqlx line changed: update snapshot_workspace"
+                (ws / entry.name).write_text(text.replace(old, 'features = ["sqlite", "runtime-tokio", "macros", "migrate"] }'),
+                                             encoding="utf-8")
             else:
                 (ws / entry.name).symlink_to(entry)
         (ws / "crates").mkdir()
@@ -93,6 +101,29 @@ def snapshot_workspace(snapshot, app="pos-till"):
         for shared in ("icons", "ui/node_modules"):  # the till's: too big to copy per chapter
             if (live / shared).exists():
                 (till / shared).symlink_to(live / shared)
+        yield ws
+
+
+@contextmanager
+def system_workspace(snapshot):
+    """Book 4: a temporary rust/ workspace made of one chapter's snapshot of the whole system (its Cargo.toml,
+    Cargo.lock and crates/), with everything else (the other books' chapter crates) linked to the real workspace.
+    Builds share the real target/ folder."""
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp) / "rust"
+        ws.mkdir()
+        for entry in RUST.iterdir():
+            if entry.name not in ("crates", "target", "Cargo.toml", "Cargo.lock"):
+                (ws / entry.name).symlink_to(entry)
+        for name in ("Cargo.toml", "Cargo.lock"):
+            shutil.copy(snapshot / name, ws / name)
+        # shutil.copy, not copy2: fresh modification times, as in snapshot_workspace
+        shutil.copytree(snapshot / "crates", ws / "crates", copy_function=shutil.copy)
+        for shared in ("pos-till/icons", "pos-till/ui/node_modules", "pos-till/ui/dist", "pos-till/gen",
+                       "pos-till-slint/fonts"):  # not in snapshots: too big, or built
+            live = RUST / "crates" / shared
+            if live.exists() and not (ws / "crates" / shared).exists():
+                (ws / "crates" / shared).symlink_to(live)
         yield ws
 
 
@@ -137,7 +168,10 @@ def outputs():
         for ch in sorted((RUST / folder).glob("ch[0-9][0-9]")):
             if not (ch / "Cargo.toml").exists():  # Book 2's chapters grow one app: sessions only
                 scripts = sorted((ch / "session").glob("*.sh"))
-                if scripts and (ch / "snapshot").is_dir():
+                if scripts and (ch / "snapshot").is_dir() and folder == "book4":
+                    with system_workspace(ch / "snapshot") as ws:
+                        texts = [session(sh, ws) for sh in scripts]
+                elif scripts and (ch / "snapshot").is_dir():
                     app = {"book2": "pos-till", "book3": "back-office"}[folder]  # rust_snapshot.MAIN
                     with snapshot_workspace(ch / "snapshot", app) as ws:
                         texts = [session(sh, ws) for sh in scripts]
