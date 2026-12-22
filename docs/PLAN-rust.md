@@ -627,6 +627,16 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `back-office einvoice-key FILE` (0600, prints the public key). `examples/eis.rs`: a simulated receiver
   (EIS_FAIL_FIRST). New deps: ed25519-dalek 3, base64 0.23, reqwest, rustls. Session `einvoice.sh` (DB
   `back_office_b4ch08`): one 503, then both acknowledged. Disk filled twice in Part II: `rm -rf rust/target/debug`.
+- **Book 4, ch. 9** (2026-12-22, "One test suite for three front ends"). New crate `crates/system-tests` (tests only;
+  dev-deps back-office, pos-till, …): `tests/agreement.rs` (proptest, 500 cases: any catalogue/cart/mid-sale reprice,
+  `posting::breakdown(&sale_message) == invoice.amounts`; the session plants ZeroRated → "E" in pos-protocol and it
+  fails), `tests/a_day.rs` (`#[sqlx::test(migrations = "../back-office/migrations", fixtures(path =
+  "../../back-office/src/fixtures", …))]`: back office router on port 0, a till Store in a temp dir, price change, pull,
+  three sales offline (port 9), drain, Z reading = sum of till_sales = 850.00; first version used a fixed 2026-12-15
+  day and the back office's real-clock price change wasn't due: the chapter tells it). `rust/book4/ch09/drive.cjs`
+  (Playwright: web app price form) — the session builds the web app with `cargo leptos build --release` (slow).
+  CI: `system` job at the end of back-office.yml (Postgres service, webkit libs, the till's page built); path filter
+  adds pos-till, pos-sync, system-tests.
 
 ### How a Rust Workshop chapter is built
 
