@@ -151,10 +151,10 @@ impl HttpUplink {
                       would add a C library to every till build"
         )]
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15)) // a request that hangs is a request that failed
-            .build()
-            .expect("an HTTP client");
+        let builder = reqwest::Client::builder().timeout(Duration::from_secs(15)); // a request that hangs failed
+        #[cfg(target_os = "android")]
+        let builder = builder.tls_backend_preconfigured(android_tls());
+        let client = builder.build().expect("an HTTP client");
         HttpUplink { client, settings }
     }
 }
@@ -190,6 +190,22 @@ impl Uplink for HttpUplink {
     }
 }
 // ANCHOR_END: http
+
+// ANCHOR: android_tls
+/// On Android: TLS with Mozilla's root certificates, compiled in (Book 4, chapter 10). reqwest's default asks the
+/// platform, which on Android means initialising rustls-platform-verifier through JNI with a Java component.
+#[cfg(target_os = "android")]
+fn android_tls() -> rustls::ClientConfig {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[expect(deprecated, reason = "ring, as everywhere in the till (chapter 4)")]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports TLS 1.2 and 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+// ANCHOR_END: android_tls
 
 // ANCHOR: pull
 impl HttpUplink {

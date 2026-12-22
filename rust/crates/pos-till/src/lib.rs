@@ -435,6 +435,8 @@ pub struct UpdateInfo {
 
 /// The updater, with the endpoint from the config, or from TILL_UPDATE_ENDPOINT for local testing.
 /// (Release builds accept only https endpoints, so a test server on http works in debug builds only.)
+/// Desktop only: on a phone or tablet the app store updates the till (Book 4, chapter 10).
+#[cfg(desktop)]
 fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, CommandError> {
     use tauri_plugin_updater::UpdaterExt;
     let failed = |error: tauri_plugin_updater::Error| CommandError {
@@ -452,6 +454,7 @@ fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, CommandErro
 }
 
 /// Why an update may not be installed right now, if it may not.
+#[cfg(desktop)]
 async fn install_blocker(
     till: &Mutex<Till>,
     store: &Store,
@@ -474,6 +477,7 @@ async fn install_blocker(
 }
 
 /// Looks for an update. Never installs: see `install_update`.
+#[cfg(desktop)]
 #[tauri::command]
 async fn check_update(
     app: AppHandle,
@@ -498,6 +502,7 @@ async fn check_update(
 }
 
 /// Downloads, verifies and installs the update, then restarts: only between days, never with a sale open.
+#[cfg(desktop)]
 #[tauri::command]
 async fn install_update(
     app: AppHandle,
@@ -525,6 +530,31 @@ async fn install_update(
     app.restart()
 }
 // ANCHOR_END: update
+
+// ANCHOR: mobile_update
+/// On Android and iOS the app store updates the till, so the page's update commands answer for it (Book 4,
+/// chapter 10). Same names and types as the desktop's, so the page needs no change.
+#[cfg(mobile)]
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<UpdateInfo, CommandError> {
+    Ok(UpdateInfo {
+        current: app.package_info().version.to_string(),
+        available: None,
+        notes: None,
+        can_install_now: false,
+        reason: "updates come from the app store".into(),
+    })
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn install_update() -> Result<(), CommandError> {
+    Err(CommandError {
+        kind: ErrorKind::Update,
+        message: "updates come from the app store".into(),
+    })
+}
+// ANCHOR_END: mobile_update
 
 // ANCHOR: crash_command
 /// Where crash reports go: the app's log folder.
@@ -564,9 +594,13 @@ fn hardware_info(
 // ANCHOR_END: hardware_info
 
 // ANCHOR: run
+// On Android and iOS, the app's native shell calls this function instead of main (Book 4, chapter 10).
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         // ANCHOR: logging
         .plugin(
             tauri_plugin_log::Builder::new()
