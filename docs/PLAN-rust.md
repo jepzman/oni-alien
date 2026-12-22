@@ -683,7 +683,13 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   numbers (session `rust/book4/ch14/session/system.sh`: 11 crates, 15,481 lines, 137 tests, 22 migrations, 7 golden
   files; rust_outputs.py now links `pos-till-egui/fonts` into session workspaces), decisions table, what a real shop
   still needs (all legal points "to verify", pointing at pos-reference §4), operations, next steps. The next link
-  goes to appendix D: Book 4's appendices A–C (sync protocol, real shop, setup) are outlined but not written.
+  goes to appendix A.
+- **Book 4, appendices A–C** (2026-12-22). A "The sync protocol" (conventions, endpoints, golden files listed
+  `@book4-ch14`, statuses and the outbox's verdicts, change rules). B "From teaching system to a shop's system" (BIR
+  and the 20 CPA questions grouped by area, data privacy, payments, devices/operations/support, a checklist; every
+  legal point "to verify"). C "Running the whole system" (installs, starting the back office, the Tauri till's
+  settings.json `sync`, a second till from the outbox example, tests, how the book was made); its transcript is
+  `rust/book4/ch14/session/two-tills.sh` (database `back_office_b4appc`). Book 4 is complete.
 
 ### How a Rust Workshop chapter is built
 

@@ -11,7 +11,7 @@ questions).
 | 1 · Rust from the Ground Up | **complete** (24 chapters, appendices A–E) | `/rust/ground-up/` | `content/rust/ground-up/` |
 | 2 · Rust on the Desktop | **complete** (21 chapters, appendices A–E) | `/rust/desktop/` | `content/rust/desktop/` |
 | 3 · Rust on the Web | **complete** (24 chapters, appendices A–E) | `/rust/web/` | `content/rust/web/` |
-| 4 · One Core, Every Screen | **all 14 chapters done**; appendices A–C to write | `/rust/one-core/` | `content/rust/one-core/` |
+| 4 · One Core, Every Screen | **complete**: 14 chapters, appendices A–E | `/rust/one-core/` | `content/rust/one-core/` |
 
 Everything is committed, pushed to `main` and deployed (GitHub Pages and the Cloudflare mirror deploy on every push).
 CI is now two workflows (Book 4, ch. 13): **System** (`.github/workflows/system.yml`, with the shared setup in
@@ -22,8 +22,9 @@ freely, but add `@book4-chNN` to any new listing of it. The repository's default
 (`claude/design-patterns-notebook-site-6p22em`): System's change detection compares pushes with `github.event.before`.
 Its one required check would be **ci-passed**. macOS and Windows runners are slow (Windows tests take ~17 min).
 
-**Next: Book 4's appendices A–C** (outlined in `book.py`: the sync protocol, from teaching system to a shop's system,
-running the whole system). All 14 chapters are written; ask before starting the appendices.
+**Book 4 is complete** (14 chapters, appendices A–E). Nothing is planned after it in `RUST_BOOKS`; ask the owner
+what comes next. Open threads: the CPA questions in `docs/pos-reference.md` §4; the System workflow's release jobs
+have never run (no `v*` tag pushed); the Android app hasn't run on a device.
 Outlined 2026-12-18 in `content/rust/one-core/book.py` (14 chapters); Parts I and II (ch. 1–8) written the same day. Book 4 snapshots the whole system per
 chapter (`python3 scripts/rust_snapshot.py book4-chNN`, see `docs/PLAN-rust.md` §8a's Book 4 entry). The owner asked
 for Parts I and II: ask before starting Part III.
