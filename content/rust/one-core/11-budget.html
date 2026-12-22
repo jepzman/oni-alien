@@ -1,0 +1,178 @@
+<!-- The Rust Workshop · Book 4 · One Core, Every Screen · Chapter 11. Body only.
+     Code: rust/book4/ch11/snapshot (budget.toml, crates/budget), .github/workflows/budget.yml, .github/workflows/mobile.yml
+     (the size-tuned release build) · outputs: rust/book4/ch11/session/budget.sh (local) → out/ch11-budget.txt;
+     out/ch11-desktop-and-web.txt from rust/book4/ch11/budget-report.sh RUN_ID desktop-and-web (a real Budget run);
+     out/ch11-android.txt from rust/book4/ch10/apk-report.sh 50939750163 (the size experiment's run). -->
+<header class="opener">
+  <p class="eyebrow">Part III · Every screen</p>
+  <p class="chno">11</p>
+  <h1>A performance budget across targets</h1>
+  <p class="promise">The system now ships six things: three desktop tills, an Android app, a web app and a server. Each costs its users something, in download size, memory or time, and each cost tends to grow a little with every change, unnoticed. A performance budget writes those costs down as limits, one per target, and a check in CI fails when a change goes over. This chapter writes the budget and the tool that checks it, and runs one size experiment on the Android app: 20 MB down to 11 MB with four build settings. It also measures a core function that looked slow, finds it fast enough, and leaves it alone.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Choose what to budget for each target, and set limits from measurements and from the users.</li><li>Check sizes and hot-path times in CI, with one budget file for many jobs.</li><li>Measure time on a shared CI machine without fooling yourself.</li><li>Shrink a Rust binary with build settings, and know what each costs.</li><li>Decide, from a measurement, that something doesn't need optimising.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch10">Chapter 10</a> (the Android build). Book 2's <a href="../desktop/11-choosing.html">chapter 11</a> (measuring the three tills) and Book 3's <a href="../web/08-wasm.html">chapter 8</a> (WebAssembly size) and <a href="../web/23-performance.html">chapter 23</a> (load and profiling).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes, plus CI runs</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch11/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Nobody decides to make the till slower or the app bigger. A dependency adds a feature, a debug setting stays on, a convenient copy goes into a loop, and each costs too little to notice in review. Six months later the APK no longer fits a shop's data allowance comfortably, and nobody can say which change did it. A budget turns "is this too big?" from an opinion into a check that runs on every push.</p>
+
+<h2 class="sec" id="s11-1"><span class="n">11.1</span>What to budget, for whom</h2>
+<p>Each target's users pay a different cost, so each target gets the limit that matters to them. A limit isn't the current measurement: it's what the users can accept, set with some headroom above where the target is now, so that ordinary changes pass and a real jump doesn't.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 11.1 · Each target's cost, and who pays it</caption>
+<thead><tr><th>Target</th><th>Cost</th><th>Who pays</th><th>Budgeted here</th></tr></thead>
+<tbody>
+<tr><td>Desktop tills</td><td>binary size, start-up, memory</td><td>the shop's PC, at opening time</td><td>size</td></tr>
+<tr><td>Android till</td><td>APK size</td><td>the shop's mobile data, the tablet's storage</td><td>size</td></tr>
+<tr><td>Web app</td><td>compressed download before the page works</td><td>staff on a slow connection</td><td>gzip size</td></tr>
+<tr><td>Server</td><td>binary and image size, latency under load</td><td>deploys; everyone, under load (Book 3, <a href="../web/23-performance.html">chapter 23</a>)</td><td>size</td></tr>
+<tr><td>The core</td><td>time per scan and per sale</td><td>the cashier and the queue</td><td>time</td></tr>
+</tbody>
+</table>
+</div>
+<p>The budget is one file at the workspace's root. Sizes name the file that ships; times name a benchmark of the core:</p>
+{{listing rust/budget.toml#sizes@book4-ch11}}
+{{listing rust/budget.toml#times@book4-ch11}}
+
+<h2 class="sec" id="s11-2"><span class="n">11.2</span>The check</h2>
+<p>The checker is a small crate, <code>budget</code>, with a binary that reads the file, measures, and prints a table, exiting with failure when anything is over. The file format is three structs:</p>
+{{listing rust/crates/budget/src/main.rs#budget@book4-ch11}}
+<p>Sizes are measured as shipped. For the web app that means compressed, because a browser downloads the WebAssembly gzip-compressed, and compression changes the ranking of what's big:</p>
+{{listing rust/crates/budget/src/main.rs#measure@book4-ch11}}
+<p>No machine builds every target: the desktop tills need Linux libraries, the APK needs the Android SDK, and this book's own machine has neither SDK nor room for every release build. So a size whose file isn't there is "not built", which is a failure only with <code>--require</code>. Each CI job builds its targets and checks exactly those, with <code>--only</code> and <code>--require</code>, and one file serves them all. Run here, with nothing built for release, the check measures the core and refuses to pass the tills:</p>
+{{output ch11-budget}}
+
+<h2 class="sec" id="s11-3"><span class="n">11.3</span>Time on a shared machine</h2>
+<p>Times are harder than sizes. A size is the same on every run; a time depends on the machine and on what else it's doing, and a CI runner is a shared virtual machine. The check does three things about that. It warms up before measuring, so the first, slow runs don't count. It takes the median of 201 runs, not the mean, so that a few runs slowed by other work don't move the result. And its limits are generous, five to a hundred times the measurement, so they catch a change that makes a sale ten times slower, not noise:</p>
+{{listing rust/crates/budget/src/main.rs#bench@book4-ch11}}
+<p>The two machines above disagree by a third (70 µs and 95 µs for the same checkout, on this machine at different times), which is why a tight time limit in CI would fail at random. For a 10% regression you need a quiet machine and a comparison against the previous commit on the same machine, as tools like <code>criterion</code> do; that's a different job from a budget.</p>
+<p>The checkout benchmark also raised a question: 70 µs for forty scans into a six-line cart looked slow. Splitting it showed where the time goes: about 1.3 µs per scan, linear in the number of scans, almost all of it building the cart's view (totals, formatted amounts) that the page shows after every scan, and about 10 µs for the checkout itself. Nothing is quadratic, nothing is wasted, and a barcode scanner reads at most a few codes a second, so the till spends well under a thousandth of its time on this. The right decision was not to optimise. A budget is as useful for that as for finding regressions: it says where effort would be wasted.</p>
+
+<h2 class="sec" id="s11-4"><span class="n">11.4</span>Where the size goes, and an experiment</h2>
+<p>In CI, a Budget workflow builds the three desktop tills, the back office and its web app for release, and checks them:</p>
+{{listing .github/workflows/budget.yml#job}}
+<p>Its first run failed:</p>
+{{output ch11-desktop-and-web}}
+<p>The Tauri till's limit came from Book 2's <a href="../desktop/11-choosing.html">chapter 11</a>, which measured 15.4 MB; it's now 20.2 MB. Nobody had noticed, because no change grew it much. This is the moment the budget exists for, and the rule is in the file's first comment: find out why before touching the limit. <code>cargo bloat</code> attributes a binary's code to crates (its own warning says this is approximate). It's at the end of the session above, on this machine's build:</p>
+<p>The till's own code is 2.9 MiB, and next to the till's web view and database the list now has rustls, reqwest, ring, and further down hyper and webpki: about 1.5 MiB of code that Part II added for the outbox's HTTPS, with the sync code in the till's own share. (This machine's build is 25.7 MB, not CI's 20.2: an older Rust here builds a different binary. That's why the limits are checked against CI's builds only. Sizes, like times, belong to one machine and toolchain.) That's the cost of a feature the shop wanted, not waste, so the limit went up, with the reason written next to it, where the next person to look will see it:</p>
+{{listing rust/budget.toml#tauri@book4-ch11}}
+<p>Two cheaper options were rejected. Stripping the desktop binary would have saved about half its size here (25.7 MiB to 13.8 MiB on this machine) but would make chapter 7's crash backtraces unreadable. Dropping the outbox's own HTTP client for the web view's was impossible: the sync runs in Rust, with no window open. The web app, at 361 KB compressed against 700, and the core's times have a lot of headroom; the other tills are within their limits.</p>
+<p><a href="#ch10">Chapter 10</a>'s release APK was 20 MB, 18 MB of it the till's compiled Rust. Four of Cargo's profile settings trade build time and debuggability for size, and the experiment built the release APK three ways on the same runner:</p>
+{{output ch11-android}}
+<div class="table-wrap">
+<table>
+<caption>Table 11.2 · Profile settings for size, and what they cost</caption>
+<thead><tr><th>Setting</th><th>What it does</th><th>Cost</th></tr></thead>
+<tbody>
+<tr><td><code>strip = true</code></td><td>removes symbols and debug information from the binary</td><td>crash backtraces show addresses, not names, unless symbols are kept elsewhere</td></tr>
+<tr><td><code>lto = true</code></td><td>optimises across crates at link time, removing unused code</td><td>a slower link</td></tr>
+<tr><td><code>codegen-units = 1</code></td><td>compiles each crate as one unit, so more can be optimised together</td><td>less parallel compilation</td></tr>
+<tr><td><code>opt-level = "s"</code></td><td>optimises for size rather than speed</td><td>sometimes slower code; measure</td></tr>
+</tbody>
+</table>
+</div>
+<p>Stripping alone took the APK from 20 MB to 14 MB; all four settings took it to 11 MB, with the till's library at 8.9 MB, half its first size. On this runner the tuned build was also no slower to compile. The cost that matters is the first one: <a href="#ch7">chapter 7</a>'s crash reports carry backtraces, and a stripped binary's are addresses. For the Android app that's acceptable for now (keeping the unstripped library from each release, to turn addresses back into names, is the usual fix). The settings are set in the Android workflow only, as environment variables, so the desktop tills keep Book 2's settings and their readable crash reports:</p>
+{{listing .github/workflows/mobile.yml#small}}
+<p>The APK's limit then came down from the 24 MB first written to 14 MB: once a target is smaller, its budget follows, or the headroom just invites growth back.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Write each target's cost down as a limit its users can accept, check it on every push for the targets each CI job builds, measure times with warm-up, medians and generous limits, and let the numbers decide both what to shrink (the APK, by half) and what to leave alone (a checkout that's fast enough).</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 11 · A performance budget</p>
+<p><strong>You'll</strong> budget every target. <strong>Time:</strong> about 40 minutes, plus CI runs. The finished code is <code>rust/book4/ch11/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>budget.toml</code></strong>: one size per shipped file, one time per hot path, each limit with a reason.</li>
+  <li><strong>Write the <code>budget</code> crate</strong>, and run it locally.</li>
+  <li><strong>Add the Budget workflow</strong>, and the Android check to the Till on Android workflow.</li>
+  <li><strong>Run the size experiment</strong> on one target, and keep the settings whose costs you accept.</li>
+  <li><strong>Lower the limit</strong> of what you shrank.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add a memory budget for the desktop tills, measured as in Book 2's <a href="../desktop/11-choosing.html">chapter 11</a>. (2) Use <code>cargo bloat</code> on the Android library to find its five largest crates. (3) Keep the unstripped Android library as a CI artifact, and turn a crash report's addresses back into names with it.</p>
+
+<h2 class="sec" id="s11-5"><span class="n">11.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 11.3 · Common mistakes with performance budgets</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Limits equal to today's numbers</td><td>every change fails, so the limits get raised without thought</td><td>headroom, and a reason for each limit</td></tr>
+<tr><td>Measuring uncompressed web downloads</td><td>effort on what compresses well anyway</td><td>measure what's transferred</td></tr>
+<tr><td>Tight time limits in shared CI</td><td>random failures, then ignored ones</td><td>medians, generous limits; regressions of a few percent on a quiet machine</td></tr>
+<tr><td>Optimising what looked slow</td><td>effort without effect</td><td>measure first, against what the user notices</td></tr>
+<tr><td>Size settings without their costs</td><td>unreadable crash reports</td><td>choose per target; keep symbols where you need them</td></tr>
+<tr><td>Leaving a limit high after shrinking</td><td>the size drifts back</td><td>lower the limit with the target</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum11">
+  <h2 id="sum11">Summary</h2>
+  <ul>
+    <li>Each target has a cost its users pay; <code>budget.toml</code> sets a limit for each, with headroom and a reason.</li>
+    <li>The <code>budget</code> crate measures sizes as shipped and the core's hot paths, and fails over a limit; "not built" fails only where a job requires it.</li>
+    <li>Times use warm-up, medians and generous limits, because CI machines are shared.</li>
+    <li>On its first run, the budget caught the Tauri till at 20.2 MB, 4.8 MB over Book 2's measurement: Part II's HTTPS stack and sync. Accepted, with the reason in the file.</li>
+    <li>The checkout looked slow and wasn't: 1.3 µs per scan, against a scanner's pace, so it was left alone.</li>
+    <li>Four profile settings halved the Android app (20 MB to 11 MB), at the cost of readable backtraces there; the desktops keep theirs.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Performance budget</dt><dd>Limits on what each target may cost, checked automatically.</dd>
+    <dt>Headroom</dt><dd>How far a measurement is below its limit.</dd>
+    <dt>Median</dt><dd>The middle value of sorted measurements; unmoved by a few outliers.</dd>
+    <dt>Strip</dt><dd>Removing symbols and debug information from a binary.</dd>
+    <dt>LTO</dt><dd>Link-time optimisation: optimising the whole program across crates when linking.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is the web app's size budgeted gzip-compressed, while the APK's isn't? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Browsers download the WebAssembly compressed, so the compressed size is what users wait for. An APK is already a compressed archive, and its file size is what's downloaded and stored.</p></details>
+    </li>
+    <li>
+      <p>The checkout's time was 70 µs once and 95 µs another time, on the same code. What does that mean for a limit? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The machine's state moves times by a third, so a limit near the measurement would fail at random. A budget's time limit must be far above the measurement, catching large regressions only.</p></details>
+    </li>
+    <li>
+      <p>A colleague proposes setting <code>strip = true</code> in the workspace's release profile, for everything. What do you ask? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Whether each target's crash reports can do without symbol names, and whether symbols are kept somewhere for decoding. For the desktop tills, whose crash reports come back to the developers (chapter 7), probably not without that; for the server, logs and backtraces matter too.</p></details>
+    </li>
+    <li>
+      <p>After a dependency upgrade, the Budget job fails: the Slint till is over its limit by 5%. What are your options? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Find what grew (compare the builds, or <code>cargo bloat</code>), and either avoid it (a feature flag, another version), accept it and raise the limit with the reason written down, or pay for it elsewhere (a size setting). What you don't do is raise the limit silently.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://github.com/johnthagen/min-sized-rust">min-sized-rust</a>, every size setting for Rust binaries.</li>
+    <li>The Cargo book: <a href="https://doc.rust-lang.org/cargo/reference/profiles.html">profiles</a>, and setting them through <a href="https://doc.rust-lang.org/cargo/reference/config.html#environment-variables">environment variables</a>.</li>
+    <li>web.dev, <a href="https://web.dev/articles/performance-budgets-101">Performance budgets 101</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch10">10 · Mobile, briefly</a></div>
+  <div><span>Next</span><a href="#ch12">12 · Versioning and releases</a></div>
+</nav>

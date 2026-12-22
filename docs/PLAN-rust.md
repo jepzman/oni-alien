@@ -647,6 +647,17 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   init --ci`, debug and release APKs (`gen/android` not committed), lists the APK's contents. `out/ch10-apk.txt` comes
   from `rust/book4/ch10/apk-report.sh RUN_ID` (a real run: 50934931336), not a session; artifact downloads are
   blocked here (blob.core.windows.net). Debug 185 MB, release 20 MB (lib 18 MB). Not run on a device.
+- **Book 4, ch. 11** (2026-12-22, "A performance budget across targets"). `rust/budget.toml` (sizes: three desktop
+  tills, Android APK, back-office wasm gzip, server binary; times: `checkout`, `sale-message` benches) and
+  `crates/budget` (`budget check FILE [--only PREFIX]... [--require]`; missing files are "not built", failing only
+  with --require). Workflow `budget.yml` (desktop-and-web: release builds of the three tills, `cargo leptos build
+  --release`, then the check). Its first run (50941495365) failed: Tauri till 20.2 MB > 18.6 MB (Book 2 measured 15.4):
+  Part II's reqwest/rustls/ring/hyper; limit raised to 24,000 KB with the reason in the file. Local builds are
+  bigger (25.7 MB, Rust 1.97) and fail it: the limits are for CI. mobile.yml now builds the release APK with
+  `CARGO_PROFILE_RELEASE_{STRIP,LTO,CODEGEN_UNITS,OPT_LEVEL}` (20 → 11 MB; experiment run 50939750163 recorded in
+  `out/ch11-android.txt`) and checks `--only android` (limit 14,000 KB). The session uses `cargo bloat` (installed
+  with `cargo install --locked cargo-bloat`). rust_snapshot.py now copies budget.toml. The checkout "looked slow"
+  (70 µs): 1.3 µs/scan, building the cart view; left alone, as the chapter says.
 
 ### How a Rust Workshop chapter is built
 
