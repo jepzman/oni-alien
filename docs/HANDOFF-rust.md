@@ -14,8 +14,13 @@ questions).
 | 4 · One Core, Every Screen | **chapters 1–12 done** of 14 | `/rust/one-core/` | `content/rust/one-core/` |
 
 Everything is committed, pushed to `main` and deployed (GitHub Pages and the Cloudflare mirror deploy on every push).
-On the last commit all three workflows were green: **Deploy to GitHub Pages**, **Till** (`.github/workflows/till.yml`)
-and **Back office** (`.github/workflows/back-office.yml`).
+CI is now two workflows (Book 4, ch. 13): **System** (`.github/workflows/system.yml`, with the shared setup in
+`.github/actions/rust-setup`) and **Deploy to GitHub Pages**. The Till, Back office, Budget and Till on Android workflows
+are gone; the chapters that quoted them list frozen copies (`{{listing .github/workflows/till.yml@book2-ch21}}` reads
+`rust/book2/ch21/snapshot/.github/workflows/till.yml`; Book 4 snapshots copy all workflows). Edit `system.yml`
+freely, but add `@book4-chNN` to any new listing of it. The repository's default branch is not `main`
+(`claude/design-patterns-notebook-site-6p22em`): System's change detection compares pushes with `github.event.before`.
+Its one required check would be **ci-passed**. macOS and Windows runners are slow (Windows tests take ~17 min).
 
 **Next: Book 4, "One Core, Every Screen", chapter 13** ("One CI pipeline"; Part IV, requested).
 Outlined 2026-12-18 in `content/rust/one-core/book.py` (14 chapters); Parts I and II (ch. 1–8) written the same day. Book 4 snapshots the whole system per
