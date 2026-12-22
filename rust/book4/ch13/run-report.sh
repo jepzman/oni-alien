@@ -5,6 +5,10 @@
 set -eu
 repo=${REPO:-jepzman/oni-alien}
 gh api "repos/$repo/actions/runs/$1" --jq '"run: \(.head_commit.message | split("\n")[0])\nresult: \(.conclusion)"'
+# From the first job's start to the last one's end: the time the run took, without the time it waited in the queue.
+gh api "repos/$repo/actions/runs/$1/jobs?per_page=50" --jq '[.jobs[] | select(.conclusion != "skipped")] |
+    ((map(.completed_at | fromdate) | max) - (map(.started_at | fromdate) | min)) as $s |
+    "took: \($s / 60 | floor) min \($s % 60) s"'
 gh api "repos/$repo/actions/runs/$1/jobs?per_page=50" --jq '.jobs[] |
     (if .started_at and .completed_at and .conclusion != "skipped"
      then ((.completed_at | fromdate) - (.started_at | fromdate)) else null end) as $s |

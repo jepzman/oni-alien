@@ -47,7 +47,9 @@ def snapshot_system(chapter):
         if crate.is_dir():
             copy_source(crate, dest / "crates" / crate.name)
     # The CI workflows too, as this chapter left them: listings with @book4-chNN read them (chapter 13 merges them).
-    shutil.copytree(ROOT / ".github" / "workflows", dest / ".github" / "workflows")
+    for part in ("workflows", "actions"):  # actions: the shared setup, from chapter 13
+        if (ROOT / ".github" / part).exists():
+            shutil.copytree(ROOT / ".github" / part, dest / ".github" / part)
     (dest / "README.md").write_text(
         f"# The system at the end of Book 4, chapter {int(chapter[2:])}\n\n"
         "A copy of the workspace's `Cargo.toml` and `Cargo.lock` and of every crate in `rust/crates`, as they compiled "

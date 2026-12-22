@@ -668,6 +668,17 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   heartbeat reports the uplink's version (the e2e test `an_old_till_waits_for_its_update` found it used the constant).
   pos-sync: 426 → Retry; retried answers keep the problem's `detail` ("HTTP 426: this till is 0.1.0; …"). Session
   database `back_office_b4ch12`; each session line is its own shell, so env vars go per command.
+- **Book 4, ch. 13** (2026-12-22, "One CI pipeline"). `.github/workflows/system.yml` (jobs: changes (dorny/paths-filter,
+  outputs rust/till/office, `base: github.event.before` on branch pushes because the default branch isn't main: the
+  first run saw 7,532 files), lint, test (3 OS: clippy, tests, bindings diff), postgres (back-office + system-tests with
+  --include-ignored, sqlx prepare --check), budget, android (release APK, size-tuned, checked), ci-passed (gate: jq over
+  `toJSON(needs)`), image and deploy (after the gate, not on PRs), installers + release on `v*` tags (tag must equal the
+  workspace version; notes from CHANGELOG via awk; draft)), `.github/actions/rust-setup/action.yml` (composite).
+  Removed till.yml, back-office.yml, budget.yml, mobile.yml; their listings now read frozen copies (`@book2-ch21`,
+  `@book3-ch06`, `@book3-ch24`, `@book4-ch09..11`; build_handbooks.py's listing resolves `.github/…@ref` to
+  `rust/<book>/<ch>/snapshot/.github/…`; Book 4 snapshots copy `.github/workflows` and `.github/actions`). Pages verified
+  byte-identical. Outputs from `rust/book4/ch13/run-report.sh`: full run 50972564140 (34 min), docs-only 50976248953
+  (23 s). The release jobs have never run (no tag pushed).
 
 ### How a Rust Workshop chapter is built
 

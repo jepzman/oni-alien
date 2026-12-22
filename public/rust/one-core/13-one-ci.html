@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>One CI pipeline · One Core, Every Screen</title>
+<meta name="description" content="The Till and Back office workflows become one: jobs chosen by what changed, shared caches, and a release that ships every program together.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 4</a> · <a href="index.html">One Core, Every Screen</a></span><span>Part IV · Chapter 13</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · One release</p>
+  <p class="chno">13</p>
+  <h1>One CI pipeline</h1>
+  <p class="promise">The system grew four CI workflows, one per book or chapter that needed one. Three of them built the same workspace, every one repeated the same setup, and none could say whether the system as a whole was fit to merge. This chapter replaces them with one. A first job works out which parts of the workspace a change touched, and each check runs only when something it covers changed. A composite action holds the setup that every job repeated. One gate job is the single check to require before merging. A tag like <code>v0.3.0</code> builds every program and drafts a release with them. Its first runs found a surprise in how change detection picks what to compare against.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Merge several workflows into one pipeline without losing what each checked.</li><li>Run jobs only when the files they cover change, and check that the comparison is the one you meant.</li><li>Share setup between jobs with a composite action.</li><li>Require one check that stays meaningful when jobs are skipped.</li><li>Release every program of a system from one tag.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li>Book 2's <a href="../desktop/21-ci.html">chapter 21</a> (the till's CI) and Book 3's <a href="../web/24-ci-cd.html">chapter 24</a> (the back office's pipeline); chapters <a href="09-testing.html">9</a> to <a href="12-releases.html">12</a> here.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>60 minutes, plus CI runs</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch13/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">CI grew the way the system did: a workflow for the till when Book 2 needed one, another for the back office in Book 3, and two more in this book for the Android app and the budget. Each was right for its chapter. Together they ran the workspace's tests three times on Linux, set up Rust seven different ways, and each passed or failed on its own: a pull request could be green in the Till workflow and red in Back office, and nothing said "this is fine to merge".</p>
+
+<h2 class="sec" id="s13-1"><span class="n">13.1</span>Four workflows, one system</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 13.1 · What the four workflows did, and where it goes</caption>
+<thead><tr><th>Workflow (from)</th><th>Did</th><th>In the System workflow</th></tr></thead>
+<tbody>
+<tr><td>Till (Book 2, ch. 21)</td><td>fmt, clippy and tests of the whole workspace on three systems; installers on every push</td><td><code>test</code> (three systems), <code>lint</code>; installers on tags only</td></tr>
+<tr><td>Back office (Book 3, ch. 6 and 24; Book 4, ch. 9)</td><td>tests with Postgres, lint, image, deploy, protocol, system tests</td><td><code>postgres</code>, <code>lint</code>, <code>image</code>, <code>deploy</code>; the protocol check joins <code>test</code></td></tr>
+<tr><td>Budget (ch. 11)</td><td>release builds of the desktop and web targets, checked</td><td><code>budget</code></td></tr>
+<tr><td>Till on Android (ch. 10)</td><td>a debug and a release APK, checked</td><td><code>android</code>, the release APK only</td></tr>
+</tbody>
+</table>
+</div>
+<p>Three things were deliberately dropped. The debug APK went, since nothing used it. The protocol job's separate build went, because the three-system test job already runs <code>pos-protocol</code>'s tests, and its type check joined the bindings check there. And the installers no longer build on every push to main: three systems' release builds cost about half an hour of runner time each push, and nothing used them between releases. They now build for tags. Book 3's deploy job is unchanged: it still deploys from main, when the repository has the settings for it.</p>
+<p>The books that quoted the old workflows still show them as they were. Each listing names the chapter whose frozen copy it shows (<code>till.yml@book2-ch21</code>), the same way listings of Rust code do, so removing the files changed none of those pages. That was checked by comparing the built pages before and after.</p>
+
+<h2 class="sec" id="s13-2"><span class="n">13.2</span>Running only what a change needs</h2>
+<p>A change to this book's text shouldn't build three tills, and a change to the back office's SQL doesn't need an Android build. GitHub's <code>paths</code> filters can skip a whole workflow, but not single jobs within one. So the first job decides: it lists the files the change touched and sets an output for each part of the system. Every other job tests its outputs in its <code>if</code>. A tag or a manual run checks everything:</p>
+<p class="code-title"><span>.github/workflows/system.yml</span><span>from the repository</span></p>
+<pre><code>changes:
+  runs-on: ubuntu-24.04
+  permissions:
+    contents: read
+    pull-requests: read # to list a pull request&#x27;s changed files
+  outputs:
+    # A tag or a manual run checks everything; otherwise only what the change touched.
+    rust: ${{ steps.files.outputs.rust == &#x27;true&#x27; || steps.all.outputs.all == &#x27;true&#x27; }}
+    till: ${{ steps.files.outputs.till == &#x27;true&#x27; || steps.all.outputs.all == &#x27;true&#x27; }}
+    office: ${{ steps.files.outputs.office == &#x27;true&#x27; || steps.all.outputs.all == &#x27;true&#x27; }}
+  steps:
+    - uses: actions/checkout@v4
+    - id: all
+      run: echo &quot;all=${{ github.ref_type == &#x27;tag&#x27; || github.event_name == &#x27;workflow_dispatch&#x27; }}&quot; &gt;&gt; &quot;$GITHUB_OUTPUT&quot;
+    - id: files
+      uses: dorny/paths-filter@v3
+      with:
+        # A push is compared with the commit before it. (Left to itself, the action compares a push to any branch
+        # but the repository&#x27;s default branch with the default branch: here, 3,000 files on the first run.)
+        base: ${{ github.event_name == &#x27;push&#x27; &amp;&amp; github.ref_type == &#x27;branch&#x27; &amp;&amp; github.event.before || &#x27;&#x27; }}
+        filters: |
+          shared: &amp;shared
+            - &quot;rust/Cargo.toml&quot;
+            - &quot;rust/Cargo.lock&quot;
+            - &quot;rust/budget.toml&quot;
+            - &quot;rust/crates/pos-core/**&quot;
+            - &quot;rust/crates/pos-protocol/**&quot;
+            - &quot;rust/crates/pos-sync/**&quot;
+            - &quot;rust/crates/pos-till-logic/**&quot;
+            - &quot;rust/crates/system-tests/**&quot;
+            - &quot;rust/crates/budget/**&quot;
+            - &quot;.github/workflows/system.yml&quot;
+            - &quot;.github/actions/**&quot;
+          rust:
+            - *shared
+            - &quot;rust/**&quot;
+          till:
+            - *shared
+            - &quot;rust/crates/pos-till/**&quot;
+            - &quot;rust/crates/pos-till-egui/**&quot;
+            - &quot;rust/crates/pos-till-slint/**&quot;
+          office:
+            - *shared
+            - &quot;rust/crates/back-office/**&quot;
+    - name: What changed
+      run: |
+        echo &quot;rust=${{ steps.files.outputs.rust }} till=${{ steps.files.outputs.till }}&quot; \
+          &quot;office=${{ steps.files.outputs.office }} everything=${{ steps.all.outputs.all }}&quot;</code></pre>
+<p>The <code>shared</code> group is the core every part depends on. A change to <code>pos-core</code>, the lock file or the workflow itself counts as a change to everything. The YAML anchor (<code>&amp;shared</code>, <code>*shared</code>) writes that list once.</p>
+<p>The first run checked everything, as expected for a change to the workflow. Its log was the surprise: "Detected 7532 changed files", for a push that changed six. The action compares a push to the repository's default branch with that branch's previous commit, but a push to any <em>other</em> branch with the default branch. This repository's default branch isn't <code>main</code>, so every push to main was compared with a branch thousands of files away, and every check would always have run. Nothing failed, so nothing showed the mistake except that log line. Now a push is compared with the commit before it (<code>github.event.before</code>), and the job prints what it decided. Change detection needs this kind of check. The usual failure doesn't break anything: it runs too much, or too little, without a word.</p>
+
+<h2 class="sec" id="s13-3"><span class="n">13.3</span>Setup, written once</h2>
+<p>Every Rust job began with the same steps: the Linux libraries the till's web view needs, the toolchain, the cache, and often Node and the till's page (Tauri's build script refuses to compile without it). A <span class="term">composite action</span> is a list of steps in a file of its own that a job uses like any other action:</p>
+<p class="code-title"><span>.github/actions/rust-setup/action.yml</span><span>from the repository</span></p>
+<pre><code>- name: Linux libraries for the till&#x27;s web view
+  if: inputs.webview == &#x27;true&#x27; &amp;&amp; runner.os == &#x27;Linux&#x27;
+  shell: bash
+  run: |
+    sudo apt-get update
+    sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev \
+      libayatana-appindicator3-dev librsvg2-dev libxkbcommon-x11-0
+- uses: dtolnay/rust-toolchain@stable
+  with:
+    components: ${{ inputs.components }}
+    targets: ${{ inputs.targets }}
+# One cache per job and system, saved only from main: a pull request reads main&#x27;s cache but doesn&#x27;t write its
+# own, so short-lived branches don&#x27;t push main&#x27;s caches out of the repository&#x27;s 10 GB.
+- uses: Swatinem/rust-cache@v2
+  with:
+    workspaces: rust
+    save-if: ${{ github.ref == &#x27;refs/heads/main&#x27; }}
+- if: inputs.till-page == &#x27;true&#x27;
+  uses: actions/setup-node@v4
+  with:
+    node-version: 22
+    cache: npm
+    cache-dependency-path: rust/crates/pos-till/ui/package-lock.json
+- name: The till&#x27;s page
+  if: inputs.till-page == &#x27;true&#x27;
+  shell: bash
+  working-directory: rust/crates/pos-till/ui
+  run: npm ci &amp;&amp; npm run build</code></pre>
+<div class="table-wrap">
+<table>
+<caption>Table 13.2 · Ways to share CI configuration</caption>
+<thead><tr><th>Way</th><th>Shares</th><th>Good for</th></tr></thead>
+<tbody>
+<tr><td>Composite action</td><td>steps, inside a job</td><td>setup that many jobs start with</td></tr>
+<tr><td>Reusable workflow (<code>workflow_call</code>)</td><td>whole jobs, with their runners and permissions</td><td>a pipeline several repositories run the same way</td></tr>
+<tr><td>Matrix</td><td>one job, run with different values</td><td>the same check on three systems</td></tr>
+<tr><td>YAML anchors</td><td>a piece of text, inside one file</td><td>repeated lists, such as path filters</td></tr>
+</tbody>
+</table>
+</div>
+<p>The cache is saved only from main. A pull request reads main's cache but doesn't write its own: GitHub keeps 10 GB of caches per repository and evicts the oldest first, and a Rust target directory is large enough for a few branches to push main's cache out.</p>
+
+<h2 class="sec" id="s13-4"><span class="n">13.4</span>One check to require</h2>
+<p>A branch protection rule can require checks to pass before merging. With path-filtered workflows that goes wrong in a well-known way. A required workflow that didn't run, because the change didn't touch its paths, never reports, and the pull request waits for it forever. Skipped jobs have the opposite problem: GitHub reports a skipped required job as passing, so a rule naming individual jobs can't tell "not needed" from "didn't run because something before it failed". The answer is one job that always runs, after all the checks, and decides:</p>
+<p class="code-title"><span>.github/workflows/system.yml</span><span>from the repository</span></p>
+<pre><code># The one check to require before merging (Settings, Branches, a rule for main). A skipped job is fine (nothing
+# it covers changed); a failed or cancelled one isn&#x27;t.
+ci-passed:
+  if: always()
+  needs: [changes, lint, test, postgres, budget, android]
+  runs-on: ubuntu-24.04
+  steps:
+    - name: Every check passed or wasn&#x27;t needed
+      env:
+        RESULTS: ${{ toJSON(needs) }}
+      run: |
+        echo &quot;$RESULTS&quot; | jq -r &#x27;to_entries[] | &quot;\(.key): \(.value.result)&quot;&#x27;
+        echo &quot;$RESULTS&quot; | jq -e &#x27;all(.[]; .result == &quot;success&quot; or .result == &quot;skipped&quot;)&#x27; &gt; /dev/null</code></pre>
+<p>It passes when every check passed or was skipped, and fails on any failure or cancellation. A repository then requires <code>ci-passed</code> and nothing else (in its settings, under rules for the <code>main</code> branch). Adding a check later means adding it to <code>needs</code>, not changing the repository's rules. The image and the deploy come after the gate, so nothing is published from a commit that failed a check.</p>
+<p>Two runs of the pipeline: the first, which changed the workflow itself (so everything ran, rightly, if for the wrong reason), and a later change to <code>docs/</code> only, with the fixed comparison:</p>
+<pre class="output"><code>run: Book 4, ch. 13 (in progress): one System workflow
+result: success
+took: 34 min 27 s
+  changes                      success    0 min 17 s
+  android                      success    4 min 39 s
+  lint                         success    1 min 33 s
+  postgres                     success    6 min 08 s
+  test (windows-latest)        success    17 min 11 s
+  budget                       success    11 min 36 s
+  test (ubuntu-24.04)          success    3 min 32 s
+  test (macos-latest)          success    5 min 09 s
+  ci-passed                    success    0 min 04 s
+  image                        success    16 min 47 s
+  installers                   skipped   
+  deploy                       skipped   
+  release                      skipped   </code></pre>
+<pre class="output"><code>run: Handoff: CI is one System workflow now
+result: success
+took: 0 min 23 s
+  changes                      success    0 min 16 s
+  ci-passed                    success    0 min 04 s
+  postgres                     skipped   
+  test                         skipped   
+  android                      skipped   
+  lint                         skipped   
+  budget                       skipped   
+  installers                   skipped   
+  image                        skipped   
+  release                      skipped   
+  deploy                       skipped   </code></pre>
+<p>The full run takes about as long as its slowest jobs, the tests on Windows and then the image, because the checks run side by side. The docs change runs the <code>changes</code> job and the gate, and skips everything else. Between the two, one run never started: the fix's own run was waiting behind the first when the docs change arrived. A concurrency group keeps at most one run waiting, so the newer one replaced it, even with <code>cancel-in-progress</code> off. That's harmless here, because the newer run includes the fix, but it means "every commit on main gets a run" isn't true.</p>
+
+<h2 class="sec" id="s13-5"><span class="n">13.5</span>A release, from a tag</h2>
+<p><a href="12-releases.html">Chapter 12</a> ended with "tag the commit, and chapter 13 makes the tag build and publish everything". A tag starting with <code>v</code> runs every check, builds the installers on three systems, the APK and the image, and then drafts a GitHub release. Before anything is published, the release job checks that the tag names the version the programs report, and it takes the release's notes from the changelog:</p>
+<p class="code-title"><span>.github/workflows/system.yml</span><span>from the repository</span></p>
+<pre><code>installers:
+  needs: ci-passed
+  if: github.ref_type == &#x27;tag&#x27;
+  strategy:
+    fail-fast: false
+    matrix:
+      os: [ubuntu-24.04, windows-latest, macos-latest]
+  runs-on: ${{ matrix.os }}
+  steps:
+    - uses: actions/checkout@v4
+    - uses: ./.github/actions/rust-setup
+      with:
+        webview: &quot;true&quot;
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: rust/crates/pos-till/ui/package-lock.json
+    - name: Build the installers (Book 2, chapters 17 to 19)
+      working-directory: rust/crates/pos-till
+      env:
+        TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+        APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      run: |
+        # A secret the repository doesn&#x27;t have arrives empty, and Tauri would try to sign with it.
+        for name in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD APPLE_CERTIFICATE \
+          APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_API_ISSUER APPLE_API_KEY; do
+          if [ -z &quot;${!name}&quot; ]; then unset &quot;$name&quot;; fi
+        done
+        (cd ui &amp;&amp; npm ci)
+        config=&#x27;{}&#x27;
+        if [ -n &quot;$TAURI_SIGNING_PRIVATE_KEY&quot; ]; then config=&#x27;{&quot;bundle&quot;:{&quot;createUpdaterArtifacts&quot;:true}}&#x27;; fi
+        ui/node_modules/.bin/tauri build --config &quot;$config&quot;
+    - uses: actions/upload-artifact@v4
+      with:
+        name: till-${{ runner.os }}
+        path: |
+          rust/target/release/bundle/deb/*.deb
+          rust/target/release/bundle/rpm/*.rpm
+          rust/target/release/bundle/appimage/*.AppImage
+          rust/target/release/bundle/msi/*.msi
+          rust/target/release/bundle/nsis/*.exe
+          rust/target/release/bundle/dmg/*.dmg
+          rust/target/release/bundle/**/*.sig
+        if-no-files-found: error
+
+release:
+  needs: [installers, android, image]
+  if: github.ref_type == &#x27;tag&#x27;
+  runs-on: ubuntu-24.04
+  permissions:
+    contents: write # to create the release
+  steps:
+    - uses: actions/checkout@v4
+    - name: The tag names the version every program reports (chapter 12)
+      id: notes
+      run: |
+        version=$(sed -n &#x27;s/^version = &quot;\(.*\)&quot;$/\1/p&#x27; rust/Cargo.toml | head -n 1)
+        if [ &quot;v$version&quot; != &quot;$GITHUB_REF_NAME&quot; ]; then
+          echo &quot;::error::the tag is $GITHUB_REF_NAME, but the workspace&#x27;s version is $version&quot;
+          exit 1
+        fi
+        # The release&#x27;s notes: this version&#x27;s entry in the changelog, up to the next one.
+        awk -v v=&quot;$version&quot; &#x27;$0 ~ &quot;^## \\[&quot; { if (found) exit; if (index($0, &quot;[&quot; v &quot;]&quot;)) { found = 1; next } }
+          found &amp;&amp; !/^&lt;!-- ANCHOR/&#x27; rust/CHANGELOG.md &gt; notes.md
+        test -s notes.md || { echo &quot;::error::CHANGELOG.md has no entry for $version&quot;; exit 1; }
+    - uses: actions/download-artifact@v4
+      with:
+        path: artifacts
+    - name: A draft release with every program (published by a person, after a look)
+      uses: softprops/action-gh-release@v2
+      with:
+        draft: true
+        body_path: notes.md
+        files: artifacts/**/*</code></pre>
+<p>The release is a draft: a person reads it, tries an installer, and publishes it. The tills' updater (Book 2, <a href="../desktop/19-auto-update.html">chapter 19</a>) only sees published releases, so nothing reaches a shop by accident. No tag has been pushed from this book's repository, so the release jobs haven't run yet. They're checked by <code>actionlint</code> and by the extraction step, run by hand against the changelog, but a first real release would be their first run, and it deserves a careful look.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">One pipeline for one system: a first job decides from the changed files what each check needs (and prints its decision, because a wrong comparison fails silently), shared setup lives in a composite action, a single gate job that always runs is the one required check, and a version tag builds and drafts the release of every program at once.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 13 · One pipeline</p>
+<p><strong>You'll</strong> merge the workflows. <strong>Time:</strong> about 60 minutes, plus CI runs. The finished files are in <code>rust/book4/ch13/snapshot/.github</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>List what each workflow checks</strong> (table 13.1), and decide what to drop.</li>
+  <li><strong>Write the composite action</strong>, then the <code>changes</code> job with its filters.</li>
+  <li><strong>Move the checks</strong> over, each with its <code>if</code>; then the gate, the image and the deploy.</li>
+  <li><strong>Add the release jobs</strong>, and run the notes extraction locally.</li>
+  <li><strong>Remove the old workflows</strong>, push, read the <code>changes</code> job's log, and require <code>ci-passed</code>.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Make pull requests that touch only the back office skip the Windows and macOS tests. (2) Add a job that posts the budget's table as a comment on the pull request. (3) Push a pre-release tag (<code>v0.2.1-rc.1</code>) and follow the release jobs through.</p>
+
+<h2 class="sec" id="s13-6"><span class="n">13.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 13.3 · Common mistakes with one pipeline</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Requiring a path-filtered workflow</td><td>pull requests that never touch its paths wait forever</td><td>one gate job that always runs</td></tr>
+<tr><td>Requiring individual jobs</td><td>a job skipped because an earlier one failed counts as passing</td><td>a gate that treats failure and cancellation as failure</td></tr>
+<tr><td>Trusting change detection unread</td><td>everything runs (or nothing does), and nothing says so</td><td>print the decision; check it on the first runs</td></tr>
+<tr><td>Core crates outside the filters</td><td>a change to the core skips the programs it breaks</td><td>a shared group that counts as every part</td></tr>
+<tr><td>Saving caches from every branch</td><td>main's cache evicted, slow builds</td><td>save from main only</td></tr>
+<tr><td>Publishing a release straight from CI</td><td>a broken installer reaches every shop's updater</td><td>a draft, published by a person</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum13">
+  <h2 id="sum13">Summary</h2>
+  <ul>
+    <li>Four workflows became one: the same checks, fewer duplicate builds, and installers built for releases rather than every push.</li>
+    <li>A <code>changes</code> job decides what each check needs; its first run compared with the wrong branch (7,532 files), and now compares a push with the commit before it, and says what it decided.</li>
+    <li>A composite action holds the shared setup; caches are saved from main only.</li>
+    <li><code>ci-passed</code>, which always runs and passes only if every check passed or was skipped, is the one check to require.</li>
+    <li>A <code>v*</code> tag checks the version against the tag and drafts a release with every program and the changelog's notes; it hasn't run yet.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Change detection</dt><dd>Working out from a change's files which checks it needs.</dd>
+    <dt>Composite action</dt><dd>A list of steps in a file of its own, used by jobs like any action.</dd>
+    <dt>Reusable workflow</dt><dd>A workflow other workflows call as a job, with <code>workflow_call</code>.</dd>
+    <dt>Required check</dt><dd>A check a branch rule requires to pass before merging.</dd>
+    <dt>Gate job</dt><dd>A job that always runs, after the checks, and passes only if they did.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why doesn't the repository require <code>test</code>, <code>postgres</code> and the others directly? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Some are skipped when their part didn't change, and GitHub reports a skipped required job as passing, including one skipped because an earlier job failed. The gate looks at every result and fails on any failure or cancellation, so one required check means what it should.</p></details>
+    </li>
+    <li>
+      <p>What did the change detection get wrong on its first run, and why didn't any check fail? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It compared the push to main with the repository's default branch, which is a different branch thousands of files away, so every part looked changed. Running too much breaks nothing; only the log's "Detected 7532 changed files" showed it.</p></details>
+    </li>
+    <li>
+      <p>A change touches only <code>pos-core</code>. Which jobs run, and why? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>All of the checks: <code>pos-core</code> is in the shared group, so it counts as a change to the Rust workspace, the till and the back office. Every program uses it, so every program's checks must run.</p></details>
+    </li>
+    <li>
+      <p>The team wants pushes to main to update a staging back office, and tags to update production. What would you change? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Two deploy jobs after the image: one for staging on pushes to main, one for production on <code>v*</code> tags, each with its own GitHub environment (and production with a required reviewer). Both deploy the image by digest, so production gets exactly what staging ran.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>GitHub Docs: <a href="https://docs.github.com/en/actions/sharing-automations/creating-actions/creating-a-composite-action">composite actions</a>, <a href="https://docs.github.com/en/actions/sharing-automations/reusing-workflows">reusable workflows</a>, <a href="https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/troubleshooting-required-status-checks">troubleshooting required status checks</a>.</li>
+    <li><a href="https://github.com/dorny/paths-filter">dorny/paths-filter</a>, and what it compares with for each event.</li>
+    <li><a href="https://github.com/Swatinem/rust-cache">Swatinem/rust-cache</a>, on what it caches and when.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="12-releases.html">12 · Versioning and releases</a></div>
+  <div><span>Next</span><a href="index.html#ch14">14 · What you built, and what's next</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 4 · One Core, Every Screen</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
