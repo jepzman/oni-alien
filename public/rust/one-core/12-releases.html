@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Versioning and releases · One Core, Every Screen</title>
+<meta name="description" content="Tills in the field run older versions than the server: semver, compatible API changes, a minimum till version, and release notes.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 4</a> · <a href="index.html">One Core, Every Screen</a></span><span>Part IV · Chapter 12</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · One release</p>
+  <p class="chno">12</p>
+  <h1>Versioning and releases</h1>
+  <p class="promise">A server is updated in a minute. Tills in the field are not: one is switched off for the holidays, one is in a shop whose owner postpones updates, and one hasn't had network since Tuesday. So the back office always serves tills older than itself, and must decide which it still accepts. This chapter makes that decision explicit. Each till sends its version with every request, the back office keeps a minimum version for sales and refunds, and older tills keep their sales in the outbox until they're updated. A command won't raise the minimum while a till still runs an older version. The chapter adds a changelog, a test that every place stating the version agrees, and the system's first coordinated release, 0.2.0.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Version a system of programs with semver, and say what a version promises.</li><li>Order a release so that old and new programs keep working together.</li><li>Refuse requests from clients that are too old, without losing what they send.</li><li>Write a changelog that a shop and an operator can both use.</li><li>Keep every place that states a version in agreement, with a test.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="03-protocol.html">Chapter 3</a> (compatible changes), <a href="04-outbox.html">4</a> (the outbox) and <a href="07-field.html">7</a> (heartbeats and the field view). Book 2's <a href="../desktop/19-auto-update.html">chapter 19</a> (auto-update).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>50 minutes</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch12/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Until now the till and the back office had one version, 0.1.0, which never changed and promised nothing. That was fine while both were built from the same commit and run on the same machine. In a shop, the back office is updated on Monday, two tills on Monday afternoon, and the third when someone remembers. Versions are how the programs, and the people running them, keep track of that.</p>
+
+<h2 class="sec" id="s12-1"><span class="n">12.1</span>What a version promises</h2>
+<p><span class="term">Semantic versioning</span> (semver) gives a version three numbers, MAJOR.MINOR.PATCH, and a promise for each: a new PATCH fixes things without changing what works; a new MINOR adds things, and everything that worked still works; a new MAJOR may break something. While MAJOR is 0, as here, the promise shifts down one place: a new MINOR may break things. Comparing versions is comparing numbers, not text: 0.10.0 is newer than 0.9.0, which a string comparison gets wrong.</p>
+<p>A system of programs can version each program on its own, or release them together under one version. Separate versions suit programs with separate teams and schedules; one version suits a small system built from one workspace, where "the till from release 0.2.0" and "the back office from release 0.2.0" are known to work together because CI tested them together. This book chooses one version, kept in the workspace's <code>[workspace.package]</code>, and the tills in the field are what makes it interesting: a release ships everything at once, but it doesn't <em>arrive</em> everywhere at once.</p>
+
+<h2 class="sec" id="s12-2"><span class="n">12.2</span>Old tills, new back office</h2>
+<p><a href="03-protocol.html">Chapter 3</a> sorted message changes into compatible and breaking, and left a question for this chapter: what happens when a newer till sends a field an older back office ignores, or a newer back office needs a field older tills don't send? The answer is an order of deployment and, for the second case, a minimum version:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 12.1 · Changes between the tills and the back office, and how to release them</caption>
+<thead><tr><th>Change</th><th>Release order</th><th>Minimum till version</th></tr></thead>
+<tbody>
+<tr><td>A new optional field the back office may ignore</td><td>any</td><td>unchanged</td></tr>
+<tr><td>A new field that changes the amounts or the books</td><td>back office first, then tills</td><td>unchanged</td></tr>
+<tr><td>A field the back office needs from now on</td><td>back office first (accepting both), then tills</td><td>raised, once every till is updated</td></tr>
+<tr><td>A new endpoint the tills use</td><td>back office first</td><td>unchanged</td></tr>
+<tr><td>Removing a field or endpoint older tills use</td><td>last, after the minimum excludes them</td><td>raised first</td></tr>
+</tbody>
+</table>
+</div>
+<p>The rule behind the table: the back office goes first and accepts both old and new for a while; the tills follow; only when the back office has heard from every till on the new version does it stop accepting the old. That last step needs two things this chapter adds: the till's version on every request, and the back office's minimum.</p>
+
+<h2 class="sec" id="s12-3"><span class="n">12.3</span>A minimum till version</h2>
+<p>Every request from the till now carries a <code>till-version</code> header. The back office keeps one minimum, in the database rather than its configuration, so that a manager can raise it without a redeploy once the tills are updated (migration 0015). The check is a pure function: a till without the header predates this chapter and counts as 0.0.0, accepted until a minimum is set:</p>
+<p class="code-title"><span>crates/back-office/src/releases.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Whether a till that sent `sent` (its `till-version` header) may post sales and refunds. A till without the header</span>
+<span class="c">/// is older than this chapter, so it counts as 0.0.0: accepted until a minimum is set, refused after.</span>
+<span class="k">pub</span> <span class="k">fn</span> check(minimum: &amp;Version, sent: Option&lt;&amp;str&gt;) -&gt; Result&lt;(), ApiError&gt; {
+    <span class="k">let</span> version = <span class="k">match</span> sent {
+        <span class="k">None</span> =&gt; Version::new(0, 0, 0),
+        <span class="k">Some</span>(text) =&gt; Version::parse(text.trim()).map_err(|_| {
+            ApiError::BadRequest(<span class="m">format!</span>(<span class="s">&quot;{TILL_VERSION} is not a version: {text:?}&quot;</span>))
+        })?,
+    };
+    <span class="k">if</span> version &lt; *minimum {
+        <span class="k">return</span> <span class="k">Err</span>(ApiError::UpgradeRequired {
+            sent: version.to_string(),
+            minimum: minimum.to_string(),
+        });
+    }
+    <span class="k">Ok</span>(())
+}</code></pre>
+<p>The answer for a till that's too old is <code>426 Upgrade Required</code>, as a problem document like the back office's other errors (Book 3, <a href="../web/04-errors.html">chapter 4</a>). It applies to sales and refunds only. Heartbeats, crash reports and the catalogue stay open to older tills, because the field view (<a href="07-field.html">chapter 7</a>) must keep seeing them: an old till nobody can see is the one that never gets updated.</p>
+<p class="code-title"><span>crates/back-office/src/server.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Sales and refunds only from a till at least as new as the minimum (Book 4, chapter 12). Heartbeats, crash reports</span>
+<span class="c">/// and the catalogue stay open to older tills: the field view must still see them, to know which need updating.</span>
+async <span class="k">fn</span> current_till(state: &amp;AppState, headers: &amp;HeaderMap) -&gt; Result&lt;(), ApiError&gt; {
+    <span class="k">let</span> minimum = <span class="k">crate</span>::releases::minimum(&amp;state.pool).await?;
+    <span class="k">let</span> sent = headers
+        .get(<span class="k">crate</span>::releases::TILL_VERSION)
+        .and_then(|v| v.to_str().ok());
+    <span class="k">crate</span>::releases::check(&amp;minimum, sent)
+}</code></pre>
+<p>On the till's side, <a href="04-outbox.html">chapter 4</a>'s policy decides what a 426 means for the message. It isn't "hold": nothing is wrong with the sale, and a person reviewing it couldn't fix anything. It's "retry": the sale waits, with backoff, and goes through after the update. The outbox now keeps the back office's reason with the status code, so the till's status says why it's waiting.</p>
+<p>Raising the minimum is where a release can hurt a shop: set it while a till still runs an older version, and that till's sales stop reaching the books (they wait in its outbox, not lost, but the day's reports are wrong until it's updated). So the command checks the tills it has heard from in the past 30 days first, and refuses while any reports an older version:</p>
+<p class="code-title"><span>crates/back-office/src/releases.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The tills that last reported a version older than `version` in the past 30 days: the ones a new minimum would</span>
+<span class="c">/// stop. Tills not heard from in 30 days are left out, so a till retired without telling anyone doesn&#x27;t block it.</span>
+<span class="k">pub</span> async <span class="k">fn</span> left_behind(
+    pool: &amp;PgPool,
+    version: &amp;Version,
+) -&gt; Result&lt;Vec&lt;(String, String)&gt;, ApiError&gt; {
+    <span class="k">let</span> rows: Vec&lt;(String, String)&gt; = sqlx::query_as(
+        <span class="s">&quot;SELECT till, version FROM till_status WHERE last_seen_at &gt; now() - interval &#x27;30 days&#x27; ORDER BY till&quot;</span>,
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::from(<span class="k">crate</span>::db::Failure::Database(e)))?;
+    <span class="k">Ok</span>(rows
+        .into_iter()
+        .filter(|(_, v)| Version::parse(v).map_or(<span class="k">true</span>, |v| v &lt; *version))
+        .collect())
+}
+
+<span class="c">/// Sets the minimum. Refuses while a till still runs an older version, unless `force`: raising it then would stop</span>
+<span class="c">/// that till&#x27;s sales from reaching the books (they&#x27;d wait in its outbox, not be lost).</span>
+<span class="k">pub</span> async <span class="k">fn</span> set_minimum(
+    pool: &amp;PgPool,
+    version: &amp;Version,
+    by: &amp;str,
+    force: bool,
+) -&gt; Result&lt;(), ApiError&gt; {
+    <span class="k">let</span> behind = left_behind(pool, version).await?;
+    <span class="k">if</span> !behind.is_empty() &amp;&amp; !force {
+        <span class="k">let</span> list: Vec&lt;String&gt; = behind
+            .iter()
+            .map(|(till, v)| <span class="m">format!</span>(<span class="s">&quot;{till} ({v})&quot;</span>))
+            .collect();
+        <span class="k">return</span> <span class="k">Err</span>(ApiError::Conflict(<span class="m">format!</span>(
+            <span class="s">&quot;not yet: {} still run(s) an older version; update them first, or pass --force&quot;</span>,
+            list.join(<span class="s">&quot;, &quot;</span>)
+        )));
+    }
+    sqlx::query(<span class="s">&quot;UPDATE till_policy SET min_version = $1, changed_at = now(), changed_by = $2&quot;</span>)
+        .bind(version.to_string())
+        .bind(by)
+        .execute(pool)
+        .await
+        .map_err(|e| ApiError::from(<span class="k">crate</span>::db::Failure::Database(e)))?;
+    <span class="k">Ok</span>(())
+}</code></pre>
+<p>The session plays an older till with the outbox example's <code>TILL_AS_VERSION</code>, which uses this test hook:</p>
+<p class="code-title"><span>crates/pos-till/src/sync.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The same uplink, saying it&#x27;s another version: for tests and the book&#x27;s sessions, which play an older till.</span>
+<span class="k">pub</span> <span class="k">fn</span> as_version(<span class="k">mut</span> <span class="k">self</span>, version: &amp;str) -&gt; HttpUplink {
+    <span class="k">self</span>.version = version.into();
+    <span class="k">self</span>
+}</code></pre>
+<pre class="output"><code>$ back-office min-till-version 2&gt;/dev/null | grep -v INFO
+0.0.0
+$ back-office min-till-version 0.2.0 2&gt;/dev/null | grep -v INFO
+tills older than 0.2.0 may no longer post sales or refunds
+$ TILL_AS_VERSION=0.1.0 till till.db sell 1
+sold 0000001024  270.00
+  sale 0000001024  attempts 0  waiting
+$ TILL_AS_VERSION=0.1.0 till till.db send http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+Round { delivered: 0, retrying: 1, held: 0 }
+  sale 0000001024  attempts 1  waiting: HTTP 426: this till is 0.1.0; the back office accepts sales from 0.2.0 or later
+$ TILL_AS_VERSION=0.1.0 till till.db heartbeat http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+heartbeat: 204
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/tills | jq -c &#x27;.[] | {till, version}&#x27;
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;version&quot;:&quot;0.1.0&quot;}
+$ { back-office min-till-version 0.3.0 || echo &quot;exit status: $?&quot;; } 2&gt;/dev/null | grep -v INFO
+not yet: Counter 1 (0.1.0) still run(s) an older version; update them first, or pass --force
+exit status: 1
+$ till till.db send http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+Round { delivered: 1, retrying: 0, held: 0 }
+  sale 0000001024  attempts 1  delivered (201)
+$ till till.db heartbeat http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+heartbeat: 204
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/tills | jq -c &#x27;.[] | {till, version}&#x27;
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;version&quot;:&quot;0.2.0&quot;}</code></pre>
+<p>The back office requires 0.2.0; the till playing 0.1.0 sells, and its sale waits with the back office's reason. Its heartbeat still gets through, so the field view shows it on 0.1.0, and raising the minimum again is refused, naming it. Updated, the same till sends the waiting sale and reports 0.2.0.</p>
+<p>Writing the end-to-end test for this (in <code>system-tests</code>, like <a href="09-testing.html">chapter 9</a>'s) found a bug. The till stated its version in two places: the new header, from the uplink, and the heartbeat's body, from a constant. The test played 0.1.0 and the back office's field view said 0.2.0, so the check that refuses to raise the minimum couldn't see the old till. Now the heartbeat reports the uplink's version. Two copies of one fact will disagree eventually, and a test that plays an old client is how you find out before a shop does.</p>
+
+<h2 class="sec" id="s12-4"><span class="n">12.4</span>The changelog, and one version everywhere</h2>
+<p>A <span class="term">changelog</span> is the release's notes for people: what changed, in words the reader uses. This one has two readers, so each entry has two parts: what changed for the shop, and what a deployment needs, in order:</p>
+<p class="code-title"><span>CHANGELOG.md</span><span>from the repository</span></p>
+<pre><code>## [Unreleased]
+
+## [0.2.0] - 2026-12-22
+
+The first release of the whole system, after Book 4&#x27;s Parts I to III.
+
+### For the shop
+- Tills keep selling without the network, and send their sales when it&#x27;s back (the outbox).
+- Price changes and new products reach the tills by themselves, including prices scheduled for later.
+- Sales the back office can&#x27;t accept go to a review list instead of disappearing.
+- The back office shows each till&#x27;s version, clock, waiting sales and crash reports.
+- Sales can be sent on as electronic invoices (an illustrative format, until the BIR&#x27;s is confirmed).
+- The till builds for Android tablets (not yet tried on a device).
+
+### For deployment
+- Deploy the back office first: migrations 0011 to 0015 run on start (or `back-office migrate`).
+- Then update the tills. Tills from 0.1.0 keep working until the minimum till version is raised.
+- Raise it once every till reports 0.2.0: `back-office min-till-version 0.2.0`.
+
+## [0.1.0] - 2026-12-15
+
+The till (Book 2) and the back office (Book 3), released separately.</code></pre>
+<p>The version itself is written in four places: the workspace's <code>Cargo.toml</code> (which every crate inherits, and the till reports), the till's <code>tauri.conf.json</code> (which names the installers and which the updater compares, Book 2's <a href="../desktop/19-auto-update.html">chapter 19</a>), the till page's <code>package.json</code>, and the changelog. A release that misses one ships a till that reports one version and updates as another. A test keeps them together:</p>
+<p class="code-title"><span>crates/system-tests/tests/release.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> every_place_that_states_the_version_agrees() {
+    <span class="k">let</span> version = <span class="m">env!</span>(<span class="s">&quot;CARGO_PKG_VERSION&quot;</span>); <span class="c">// the workspace&#x27;s [workspace.package] version</span>
+    <span class="k">let</span> changelog = read(<span class="s">&quot;../../CHANGELOG.md&quot;</span>);
+    <span class="k">let</span> released = changelog
+        .lines()
+        .filter_map(|l| l.strip_prefix(<span class="s">&quot;## [&quot;</span>))
+        .map(|l| l.split(&#x27;]&#x27;).next().unwrap())
+        .find(|v| *v != <span class="s">&quot;Unreleased&quot;</span>)
+        .expect(<span class="s">&quot;a released version in CHANGELOG.md&quot;</span>);
+    <span class="m">assert_eq!</span>(
+        pos_till_lib::VERSION,
+        version,
+        <span class="s">&quot;the till&#x27;s own idea of its version&quot;</span>
+    );
+    <span class="m">assert_eq!</span>(
+        json_version(<span class="s">&quot;../pos-till/tauri.conf.json&quot;</span>),
+        version,
+        <span class="s">&quot;the installers&#x27; and updater&#x27;s version&quot;</span>
+    );
+    <span class="m">assert_eq!</span>(
+        json_version(<span class="s">&quot;../pos-till/ui/package.json&quot;</span>),
+        version,
+        <span class="s">&quot;the till&#x27;s page&quot;</span>
+    );
+    <span class="m">assert_eq!</span>(released, version, <span class="s">&quot;the newest entry in CHANGELOG.md&quot;</span>);
+}</code></pre>
+<h2 class="sec" id="s12-5"><span class="n">12.5</span>A release, step by step</h2>
+<ol class="steps">
+  <li><strong>Finish the changelog entry</strong>: move "Unreleased" to the new version, with the date, in both parts.</li>
+  <li><strong>Raise the version</strong> in the four places; the test above fails until they agree.</li>
+  <li><strong>Let CI pass</strong> on that commit, then tag it (<code>v0.2.0</code>). <a href="index.html#ch13">Chapter 13</a> makes the tag build and publish everything.</li>
+  <li><strong>Deploy the back office</strong> (Book 3, <a href="../web/21-deploying.html">chapter 21</a>). It accepts old and new tills.</li>
+  <li><strong>Update the tills</strong>, through the updater or the app store, and watch their versions in the field view.</li>
+  <li><strong>Raise the minimum</strong> if the release needs it, once the field view shows every till on the new version; the command refuses until then.</li>
+</ol>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">A release ships everything at once but arrives in the field over days, so the back office goes first and accepts both old and new, every till says its version on every request, and the minimum is raised only when the back office has heard every till report the new one; older tills' sales wait in their outboxes, never lost.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 12 · Versions and a release</p>
+<p><strong>You'll</strong> make the system's first coordinated release. <strong>Time:</strong> about 50 minutes. The finished code is <code>rust/book4/ch12/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add the <code>till-version</code> header</strong> to the till's requests, and report the same version in heartbeats.</li>
+  <li><strong>Add migration 0015, <code>releases.rs</code> and the 426 problem</strong>; check sales and refunds.</li>
+  <li><strong>Make 426 a retry</strong> in the outbox's policy, and keep the problem's detail.</li>
+  <li><strong>Add the <code>min-till-version</code> command</strong>, refusing while a till is behind.</li>
+  <li><strong>Write the changelog and the agreement test</strong>, and release 0.2.0.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Show the minimum on the field view, with each till marked if it's below. (2) Let the back office tell a till, in its heartbeat reply, that an update is required, so the till's screen says so before the next sale. (3) Version the protocol separately from the programs, and work out when that would be worth it.</p>
+
+<h2 class="sec" id="s12-6"><span class="n">12.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 12.2 · Common mistakes with versions and releases</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Comparing versions as text</td><td>0.10.0 counts as older than 0.9.0</td><td>parse them (the <code>semver</code> crate)</td></tr>
+<tr><td>Updating the tills before the back office</td><td>new tills send what the old back office refuses</td><td>back office first, accepting both</td></tr>
+<tr><td>Refusing old clients everywhere</td><td>old tills vanish from monitoring</td><td>refuse only what has to change; keep heartbeats open</td></tr>
+<tr><td>A refusal that drops the data</td><td>sales lost at an update</td><td>refuse with a status the client retries</td></tr>
+<tr><td>Raising the minimum on a schedule</td><td>a till switched off for the holidays stops posting</td><td>raise it when every till has reported the new version</td></tr>
+<tr><td>The version in several files, by hand</td><td>a till that reports one version and updates as another</td><td>a test that they agree</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum12">
+  <h2 id="sum12">Summary</h2>
+  <ul>
+    <li>The system has one semver version, released together; it arrives at the tills over days.</li>
+    <li>The back office deploys first and accepts old and new; tills follow; a minimum version is raised last.</li>
+    <li>Tills send <code>till-version</code>; sales and refunds from older tills get 426 and wait in the outbox; heartbeats stay open, so the field view still sees them.</li>
+    <li>The minimum won't go past a till heard from in 30 days; an end-to-end test found the till reporting its version two ways, and now it reports one.</li>
+    <li>A two-part changelog and a test that four files agree carry release 0.2.0.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Semantic versioning</dt><dd>MAJOR.MINOR.PATCH, with a promise about compatibility for each number.</dd>
+    <dt>Coordinated release</dt><dd>Several programs released together under one version.</dd>
+    <dt>Minimum client version</dt><dd>The oldest client a server accepts some requests from.</dd>
+    <dt>426 Upgrade Required</dt><dd>The HTTP status for a client that must be updated before the request can succeed.</dd>
+    <dt>Changelog</dt><dd>The notes for each release, written for the people who use and run it.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does a 426 make the till retry the sale, while a 422 holds it for review? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A 422 is about the message: something in it is wrong, and a person has to look. A 426 is about the till: the sale is fine, and once the till is updated the same sale will be accepted, so it waits and is retried.</p></details>
+    </li>
+    <li>
+      <p>Why does the back office keep accepting heartbeats from tills below the minimum? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>So the field view keeps showing them, with their versions. That's how someone knows which tills to update, and it's what the minimum-raising command checks; refusing heartbeats would hide exactly the tills that need attention.</p></details>
+    </li>
+    <li>
+      <p>A new back office needs each sale's payment method, which tills before 0.3.0 don't send. Plan the release. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Release 0.3.0 with tills that send it, and a back office that uses it when present and accepts sales without it (recording "unknown") for now. Deploy the back office, then update the tills. When the field view shows every till on 0.3.0, raise the minimum to 0.3.0; a later release can then make the field required.</p></details>
+    </li>
+    <li>
+      <p>A shop has a till that's been in a cupboard for two months. What happens when it's switched on after the minimum was raised past its version, and what would you improve? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>It sells normally, but its sales wait in the outbox with "HTTP 426: this till is …"; its heartbeat reaches the back office, so the field view shows it. Improvements: the till could warn the cashier at start (stretch goal 2), and update itself before the first sale through the updater, so no sale waits at all.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://semver.org/">Semantic Versioning 2.0.0</a>, and the <a href="https://docs.rs/semver"><code>semver</code> crate</a> (the rules Cargo itself uses).</li>
+    <li><a href="https://keepachangelog.com/en/1.1.0/">Keep a Changelog</a>.</li>
+    <li>RFC 9110, <a href="https://www.rfc-editor.org/rfc/rfc9110#name-426-upgrade-required">426 Upgrade Required</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="11-budget.html">11 · A performance budget across targets</a></div>
+  <div><span>Next</span><a href="index.html#ch13">13 · One CI pipeline</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 4 · One Core, Every Screen</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

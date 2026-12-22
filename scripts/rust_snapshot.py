@@ -40,7 +40,7 @@ def snapshot_system(chapter):
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    for name in ("Cargo.toml", "Cargo.lock", "budget.toml"):  # budget.toml: from Book 4, chapter 11
+    for name in ("Cargo.toml", "Cargo.lock", "budget.toml", "CHANGELOG.md"):  # from Book 4, chapters 11 and 12
         if (ROOT / "rust" / name).exists():
             shutil.copy2(ROOT / "rust" / name, dest / name)
     for crate in sorted(CRATES.iterdir()):
