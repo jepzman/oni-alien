@@ -658,6 +658,16 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `out/ch11-android.txt`) and checks `--only android` (limit 14,000 KB). The session uses `cargo bloat` (installed
   with `cargo install --locked cargo-bloat`). rust_snapshot.py now copies budget.toml. The checkout "looked slow"
   (70 µs): 1.3 µs/scan, building the cart view; left alone, as the chapter says.
+- **Book 4, ch. 12** (2026-12-22, "Versioning and releases"). Workspace version 0.2.0 (also tauri.conf.json,
+  ui/package.json and its lock's root entries) and `rust/CHANGELOG.md`; `system-tests/tests/release.rs` checks they
+  agree. back-office: migration 0015 (`till_policy`, one row, `min_version`), `src/releases.rs` (`check`, `minimum`,
+  `left_behind` (tills seen in 30 days below a version), `set_minimum` (refuses unless force)),
+  `ApiError::UpgradeRequired` → 426 `/problems/till-too-old`, `current_till` on `post_sale`/`post_refund` only
+  (heartbeats, crash reports, catalogue stay open), command `back-office min-till-version [VERSION [--force]]`.
+  pos-till: `till-version` header on every request, `HttpUplink::as_version` (outbox example: `TILL_AS_VERSION`), the
+  heartbeat reports the uplink's version (the e2e test `an_old_till_waits_for_its_update` found it used the constant).
+  pos-sync: 426 → Retry; retried answers keep the problem's `detail` ("HTTP 426: this till is 0.1.0; …"). Session
+  database `back_office_b4ch12`; each session line is its own shell, so env vars go per command.
 
 ### How a Rust Workshop chapter is built
 

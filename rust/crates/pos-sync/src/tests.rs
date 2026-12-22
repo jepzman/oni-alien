@@ -144,7 +144,7 @@ async fn a_refused_sale_is_held_and_the_rest_go_on() {
 fn every_answer_has_a_verdict() {
     assert_eq!(verdict(&answered(201)), Verdict::Delivered);
     assert_eq!(verdict(&answered(200)), Verdict::Delivered);
-    for status in [401, 403, 408, 429, 500, 502, 503] {
+    for status in [401, 403, 408, 426, 429, 500, 502, 503] {
         assert_eq!(verdict(&answered(status)), Verdict::Retry, "{status}");
     }
     for status in [400, 404, 409, 415, 422] {

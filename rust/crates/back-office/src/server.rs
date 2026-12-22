@@ -7,7 +7,7 @@ use crate::{
     telemetry,
 };
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use axum_extra::extract::cookie::{Cookie, CookieJar};
@@ -414,6 +414,18 @@ fn till_name(caller: &Caller) -> Result<&str, ApiError> {
     }
 }
 
+// ANCHOR: current_till
+/// Sales and refunds only from a till at least as new as the minimum (Book 4, chapter 12). Heartbeats, crash reports
+/// and the catalogue stay open to older tills: the field view must still see them, to know which need updating.
+async fn current_till(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let minimum = crate::releases::minimum(&state.pool).await?;
+    let sent = headers
+        .get(crate::releases::TILL_VERSION)
+        .and_then(|v| v.to_str().ok());
+    crate::releases::check(&minimum, sent)
+}
+// ANCHOR_END: current_till
+
 // ANCHOR: refused
 /// A till's document the back office refused because of what it says (409, 422): kept for the review list as
 /// well (Book 4, chapter 6). In the background, so the till gets its answer at once; a failure to keep it is logged.
@@ -533,9 +545,11 @@ fn created(posting: posting::Posting) -> (StatusCode, Json<pos_protocol::Posted>
 async fn post_sale(
     caller: Caller,
     State(state): State<AppState>,
+    headers: HeaderMap,
     AppJson(sale): AppJson<posting::Sale>,
 ) -> Answer<(StatusCode, Json<pos_protocol::Posted>)> {
     let till = till_name(&caller)?;
+    current_till(&state, &headers).await?;
     let (number, body) = (
         sale.invoice,
         serde_json::to_string(&sale).expect("a sale serializes"),
@@ -556,9 +570,11 @@ async fn post_sale(
 async fn post_refund(
     caller: Caller,
     State(state): State<AppState>,
+    headers: HeaderMap,
     AppJson(refund): AppJson<posting::Refund>,
 ) -> Answer<(StatusCode, Json<pos_protocol::Posted>)> {
     let till = till_name(&caller)?;
+    current_till(&state, &headers).await?;
     let (number, body) = (
         refund.memo,
         serde_json::to_string(&refund).expect("a refund serializes"),

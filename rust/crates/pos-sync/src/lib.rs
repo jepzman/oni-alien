@@ -114,7 +114,11 @@ pub async fn drain(
             (_, reply) => {
                 let attempts = message.attempts + 1;
                 let error = match reply {
-                    Reply::Answered { status, .. } => format!("HTTP {status}"),
+                    // With the server's reason when it sent one (Book 4, chapter 12): "HTTP 426: this till is …".
+                    Reply::Answered { status, body } => match problem_detail(&body) {
+                        Some(detail) => format!("HTTP {status}: {detail}"),
+                        None => format!("HTTP {status}"),
+                    },
                     Reply::NoAnswer(error) => error,
                 };
                 let at = now + backoff(attempts, jitter());
@@ -127,6 +131,12 @@ pub async fn drain(
     round
 }
 // ANCHOR_END: drain
+
+/// The `detail` of an RFC 9457 problem document (the back office's error bodies, Book 3, chapter 4), if `body` is one.
+fn problem_detail(body: &str) -> Option<String> {
+    let problem: serde_json::Value = serde_json::from_str(body).ok()?;
+    Some(problem.get("detail")?.as_str()?.to_owned())
+}
 
 #[cfg(test)]
 mod tests;

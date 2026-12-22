@@ -25,6 +25,11 @@ pub enum ApiError {
     Invalid(Vec<FieldError>),
     BadRequest(String),
     UnsupportedMediaType,
+    /// A till older than the oldest version the back office accepts documents from (Book 4, chapter 12).
+    UpgradeRequired {
+        sent: String,
+        minimum: String,
+    },
     Internal,
 }
 
@@ -99,6 +104,16 @@ impl IntoResponse for ApiError {
                     vec![],
                 )
             }
+            // 426: nothing wrong with the document; the till must be updated, then send it again (Book 4, chapter 12).
+            UpgradeRequired { sent, minimum } => (
+                StatusCode::UPGRADE_REQUIRED,
+                "/problems/till-too-old",
+                "Update the till",
+                format!(
+                    "this till is {sent}; the back office accepts sales from {minimum} or later"
+                ),
+                vec![],
+            ),
             // The details stay in the server's log; the client learns only that it wasn't their fault.
             Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -138,6 +153,7 @@ impl ApiError {
             Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
             BadRequest(_) => StatusCode::BAD_REQUEST,
             UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            UpgradeRequired { .. } => StatusCode::UPGRADE_REQUIRED,
             Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -154,6 +170,11 @@ impl ApiError {
                 .collect::<Vec<_>>()
                 .join("; "),
             UnsupportedMediaType => "send JSON, with content-type: application/json".into(),
+            UpgradeRequired { sent, minimum } => {
+                format!(
+                    "this till is {sent}; the back office accepts sales from {minimum} or later"
+                )
+            }
             Internal => "please try again".into(),
         }
     }

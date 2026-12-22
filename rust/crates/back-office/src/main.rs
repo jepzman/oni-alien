@@ -2,7 +2,7 @@
 #[cfg(feature = "ssr")]
 use back_office::auth::{self, Role};
 #[cfg(feature = "ssr")]
-use back_office::{AppState, app, db};
+use back_office::{AppState, app, db, releases};
 
 /// `back-office` serves the API, configured as `back-office config` shows (chapter 22). `back-office migrate` brings
 /// the database up to date (chapter 21). Two commands set it up, since there's no sign-up page:
@@ -77,6 +77,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("added {username} ({role:?})");
         }
         ["new-till-token", name] => println!("{}", auth::new_till_token(&pool, name).await?),
+        // Book 4, chapter 12: the oldest till version that may post sales and refunds.
+        ["min-till-version"] => match releases::minimum(&pool).await {
+            Ok(minimum) => println!("{minimum}"),
+            Err(failed) => return Err(failed.detail().into()),
+        },
+        ["min-till-version", version] | ["min-till-version", version, "--force"] => {
+            let version = semver::Version::parse(version)?;
+            let force = args.last().is_some_and(|a| a == "--force");
+            match releases::set_minimum(&pool, &version, "command line", force).await {
+                Ok(()) => {
+                    println!("tills older than {version} may no longer post sales or refunds")
+                }
+                Err(refused) => {
+                    println!("{}", refused.detail());
+                    std::process::exit(1);
+                }
+            }
+        }
         // Chapter 22: after the till has its new token, the old ones stop working.
         ["revoke-old-till-tokens", name] => {
             let revoked = auth::revoke_old_till_tokens(&pool, name).await?;

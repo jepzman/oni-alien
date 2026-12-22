@@ -139,6 +139,8 @@ pub async fn describe(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
 pub struct HttpUplink {
     client: reqwest::Client,
     settings: SyncSettings,
+    /// Sent with every request (Book 4, chapter 12), so the back office can refuse sales from a till too old.
+    version: String,
 }
 
 impl HttpUplink {
@@ -155,8 +157,20 @@ impl HttpUplink {
         #[cfg(target_os = "android")]
         let builder = builder.tls_backend_preconfigured(android_tls());
         let client = builder.build().expect("an HTTP client");
-        HttpUplink { client, settings }
+        HttpUplink {
+            client,
+            settings,
+            version: crate::VERSION.into(),
+        }
     }
+
+    // ANCHOR: as_version
+    /// The same uplink, saying it's another version: for tests and the book's sessions, which play an older till.
+    pub fn as_version(mut self, version: &str) -> HttpUplink {
+        self.version = version.into();
+        self
+    }
+    // ANCHOR_END: as_version
 }
 
 impl Uplink for HttpUplink {
@@ -170,6 +184,7 @@ impl Uplink for HttpUplink {
                 message.kind.path()
             ))
             .bearer_auth(&s.token)
+            .header("till-version", self.version.as_str())
             .header("content-type", "application/json")
             // The same id in the till's log and the back office's (Book 3, chapter 7): till-1-sale-1025.
             .header(
@@ -219,6 +234,7 @@ impl HttpUplink {
                 s.server.trim_end_matches('/')
             ))
             .bearer_auth(&s.token)
+            .header("till-version", self.version.as_str())
             .send()
             .await
             .map_err(|e| e.without_url().to_string())?;
@@ -260,6 +276,7 @@ impl HttpUplink {
             .client
             .post(format!("{}{path}", s.server.trim_end_matches('/')))
             .bearer_auth(&s.token)
+            .header("till-version", self.version.as_str())
             .header("content-type", "application/json")
             .body(body)
             .send()
@@ -278,7 +295,8 @@ pub async fn send_heartbeat(
     let (waiting, held, catalogue_cursor, last_z) =
         store.heartbeat_facts().await.map_err(|e| e.to_string())?;
     let beat = Heartbeat {
-        version: crate::VERSION.into(),
+        // The version the requests' header says, from one place (Book 4, chapter 12: the two once disagreed).
+        version: uplink.version.clone(),
         clock: now.to_string(),
         waiting,
         held,

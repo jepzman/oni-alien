@@ -2,7 +2,7 @@
 //! Postgres) and a real till (its SQLite store, its outbox and its HTTP uplink), in one test. The till pulls the
 //! catalogue, sells while the back office is unreachable, sends when it's back, takes a Z reading, and the books and
 //! the reading must agree.
-use back_office::{AppState, app, auth, db};
+use back_office::{AppState, app, auth, db, releases};
 use pos_core::DateTime;
 use pos_sync::drain;
 use pos_till_lib::store::Store;
@@ -120,3 +120,55 @@ async fn a_day_at_the_till_reaches_the_books(pool: PgPool) {
     std::fs::remove_dir_all(dir).ok();
 }
 // ANCHOR_END: day
+
+// ANCHOR: old_till
+/// Book 4, chapter 12: a till older than the back office's minimum keeps its sales until it's updated, and the back
+/// office won't raise the minimum past a till it still hears from.
+#[sqlx::test(
+    migrations = "../back-office/migrations",
+    fixtures(path = "../../back-office/src/fixtures", scripts("staff", "products"))
+)]
+#[ignore = "needs Postgres: set DATABASE_URL and pass --include-ignored"]
+async fn an_old_till_waits_for_its_update(pool: PgPool) {
+    let server = back_office(pool.clone()).await;
+    let token = auth::new_till_token(&pool, "Counter 1").await.unwrap();
+    let dir = std::env::temp_dir().join(format!("old-till-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&format!("sqlite://{}", dir.join("till.db").display()))
+        .await
+        .unwrap();
+    let now = philippine_time(SystemTime::now()).to_string();
+    let v020 = semver::Version::new(0, 2, 0);
+
+    // The back office requires 0.2.0; no till has reported yet, so nothing stops it.
+    releases::set_minimum(&pool, &v020, "test", false)
+        .await
+        .unwrap();
+
+    // A till still on 0.1.0: its sale waits (426 is "retry", not "hold"); its heartbeat still gets through.
+    sync::pull(&store, &uplink(&server, &token)).await.unwrap();
+    store.apply_due_changes(now.parse().unwrap()).await.unwrap();
+    sell(&store, &[0], &now).await;
+    let mut old = uplink(&server, &token).as_version("0.1.0");
+    let round = drain(&mut store.outbox(), &mut old, 1_000, || 0.0).await;
+    assert_eq!((round.delivered, round.retrying, round.held), (0, 1, 0));
+    sync::send_heartbeat(&store, &old, now.parse().unwrap())
+        .await
+        .unwrap();
+
+    // So the back office knows it's there, and won't raise the minimum past it.
+    let refused = releases::set_minimum(&pool, &semver::Version::new(0, 3, 0), "test", false).await;
+    assert!(refused.unwrap_err().detail().contains("Counter 1 (0.1.0)"));
+
+    // Updated, the same till sends the waiting sale.
+    let round = drain(
+        &mut store.outbox(),
+        &mut uplink(&server, &token),
+        2_000,
+        || 0.0,
+    )
+    .await;
+    assert_eq!(round.delivered, 1);
+    std::fs::remove_dir_all(dir).ok();
+}
+// ANCHOR_END: old_till

@@ -21,6 +21,9 @@ pub fn verdict(reply: &Reply) -> Verdict {
             // Not about this message: the server is busy or failing (408, 429, 5xx), or the till's token was
             // revoked or rotated (401, 403), which a person fixes in the settings while the sales wait.
             401 | 403 | 408 | 429 | 500..=599 => Verdict::Retry,
+            // The till is older than the back office accepts (Book 4, chapter 12): nothing wrong with the message,
+            // and once the till is updated it goes through, so it waits rather than going to the review list.
+            426 => Verdict::Retry,
             // About this message: malformed, refused or in conflict (400, 404, 409, 415, 422 and the rest).
             _ => Verdict::Hold,
         },

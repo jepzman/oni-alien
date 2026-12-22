@@ -58,7 +58,7 @@ async fn main() {
                 token: token.into(),
                 send_crash_reports: false,
             };
-            let (mut outbox, mut uplink) = (store.outbox(), HttpUplink::new(settings));
+            let (mut outbox, mut uplink) = (store.outbox(), uplink_for(settings));
             // a fixed jitter, so the output is the same each time
             let round = drain(&mut outbox, &mut uplink, sync::unix_now(), || 0.5).await;
             println!("{round:?}");
@@ -71,7 +71,7 @@ async fn main() {
                 token: token.into(),
                 send_crash_reports: false,
             };
-            let pulled = sync::pull(&store, &HttpUplink::new(settings))
+            let pulled = sync::pull(&store, &uplink_for(settings))
                 .await
                 .expect("the feed");
             println!(
@@ -99,7 +99,7 @@ async fn main() {
                 send_crash_reports: false,
             };
             let now = philippine_time(std::time::SystemTime::now());
-            let status = sync::send_heartbeat(&store, &HttpUplink::new(settings), now)
+            let status = sync::send_heartbeat(&store, &uplink_for(settings), now)
                 .await
                 .expect("sent");
             println!("heartbeat: {status}");
@@ -136,10 +136,9 @@ async fn main() {
                 token: token.into(),
                 send_crash_reports: consent == "yes",
             };
-            let sent =
-                sync::send_crash_reports(std::path::Path::new(dir), &HttpUplink::new(settings))
-                    .await
-                    .expect("sent");
+            let sent = sync::send_crash_reports(std::path::Path::new(dir), &uplink_for(settings))
+                .await
+                .expect("sent");
             println!("sent {sent} crash report(s)");
             return;
         }
@@ -253,3 +252,13 @@ async fn rewrite_journal(db: &str, seq: i64, from: &str, to: &str) {
     println!("journal entry {seq} rewritten, and every hash after it recomputed");
 }
 // ANCHOR_END: rewrite
+
+/// The uplink, as this till's version or, with TILL_AS_VERSION set, as another (Book 4, chapter 12's session plays
+/// an older till that way).
+fn uplink_for(settings: sync::SyncSettings) -> HttpUplink {
+    let uplink = HttpUplink::new(settings);
+    match std::env::var("TILL_AS_VERSION") {
+        Ok(version) => uplink.as_version(&version),
+        Err(_) => uplink,
+    }
+}

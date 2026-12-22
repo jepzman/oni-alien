@@ -33,6 +33,8 @@ pub mod ledger;
 #[cfg(feature = "ssr")]
 pub mod posting;
 #[cfg(feature = "ssr")]
+pub mod releases;
+#[cfg(feature = "ssr")]
 pub mod review;
 #[cfg(feature = "ssr")]
 mod server;
