@@ -594,12 +594,14 @@ fn hardware_info(
 // ANCHOR_END: hardware_info
 
 // ANCHOR: run
+// ANCHOR: entry
 // On Android and iOS, the app's native shell calls this function instead of main (Book 4, chapter 10).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    // ANCHOR_END: entry
     builder
         // ANCHOR: logging
         .plugin(

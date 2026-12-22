@@ -637,6 +637,16 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   (Playwright: web app price form) — the session builds the web app with `cargo leptos build --release` (slow).
   CI: `system` job at the end of back-office.yml (Postgres service, webkit libs, the till's page built); path filter
   adds pos-till, pos-sync, system-tests.
+- **Book 4, ch. 10** (2026-12-22, "Mobile, briefly"). pos-till: `crate-type = ["staticlib","cdylib","rlib"]`,
+  `#[cfg_attr(mobile, tauri::mobile_entry_point)]` on `run`, updater plugin a desktop-only target dependency (its
+  code `#[cfg(desktop)]`), mobile `check_update`/`install_update` with the same types; on Android `HttpUplink` uses
+  `tls_backend_preconfigured(android_tls())` (webpki-roots, ring provider) instead of rustls-platform-verifier (needs
+  JNI init). Local check: flip the cfgs (desktop→any(), mobile/android→all()), clippy, flip back (clippy then complains
+  of non_minimal_cfg: expected). New workflow `mobile.yml` ("Till on Android"): JDK 17, `aarch64-linux-android`,
+  `export NDK_HOME="$ANDROID_NDK_LATEST_HOME"` in the shell (first run failed using `${{ env.… }}`), `tauri android
+  init --ci`, debug and release APKs (`gen/android` not committed), lists the APK's contents. `out/ch10-apk.txt` comes
+  from `rust/book4/ch10/apk-report.sh RUN_ID` (a real run: 50934931336), not a session; artifact downloads are
+  blocked here (blob.core.windows.net). Debug 185 MB, release 20 MB (lib 18 MB). Not run on a device.
 
 ### How a Rust Workshop chapter is built
 

@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Mobile, briefly · One Core, Every Screen</title>
+<meta name="description" content="The Tauri till on an Android tablet: what carries over, what changes, and what a phone can&#x27;t do for a shop.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 4</a> · <a href="index.html">One Core, Every Screen</a></span><span>Part III · Chapter 10</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · Every screen</p>
+  <p class="chno">10</p>
+  <h1>Mobile, briefly</h1>
+  <p class="promise">Tauri 2 builds for Android and iOS as well as desktops, so the till could run on a tablet on the counter. This chapter makes the till build as an Android app. It adds an entry point the app's Java shell calls, and keeps the desktop's self-updater out of the phone, where the app store updates the app. It also changes how HTTPS checks certificates on Android, which otherwise needs Java code. The build runs on a GitHub runner, because this book's machine can't download the Android SDK. It produced a 20 MB release APK on the first attempt. The chapter is honest about what's untested: the APK hasn't run on a device. It also covers what a tablet can't do for a shop that a till with a printer and a cash drawer can.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Make a Tauri app build for Android, and know what Tauri needs from the crate.</li><li>Keep desktop-only plugins and code off mobile with target-specific dependencies and <code>cfg</code>.</li><li>Choose how a mobile app checks TLS certificates.</li><li>Build an APK in CI, and measure what's in it.</li><li>Tell what a mobile till changes for a shop, beyond the code.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li>Book 2's till, especially <a href="../desktop/07-till-hardware.html">chapter 7</a> (hardware), <a href="../desktop/16-registration.html">16</a> (registration) and <a href="../desktop/19-auto-update.html">19</a> (auto-update); <a href="04-outbox.html">chapter 4</a> here (the outbox and its TLS).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>45 minutes, plus a CI run</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch10/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Small shops in the Philippines increasingly sell from a tablet: a stand, a market stall, a café with no room for a counter PC. If the till's rules, its outbox and its sync live in Rust crates, and its screen is a web page, the tablet version should cost little. This chapter finds out how little, and what "little" leaves out.</p>
+
+<h2 class="sec" id="s10-1"><span class="n">10.1</span>What carries over</h2>
+<p>Almost everything. The page is the same Svelte page; <code>pos-core</code>, <code>pos-till-logic</code>, <code>pos-sync</code> and <code>pos-protocol</code> compile for ARM as they do for x86; SQLite is compiled from C by the NDK's compiler; the outbox, the catalogue feed and the heartbeats of Part II work the same. What changes is the edges: how the app starts, which plugins exist, how the network is trusted, and the hardware.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 10.1 · The till on a desktop and on Android</caption>
+<thead><tr><th>Part</th><th>Desktop</th><th>Android</th></tr></thead>
+<tbody>
+<tr><td>Start</td><td><code>main</code> calls <code>run</code></td><td>the app's Java activity loads the till as a shared library and calls <code>run</code></td></tr>
+<tr><td>Updates</td><td>the till's own updater (Book 2, <a href="../desktop/19-auto-update.html">chapter 19</a>)</td><td>the app store; the till's update commands say so</td></tr>
+<tr><td>HTTPS certificates</td><td>the system's, through rustls's platform verifier</td><td>Mozilla's roots, compiled in</td></tr>
+<tr><td>Data</td><td>the app's data folder</td><td>the app's private storage, the same API</td></tr>
+<tr><td>Receipt printer, cash drawer</td><td>USB or serial, ESC/POS (Book 2, <a href="../desktop/07-till-hardware.html">chapter 7</a>)</td><td>Bluetooth or network ESC/POS printers; most tablets have no drawer port</td></tr>
+<tr><td>Scanning</td><td>a USB scanner typing like a keyboard</td><td>the same over Bluetooth, or the camera</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s10-2"><span class="n">10.2</span>What Tauri needs</h2>
+<p>An Android app can't call a Rust <code>main</code>. Its Java shell loads the app's code as a shared library and calls an exported function, so the crate must build a <code>cdylib</code> (and a <code>staticlib</code> for iOS), and <code>run</code> must carry Tauri's entry-point attribute, which only exists when building for a mobile target:</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">// On Android and iOS, the app&#x27;s native shell calls this function instead of main (Book 4, chapter 10).</span>
+<span class="m">#[cfg_attr(mobile, tauri::mobile_entry_point)]</span>
+<span class="k">pub</span> <span class="k">fn</span> run() {
+    <span class="k">let</span> builder = tauri::Builder::default();
+    <span class="m">#[cfg(desktop)]</span>
+    <span class="k">let</span> builder = builder.plugin(tauri_plugin_updater::Builder::new().build());</code></pre>
+<p>The updater plugin declares no support for Android or iOS, and shouldn't be there anyway: on a phone, the store installs updates. So it becomes a dependency for desktop targets only, and the code that uses it is compiled only where it exists, with the <code>desktop</code> and <code>mobile</code> <code>cfg</code>s that <code>tauri-build</code> sets. The page still calls <code>check_update</code> and <code>install_update</code>, so on mobile those commands exist with the same types and answer honestly:</p>
+<p class="code-title"><span>crates/pos-till/Cargo.toml</span><span>from the repository</span></p>
+<pre><code># Book 4, chapter 10. The updater is for desktops: on Android and iOS the app store updates the till.
+[target.&#x27;cfg(not(any(target_os = &quot;android&quot;, target_os = &quot;ios&quot;)))&#x27;.dependencies]
+tauri-plugin-updater = &quot;2&quot;
+
+# On Android, HTTPS checks servers against Mozilla&#x27;s root certificates: the platform&#x27;s own verifier would need
+# Java code and a JNI call at start.
+[target.&#x27;cfg(target_os = &quot;android&quot;)&#x27;.dependencies]
+webpki-roots = &quot;1&quot;</code></pre>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// On Android and iOS the app store updates the till, so the page&#x27;s update commands answer for it (Book 4,</span>
+<span class="c">/// chapter 10). Same names and types as the desktop&#x27;s, so the page needs no change.</span>
+<span class="m">#[cfg(mobile)]</span>
+<span class="m">#[tauri::command]</span>
+async <span class="k">fn</span> check_update(app: AppHandle) -&gt; Result&lt;UpdateInfo, CommandError&gt; {
+    <span class="k">Ok</span>(UpdateInfo {
+        current: app.package_info().version.to_string(),
+        available: <span class="k">None</span>,
+        notes: <span class="k">None</span>,
+        can_install_now: <span class="k">false</span>,
+        reason: <span class="s">&quot;updates come from the app store&quot;</span>.into(),
+    })
+}
+
+<span class="m">#[cfg(mobile)]</span>
+<span class="m">#[tauri::command]</span>
+async <span class="k">fn</span> install_update() -&gt; Result&lt;(), CommandError&gt; {
+    <span class="k">Err</span>(CommandError {
+        kind: ErrorKind::Update,
+        message: <span class="s">&quot;updates come from the app store&quot;</span>.into(),
+    })
+}</code></pre>
+<p>Building that code without an Android toolchain is the next problem. <code>cfg(mobile)</code> code is invisible to a desktop build: a typo in it compiles fine here and fails in CI half an hour later. The check used for this chapter flipped the <code>cfg</code>s for one build (<code>desktop</code> off, <code>mobile</code> and <code>android</code> on), let the desktop compiler type-check the mobile paths, and flipped them back. That found a deprecated rustls call before CI did. Only the entry point itself can't be checked that way, since its macro exists only for mobile targets.</p>
+
+<h2 class="sec" id="s10-3"><span class="n">10.3</span>Trusting the network</h2>
+<p><a href="04-outbox.html">Chapter 4</a>'s HTTP uplink uses reqwest with rustls, which by default asks the operating system which certificate authorities to trust. On Android that verifier (<code>rustls-platform-verifier</code>) works through the system's Java APIs: the app must ship a small Java component and call an initialisation function through JNI before its first HTTPS request, or that request fails. That's possible, and the right choice for an app whose users install their own certificates. A till that talks to one back office can do something simpler: trust Mozilla's list of root certificates, compiled into the app, on Android only:</p>
+<p class="code-title"><span>crates/pos-till/src/sync.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// On Android: TLS with Mozilla&#x27;s root certificates, compiled in (Book 4, chapter 10). reqwest&#x27;s default asks the</span>
+<span class="c">/// platform, which on Android means initialising rustls-platform-verifier through JNI with a Java component.</span>
+<span class="m">#[cfg(target_os = &quot;android&quot;)]</span>
+<span class="k">fn</span> android_tls() -&gt; rustls::ClientConfig {
+    <span class="k">let</span> roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    <span class="m">#[expect(deprecated, reason = &quot;ring, as everywhere in the till (chapter 4)&quot;)]</span>
+    <span class="k">let</span> provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect(<span class="s">&quot;ring supports TLS 1.2 and 1.3&quot;</span>)
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}</code></pre>
+<p>The cost is that the list ages with the app: a root certificate added after the build isn't trusted until the next release, which the app store's updates take care of.</p>
+
+<h2 class="sec" id="s10-4"><span class="n">10.4</span>Building it where the SDK is</h2>
+<p>The Android SDK and NDK come from Google's download servers, which this book's build machine can't reach. GitHub's Ubuntu runners have both installed, so the APK is built there, in a workflow of its own. Tauri's command line generates the Android project (<code>tauri android init</code>, into <code>gen/android</code>, which isn't committed), compiles the till for 64-bit ARM, and runs Gradle:</p>
+<p class="code-title"><span>.github/workflows/mobile.yml</span><span>from the repository</span></p>
+<pre><code>android:
+  runs-on: ubuntu-24.04
+  steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: 17
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-linux-android
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: rust
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: rust/crates/pos-till/ui/package-lock.json
+    - name: Generate the Android project, and build a debug APK
+      working-directory: rust/crates/pos-till
+      run: |
+        # The runner&#x27;s own variable: the `env` context only holds what a workflow sets, so it&#x27;s read in the shell.
+        export NDK_HOME=&quot;$ANDROID_NDK_LATEST_HOME&quot;
+        (cd ui &amp;&amp; npm ci)
+        ui/node_modules/.bin/tauri android init --ci
+        ui/node_modules/.bin/tauri android build --debug --apk --target aarch64 --ci
+        # The release build too: what a shop would install, unsigned here (a store build needs the shop&#x27;s key).
+        ui/node_modules/.bin/tauri android build --apk --target aarch64 --ci
+    - name: What&#x27;s in the APK
+      run: |
+        for apk in $(find rust/crates/pos-till/gen/android -name &#x27;*.apk&#x27; | sort); do
+          echo &quot;== apk: $(basename &quot;$apk&quot;), $(du -m &quot;$apk&quot; | cut -f1) MB&quot;
+          unzip -l &quot;$apk&quot; | awk &#x27;$4 ~ /^(lib|assets)\// &amp;&amp; $1 &gt; 100000 {printf &quot;== %6.1f MB  %s\n&quot;, $1 / 1048576, $4}&#x27;
+        done
+    - name: Keep the APK with the run
+      uses: actions/upload-artifact@v4
+      with:
+        name: till-android
+        path: rust/crates/pos-till/gen/android/app/build/outputs/apk/**/*.apk
+        if-no-files-found: error</code></pre>
+<p>Its first run failed in a second: "Android NDK invalid". The runner has the NDK's path in an environment variable, and the workflow passed <code>${{ env.ANDROID_NDK_LATEST_HOME }}</code>, which was empty: the <code>env</code> context only holds variables the workflow itself sets, not the machine's. Reading it in the shell fixed it, and the second run built an APK. A step lists what's in it, and a script turns a run's log into the report below (it's one real run, not a replayed session, since this machine can't build it):</p>
+<pre class="output"><code>job: success, 8 min 6 s
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 22.04s
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 24.24s
+Finished `release` profile [optimized] target(s) in 2m 59s
+Finished `release` profile [optimized] target(s) in 0.81s
+apk: app-universal-debug.apk, 185 MB
+ 178.0 MB  lib/arm64-v8a/libpos_till_lib.so
+apk: app-universal-release-unsigned.apk, 20 MB
+  18.0 MB  lib/arm64-v8a/libpos_till_lib.so</code></pre>
+<p>The debug APK is 185 MB, nearly all of it the till's library with its debugging information; the release APK is 20 MB, of which the till's compiled Rust is 18 MB. For comparison, the Linux <code>.deb</code> from Book 2's <a href="../desktop/18-installers.html">chapter 18</a> is 4.65 MiB, using the system's web view, as Android does too. Where those 18 MB go, and how much of it a release build can lose, is <a href="index.html#ch11">chapter 11</a>'s subject.</p>
+
+<h2 class="sec" id="s10-5"><span class="n">10.5</span>What isn't done, and what a tablet can't do</h2>
+<p>An APK that builds isn't a till that works. Before a shop could use it, someone has to run it, on a device or an emulator. The list of what that run should check is short and concrete: the page fits and is usable with a finger at tablet sizes; the database opens in the app's storage; a sale reaches a back office over HTTPS (section 10.3's roots); the outbox keeps sending when the app is in the background, which Android limits; and a receipt prints on a Bluetooth printer. None of that is verified here.</p>
+<p>And some of it is about the shop, not the code. A POS that issues invoices must be registered with the BIR, machine by machine (Book 2, <a href="../desktop/16-registration.html">chapter 16</a>), and a tablet is a machine like any other: whether and how a tablet POS app is registered is a question for the CPA, along with the rest of chapter 16's. Most tablets can't open a cash drawer, so the shop needs a printer that can. A phone that also takes calls and messages is a poor till: it gets interrupted, and it's easy to lose. A dedicated tablet, locked to the till app, is what shops use.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">A till whose rules live in Rust crates and whose screen is a web page moves to a tablet at its edges: an entry point and crate types for the platform, desktop-only plugins kept off it with target-specific dependencies and <code>cfg</code>, a deliberate choice of how to trust the network; then build it where the toolchain is, measure it, and list plainly what hasn't been tried on a device.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 10 · The till on Android</p>
+<p><strong>You'll</strong> make the till build as an Android app. <strong>Time:</strong> about 45 minutes, plus a CI run. The finished code is <code>rust/book4/ch10/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add the crate types</strong> and the mobile entry point to the till.</li>
+  <li><strong>Move the updater</strong> to a desktop-only dependency, gate its code, and write the mobile update commands.</li>
+  <li><strong>Add the Android TLS configuration</strong>, and flip the <code>cfg</code>s once to type-check the mobile code on your machine.</li>
+  <li><strong>Add the workflow</strong>, push, and read the APK report. If you have the Android SDK, run <code>tauri android dev</code> on an emulator instead.</li>
+  <li><strong>Write your device checklist</strong> from section 10.5, and try as much of it as you can.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add Tauri's barcode scanner plugin on mobile only, so the camera can scan. (2) Make the page's layout work at 800 × 1280 in portrait. (3) Sign the release APK in CI with a key from the repository's secrets, as Book 2's <a href="../desktop/17-icons-and-signing.html">chapter 17</a> signs the desktop builds.</p>
+
+<h2 class="sec" id="s10-6"><span class="n">10.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 10.2 · Common mistakes taking a desktop app to mobile</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Desktop plugins as ordinary dependencies</td><td>a mobile build that fails, or carries dead code</td><td>target-specific dependencies and <code>cfg(desktop)</code></td></tr>
+<tr><td>Removing commands the page calls</td><td>the page breaks on mobile</td><td>mobile versions with the same types</td></tr>
+<tr><td>Trusting that <code>cfg(mobile)</code> code compiles</td><td>errors found only in CI, half an hour later</td><td>type-check it locally by flipping the <code>cfg</code>s</td></tr>
+<tr><td>Leaving TLS to the defaults</td><td>HTTPS that fails at run time on Android</td><td>choose: the platform verifier with its Java part, or compiled-in roots</td></tr>
+<tr><td>Machine variables through <code>${{ env.… }}</code></td><td>empty values in a workflow</td><td>read them in the shell</td></tr>
+<tr><td>Calling a built APK done</td><td>surprises on the first tablet</td><td>a device checklist, run before a shop sees it</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum10">
+  <h2 id="sum10">Summary</h2>
+  <ul>
+    <li>The till's crates and page carry over; the edges change: entry point, plugins, network trust, hardware.</li>
+    <li>Tauri needs a <code>cdylib</code>/<code>staticlib</code> crate and a mobile entry point; the updater is desktop-only, with mobile answers to its commands.</li>
+    <li>On Android, HTTPS trusts Mozilla's roots compiled in, rather than the platform verifier, which needs Java code and JNI.</li>
+    <li>A workflow builds the APK on a GitHub runner: 185 MB debug, 20 MB release, of which 18 MB is the till's Rust.</li>
+    <li>It hasn't run on a device; the checklist, the BIR registration of a tablet and the missing cash drawer are still to deal with.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>APK</dt><dd>An Android app package: the app's code, resources and native libraries in one file.</dd>
+    <dt>NDK</dt><dd>Android's Native Development Kit: the compilers and libraries for code that isn't Java or Kotlin.</dd>
+    <dt>cdylib</dt><dd>A Rust library built as a shared library with a C interface, loadable by another program.</dd>
+    <dt>Mobile entry point</dt><dd>The function an app's native shell calls to start the Rust side, instead of <code>main</code>.</dd>
+    <dt>Target-specific dependency</dt><dd>A dependency in <code>[target.'cfg(…)'.dependencies]</code>, compiled only for matching targets.</dd>
+    <dt>Root certificates</dt><dd>The certificate authorities a TLS client trusts, from the system or compiled in.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the till keep <code>check_update</code> on mobile instead of removing it? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The page calls it, on every platform. Removing it would make the page fail on mobile; a mobile version with the same types lets the page show "updates come from the app store" without any change.</p></details>
+    </li>
+    <li>
+      <p>The first Android build failed with "Android NDK invalid", though the runner has the NDK. Why? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The workflow passed <code>${{ env.ANDROID_NDK_LATEST_HOME }}</code>, and the <code>env</code> context holds only variables the workflow sets, not the runner machine's. The value was empty, so Tauri's tools found no NDK; reading <code>$ANDROID_NDK_LATEST_HOME</code> in the shell works.</p></details>
+    </li>
+    <li>
+      <p>A shop's back office uses a certificate from its own private certificate authority. What breaks on the tablet, and what would you change? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The Android till trusts only Mozilla's roots, so it refuses the back office's certificate and the outbox retries forever. Either add the shop's CA certificate to the till's root store (from its settings), or use the platform verifier with its Java component so the tablet's own trust settings apply.</p></details>
+    </li>
+    <li>
+      <p>A market stall wants the till on a phone. What would you tell the owner before any code? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>That the device issuing invoices is a POS machine to register with the BIR (ask the accountant how, for a phone or tablet app); that a phone used for calls and messages will interrupt sales and is easy to lose, so a dedicated, locked device is better; and that receipts need a Bluetooth printer, and cash a drawer the printer can open.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Tauri's guides: <a href="https://v2.tauri.app/start/prerequisites/#configure-for-mobile-targets">mobile prerequisites</a>, <a href="https://v2.tauri.app/distribute/google-play/">Google Play</a>.</li>
+    <li><a href="https://github.com/rustls/rustls-platform-verifier">rustls-platform-verifier</a>, its Android setup; <a href="https://github.com/rustls/webpki-roots">webpki-roots</a>.</li>
+    <li>GitHub Actions: <a href="https://docs.github.com/en/actions/learn-github-actions/contexts#env-context">the <code>env</code> context</a>, and the <a href="https://github.com/actions/runner-images">runner images</a>' installed software.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="09-testing.html">9 · One test suite for three front ends</a></div>
+  <div><span>Next</span><a href="index.html#ch11">11 · A performance budget across targets</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 4 · One Core, Every Screen</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>
