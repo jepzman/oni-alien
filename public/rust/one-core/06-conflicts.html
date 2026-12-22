@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>When the till and the server disagree · One Core, Every Screen</title>
+<meta name="description" content="Clock skew, a different sale under a used number, gaps in serials: what each side decides, and what waits for a person.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 4</a> · <a href="index.html">One Core, Every Screen</a></span><span>Part II · Chapter 6</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part II · Sync</p>
+  <p class="chno">6</p>
+  <h1>When the till and the server disagree</h1>
+  <p class="promise">Two programs that keep their own records will sometimes disagree. A till restored from yesterday's backup issues an invoice number the back office already has, with different contents. A till's clock runs years ahead. A bug sends a total that doesn't add up, and the back office is left with a hole in the till's numbering. Some of this can be decided by rules, but much of it can't, and the system's job is to notice, keep everything, decide only what's safe to decide, and put the rest in front of a person. This chapter writes down who decides what. The back office keeps every refused document and builds a review list of gaps, future-dated sales and refusals, and a person's decision is recorded on both sides.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Decide, case by case, what a program may settle and what must wait for a person.</li><li>Keep refused data where people will see it, without letting it into the books.</li><li>Find gaps in a numbered series, and know what a gap can mean.</li><li>Treat a client's clock as evidence, not as truth.</li><li>Record a person's decision so the next person can read it.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="04-outbox.html">Chapter 4</a> (held messages); Book 2's <a href="../desktop/13-serial-numbers.html">chapter 13</a> (numbers without gaps) and Book 3's <a href="../web/15-posting.html">chapter 15</a> (the 409 for a different invoice).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>45 minutes: a review list</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch06/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Distributed systems texts talk about conflict resolution as if it were an algorithm: last writer wins, merge the two, pick the higher version. For a shop's sales, almost none of that applies. An invoice is a legal document the customer already holds. Neither program may change it, renumber it or drop it to make the records agree. What the programs can do is refuse what they can't accept, keep it anyway, and make sure a person finds out.</p>
+
+<h2 class="sec" id="s6-1"><span class="n">6.1</span>Who decides what</h2>
+<p>The rules so far, and the ones this chapter adds, fit in one table. Read the last column first: it's the one that decides how much code each case needs.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 6.1 · Disagreements between a till and the back office</caption>
+<thead><tr><th>Case</th><th>Noticed by</th><th>Decided by</th><th>Chapter</th></tr></thead>
+<tbody>
+<tr><td>The same sale sent twice</td><td>back office (same till, number and contents)</td><td>the program: 200, posted once</td><td>Book 3, 15</td></tr>
+<tr><td>A total that doesn't add up</td><td>back office, by working the sale out again</td><td>the program refuses (422); a person fixes the cause</td><td>Book 3, 15</td></tr>
+<tr><td>A different sale under a used number</td><td>back office (same till and number, other contents)</td><td>the program refuses (409); <strong>a person</strong> decides what happened</td><td>Book 3, 15; here</td></tr>
+<tr><td>A price changed while a sale was open</td><td>the till</td><td>the program: the line keeps the price it was rung up at</td><td><a href="05-catalogue-sync.html">5</a></td></tr>
+<tr><td>A missing number in what was received</td><td>back office, comparing numbers</td><td><strong>a person</strong>: it's a held sale, an unsent one or a lost one</td><td>here</td></tr>
+<tr><td>A sale dated in the future</td><td>back office, against its own clock</td><td>the program accepts it; <strong>a person</strong> fixes the till's clock</td><td>here</td></tr>
+</tbody>
+</table>
+</div>
+<p>The 409 deserves its sentence. When the back office gets invoice 1026 from a till that already sent a different 1026, it can't tell which is "right": both may be real sales with real receipts. A rule that kept the first, or the second, would put a sale out of the books silently. So it refuses the second, which keeps the books consistent, and this chapter makes sure the refusal doesn't stay in a till's outbox where nobody looks.</p>
+<div class="box box-warn">
+<p class="label">To verify</p>
+<p>What a shop must do when a POS issues an invoice number twice, or when the back office is missing one (report it to the BIR, cancel one of the invoices, how to record both sales) is a compliance question this book doesn't answer. It's question 19 for the CPA in <code>docs/pos-reference.md</code>. The system's part is to make sure it's noticed, and to keep both documents.</p>
+</div>
+
+<h2 class="sec" id="s6-2"><span class="n">6.2</span>Keeping what was refused</h2>
+<p><a href="04-outbox.html">Chapter 4</a>'s till holds a refused message in its outbox, which is safe but local. Someone at the back office, where the books are kept, should see it too. So the back office keeps every document it refuses for what it says (409 and 422; a 401 is about the till's token, not the document), in a table of its own, never in the books:</p>
+<p class="code-title"><span>crates/back-office/migrations/0012_review.sql</span><span>from the repository</span></p>
+<pre><code>CREATE TABLE refused_documents (
+    id          BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    till        TEXT        NOT NULL,
+    kind        TEXT        NOT NULL CHECK (kind IN (&#x27;sale&#x27;, &#x27;refund&#x27;)),
+    number      BIGINT      NOT NULL,
+    body        TEXT        NOT NULL,      -- the document as received
+    status      INTEGER     NOT NULL,      -- 409, 422 …
+    problem     TEXT        NOT NULL,      -- the answer&#x27;s detail
+    received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at TIMESTAMPTZ,
+    resolved_by TEXT,
+    note        TEXT
+);</code></pre>
+<p>The refusal is recorded after the posting's transaction has rolled back, in a task of its own, so the till gets its answer at once and a failure to record it can't change that answer:</p>
+<p class="code-title"><span>crates/back-office/src/server.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A till&#x27;s document the back office refused because of what it says (409, 422): kept for the review list as</span>
+<span class="c">/// well (Book 4, chapter 6). In the background, so the till gets its answer at once; a failure to keep it is logged.</span>
+<span class="k">fn</span> refused(
+    state: &amp;AppState,
+    till: &amp;str,
+    kind: &amp;&#x27;<span class="k">static</span> str,
+    number: u64,
+    body: &amp;str,
+    failure: db::Failure,
+) -&gt; ApiError {
+    <span class="k">let</span> error = ApiError::from(failure);
+    <span class="k">let</span> status = error.status().as_u16();
+    <span class="k">if</span> <span class="m">matches!</span>(status, 409 | 422) {
+        <span class="k">let</span> (pool, till, body, problem) = (
+            state.pool.clone(),
+            till.to_string(),
+            body.to_string(),
+            error.detail(),
+        );
+        tokio::spawn(async <span class="k">move</span> {
+            <span class="k">if</span> <span class="k">let</span> <span class="k">Err</span>(e) =
+                review::record_refusal(&amp;pool, &amp;till, kind, number, &amp;body, status, &amp;problem).await
+            {
+                tracing::<span class="m">error!</span>(
+                    ?e,
+                    till,
+                    kind,
+                    number,
+                    <span class="s">&quot;a refused document wasn&#x27;t kept for review&quot;</span>
+                );
+            }
+        });
+    }
+    error
+}</code></pre>
+<p>This is <span class="term">quarantine</span>: data that can't go where it belongs is kept apart, intact, with why it was refused, until a person decides. Deleting it would be easier, and would lose a real sale.</p>
+
+<h2 class="sec" id="s6-3"><span class="n">6.3</span>Gaps and clocks</h2>
+<p>A till numbers its invoices without gaps (Book 2, <a href="../desktop/13-serial-numbers.html">chapter 13</a>), so a gap in what the back office received has a meaning: a sale still in the till's outbox, held there, or lost with the till's disk. Finding gaps is a pure function, in <code>pos-sync</code> beside the other sync rules:</p>
+<p class="code-title"><span>crates/pos-sync/src/review.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The numbers missing between the lowest and the highest of `numbers`, as inclusive ranges, lowest first. A till</span>
+<span class="c">/// numbers its invoices without gaps (Book 2, chapter 13), so a gap in what the back office received is a sale that</span>
+<span class="c">/// hasn&#x27;t arrived: still in the till&#x27;s outbox, held there, or lost.</span>
+<span class="k">pub</span> <span class="k">fn</span> gaps(numbers: &amp;[u64]) -&gt; Vec&lt;(u64, u64)&gt; {
+    <span class="k">let</span> <span class="k">mut</span> sorted = numbers.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+        .windows(2)
+        .filter(|pair| pair[1] &gt; pair[0] + 1)
+        .map(|pair| (pair[0] + 1, pair[1] - 1))
+        .collect()
+}</code></pre>
+<p>A gap isn't always a problem; a till that's been offline since noon has one until it reconnects. That's why the review list shows gaps instead of raising alarms, and a person, who knows that Counter 2 had no network this afternoon, reads it.</p>
+<p>Clocks are the other kind of evidence. Each sale carries the till's time, which is the time on the customer's invoice. The back office never refuses a sale for its time: the invoice exists, with that date on it. A sale dated in the past is normal (it waited in an outbox); a sale dated in the future means the till's clock is ahead, which makes its invoices' dates wrong, and someone should fix it. The review list compares each sale's time with the back office's clock, with five minutes' grace:</p>
+<p class="code-title"><span>crates/back-office/src/review.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Every till with something to look at.</span>
+<span class="k">pub</span> async <span class="k">fn</span> review(pool: &amp;PgPool) -&gt; Result&lt;Vec&lt;TillReview&gt;, Failure&gt; {
+    <span class="k">let</span> tills = sqlx::<span class="m">query_scalar!</span>(
+        r#<span class="s">&quot;SELECT till AS &quot;</span><span class="m">till!</span><span class="s">&quot; FROM till_sales
+           UNION SELECT till FROM refused_documents WHERE resolved_at IS NULL
+           ORDER BY 1&quot;</span>#
+    )
+    .fetch_all(pool)
+    .await?;
+    <span class="k">let</span> <span class="k">mut</span> out = Vec::new();
+    <span class="k">for</span> till <span class="k">in</span> tills {
+        <span class="k">let</span> numbers: Vec&lt;u64&gt; =
+            sqlx::<span class="m">query_scalar!</span>(<span class="s">&quot;SELECT invoice_no FROM till_sales WHERE till = $1&quot;</span>, till)
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|n| n <span class="k">as</span> u64)
+                .collect();
+        <span class="k">let</span> ahead = sqlx::<span class="m">query_as!</span>(
+            Ahead,
+            r#<span class="s">&quot;SELECT invoice_no AS invoice, document::jsonb -&gt;&gt; &#x27;at&#x27; AS &quot;</span><span class="m">at!</span><span class="s">&quot; FROM till_sales
+               WHERE till = $1
+                 AND document::jsonb -&gt;&gt; &#x27;at&#x27;
+                     &gt; to_char((now() + interval &#x27;5 minutes&#x27;) AT TIME ZONE &#x27;Asia/Manila&#x27;, &#x27;YYYY-MM-DD HH24:MI&#x27;)
+               ORDER BY invoice_no&quot;</span>#,
+            till
+        )
+        .fetch_all(pool)
+        .await?;
+        <span class="k">let</span> refused = sqlx::<span class="m">query_as!</span>(
+            Refusal,
+            <span class="s">&quot;SELECT id, kind, number, status, problem FROM refused_documents
+             WHERE till = $1 AND resolved_at IS NULL ORDER BY id&quot;</span>,
+            till
+        )
+        .fetch_all(pool)
+        .await?;
+        <span class="k">let</span> gaps = pos_sync::review::gaps(&amp;numbers)
+            .into_iter()
+            .map(|(a, b)| [a, b])
+            .collect();
+        out.push(TillReview {
+            till,
+            gaps,
+            ahead,
+            refused,
+        });
+    }
+    <span class="k">Ok</span>(out
+        .into_iter()
+        .filter(|t| !t.gaps.is_empty() || !t.ahead.is_empty() || !t.refused.is_empty())
+        .collect())
+}
+
+<span class="c">/// A person&#x27;s decision about a refused document: recorded, with their name and a note, and off the list.</span>
+<span class="k">pub</span> async <span class="k">fn</span> resolve(pool: &amp;PgPool, id: i64, note: &amp;str, actor: &amp;str) -&gt; Result&lt;bool, Failure&gt; {
+    <span class="k">let</span> updated = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;UPDATE refused_documents SET resolved_at = now(), resolved_by = $2, note = $3
+         WHERE id = $1 AND resolved_at IS NULL&quot;</span>,
+        id,
+        actor,
+        note
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+    <span class="k">Ok</span>(updated == 1)
+}</code></pre>
+<p>One more decision is in that code: resolving takes a note, and refuses an empty one. "Resolved" by itself tells the next person nothing; "re-rung as 1028" or "posted by hand, reported to the accountant" is the record a shop needs when someone asks about this in a year.</p>
+<p>A database test covers the whole list with sales made by the till's own code: a gap, a sale from 2031, a refusal, and its resolution, which may happen only once:</p>
+<p class="code-title"><span>crates/back-office/tests/review.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[sqlx::test(fixtures(path = &quot;../src/fixtures&quot;, scripts(&quot;staff&quot;, &quot;products&quot;)))]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> the_review_list_shows_gaps_the_future_and_refusals(pool: PgPool) {
+    <span class="k">for</span> (number, at) <span class="k">in</span> [
+        (1_024, <span class="s">&quot;2026-12-15 09:42&quot;</span>),
+        (1_026, <span class="s">&quot;2026-12-15 09:50&quot;</span>),
+        (1_027, <span class="s">&quot;2031-01-01 09:00&quot;</span>),
+    ] {
+        posting::post_sale(&amp;pool, <span class="s">&quot;Counter 1&quot;</span>, sale(number, at))
+            .await
+            .unwrap();
+    }
+    review::record_refusal(
+        &amp;pool,
+        <span class="s">&quot;Counter 1&quot;</span>,
+        <span class="s">&quot;sale&quot;</span>,
+        1_025,
+        <span class="s">&quot;{}&quot;</span>,
+        422,
+        <span class="s">&quot;amount_due: the till charged 1.00&quot;</span>,
+    )
+    .await
+    .unwrap();
+
+    <span class="k">let</span> list = review::review(&amp;pool).await.unwrap();
+    <span class="m">assert_eq!</span>(list.len(), 1);
+    <span class="k">let</span> counter = &amp;list[0];
+    <span class="m">assert_eq!</span>(counter.gaps, [[1_025, 1_025]]);
+    <span class="m">assert_eq!</span>(
+        counter.ahead.iter().map(|a| a.invoice).collect::&lt;Vec&lt;_&gt;&gt;(),
+        [1_027]
+    );
+    <span class="m">assert_eq!</span>(
+        (counter.refused[0].number, counter.refused[0].status),
+        (1_025, 422)
+    );
+
+    <span class="m">assert!</span>(
+        review::resolve(&amp;pool, counter.refused[0].id, <span class="s">&quot;re-rung as 1028&quot;</span>, <span class="s">&quot;ana&quot;</span>)
+            .await
+            .unwrap()
+    );
+    <span class="m">assert!</span>(
+        !review::resolve(&amp;pool, counter.refused[0].id, <span class="s">&quot;again&quot;</span>, <span class="s">&quot;ana&quot;</span>)
+            .await
+            .unwrap(),
+        <span class="s">&quot;only once&quot;</span>
+    );
+    <span class="m">assert!</span>(review::review(&amp;pool).await.unwrap()[0].refused.is_empty());
+}</code></pre>
+<h2 class="sec" id="s6-4"><span class="n">6.4</span>Closing the loop on the till</h2>
+<p>On the till, a held message waits for someone. When the matter is dealt with, it should stop waiting, and still be there, with what was decided:</p>
+<p class="code-title"><span>crates/pos-till/src/store.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A person has dealt with a held message (Book 4, chapter 6): it&#x27;s kept, with their note, and stops waiting</span>
+<span class="c">/// for someone. Refuses a message that isn&#x27;t held: delivered and waiting ones aren&#x27;t anyone&#x27;s to resolve.</span>
+<span class="k">pub</span> async <span class="k">fn</span> resolve_held(&amp;<span class="k">self</span>, number: u64, note: &amp;str) -&gt; Result&lt;bool, sqlx::Error&gt; {
+    <span class="k">let</span> updated = sqlx::query(
+        <span class="s">&quot;UPDATE outbox SET resolved_at = datetime(&#x27;now&#x27;), resolution = ?
+         WHERE number = ? AND held_at IS NOT NULL AND resolved_at IS NULL&quot;</span>,
+    )
+    .bind(note)
+    .bind(number <span class="k">as</span> i64)
+    .execute(&amp;<span class="k">self</span>.pool)
+    .await?;
+    <span class="k">Ok</span>(updated.rows_affected() == 1)
+}</code></pre>
+<p>Resolving doesn't resend anything. If the problem was elsewhere and the same message would now be accepted, retrying is the answer; if the message itself was wrong, sending it again changes nothing, and the till must produce a correct document, which, for an invoice already issued, is a question for the accountant, not for code.</p>
+
+<h2 class="sec" id="s6-5"><span class="n">6.5</span>A bad morning</h2>
+<p>The session acts out a morning that goes wrong. A till sells two sales, and its database is copied ("last night's backup"). It sells a third, invoice 1026, and sends all three. Then its disk is replaced and the backup restored: the till's last invoice is 1025 again. It sells a new 1026, a sale whose clock says 2031, one sale a bug corrupts (1028) and one more, and sends everything. Then the manager reads the review list, resolves the duplicate, and the till records the decision too:</p>
+<pre class="output"><code>$ cp till.db yesterday.db
+$ till till.db sell 1
+sold 0000001026  270.00
+  sale 0000001024  attempts 0  waiting
+  sale 0000001025  attempts 0  waiting
+  sale 0000001026  attempts 0  waiting
+$ till till.db send http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+Round { delivered: 3, retrying: 0, held: 0 }
+  sale 0000001024  attempts 0  delivered (201)
+  sale 0000001025  attempts 0  delivered (201)
+  sale 0000001026  attempts 0  delivered (201)
+$ cp yesterday.db till.db
+$ till till.db sell 1 &quot;2026-12-15 11:05&quot;
+sold 0000001026  270.00
+  sale 0000001024  attempts 0  waiting
+  sale 0000001025  attempts 0  waiting
+  sale 0000001026  attempts 0  waiting
+$ till till.db sell 1 &quot;2031-01-01 09:00&quot;
+sold 0000001027  270.00
+  sale 0000001024  attempts 0  waiting
+  sale 0000001025  attempts 0  waiting
+  sale 0000001026  attempts 0  waiting
+  sale 0000001027  attempts 0  waiting
+$ till till.db send http://127.0.0.1:3000 &quot;$(cat till.token)&quot;
+Round { delivered: 4, retrying: 0, held: 2 }
+  sale 0000001024  attempts 0  delivered (200)
+  sale 0000001025  attempts 0  delivered (200)
+  sale 0000001026  attempts 0  held: 409
+  sale 0000001027  attempts 0  delivered (201)
+  sale 0000001028  attempts 0  held: 422
+  sale 0000001029  attempts 0  delivered (201)
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/review | jq &#x27;.[] | {till, gaps, ahead, refused: [.refused[] | &quot;\(.number) \(.status): \(.problem)&quot;]}&#x27;
+{
+  &quot;till&quot;: &quot;Counter 1&quot;,
+  &quot;gaps&quot;: [
+    [
+      1028,
+      1028
+    ]
+  ],
+  &quot;ahead&quot;: [
+    {
+      &quot;invoice&quot;: 1027,
+      &quot;at&quot;: &quot;2031-01-01 09:00&quot;
+    }
+  ],
+  &quot;refused&quot;: [
+    &quot;1026 409: Counter 1 already sent a different invoice 0000001026&quot;,
+    &quot;1028 422: amount_due: the till charged 1.00, but the lines come to 270.00&quot;
+  ]
+}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/review/$(cat refusal.id)/resolve -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;note&quot;:&quot;till restored from a backup; second 1026 posted by hand and reported to the accountant&quot;}&#x27; -w &#x27;%{http_code}\n&#x27;
+204
+$ till till.db resolve 1026 &quot;same number issued twice after a restore; see the back office&#x27;s review&quot;
+resolved
+  sale 0000001024  attempts 0  delivered (200)
+  sale 0000001025  attempts 0  delivered (200)
+  sale 0000001026  attempts 0  resolved: same number issued twice after a restore; see the back office&#x27;s review
+  sale 0000001027  attempts 0  delivered (201)
+  sale 0000001028  attempts 0  held: 422
+  sale 0000001029  attempts 0  delivered (201)
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/review | jq -c &#x27;.[] | {gaps, refused: [.refused[].number]}&#x27;
+{&quot;gaps&quot;:[[1028,1028]],&quot;refused&quot;:[1028]}</code></pre>
+<p>The restored till resent 1024 and 1025, which it believed unsent: 200, already posted, nothing doubled. The second 1026 was refused with 409 and held; 1027, dated 2031, was accepted and flagged; 1028 was refused and left a gap; 1029 went through. The review list put all of it in one place, with the back office's own reasons. After the manager's note, the duplicate is off the list, and the gap and its refusal stay until someone deals with them.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Let programs decide only what has one right answer (a repeat, a price already rung up); refuse what doesn't, keep it apart with the reason, and show people gaps, clocks and refusals in one list, where a decision needs a note and is kept on both sides.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 6 · A review list</p>
+<p><strong>You'll</strong> make disagreements visible and give them an owner. <strong>Time:</strong> about 45 minutes. The finished code is <code>rust/book4/ch06/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>gaps</code></strong> in <code>pos-sync</code>, with the property that received and missing numbers cover the range.</li>
+  <li><strong>Add <code>refused_documents</code></strong> and record 409s and 422s from the sale and refund endpoints, after the refusal.</li>
+  <li><strong>Write the review list and <code>resolve</code></strong>, with the database test, and the two endpoints for managers.</li>
+  <li><strong>Let the till resolve a held message</strong> with a note.</li>
+  <li><strong>Act out the bad morning</strong> with a backup copy of the till's database.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) A review page in the back office's web app, built like Book 3's <a href="../web/12-forms.html">chapter 12</a> forms. (2) A "held" panel on the till's screen, with the back office's reason and the resolve button. (3) Show both documents side by side for a 409: the one posted and the one refused.</p>
+
+<h2 class="sec" id="s6-6"><span class="n">6.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 6.2 · Common mistakes with disagreements</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Last writer wins, for documents</td><td>a real sale disappears from the books</td><td>refuse, keep, show a person</td></tr>
+<tr><td>Refusing and forgetting</td><td>the refusal lives in one till's outbox, unseen</td><td>keep refused documents where the books are</td></tr>
+<tr><td>Recording the refusal in the refused transaction</td><td>it rolls back with the posting</td><td>a separate write, after the answer</td></tr>
+<tr><td>Rejecting sales for their time</td><td>issued invoices refused; the till retries or holds forever</td><td>accept, flag the clock</td></tr>
+<tr><td>Alarming on every gap</td><td>alarms for every offline till, soon ignored</td><td>a list a person reads with what they know</td></tr>
+<tr><td>Resolving without a note</td><td>nobody can say later what was decided</td><td>a required note, and who wrote it</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum6">
+  <h2 id="sum6">Summary</h2>
+  <ul>
+    <li>A table of disagreements says which a program decides (repeats, prices in the cart) and which wait for a person (a reused number, a gap, a wrong clock).</li>
+    <li>The back office keeps every document it refuses for what it says, outside the books, recorded after the refusal.</li>
+    <li>A pure <code>gaps</code> finds missing invoice numbers; sales dated more than five minutes ahead flag a till's clock; neither changes the books.</li>
+    <li>Resolving needs a note, is recorded on the back office and on the till, and resends nothing.</li>
+    <li>The session's restored till produced a 409, a future sale and a gap, all in one review list; what to do about a reused number is a CPA question.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Conflict</dt><dd>Two records of the same thing that disagree, such as two different invoices under one number.</dd>
+    <dt>Quarantine</dt><dd>Keeping data that can't be accepted apart and intact, with the reason, until someone decides.</dd>
+    <dt>Gap</dt><dd>A number missing from a series that should have none.</dd>
+    <dt>Clock skew</dt><dd>The difference between two machines' clocks.</dd>
+    <dt>Review list</dt><dd>The things a person must look at, gathered in one place, each with what's known about it.</dd>
+    <dt>Resolution</dt><dd>A person's recorded decision about a quarantined item, with who and why.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why doesn't the back office keep the newer of two invoices numbered 1026? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Both can be real sales with receipts in customers' hands; "newer" says nothing about which is valid. Keeping one would drop the other from the books without anyone knowing. Refusing the second keeps the books consistent, and keeping it in quarantine makes sure a person decides.</p></details>
+    </li>
+    <li>
+      <p>Why is the refusal recorded in a separate task, after the answer? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The posting's transaction rolled back when the sale was refused, so anything written in it is gone. A separate write after the refusal survives, and running it in the background means the till's answer doesn't wait for it, nor change if it fails.</p></details>
+    </li>
+    <li>
+      <p>Counter 2 shows a gap from 1310 to 1342 at 3 p.m. Which question do you ask first, and what would each answer mean? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Is Counter 2 online? If not, the sales are in its outbox and will arrive: nothing to do. If it is, look at its outbox: held sales are refused ones (they're in the review list too); waiting ones with errors point to its token or network; if the till doesn't have them at all, they were lost, which is a matter for the accountant and question 19.</p></details>
+    </li>
+    <li>
+      <p>Should the till refuse to sell when its clock is more than a day off from the back office's? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Not by refusing to sell: a till that stops is worse, and it may not have a network to compare with. It could warn the cashier and the back office (chapter 7's heartbeats carry the till's clock), and a manager can fix it. If the shop wants a hard rule, it belongs in the shop's procedure, decided with the accountant, since invoice dates have legal weight.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Pat Helland, <a href="https://queue.acm.org/detail.cfm?id=2884038">Immutability changes everything</a>, on records that are never changed, only added to.</li>
+    <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em>, on conflict resolution and why "last write wins" loses data.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="05-catalogue-sync.html">5 · Pulling the catalogue</a></div>
+  <div><span>Next</span><a href="07-field.html">7 · The tills in the field</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 4 · One Core, Every Screen</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

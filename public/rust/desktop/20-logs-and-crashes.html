@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Logs and crash reports · Rust on the Desktop</title>
+<meta name="description" content="Finding out what happened on a laptop you can&#x27;t see.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 2</a> · <a href="index.html">Rust on the Desktop</a></span><span>Part V · Chapter 20</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part V · Shipping</p>
+  <p class="chno">20</p>
+  <h1>Logs and crash reports</h1>
+  <p class="promise">The shop calls: "the till closed by itself this morning". You can't see their laptop. This chapter makes the till keep a log of what it did, and leave a crash report when it hits a bug, so the answer to "what happened?" is a file the shop can send rather than a guess. Neither contains anything about the customers. And when the till does crash, it stops cleanly and tells the cashier on the next start that every saved sale is safe.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Log to a rotating file in the app's log folder with Tauri's log plugin.</li><li>Decide what to log, and what never to log.</li><li>Replace Rust's panic handling with a hook that writes a crash report.</li><li>Choose between carrying on and stopping after a bug, and explain the choice.</li><li>Show a crash notice once, on the next start.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="19-auto-update.html">Chapter 19</a>. Book 1's <a href="../ground-up/09-errors.html">ch. 9</a> (panics and <code>Result</code>).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes: a till that leaves a trail</dd>
+      <dt>Code</dt><dd><code>rust/book2/ch20/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Every error the till can expect already has a place: a <code>CommandError</code> for the page (<a href="04-commands-and-types.html">Chapter 4</a>), a failed-print event (<a href="07-till-hardware.html">Chapter 7</a>), a refused void (<a href="13-serial-numbers.html">Chapter 13</a>). This chapter is about the two things those don't cover: a record over time, and the errors nobody expected.</p>
+
+<h2 class="sec" id="s20-1"><span class="n">20.1</span>A log file</h2>
+<p>Tauri's log plugin connects the <code>log</code> crate's macros (<code>log::info!</code>, <code>log::warn!</code>, <code>log::error!</code>) to files in the app's log folder, which on Linux is <code>~/.local/share/dev.rustworkshop.till/logs</code>, beside the database. The till writes to standard output and a file called <code>till.log</code>, starts a new file at about 1 MB, and keeps the last ten:</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust">.plugin(
+    tauri_plugin_log::Builder::new()
+        .clear_targets()
+        .targets([
+            Target::new(TargetKind::Stdout),
+            Target::new(TargetKind::LogDir {
+                file_name: <span class="k">Some</span>(<span class="s">&quot;till&quot;</span>.into()),
+            }),
+        ])
+        .level(log::LevelFilter::Info)
+        .max_file_size(1_000_000) <span class="c">// about 1 MB, then a new file</span>
+        .rotation_strategy(RotationStrategy::KeepSome(10))
+        .build(),
+)</code></pre>
+<p>Rotation matters on a till that runs for years: a log that grows without limit eventually fills the disk, and then the database can't save a sale. Here is the log from this chapter's demonstration, with the timestamps shortened:</p>
+<pre class="output"><code>[…][pos_till_lib][INFO] till 0.1.0 started; simulated printer
+[…][pos_till_lib][INFO] invoice 0000001024 issued: 1 line(s), total 150.00
+[…][pos_till_lib::diagnostics][ERROR] crash: TILL_PANIC_AFTER_SALE is set: stopping after invoice 0000001024 at crates/pos-till/src/lib.rs:197:9; report saved to ~/.local/share/dev.rustworkshop.till/logs/crash-2026-12-15-10-40.txt
+[…][pos_till_lib][INFO] till 0.1.0 started; simulated printer</code></pre>
+<p>Each line answers a question someone will ask: which version was running, which printer it used, which invoices were issued, what failed and when. The till logs at start-up, at each sale, void and Z reading, at each failed print, and at each database error.</p>
+
+<h2 class="sec" id="s20-2"><span class="n">20.2</span>What never goes in a log</h2>
+<p>Logs travel. They're attached to emails, pasted into chats, copied to a developer's laptop, kept in backups. Anything in them should be fine to share with the till's developer. A business buyer's name, address and TIN (<a href="12-invoice.html">Chapter 12</a>), or a senior citizen's ID number, are personal data under the Philippines' Data Privacy Act of 2012, and they're in the database for the invoice, not in the log for debugging. So a sale's log line is built by one function, which takes the invoice and chooses what to show:</p>
+<p class="code-title"><span>crates/pos-till/src/diagnostics.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The log line for an issued invoice: its number, size and total. Never the buyer&#x27;s name, address or TIN, nor a</span>
+<span class="c">/// discount holder&#x27;s ID: logs get copied, emailed and pasted into chats, and those are personal data.</span>
+<span class="k">pub</span> <span class="k">fn</span> sale_line(invoice: &amp;Invoice) -&gt; String {
+    <span class="m">format!</span>(
+        <span class="s">&quot;invoice {} issued: {} line(s), total {}&quot;</span>,
+        invoice.number_text(),
+        invoice.draft.lines.len(),
+        invoice.amounts.amount_due
+    )
+}</code></pre>
+<p>The test makes the rule hard to break by accident: a sale to Cafe Uno Inc. with its TIN, logged, with neither appearing in the line.</p>
+<p class="code-title"><span>crates/pos-till/src/diagnostics.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> a_sale_is_logged_without_the_buyers_details() {
+    <span class="k">let</span> <span class="k">mut</span> till = Till::new();
+    <span class="k">for</span> _ <span class="k">in</span> 0..3 {
+        till.add(5).unwrap();
+    }
+    <span class="k">let</span> buyer = BuyerInput {
+        business: <span class="k">true</span>,
+        name: <span class="s">&quot;Cafe Uno Inc.&quot;</span>.into(),
+        address: <span class="s">&quot;88 Ayala Ave., Makati City&quot;</span>.into(),
+        tin: <span class="s">&quot;987-654-321-00000&quot;</span>.into(),
+    };
+    <span class="k">let</span> (invoice, _) = till.checkout(at(10, 5), &amp;buyer, 32).unwrap();
+    <span class="k">let</span> line = sale_line(&amp;invoice);
+    <span class="m">assert_eq!</span>(line, <span class="s">&quot;invoice 0000001024 issued: 1 line(s), total 1,185.00&quot;</span>);
+    <span class="m">assert!</span>(!line.contains(<span class="s">&quot;Cafe Uno&quot;</span>) &amp;&amp; !line.contains(<span class="s">&quot;987&quot;</span>));
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> crash_notices_are_shown_once() {
+    <span class="k">let</span> dir = std::env::temp_dir().join(<span class="m">format!</span>(<span class="s">&quot;till-crashes-{}&quot;</span>, std::process::id()));
+    std::fs::create_dir_all(&amp;dir).unwrap();
+    std::fs::write(dir.join(<span class="s">&quot;crash-2026-12-15-10-40.txt&quot;</span>), <span class="s">&quot;report&quot;</span>).unwrap();
+    <span class="k">let</span> shown = take_crash_notice(&amp;dir).unwrap();
+    <span class="m">assert!</span>(shown.ends_with(<span class="s">&quot;crash-2026-12-15-10-40.txt.seen&quot;</span>));
+    <span class="m">assert_eq!</span>(take_crash_notice(&amp;dir), <span class="k">None</span>); <span class="c">// already shown</span>
+    std::fs::remove_dir_all(&amp;dir).unwrap();
+}</code></pre>
+<pre class="output"><code>$ cargo test -p pos-till diagnostics 2&gt;/dev/null | grep -E &quot;^test |^test result: ok. [1-9]&quot; | sort
+test diagnostics::tests::a_sale_is_logged_without_the_buyers_details ... ok
+test diagnostics::tests::crash_notices_are_shown_once ... ok
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.00s</code></pre>
+<p>The same thinking leaves a void's reason out of the log (a cashier might write "customer Maria changed her mind"): the reason stays in the database, with the void.</p>
+
+<h2 class="sec" id="s20-3"><span class="n">20.3</span>When the till panics</h2>
+<p>A panic is a bug: something the code assumed turned out false. By default Rust prints a message to standard error, which on a shop's laptop nobody sees, and the thread unwinds. In a Tauri app, a panic in a background task may even leave the window running with part of the till broken. For a till that's the worst outcome: a program in a state nobody designed, still issuing invoices.</p>
+<p>So the till installs its own panic hook in <code>setup</code>. It writes a crash report to the log folder, logs it, prints Rust's usual message, and stops the till:</p>
+<p class="code-title"><span>crates/pos-till/src/diagnostics.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A crash report: what a developer needs, in plain text the shop can read before sending it.</span>
+<span class="k">pub</span> <span class="k">fn</span> crash_report(
+    version: &amp;str,
+    at: &amp;str,
+    message: &amp;str,
+    location: &amp;str,
+    backtrace: &amp;str,
+) -&gt; String {
+    <span class="m">format!</span>(
+        &quot;Kape&#x27;t Tinapay Till {version} stopped unexpectedly at {at}.\n\
+         Sales saved before this moment are safe <span class="k">in</span> the till&#x27;s database.\n\n\
+         What went wrong: {message}\n\
+         Where: {location}\n\n\
+         Backtrace (<span class="k">for</span> the developer):\n{backtrace}\n<span class="s">&quot;
+    )
+}
+
+/// Replaces Rust&#x27;s panic handling: write a crash report to `dir`, log it, then stop the till. A till that has hit
+/// a bug doesn&#x27;t carry on in a state nobody planned for; what it saved is safe, and it restarts clean.
+pub fn install_panic_hook(dir: PathBuf, version: String, now: fn() -&gt; String) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let at = now();
+        let message = info
+            .payload()
+            .downcast_ref::&lt;&amp;str&gt;()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::&lt;String&gt;().cloned())
+            .unwrap_or_else(|| &quot;</span>unknown panic<span class="s">&quot;.into());
+        let location = info.location().map_or(&quot;</span>unknown<span class="s">&quot;.into(), |l| l.to_string());
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        let report = crash_report(&amp;version, &amp;at, &amp;message, &amp;location, &amp;backtrace);
+        let file = dir.join(format!(&quot;</span>crash-{}.txt<span class="s">&quot;, at.replace([&#x27; &#x27;, &#x27;:&#x27;], &quot;</span>-<span class="s">&quot;)));
+        let saved = std::fs::create_dir_all(&amp;dir).and_then(|_| std::fs::write(&amp;file, &amp;report));
+        match saved {
+            Ok(()) =&gt; log::error!(
+                &quot;</span>crash: {message} at {location}; report saved to {}<span class="s">&quot;,
+                file.display()
+            ),
+            Err(e) =&gt; log::error!(&quot;</span>crash: {message} at {location}; report NOT saved: {e}&quot;),
+        }
+        default_hook(info); <span class="c">// the usual message on standard error, too</span>
+        std::process::exit(101);
+    }));
+}</code></pre>
+<p>Stopping is safe because of the earlier chapters. A sale is saved in one transaction before the page hears "paid" (<a href="13-serial-numbers.html">Chapter 13</a>), so stopping at any moment leaves either a complete sale or none. On restart the database is consistent, and the journal can be checked (<a href="15-e-journal.html">Chapter 15</a>).</p>
+<p>To see it happen, a debug build stops on purpose after a sale when <code>TILL_PANIC_AFTER_SALE</code> is set. The till was started with it, a cappuccino was sold, the till stopped, and the till was started again:</p>
+<figure class="wide" id="fig20-1">
+  <div class="fig-frame"><img src="img/ch20-crash-notice.png" width="900" height="600" alt="The till after restarting. Today: 1 sale · ₱150.00. A banner reads: The till stopped unexpectedly last time. Sales saved before then are safe. A report for the developer is in, followed by the path of a crash report file, and an OK button." loading="lazy"></div>
+  <figcaption>Figure 20.1 · The restart after the crash. The sale made just before it is counted; the notice shows once and names the report. (The path is a temporary data folder used for the screenshot.)</figcaption>
+</figure>
+<p>The report is plain text, written to be read by the shop before they send it:</p>
+<pre class="output"><code>Kape&#x27;t Tinapay Till 0.1.0 stopped unexpectedly at 2026-12-15 10:40.
+Sales saved before this moment are safe in the till&#x27;s database.
+
+What went wrong: TILL_PANIC_AFTER_SALE is set: stopping after invoice 0000001024
+Where: crates/pos-till/src/lib.rs:197:9
+
+Backtrace (for the developer):
+   0: pos_till_lib::diagnostics::install_panic_hook::{closure#0}</code></pre>
+<p>The notice is shown once: reading it renames the report to <code>.seen</code>, so it isn't announced again, but it stays in the folder for the developer.</p>
+<p class="code-title"><span>crates/pos-till/src/diagnostics.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The newest crash report not yet shown to the cashier, marked as shown (renamed to .seen).</span>
+<span class="k">pub</span> <span class="k">fn</span> take_crash_notice(dir: &amp;Path) -&gt; Option&lt;PathBuf&gt; {
+    <span class="k">let</span> <span class="k">mut</span> reports: Vec&lt;PathBuf&gt; = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(<span class="s">&quot;crash-&quot;</span>) &amp;&amp; n.ends_with(<span class="s">&quot;.txt&quot;</span>))
+        })
+        .collect();
+    reports.sort();
+    <span class="k">let</span> newest = reports.pop()?;
+    <span class="k">let</span> seen = newest.with_extension(<span class="s">&quot;txt.seen&quot;</span>);
+    std::fs::rename(&amp;newest, &amp;seen).ok()?;
+    <span class="k">Some</span>(seen)
+}</code></pre>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Log what happened, never who it happened to. And when the till hits a bug, stop, leave a report, and come back clean: everything worth keeping was saved before the bug.</p>
+</div>
+
+<h2 class="sec" id="s20-4"><span class="n">20.4</span>Getting reports back</h2>
+<p>The till doesn't send anything anywhere on its own. A shop that wants help sends the log folder, which it can read first. Automatic crash reporting services (Sentry is the usual one for Rust and Tauri) upload reports as they happen, which is better for a vendor with many shops. They also send data off the shop's computer, which needs the shop's agreement, a privacy notice, and the same care about personal data as the logs. Book 4's server will be the natural place for that, with consent built into the till's settings.</p>
+
+<div class="box box-build">
+<p class="label">Build step 20 · A till that leaves a trail</p>
+<p><strong>You'll</strong> add logging, the crash hook and the notice. <strong>Time:</strong> about 40 minutes. The finished code is <code>rust/book2/ch20/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add <code>tauri-plugin-log</code> and <code>log</code></strong>, and register the plugin with a log-folder target, a size limit and rotation.</li>
+  <li><strong>Write <code>diagnostics.rs</code></strong>: <code>sale_line</code>, the crash report and hook, and the notice, with the tests.</li>
+  <li><strong>Log the events</strong>: start-up, sales, voids, Z readings, failed prints, database errors.</li>
+  <li><strong>Add <code>crash_notice</code></strong> (declared and granted) and the banner.</li>
+  <li><strong>Crash it on purpose</strong>: a debug build with <code>TILL_PANIC_AFTER_SALE=1</code>, a sale, a restart. Read the log and the report.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) An "Export diagnostics" button that zips the log folder (without the database). (2) Log the page's JavaScript errors too, with the log plugin's JavaScript side. (3) Count crashes in the log and warn when there have been three in a day.</p>
+
+<h2 class="sec" id="s20-5"><span class="n">20.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 20.1 · Common mistakes with logs and crashes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Logging whole objects with <code>{:?}</code></td><td>names, TINs and ID numbers end up in shared files</td><td>a function per log line that picks safe fields</td></tr>
+<tr><td>No rotation</td><td>the disk fills; then sales can't be saved</td><td>a size limit and a number of files to keep</td></tr>
+<tr><td>Carrying on after a panic</td><td>a half-broken till keeps issuing invoices</td><td>report and stop; restart clean</td></tr>
+<tr><td>Crash reports only on standard error</td><td>nobody sees them on a shop's laptop</td><td>a file, and a notice on the next start</td></tr>
+<tr><td>Uploading reports without asking</td><td>personal data leaves the shop without consent</td><td>the shop sends them, or opts in knowingly</td></tr>
+<tr><td>A crash switch in release builds</td><td>a way to stop every till</td><td><code>cfg!(debug_assertions)</code>, or none at all</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum20">
+  <h2 id="sum20">Summary</h2>
+  <ul>
+    <li>Tauri's log plugin writes <code>log</code> macros to a rotating file in the app's log folder.</li>
+    <li>Log events and identifiers of the till's own records, never customers' personal data; a test enforces it.</li>
+    <li>A panic hook writes a crash report and stops the till; saved sales are safe because of the transactions in earlier chapters.</li>
+    <li>The next start shows the crash once and keeps the report for the developer.</li>
+    <li>Reports leave the shop only when the shop sends them, or agrees to automatic reporting.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Log rotation</dt><dd>Starting a new log file at a size or time limit and deleting the oldest.</dd>
+    <dt>Panic hook</dt><dd>A function Rust calls when a panic happens, before unwinding.</dd>
+    <dt>Crash report</dt><dd>A record of a crash with the message, the location and a backtrace.</dd>
+    <dt>Fail-stop</dt><dd>Stopping when an error is detected, rather than continuing in an unknown state.</dd>
+    <dt>Personal data</dt><dd>Information that identifies a person, such as a name, address or ID number.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is it safe for the till to stop the moment it panics? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Every sale is saved in one transaction before it's confirmed, so stopping leaves either a whole sale or none, and the next start opens a consistent database.</p></details>
+    </li>
+    <li>
+      <p>Why does the log show the invoice number but not the business buyer's TIN? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The invoice number identifies the till's own record, which is in the database with everything else. The TIN is the customer's personal data; logs are shared with people who don't need it.</p></details>
+    </li>
+    <li>
+      <p>The log folder holds ten files of about 1 MB. Roughly how much disk can the logs use, and why does it matter? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>About 10 MB, plus the crash reports. Without a limit the log could fill the disk, and then the database couldn't save sales.</p></details>
+    </li>
+    <li>
+      <p>A vendor wants every crash uploaded automatically. What must be in place first? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>The shop's informed agreement and a privacy notice, reports checked to contain no personal data, and a secure place to receive them.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Tauri 2: the <a href="https://v2.tauri.app/plugin/logging/">logging plugin</a>.</li>
+    <li>The Rust standard library: <a href="https://doc.rust-lang.org/std/panic/fn.set_hook.html"><code>std::panic::set_hook</code></a>.</li>
+    <li>The National Privacy Commission: the <a href="https://privacy.gov.ph/data-privacy-act/">Data Privacy Act of 2012</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="19-auto-update.html">19 · Auto-update</a></div>
+  <div><span>Next</span><a href="21-ci.html">21 · CI builds for three systems</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 2 · Rust on the Desktop</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

@@ -1,0 +1,414 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 12. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part III · Concurrency and maintenance</p>
+  <p class="chno">12</p>
+  <h1>Configuration that matters</h1>
+  <p class="promise">PostgreSQL has about 370 settings, and the defaults are chosen to start on a laptop. A handful of them decide most of how a production database behaves. This chapter picks those, shows how to change them safely, and measures the one that surprises people most: giving a query more memory made one query three times faster and another nearly twice as slow.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Find where a setting's value came from and whether it needs a restart.</li><li>Change settings with <code>ALTER SYSTEM</code>, <code>ALTER ROLE</code> and <code>SET LOCAL</code>, and know which to use.</li><li>Choose starting values for memory, WAL and checkpoint, planner and logging settings.</li><li>Explain <code>work_mem</code> correctly: per sort or hash node, not per connection.</li><li>Know what a managed provider lets you change and what it does not.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch1">Chapter 1</a> (shared buffers, WAL, checkpoints), <a href="#ch5">Chapter 5</a> (plans) and <a href="#ch11">Chapter 11</a>.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>parameter groups and flags in Section 12.7</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 2 August 2027. Tiago is asked to "tune Postgres" before the next on-sale. He opens a blog post with forty settings and starts to copy them. Sasha stops him. "Which one are you fixing?" "All of them." "Then you'll never know which one helped." She makes him write down, for each change, the symptom it answers. By lunch the list has seven items, and three of the original forty are the ones that matter. The rule for the wiki: <em>no setting is changed without a symptom, a measurement before, and a measurement after.</em></p>
+</aside>
+
+<h2 class="sec" id="s12-1"><span class="n">12.1</span>Where settings live</h2>
+<p class="lead">Every setting has a value, a <strong>source</strong> (where it came from) and a <strong>context</strong> (when a change can take effect). <code>pg_settings</code> shows both.</p>
+<p class="code-title"><span>Lab 12a</span><span>lab/ch12a.sql, real output</span></p>
+<pre><code>-- where does each setting come from, and does changing it need a restart?
+SELECT name, setting, unit, context, source
+FROM pg_settings
+WHERE name IN ('max_connections','shared_buffers','work_mem','random_page_cost',
+               'maintenance_work_mem','checkpoint_timeout','max_wal_size','idle_in_transaction_session_timeout')
+ORDER BY context, name;
+
+SELECT context, count(*) FROM pg_settings GROUP BY 1 ORDER BY 2 DESC;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>                name                 | setting | unit |  context   |       source       
+-------------------------------------+---------+------+------------+--------------------
+ max_connections                     | 100     |      | postmaster | configuration file
+ shared_buffers                      | 16384   | 8kB  | postmaster | configuration file
+ checkpoint_timeout                  | 300     | s    | sighup     | default
+ max_wal_size                        | 1024    | MB   | sighup     | configuration file
+ idle_in_transaction_session_timeout | 0       | ms   | user       | default
+ maintenance_work_mem                | 65536   | kB   | user       | default
+ random_page_cost                    | 4       |      | user       | default
+ work_mem                            | 4096    | kB   | user       | default
+(8 rows)
+
+      context      | count 
+-------------------+-------
+ user              |   142
+ sighup            |    96
+ postmaster        |    58
+ superuser         |    49
+ internal          |    18
+ superuser-backend |     4
+ backend           |     2
+(7 rows)</code></pre>
+<p>The <code>context</code> column is the one to read before a change:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 12.1 · Setting contexts</caption>
+<thead><tr><th>Context</th><th>Takes effect</th><th>Examples</th></tr></thead>
+<tbody>
+<tr><td><code>postmaster</code></td><td>only on a <strong>restart</strong></td><td><code>shared_buffers</code>, <code>max_connections</code>, <code>wal_level</code></td></tr>
+<tr><td><code>sighup</code></td><td>on a <strong>reload</strong> (<code>pg_reload_conf()</code>), no downtime</td><td><code>checkpoint_timeout</code>, <code>max_wal_size</code>, <code>log_*</code></td></tr>
+<tr><td><code>superuser</code> / <code>user</code></td><td>per session, with <code>SET</code>, or as a default for a role or database</td><td><code>work_mem</code>, <code>random_page_cost</code>, <code>statement_timeout</code></td></tr>
+<tr><td><code>internal</code></td><td>never: fixed at build or initdb time</td><td><code>block_size</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>In the lab 58 of the settings need a restart and 96 only a reload, so most tuning does not need downtime, but the ones that matter for memory and connections do. Plan those for a maintenance window. The <em>source</em> column tells you whether a value is the default, from <code>postgresql.conf</code>, from <code>ALTER SYSTEM</code> (the file <code>postgresql.auto.conf</code>), or set for a session, role or database. When two disagree, the narrowest one wins: session, then role-in-database, role, database, then the server files.</p>
+
+<h2 class="sec" id="s12-2"><span class="n">12.2</span>Changing settings safely</h2>
+<p>There are four places to set a value. Choose the narrowest that solves the problem.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 12.2 · Ways to change a setting</caption>
+<thead><tr><th>Tool</th><th>Scope</th><th>Use it for</th></tr></thead>
+<tbody>
+<tr><td><code>SET LOCAL x = …</code> in a transaction</td><td>one transaction</td><td>a one-off heavy report or migration step; safe with poolers (<a href="#ch11">Chapter 11</a>)</td></tr>
+<tr><td><code>ALTER ROLE r SET x = …</code> or <code>ALTER DATABASE</code></td><td>every new session of that role or database</td><td>different limits for the web app, the reporting user and the migration user</td></tr>
+<tr><td><code>ALTER SYSTEM SET x = …</code></td><td>the whole server, saved in <code>postgresql.auto.conf</code></td><td>server-wide values on a self-managed server</td></tr>
+<tr><td>Edit <code>postgresql.conf</code></td><td>the whole server</td><td>the same, when your configuration management owns the file</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 12b · A reload that works and a reload that doesn't</p>
+<p><strong>You'll</strong> change one reloadable and one restart-only setting, see how the server reports each, and then set per-role defaults. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the script resets what it changed and drops the role.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15 (<code>lab/ch12b.sql</code> and <code>lab/ch12b.sh</code>).</p>
+</div>
+<pre><code>\pset pager off
+-- reloadable setting: ALTER SYSTEM + reload
+ALTER SYSTEM SET checkpoint_timeout = '15min';
+SELECT pg_reload_conf();
+SELECT pg_sleep(0.5);
+SELECT name, setting, unit, pending_restart FROM pg_settings WHERE name='checkpoint_timeout';
+
+-- restart-only setting: written, but not applied
+ALTER SYSTEM SET shared_buffers = '256MB';
+SELECT pg_reload_conf();
+SELECT pg_sleep(0.5);
+SELECT name, setting, unit, pending_restart FROM pg_settings WHERE name='shared_buffers';
+
+-- where did it come from?
+SELECT name, setting, applied, error FROM pg_file_settings WHERE name IN ('shared_buffers','checkpoint_timeout') ORDER BY seqno;
+
+-- undo
+ALTER SYSTEM RESET checkpoint_timeout;
+ALTER SYSTEM RESET shared_buffers;
+SELECT pg_reload_conf();
+
+-- per-role setting
+CREATE ROLE reporting_ro LOGIN;
+ALTER ROLE reporting_ro SET work_mem = '128MB';
+ALTER ROLE reporting_ro SET statement_timeout = '60s';
+ALTER ROLE reporting_ro IN DATABASE stagedoor SET idle_in_transaction_session_timeout = '30s';
+SELECT coalesce(r.rolname,'(all roles)') AS role, coalesce(d.datname,'(all dbs)') AS db, s.setconfig
+FROM pg_db_role_setting s LEFT JOIN pg_roles r ON r.oid=s.setrole LEFT JOIN pg_database d ON d.oid=s.setdatabase;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>Pager usage is off.
+ALTER SYSTEM
+ pg_reload_conf 
+----------------
+ t
+(1 row)
+
+ pg_sleep 
+----------
+ 
+(1 row)
+
+        name        | setting | unit | pending_restart 
+--------------------+---------+------+-----------------
+ checkpoint_timeout | 900     | s    | f
+(1 row)
+
+ALTER SYSTEM
+ pg_reload_conf 
+----------------
+ t
+(1 row)
+
+ pg_sleep 
+----------
+ 
+(1 row)
+
+      name      | setting | unit | pending_restart 
+----------------+---------+------+-----------------
+ shared_buffers | 16384   | 8kB  | t
+(1 row)
+
+        name        | setting | applied |            error             
+--------------------+---------+---------+------------------------------
+ shared_buffers     | 128MB   | f       | 
+ checkpoint_timeout | 15min   | t       | 
+ shared_buffers     | 256MB   | f       | setting could not be applied
+(3 rows)
+
+ALTER SYSTEM
+ALTER SYSTEM
+ pg_reload_conf 
+----------------
+ t
+(1 row)
+
+CREATE ROLE
+ALTER ROLE
+ALTER ROLE
+ALTER ROLE
+     role     |    db     |                 setconfig                 
+--------------+-----------+-------------------------------------------
+ reporting_ro | (all dbs) | {work_mem=128MB,statement_timeout=60s}
+ reporting_ro | stagedoor | {idle_in_transaction_session_timeout=30s}
+(2 rows)
+
+--- as reporting_ro:
+idle_in_transaction_session_timeout = 30000ms
+statement_timeout = 60000ms
+work_mem = 131072kB
+DROP ROLE</code></pre>
+<ol class="steps">
+<li><strong>Reloadable.</strong> After <code>ALTER SYSTEM SET checkpoint_timeout = '15min'</code> and <code>pg_reload_conf()</code>, the setting reads 900 seconds and <code>pending_restart</code> is false: it is live.</li>
+<li><strong>Restart only.</strong> After <code>ALTER SYSTEM SET shared_buffers = '256MB'</code> and a reload, the server still runs 16384 pages (128 MB) and <code>pending_restart</code> is <strong>true</strong>. Nothing has failed; the new value waits for a restart. <code>pg_file_settings</code> shows the line as <code>applied = f</code> with "setting could not be applied". This is the view to check <em>before</em> a restart, because a typo in the file will stop the server from starting, and <code>pg_file_settings.error</code> will tell you in advance.</li>
+<li><strong>Per-role defaults.</strong> <code>reporting_ro</code> gets <code>work_mem = 128MB</code> and a 60-second statement timeout, and a 30-second idle-in-transaction timeout in the <code>stagedoor</code> database. A new session as that role shows all three. The web app's role keeps the 4 MB default. This is how Stagedoor lets reports use more memory without letting 100 web connections do the same.</li>
+</ol>
+
+<h2 class="sec" id="s12-3"><span class="n">12.3</span>Memory: shared_buffers, work_mem and friends</h2>
+<p><strong><code>shared_buffers</code></strong> is the cache PostgreSQL manages itself (<a href="#ch1">Chapter 1</a>). The operating system caches the same files too, so the two layers share the work. A common starting point on a dedicated server is <strong>about 25% of RAM</strong>, then adjust against measurements. More is not automatically better. It needs a restart.</p>
+<p><strong><code>work_mem</code></strong> is the most misunderstood setting. It is the memory <em>one operation inside one query</em> may use before it spills to disk: a sort, a hash join, a hash aggregate. Not per query, not per connection: a query with three sorts and two hashes can use five times <code>work_mem</code>, and a parallel query multiplies it again by the number of workers. Worst case memory is therefore roughly <em>connections × operations per query × work_mem</em>, which is another reason to keep connections few (<a href="#ch11">Chapter 11</a>). Hash operations may use more: <code>hash_mem_multiplier</code> (2.0 by default in 16) scales their allowance.</p>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 12c · What more work_mem actually does</p>
+<p><strong>You'll</strong> run the same two queries over 1,019,157 tickets with <code>work_mem</code> at 4 MB and at 256 MB, and read the plans. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the settings are session-only.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15, with parallel query turned off (<code>max_parallel_workers_per_gather = 0</code>) so that the effect of memory is not mixed with the effect of workers. Timings are from one run each, on a shared container, and are only good for the direction and the rough size.</p>
+</div>
+<pre><code>\set QUIET on
+\pset pager off
+SET max_parallel_workers_per_gather = 0;
+SET work_mem = '4MB';
+\echo == work_mem 4MB
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY ON, BUFFERS OFF)
+SELECT order_id, sum(price) FROM tickets GROUP BY order_id ORDER BY 2 DESC LIMIT 5;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY ON, BUFFERS OFF)
+SELECT * FROM tickets ORDER BY price, id;
+SET work_mem = '256MB';
+\echo == work_mem 256MB
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY ON, BUFFERS OFF)
+SELECT order_id, sum(price) FROM tickets GROUP BY order_id ORDER BY 2 DESC LIMIT 5;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY ON, BUFFERS OFF)
+SELECT * FROM tickets ORDER BY price, id;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>== work_mem 4MB
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
+ Limit (actual rows=5 loops=1)
+   -&gt;  Sort (actual rows=5 loops=1)
+         Sort Key: (sum(price)) DESC
+         Sort Method: top-N heapsort  Memory: 25kB
+         -&gt;  GroupAggregate (actual rows=1019157 loops=1)
+               Group Key: order_id
+               -&gt;  Index Scan using tickets_order_id_idx on tickets (actual rows=1019157 loops=1)
+ Planning Time: 0.927 ms
+ Execution Time: 600.863 ms
+(9 rows)
+
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Sort (actual rows=1019157 loops=1)
+   Sort Key: price, id
+   Sort Method: external merge  Disk: 57872kB
+   -&gt;  Seq Scan on tickets (actual rows=1019157 loops=1)
+ Planning Time: 0.098 ms
+ Execution Time: 604.061 ms
+(6 rows)
+
+== work_mem 256MB
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Limit (actual rows=5 loops=1)
+   -&gt;  Sort (actual rows=5 loops=1)
+         Sort Key: (sum(price)) DESC
+         Sort Method: top-N heapsort  Memory: 25kB
+         -&gt;  HashAggregate (actual rows=1019157 loops=1)
+               Group Key: order_id
+               Batches: 1  Memory Usage: 409617kB
+               -&gt;  Seq Scan on tickets (actual rows=1019157 loops=1)
+ Planning Time: 0.111 ms
+ Execution Time: 1142.002 ms
+(10 rows)
+
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Sort (actual rows=1019157 loops=1)
+   Sort Key: price, id
+   Sort Method: quicksort  Memory: 96236kB
+   -&gt;  Seq Scan on tickets (actual rows=1019157 loops=1)
+ Planning Time: 0.114 ms
+ Execution Time: 207.215 ms
+(6 rows)</code></pre>
+<ol class="steps">
+<li><strong>The sort improves.</strong> <code>SELECT * … ORDER BY price, id</code> sorted with <code>external merge  Disk: 57872kB</code> at 4 MB (about 57 MB written to temporary files) and took <strong>604 ms</strong>. With 256 MB it sorted in memory (<code>quicksort  Memory: 96236kB</code>) and took <strong>207 ms</strong>: about three times faster, from one setting.</li>
+<li><strong>The aggregate gets worse.</strong> <code>GROUP BY order_id</code> with a top-5 limit ran at 4 MB as a <code>GroupAggregate</code> fed by an index scan (<strong>601 ms</strong>), because a hash of a million groups would not fit in 4 MB. With 256 MB the planner chose a <code>HashAggregate</code> over a sequential scan, <code>Batches: 1  Memory Usage: 409617kB</code>, and it took <strong>1,142 ms</strong>: nearly twice as slow. The planner's cost estimate said the hash would be cheaper, and in this run on this machine it was not.</li>
+<li><strong>Memory used can exceed work_mem.</strong> That hash used about 400 MB under a 256 MB setting, because hash operations may use <code>work_mem × hash_mem_multiplier</code> (here 512 MB). One query, one node. Multiply by the nodes and workers you expect to run at once.</li>
+</ol>
+<p>So the rule is not "raise <code>work_mem</code> until it's fast". It is: <strong>keep the global value small</strong> (the default 4 MB is fine for a transactional application), <strong>find queries that spill</strong> (<code>Disk:</code> in the plan, or <code>temp_files</code> in <code>pg_stat_database</code>, or <code>log_temp_files</code>), and <strong>raise it per role or per transaction</strong> for those, then <em>measure again</em>, as the second query shows.</p>
+<p>Two more memory settings are safe to remember: <strong><code>maintenance_work_mem</code></strong> (default 64 MB) is used by <code>VACUUM</code>, <code>CREATE INDEX</code> and similar jobs, and a larger value, say 512 MB to 1 GB, makes index builds and vacuums faster; only a few run at once. <strong><code>effective_cache_size</code></strong> allocates no memory: it tells the planner how much cache (shared buffers plus OS cache) to assume, so it can judge whether index scans will be cheap. Half to three quarters of RAM is the usual starting range.</p>
+
+<h2 class="sec" id="s12-4"><span class="n">12.4</span>WAL and checkpoints</h2>
+<p>A <strong>checkpoint</strong> writes all dirty pages to disk so that crash recovery has less log to replay (<a href="#ch1">Chapter 1</a>). Checkpoints are triggered by time (<code>checkpoint_timeout</code>, default 5 minutes) or by WAL volume (<code>max_wal_size</code>, default 1 GB). If WAL fills up before the timeout, the checkpoint is requested early and the I/O arrives in a burst.</p>
+<ul>
+<li><strong>Symptom:</strong> <code>checkpoints are occurring too frequently</code> in the log, or <code>checkpoints_req</code> much larger than <code>checkpoints_timed</code> in <code>pg_stat_bgwriter</code> (in PostgreSQL 17 and later, the <code>pg_stat_checkpointer</code> view).</li>
+<li><strong>Fix:</strong> raise <code>max_wal_size</code> (for example 4 to 16 GB on a write-heavy system) and perhaps <code>checkpoint_timeout</code> to 15 minutes. The cost is a longer crash recovery and more disk for WAL. Keep <code>checkpoint_completion_target</code> at 0.9 so writes spread out.</li>
+<li><strong>Related:</strong> <code>wal_level</code> must be at least <code>replica</code> for backups and replicas (the default), and <code>logical</code> for logical replication (<a href="#ch15">Chapter 15</a>); that one needs a restart.</li>
+</ul>
+<p>Lab 12b above raised <code>checkpoint_timeout</code> live with a reload, so you can change time-based checkpoint behaviour without a restart. I did not run a checkpoint benchmark for this chapter, so the values in Table 12.3 are conventional starting points, not measured recommendations.</p>
+
+<h2 class="sec" id="s12-5"><span class="n">12.5</span>Planner and cost settings</h2>
+<ul>
+<li><strong><code>random_page_cost</code></strong> (default 4) tells the planner that a random page read is four times costlier than a sequential one. That was true of spinning disks. On SSD or cloud block storage 1.1 is the usual value. In <a href="#ch7">Chapter 7</a> a perfectly good index was ignored until this was lowered. It is a <code>user</code> setting, so you can test it with <code>SET</code> before making it permanent. <strong>Note:</strong> the lab server still has the default 4, as the Lab 12a output above shows, because that chapter set it per session.</li>
+<li><strong><code>default_statistics_target</code></strong> (default 100) controls how detailed the column statistics are. Raise it for specific skewed columns with <code>ALTER TABLE … ALTER COLUMN … SET STATISTICS</code> (<a href="#ch5">Chapter 5</a>) rather than globally.</li>
+<li><strong><code>max_parallel_workers_per_gather</code></strong> (default 2) lets one query use more cores. It helps big analytic queries and multiplies memory use; leave it modest on a server that also runs the transactional workload.</li>
+<li><strong><code>jit</code></strong> (on by default in 16) compiles expressions for big queries; for short transactional queries it can cost more than it saves. Many teams turn it off for OLTP and measure before turning it back on.</li>
+</ul>
+
+<h2 class="sec" id="s12-6"><span class="n">12.6</span>Timeouts and logging: the safety net</h2>
+<p>These cost almost nothing and prevent the worst outages, so set them from day one:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 12.3 · A first set of production settings (conventional starting points)</caption>
+<thead><tr><th>Setting</th><th>Starting value</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><code>shared_buffers</code></td><td>about 25% of RAM</td><td>PostgreSQL's own cache; restart needed</td></tr>
+<tr><td><code>effective_cache_size</code></td><td>50% to 75% of RAM</td><td>planner hint only</td></tr>
+<tr><td><code>work_mem</code></td><td>4 to 16 MB global; more per role</td><td>a per-operation limit multiplied by concurrency</td></tr>
+<tr><td><code>maintenance_work_mem</code></td><td>512 MB to 1 GB</td><td>faster vacuums and index builds</td></tr>
+<tr><td><code>max_wal_size</code></td><td>4 to 16 GB (write-heavy)</td><td>fewer forced checkpoints</td></tr>
+<tr><td><code>random_page_cost</code></td><td>1.1 on SSD</td><td>so the planner uses indexes (Chapter 7)</td></tr>
+<tr><td><code>statement_timeout</code></td><td>per role: 5 to 30 s for the web app, longer for reports</td><td>no query runs forever</td></tr>
+<tr><td><code>lock_timeout</code></td><td>2 to 5 s for the app and migrations</td><td>no one waits in a lock queue (<a href="#ch9">Chapter 9</a>)</td></tr>
+<tr><td><code>idle_in_transaction_session_timeout</code></td><td>10 to 60 s</td><td>no forgotten transactions holding back vacuum and locks (Chapters 9, 10)</td></tr>
+<tr><td><code>log_min_duration_statement</code></td><td>250 to 1000 ms</td><td>a slow-query log without the cost of logging everything</td></tr>
+<tr><td><code>log_lock_waits</code></td><td>on</td><td>logs any wait longer than <code>deadlock_timeout</code> (1 s)</td></tr>
+<tr><td><code>log_temp_files</code></td><td>0 or a few MB</td><td>spotting spilling sorts</td></tr>
+<tr><td><code>log_checkpoints</code>, <code>log_autovacuum_min_duration</code></td><td>on; 0 to 1 s</td><td>visibility into background work</td></tr>
+<tr><td><code>pg_stat_statements</code></td><td>in <code>shared_preload_libraries</code></td><td>the one extension everyone should load (<a href="#ch7">Chapter 7</a>); restart needed</td></tr>
+</tbody>
+</table>
+</div>
+<p>Treat Table 12.3 as a first draft to adjust, not a measured result. Where this chapter has numbers, they come from the labs above; the rest are rules of thumb that appear in the PostgreSQL documentation and in common practice.</p>
+
+<h2 class="sec" id="s12-7"><span class="n">12.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>On a managed service you cannot edit <code>postgresql.conf</code>. You change settings through a provider object instead: a <strong>parameter group</strong> on RDS and Aurora, <strong>database flags</strong> on Cloud SQL and AlloyDB, <strong>server parameters</strong> on Azure. Each parameter is marked as dynamic (applied live) or static (needs a reboot), which corresponds to the contexts in Table 12.1. Some are fixed by the provider, and several memory defaults are computed from the instance size, so a value you copied from a blog may mean something different there. You still get per-role and per-database settings with <code>ALTER ROLE</code> and <code>ALTER DATABASE</code>, which need no provider access, so Stagedoor's habit of setting <code>work_mem</code> and timeouts per role works everywhere. Check the provider's list for which extensions you may load and which parameters are editable, because both change between engine versions; the translation table is in <a href="#appB">Appendix B</a>.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: seven changes, each with a symptom</p>
+<p>Tiago's list ends up as: <code>random_page_cost = 1.1</code> (the reports that ignored an index, Chapter 7); <code>idle_in_transaction_session_timeout = 30s</code> and <code>lock_timeout = 3s</code> for the app role (the outages in Chapters 9 and 10); <code>work_mem = 64MB</code> for <code>reporting_ro</code> only (the spilling sort in the weekly report); <code>log_min_duration_statement = 500</code> and <code>log_lock_waits = on</code> (so next time the log tells them); and <code>max_wal_size = 8GB</code> (checkpoints were being forced during on-sales). He leaves <code>work_mem</code> at 4 MB for everyone else. Before and after each change he saves the numbers in the wiki. Two of the seven turn out to have no measurable effect, and he deletes them. Sasha's comment on the page: "That's the correct ratio."</p>
+</aside>
+
+<h2 class="sec" id="s12-8"><span class="n">12.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 12.4 · Configuration mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Copying forty settings from a blog post</td><td>no idea which one helped or hurt</td><td>symptom, measurement, one change, measurement</td></tr>
+<tr><td>A big global <code>work_mem</code></td><td>memory exhaustion under concurrency; some plans get slower (Lab 12c)</td><td>small global value; raise per role or transaction</td></tr>
+<tr><td>Thinking <code>work_mem</code> is per connection</td><td>wrong capacity maths</td><td>it is per sort or hash node, per worker</td></tr>
+<tr><td>Changing a <code>postmaster</code> setting and expecting a reload to apply it</td><td><code>pending_restart</code> stays true and nothing changes</td><td>check <code>pg_settings.context</code> first; schedule the restart</td></tr>
+<tr><td>Restarting without checking <code>pg_file_settings</code></td><td>a typo prevents start-up</td><td>look for <code>error</code> rows before you restart</td></tr>
+<tr><td>No <code>statement_timeout</code> or <code>lock_timeout</code></td><td>one bad query or migration stalls everything</td><td>set per role</td></tr>
+<tr><td>Leaving <code>random_page_cost</code> at 4 on SSD</td><td>indexes ignored</td><td>1.1, tested with <code>SET</code> first</td></tr>
+<tr><td>Tuning without <code>pg_stat_statements</code></td><td>guessing which queries matter</td><td>load it at the start</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum12">
+  <h2 class="sec" id="sum12"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Each setting has a <strong>source</strong> and a <strong>context</strong>. <code>postmaster</code> settings need a restart, <code>sighup</code> ones a reload, and <code>user</code> ones can be set per session, role or database.</li>
+    <li>Use the narrowest tool: <code>SET LOCAL</code>, then <code>ALTER ROLE</code>/<code>ALTER DATABASE</code>, then <code>ALTER SYSTEM</code> or the file. Check <code>pg_settings.pending_restart</code> and <code>pg_file_settings</code> before restarting.</li>
+    <li><strong><code>work_mem</code> is per sort or hash node, not per connection.</strong> In the lab 256 MB made a sort three times faster (604 to 207 ms) and a hash aggregate nearly twice as slow (601 to 1,142 ms); the hash used about 400 MB under a 256 MB setting.</li>
+    <li>Keep the global <code>work_mem</code> small, find spilling queries (<code>Disk:</code>, <code>log_temp_files</code>), and raise it for the role or transaction that needs it, then measure.</li>
+    <li>Raise <code>max_wal_size</code> if checkpoints are forced by WAL volume; set <code>random_page_cost</code> to about 1.1 on SSD; load <code>pg_stat_statements</code>.</li>
+    <li>Set <code>statement_timeout</code>, <code>lock_timeout</code> and <code>idle_in_transaction_session_timeout</code> per role, and log slow statements, lock waits and temporary files.</li>
+    <li>Managed providers expose the same settings through parameter groups or flags, split into dynamic and static; per-role settings work everywhere.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Setting context</dt><dd>When a change to a setting can take effect: restart, reload, or per session.</dd>
+    <dt>pending_restart</dt><dd>A flag in <code>pg_settings</code> showing a changed value that waits for a restart.</dd>
+    <dt>ALTER SYSTEM</dt><dd>A command that writes a server-wide setting to <code>postgresql.auto.conf</code>.</dd>
+    <dt>shared_buffers</dt><dd>PostgreSQL's own page cache; a restart-only setting.</dd>
+    <dt>work_mem</dt><dd>The memory one sort or hash operation may use before spilling to disk.</dd>
+    <dt>hash_mem_multiplier</dt><dd>A factor that lets hash operations use more than <code>work_mem</code>.</dd>
+    <dt>effective_cache_size</dt><dd>A planner hint about how much data is probably cached; allocates nothing.</dd>
+    <dt>max_wal_size</dt><dd>The WAL volume that triggers a checkpoint before the timeout.</dd>
+    <dt>Parameter group</dt><dd>A provider object that holds the settings of a managed database.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>You run <code>ALTER SYSTEM SET max_connections = 300</code> and <code>SELECT pg_reload_conf()</code>. Nothing changes. Why, and how do you confirm it? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p><code>max_connections</code> has context <code>postmaster</code>: it needs a restart. <code>SELECT name, setting, pending_restart FROM pg_settings WHERE name = 'max_connections'</code> shows the old value with <code>pending_restart = t</code>.</p></details>
+    </li>
+    <li>
+      <p>The server has 64 GB of RAM, 200 connections, and <code>work_mem = 1GB</code>. What is the worst case? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>It can be far more than 64 GB: each connection may run several sort or hash nodes of up to 1 GB (hash nodes more), and parallel workers multiply it. Lower the global value and raise it only for specific roles or transactions.</p></details>
+    </li>
+    <li>
+      <p>In Lab 12c a larger <code>work_mem</code> made one query slower. What changed in the plan? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>With room for a big hash table the planner chose <code>HashAggregate</code> over a sequential scan instead of <code>GroupAggregate</code> over an index scan, and in this run that took 1,142 ms instead of 601 ms. Memory changes plans, so measure.</p></details>
+    </li>
+    <li>
+      <p>How do you give the reporting role 128 MB of <code>work_mem</code> without affecting the web app? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p><code>ALTER ROLE reporting_ro SET work_mem = '128MB'</code>. New sessions of that role get it; other roles keep the server default.</p></details>
+    </li>
+    <li>
+      <p>The log says checkpoints happen too frequently, and <code>checkpoints_req</code> is much larger than <code>checkpoints_timed</code>. What do you change and what is the cost? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Raise <code>max_wal_size</code> (and perhaps <code>checkpoint_timeout</code>) so checkpoints are triggered by time, not WAL volume. The cost is more disk for WAL and longer crash recovery.</p></details>
+    </li>
+    <li>
+      <p>Why does a provider's parameter group show some parameters as "static"? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>They correspond to PostgreSQL's <code>postmaster</code> context: the server needs to restart (a reboot, for the managed instance) before the value applies, whereas dynamic ones are applied on a reload.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/runtime-config.html">server configuration</a>, and <a href="https://www.postgresql.org/docs/16/runtime-config-resource.html">resource consumption</a> for <code>work_mem</code> and <code>hash_mem_multiplier</code>.</li>
+    <li>The <code>pg_settings</code> and <code>pg_file_settings</code> views in the system catalogue documentation.</li>
+    <li>Your provider's list of editable parameters for your engine version.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch11">11 · Connections and pooling</a></div>
+  <div><span>Next</span><a href="#ch13">13 · Backups</a></div>
+</nav>

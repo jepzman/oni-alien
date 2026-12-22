@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Money: centavos, rounding and why floats lose pesos · Rust from the Ground Up</title>
+<meta name="description" content="A Money type in centavos, rounding half away from zero, and arithmetic that can&#x27;t silently overflow.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 1</a> · <a href="index.html">Rust from the Ground Up</a></span><span>Part VI · Chapter 21</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part VI · Real rules in types</p>
+  <p class="chno">21</p>
+  <h1>Money: centavos, rounding and why floats lose pesos</h1>
+  <p class="promise">Part VI turns the shop's rules into types, starting with the most basic: an amount of money. This chapter walks through the series' real <code>Money</code> type, the one the invoice, the till and the back office all use: whole centavos behind a private field, arithmetic that refuses to overflow silently, one rounding rule applied in one place, amounts read from text without ever passing through a float, and property tests that check all of it against millions of amounts.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Explain why money needs its own type, not just an <code>i64</code>.</li><li>Design a newtype whose private field protects its rules.</li><li>Choose an overflow policy: panic, or <code>Option</code>.</li><li>Implement one rounding rule and say why it's half away from zero.</li><li>Parse amounts from text exactly, and test the whole type with properties.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="02-values-and-types.html">Chapter 2</a> (why not floats), <a href="10-traits.html">Chapter 10</a> (traits, <code>Display</code>), <a href="14-modules-and-crates.html">Chapter 14</a> (privacy) and <a href="15-testing.html">Chapter 15</a> (property tests).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>25 minutes: the Money type, tested by properties</dd>
+      <dt>Code</dt><dd><code>rust/crates/pos-core/src/money.rs</code>, the series' real core; examples and tests in <code>rust/book1/ch21</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead"><a href="02-values-and-types.html">Chapter 2</a> decided that money is a whole number of centavos in an <code>i64</code>, and every chapter since has passed amounts around as bare <code>i64</code>s, with a little <code>pesos()</code> helper copied from example to example. That was fine for learning. It isn't fine for the till: a bare <code>i64</code> can be a price, a quantity, a barcode or an invoice number, and nothing stops one being added to another.</p>
+
+<h2 class="sec" id="s21-1"><span class="n">21.1</span>A type of its own</h2>
+<p>Here is the core's <code>Money</code>, a newtype (<a href="04-structs-and-enums.html">Chapter 4</a>) around one <code>i64</code> of centavos:</p>
+<p class="code-title"><span>crates/pos-core/src/money.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// An amount of money in centavos (₱1.00 = 100). Negative amounts are allowed (refunds, discounts).</span>
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Money(i64); <span class="c">// private: the only ways in are the constructors below</span>
+
+<span class="k">impl</span> Money {
+    <span class="k">pub</span> <span class="k">const</span> ZERO: Money = Money(0);
+
+    <span class="c">/// From centavos: `Money::centavos(12_350)` is ₱123.50.</span>
+    <span class="k">pub</span> <span class="k">const</span> <span class="k">fn</span> centavos(c: i64) -&gt; Money {
+        Money(c)
+    }
+
+    <span class="c">/// From whole pesos: `Money::pesos(1_000)` is ₱1,000.00.</span>
+    <span class="k">pub</span> <span class="k">const</span> <span class="k">fn</span> pesos(p: i64) -&gt; Money {
+        Money(p * 100)
+    }
+
+    <span class="c">/// The amount in centavos.</span>
+    <span class="k">pub</span> <span class="k">const</span> <span class="k">fn</span> as_centavos(<span class="k">self</span>) -&gt; i64 {
+        <span class="k">self</span>.0
+    }
+}</code></pre>
+<p>Three decisions are packed into a few lines. It derives <code>Copy</code>, because an amount is a small plain value like a number (<a href="05-ownership.html">Chapter 5</a>). It derives <code>Ord</code> and <code>Hash</code>, so amounts can be compared, sorted and used as keys. And its field is <strong>private</strong> (<a href="14-modules-and-crates.html">Chapter 14</a>): code outside the module can't build a <code>Money</code> from a raw number or reach in and change one, except through the named constructors. <code>Money::centavos(15_000)</code> and <code>Money::pesos(150)</code> say what the number means; <code>Money(15_000)</code> wouldn't, and isn't allowed:</p>
+<p class="code-title"><span>book1/ch21/broken/reach_inside.rs</span><span>does not compile (on purpose)</span></p>
+<pre><code class="lang-rust"><span class="k">mod</span> money {
+    <span class="m">#[derive(Debug, Clone, Copy)]</span>
+    <span class="k">pub</span> <span class="k">struct</span> Money(i64);
+
+    <span class="k">impl</span> Money {
+        <span class="k">pub</span> <span class="k">fn</span> pesos(p: i64) -&gt; Money {
+            Money(p * 100)
+        }
+    }
+}
+
+<span class="k">fn</span> main() {
+    <span class="k">let</span> <span class="k">mut</span> price = money::Money::pesos(150);
+    price.0 = 15_049; <span class="c">// &quot;just this once&quot;</span>
+    <span class="m">println!</span>(<span class="s">&quot;{price:?}&quot;</span>);
+}</code></pre>
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+<pre class="output"><code>error[E0616]: field `0` of struct `Money` is private
+  --&gt; broken/reach_inside.rs:14:11
+   |
+14 |     price.0 = 15_049; // &quot;just this once&quot;
+   |           ^ private field
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0616`.</code></pre>
+<p>"Just this once" is how a till ends up a centavo out. With the field private, every change to an amount goes through code in one module, which you can read and test.</p>
+</div>
+<aside class="side"><b>Not <code>u64</code></b>Money is signed: refunds, discounts and the change owed are negative amounts in some calculations. An <code>i64</code> of centavos holds about ±92 quadrillion pesos.</aside>
+
+<h2 class="sec" id="s21-2"><span class="n">21.2</span>Arithmetic that can't go wrong quietly</h2>
+<p>Operator traits (<a href="10-traits.html">Chapter 10</a>) give <code>Money</code> its <code>+</code>, <code>-</code>, <code>+=</code>, unary minus and <code>sum()</code>. Each uses checked arithmetic, because a release build would otherwise wrap around on overflow (<a href="02-values-and-types.html">Chapter 2</a>), turning a huge total into a negative one without a word:</p>
+<p class="code-title"><span>crates/pos-core/src/money.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">impl</span> Add <span class="k">for</span> Money {
+    <span class="k">type</span> Output = Money;
+    <span class="k">fn</span> add(<span class="k">self</span>, rhs: Money) -&gt; Money {
+        Money(<span class="k">self</span>.0.checked_add(rhs.0).expect(<span class="s">&quot;amount out of range&quot;</span>))
+    }
+}</code></pre>
+<p>Notice what <em>isn't</em> implemented: <code>Money + i64</code>. Adding a bare number to an amount is almost always a mistake (is <code>5_000</code> centavos, pesos, or a quantity?), so it doesn't compile:</p>
+<p class="code-title"><span>book1/ch21/broken/add_a_number.rs</span><span>does not compile (on purpose)</span></p>
+<pre><code class="lang-rust"><span class="k">use</span> std::ops::Add;
+
+<span class="m">#[derive(Debug, Clone, Copy)]</span>
+<span class="k">struct</span> Money(i64);
+
+<span class="k">impl</span> Add <span class="k">for</span> Money {
+    <span class="k">type</span> Output = Money;
+    <span class="k">fn</span> add(<span class="k">self</span>, other: Money) -&gt; Money {
+        Money(<span class="k">self</span>.0 + other.0)
+    }
+}
+
+<span class="k">fn</span> main() {
+    <span class="k">let</span> total = Money(38_500);
+    <span class="k">let</span> with_tip = total + 5_000;
+    <span class="m">println!</span>(<span class="s">&quot;{with_tip:?}&quot;</span>);
+}</code></pre>
+<div class="box box-compiler">
+<p class="label">The compiler says</p>
+<pre class="output"><code>error[E0308]: mismatched types
+  --&gt; broken/add_a_number.rs:15:28
+   |
+15 |     let with_tip = total + 5_000;
+   |                    -----   ^^^^^ expected `Money`, found integer
+   |                    |
+   |                    expected because this is `Money`
+   |
+help: try wrapping the expression in `Money`
+   |
+15 |     let with_tip = total + Money(5_000);
+   |                            ++++++     +
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0308`.</code></pre>
+<p>The help suggests wrapping the number in <code>Money</code>. In the real type the field is private, so the fix has to say what the number is: <code>total + Money::pesos(50)</code>.</p>
+</div>
+<p>Multiplication by a quantity and addition of outside data get their own methods, and an explicit policy:</p>
+<p class="code-title"><span>crates/pos-core/src/money.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">impl</span> Money {
+    <span class="c">/// `self × quantity`, for a line of several identical items. Panics rather than wrap on overflow.</span>
+    <span class="k">pub</span> <span class="k">fn</span> times(<span class="k">self</span>, quantity: u32) -&gt; Money {
+        Money(
+            <span class="k">self</span>.0
+                .checked_mul(i64::from(quantity))
+                .expect(<span class="s">&quot;amount out of range&quot;</span>),
+        )
+    }
+
+    <span class="c">/// Addition that reports overflow instead of panicking, for totals built from outside data.</span>
+    <span class="k">pub</span> <span class="k">fn</span> checked_add(<span class="k">self</span>, other: Money) -&gt; Option&lt;Money&gt; {
+        <span class="k">self</span>.0.checked_add(other.0).map(Money)
+    }
+}</code></pre>
+<div class="table-wrap">
+<table>
+<caption>Table 21.1 · An overflow policy</caption>
+<thead><tr><th>Where the numbers come from</th><th>Policy</th><th>Method</th></tr></thead>
+<tbody>
+<tr><td>the program's own arithmetic on real sales</td><td>panic: overflowing ₱92 quadrillion is a bug, not a sale</td><td><code>+</code>, <code>-</code>, <code>times</code>, <code>sum</code></td></tr>
+<tr><td>outside data: an import, a file, another system</td><td>report it: return <code>None</code> and let the caller refuse the data</td><td><code>checked_add</code>, <code>parse</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s21-3"><span class="n">21.3</span>One rounding rule, in one place</h2>
+<p>Whole centavos are exact under addition and subtraction. Division isn't: VAT is 12/112 of a price, a discount is 20/100 of one, and a bill splits three ways. Every such calculation in the core goes through a single method:</p>
+<p class="code-title"><span>crates/pos-core/src/money.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">impl</span> Money {
+    <span class="c">/// `self × numerator ÷ denominator`, rounded to the nearest centavo, halves away from zero.</span>
+    <span class="c">///</span>
+    <span class="c">/// ```</span>
+    <span class="c">/// use pos_core::Money;</span>
+    <span class="c">/// // The VAT inside a VAT-inclusive ₱112.00 is 12/112 of it.</span>
+    <span class="c">/// assert_eq!(Money::pesos(112).mul_ratio(12, 112), Money::pesos(12));</span>
+    <span class="c">/// // ₱0.05 × 1/2 = 2.5 centavos, which rounds up to 3.</span>
+    <span class="c">/// assert_eq!(Money::centavos(5).mul_ratio(1, 2), Money::centavos(3));</span>
+    <span class="c">/// ```</span>
+    <span class="k">pub</span> <span class="k">fn</span> mul_ratio(<span class="k">self</span>, numerator: i64, denominator: i64) -&gt; Money {
+        <span class="m">assert!</span>(denominator &gt; 0, <span class="s">&quot;denominator must be positive&quot;</span>);
+        <span class="k">let</span> product = i128::from(<span class="k">self</span>.0) * i128::from(numerator);
+        <span class="k">let</span> d = i128::from(denominator);
+        <span class="k">let</span> half = d / 2;
+        <span class="k">let</span> rounded = <span class="k">if</span> product &gt;= 0 {
+            (product + half) / d
+        } <span class="k">else</span> {
+            (product - half) / d
+        };
+        Money(i64::try_from(rounded).expect(<span class="s">&quot;amount out of range&quot;</span>))
+    }
+}</code></pre>
+<p>It multiplies first and divides last, so only one rounding happens, and it multiplies in <code>i128</code>, so the intermediate product can't overflow even for very large amounts. Then it rounds to the nearest centavo, and a result exactly halfway (2.5 centavos) goes away from zero: up for positive amounts, down for negative ones, so a refund rounds the same way as the sale it reverses.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 21.2 · Rounding rules for half a centavo</caption>
+<thead><tr><th>Rule</th><th>2.5 → </th><th>3.5 →</th><th>−2.5 →</th><th>Used for</th></tr></thead>
+<tbody>
+<tr><td>half away from zero</td><td>3</td><td>4</td><td>−3</td><td>what people expect at a till; this core</td></tr>
+<tr><td>half to even ("banker's")</td><td>2</td><td>4</td><td>−2</td><td>large statistical sums, where it avoids drift</td></tr>
+<tr><td>truncate (integer division)</td><td>2</td><td>3</td><td>−2</td><td>never for money: always loses towards zero</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: rounding is a business decision</p>
+<p>Half away from zero is this book's choice, and it's the common one at a till. Whether the BIR expects a particular rounding on invoices is one of the questions for the accountant in <code>docs/pos-reference.md</code>. Because every division goes through <code>mul_ratio</code>, changing the rule later is a one-function change, with property tests to confirm it.</p>
+</div>
+
+<h2 class="sec" id="s21-4"><span class="n">21.4</span>Reading amounts without floats</h2>
+<p>Amounts arrive as text: from the price list, the back office, a cashier typing a cash payment. The tempting <code>text.parse::&lt;f64&gt;()</code> and multiplying by 100 brings back every float problem of <a href="02-values-and-types.html">Chapter 2</a>, and <code>19.99 × 100</code> is not exactly 1999 in binary. The core parses the digits directly:</p>
+<p class="code-title"><span>crates/pos-core/src/money.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">impl</span> Money {
+    <span class="c">/// Reads an amount as people type it: `150`, `150.5`, `1,234.50`, `-3.05`. Never goes through a float.</span>
+    <span class="k">pub</span> <span class="k">fn</span> parse(text: &amp;str) -&gt; Result&lt;Money, MoneyParseError&gt; {
+        <span class="k">let</span> text = text.trim();
+        <span class="k">let</span> (negative, digits) = <span class="k">match</span> text.strip_prefix(&#x27;-&#x27;) {
+            <span class="k">Some</span>(rest) =&gt; (<span class="k">true</span>, rest),
+            <span class="k">None</span> =&gt; (<span class="k">false</span>, text),
+        };
+        <span class="k">let</span> digits = digits.replace(&#x27;,&#x27;, <span class="s">&quot;&quot;</span>);
+        <span class="k">let</span> (pesos, cents) = digits.split_once(&#x27;.&#x27;).unwrap_or((&amp;digits, <span class="s">&quot;&quot;</span>));
+        <span class="k">let</span> all_digits = |s: &amp;str| !s.is_empty() &amp;&amp; s.chars().all(|c| c.is_ascii_digit());
+        <span class="k">if</span> !all_digits(pesos) || (!cents.is_empty() &amp;&amp; !all_digits(cents)) {
+            <span class="k">return</span> <span class="k">Err</span>(MoneyParseError::NotANumber(text.to_string()));
+        }
+        <span class="k">if</span> cents.len() &gt; 2 {
+            <span class="k">return</span> <span class="k">Err</span>(MoneyParseError::TooManyDecimals(text.to_string()));
+        }
+        <span class="k">let</span> pesos: i64 = pesos
+            .parse()
+            .map_err(|_| MoneyParseError::TooLarge(text.to_string()))?;
+        <span class="k">let</span> cents: i64 = <span class="m">format!</span>(<span class="s">&quot;{cents:0&lt;2}&quot;</span>).parse().expect(<span class="s">&quot;two digits&quot;</span>);
+        <span class="k">let</span> total = pesos
+            .checked_mul(100)
+            .and_then(|c| c.checked_add(cents))
+            .ok_or_else(|| MoneyParseError::TooLarge(text.to_string()))?;
+        <span class="k">Ok</span>(Money(<span class="k">if</span> negative { -total } <span class="k">else</span> { total }))
+    }
+}</code></pre>
+<p>Pesos and centavos are read as two whole numbers and combined with checked arithmetic. One decimal digit means tens of centavos (<code>150.5</code> is 15,050 centavos), commas are allowed as thousands separators, and anything else is refused with a reason:</p>
+<p class="code-title"><span>book1/ch21/examples/money.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">for</span> typed <span class="k">in</span> [<span class="s">&quot;150&quot;</span>, <span class="s">&quot;150.5&quot;</span>, <span class="s">&quot;1,234.50&quot;</span>, <span class="s">&quot;-3.05&quot;</span>, <span class="s">&quot;19.999&quot;</span>, <span class="s">&quot;₱150&quot;</span>, <span class="s">&quot;&quot;</span>] {
+    <span class="k">match</span> Money::parse(typed) {
+        <span class="k">Ok</span>(amount) =&gt; <span class="m">println!</span>(
+            <span class="s">&quot;{typed:&gt;10} → {amount:&gt;9} ({} centavos)&quot;</span>,
+            amount.as_centavos()
+        ),
+        <span class="k">Err</span>(problem) =&gt; <span class="m">println!</span>(<span class="s">&quot;{typed:&gt;10} → refused: {problem}&quot;</span>),
+    }
+}</code></pre>
+<p>And printing goes the other way, with thousands separators and a width that works (<code>f.pad</code>, <a href="10-traits.html">Chapter 10</a>):</p>
+<p class="code-title"><span>crates/pos-core/src/money.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Shows the amount without a currency sign, with thousands separators: `1,234.50`, `-0.05`.</span>
+<span class="k">impl</span> fmt::Display <span class="k">for</span> Money {
+    <span class="k">fn</span> fmt(&amp;<span class="k">self</span>, f: &amp;<span class="k">mut</span> fmt::Formatter&lt;&#x27;_&gt;) -&gt; fmt::Result {
+        <span class="k">let</span> sign = <span class="k">if</span> <span class="k">self</span>.0 &lt; 0 { <span class="s">&quot;-&quot;</span> } <span class="k">else</span> { <span class="s">&quot;&quot;</span> };
+        <span class="k">let</span> abs = <span class="k">self</span>.0.unsigned_abs();
+        <span class="k">let</span> pesos = (abs / 100).to_string();
+        <span class="k">let</span> <span class="k">mut</span> grouped = String::new();
+        <span class="k">for</span> (i, ch) <span class="k">in</span> pesos.chars().enumerate() {
+            <span class="k">if</span> i &gt; 0 &amp;&amp; (pesos.len() - i) % 3 == 0 {
+                grouped.push(&#x27;,&#x27;);
+            }
+            grouped.push(ch);
+        }
+        <span class="k">let</span> text = <span class="m">format!</span>(<span class="s">&quot;{sign}{grouped}.{:02}&quot;</span>, abs % 100);
+        f.pad(&amp;text)
+    }
+}</code></pre>
+<p class="code-title"><span>book1/ch21/examples/money.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">let</span> coffee = Money::parse(<span class="s">&quot;150&quot;</span>).unwrap();
+<span class="k">let</span> bread = Money::parse(<span class="s">&quot;85&quot;</span>).unwrap();
+<span class="k">let</span> total = coffee.times(2) + bread;
+<span class="k">let</span> paid = Money::pesos(1_000);
+<span class="m">println!</span>(<span class="s">&quot;total {total}, change {}&quot;</span>, paid - total);
+<span class="m">println!</span>(<span class="s">&quot;a third of ₱100.00: {}&quot;</span>, Money::pesos(100).mul_ratio(1, 3));
+<span class="m">println!</span>(<span class="s">&quot;two thirds:         {}&quot;</span>, Money::pesos(100).mul_ratio(2, 3));
+<span class="k">let</span> tenth: Money = (0..10).map(|_| Money::centavos(10)).sum();
+<span class="m">println!</span>(<span class="s">&quot;ten 10-centavo coins: {tenth}&quot;</span>);
+<span class="m">println!</span>(
+    <span class="s">&quot;overflow? {:?}&quot;</span>,
+    Money::centavos(i64::MAX).checked_add(Money::centavos(1))
+);</code></pre>
+<p>Run both parts with <code>cargo run -p b1-ch21 --example money</code>:</p>
+<pre class="output"><code>       150 →    150.00 (15000 centavos)
+     150.5 →    150.50 (15050 centavos)
+  1,234.50 →  1,234.50 (123450 centavos)
+     -3.05 →     -3.05 (-305 centavos)
+    19.999 → refused: &quot;19.999&quot; has more than two decimals
+      ₱150 → refused: &quot;₱150&quot; is not an amount
+           → refused: &quot;&quot; is not an amount
+total 385.00, change 615.00
+a third of ₱100.00: 33.33
+two thirds:         66.67
+ten 10-centavo coins: 1.00
+overflow? None</code></pre>
+<p>A third of ₱100.00 is ₱33.33 and two thirds is ₱66.67: each rounded once, to the nearest centavo. Ten 10-centavo coins are exactly ₱1.00, and an overflow is reported, not wrapped.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Make the right thing the only thing: a private field, named constructors, arithmetic that only accepts <code>Money</code>, one rounding function and one parser. Then a bug in money handling has nowhere to hide but <code>money.rs</code>.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 21 · The Money type, tested by properties</p>
+<p><strong>You'll</strong> read the core's <code>money.rs</code> end to end, and write property tests that check its three promises over millions of amounts. <strong>Time:</strong> about 25 minutes. The tests are in <code>rust/book1/ch21/tests/properties.rs</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Read <code>rust/crates/pos-core/src/money.rs</code></strong>, including its unit tests at the bottom. Every piece is in this chapter.</li>
+  <li><strong>Write the properties:</strong> printing then parsing gives back the same amount; rounding is never off by more than half a centavo; adding is exact. The rounding test compares without division, by multiplying both sides by the denominator, so the test itself can't round.
+<p class="code-title"><span>book1/ch21/tests/properties.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="k">use</span> pos_core::Money;
+<span class="k">use</span> proptest::prelude::*;
+
+<span class="m">proptest!</span> {
+    <span class="m">#[test]</span>
+    <span class="k">fn</span> printing_then_parsing_gives_back_the_amount(centavos <span class="k">in</span> -10_000_000_000i64..10_000_000_000) {
+        <span class="k">let</span> amount = Money::centavos(centavos);
+        <span class="m">prop_assert_eq!</span>(Money::parse(&amp;amount.to_string()), <span class="k">Ok</span>(amount));
+    }
+
+    <span class="m">#[test]</span>
+    <span class="k">fn</span> rounding_is_never_off_by_more_than_half_a_centavo(centavos <span class="k">in</span> -1_000_000_000i64..1_000_000_000, n <span class="k">in</span> 1i64..1_000, d <span class="k">in</span> 1i64..1_000) {
+        <span class="k">let</span> rounded = Money::centavos(centavos).mul_ratio(n, d).as_centavos();
+        <span class="k">let</span> exact_times_d = i128::from(centavos) * i128::from(n);
+        <span class="k">let</span> error_times_d = (i128::from(rounded) * i128::from(d) - exact_times_d).abs();
+        <span class="m">prop_assert!</span>(error_times_d * 2 &lt;= i128::from(d)); <span class="c">// |rounded - exact| ≤ ½</span>
+    }
+
+    <span class="m">#[test]</span>
+    <span class="k">fn</span> adding_is_exact(a <span class="k">in</span> -1_000_000_000i64..1_000_000_000, b <span class="k">in</span> -1_000_000_000i64..1_000_000_000) {
+        <span class="m">prop_assert_eq!</span>((Money::centavos(a) + Money::centavos(b)).as_centavos(), a + b);
+    }
+}</code></pre>
+<pre class="output"><code>
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 3 tests
+test rounding_is_never_off_by_more_than_half_a_centavo ... ok
+test adding_is_exact ... ok
+test printing_then_parsing_gives_back_the_amount ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s</code></pre>
+  </li>
+  <li><strong>Break it on purpose.</strong> In <code>mul_ratio</code>, replace the rounding with plain integer division, <code>(product / d)</code>. Which property fails, and what's the smallest input <code>proptest</code> finds? Put it back.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add a property that <code>parse</code> accepts every amount written with a comma every three digits. (2) Implement <code>Mul&lt;u32&gt; for Money</code> so that <code>price * quantity</code> works, and decide whether that's clearer than <code>times</code>. (3) Write <code>Money::split(self, parts: u32) -&gt; Vec&lt;Money&gt;</code> using <a href="15-testing.html">Chapter 15</a>'s rule that the parts always add up.</p>
+
+<h2 class="sec" id="s21-5"><span class="n">21.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 21.3 · Common mistakes with money</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Bare <code>i64</code>s for amounts</td><td>prices, quantities and IDs mix freely</td><td>a <code>Money</code> newtype</td></tr>
+<tr><td>A public field "for convenience"</td><td>any code can create or change amounts unchecked</td><td>private field, named constructors</td></tr>
+<tr><td>Rounding at every step</td><td>errors pile up: a centavo here, a centavo there</td><td>multiply first, divide once, round once</td></tr>
+<tr><td>Dividing with <code>/</code> on centavos</td><td>always truncates towards zero</td><td>one rounding function used everywhere</td></tr>
+<tr><td>Parsing amounts through <code>f64</code></td><td><code>19.99</code> may become 1,998 centavos</td><td>parse pesos and centavos as integers</td></tr>
+<tr><td>Wrapping arithmetic in release builds</td><td>a huge total silently becomes negative</td><td>checked operations, with a stated policy</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum21">
+  <h2 id="sum21">Summary</h2>
+  <ul>
+    <li><code>Money</code> wraps whole centavos in a newtype with a <strong>private field</strong>; named constructors say what each number means.</li>
+    <li>Operators accept only <code>Money</code>, and overflow either panics (internal arithmetic) or returns <code>None</code> (outside data).</li>
+    <li>Every division goes through <code>mul_ratio</code>: multiply first, in <code>i128</code>, then round once, <strong>half away from zero</strong>.</li>
+    <li><code>parse</code> reads amounts as integers, never through a float, and refuses what it can't read exactly.</li>
+    <li>Property tests check the type's promises over millions of amounts.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Money type</dt><dd>A newtype for amounts of money, here whole centavos in an <code>i64</code>.</dd>
+    <dt>Half away from zero</dt><dd>Rounding in which an exact half rounds to the larger magnitude: 2.5 to 3, −2.5 to −3.</dd>
+    <dt>Banker's rounding</dt><dd>Rounding an exact half to the nearest even number, to avoid bias in large sums.</dd>
+    <dt>Overflow policy</dt><dd>The decision of what happens when arithmetic exceeds a type's range: panic, wrap, saturate or report.</dd>
+    <dt>Round trip</dt><dd>Converting a value to another form and back, which must give back the original.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why is <code>Money</code>'s field private, when the type is only an <code>i64</code> inside? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>So that every amount is made through a constructor that says what the number means (<code>centavos</code> or <code>pesos</code>), and every change goes through <code>money.rs</code>, where rounding and overflow are handled once and tested. Outside code can't slip in a raw number or adjust a total by hand.</p></details>
+    </li>
+    <li>
+      <p>Why doesn't <code>Money + 5_000</code> compile, and why is that good? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Only <code>Add&lt;Money&gt;</code> is implemented. A bare number has no unit: it could be centavos, pesos or a quantity. Requiring <code>Money::pesos(50)</code> or <code>Money::centavos(5_000)</code> forces the writer to say which.</p></details>
+    </li>
+    <li>
+      <p>What does <code>Money::centavos(5).mul_ratio(1, 2)</code> return, and <code>Money::centavos(-5).mul_ratio(1, 2)</code>? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>3 centavos and −3 centavos: the exact results are ±2.5, and halves round away from zero.</p></details>
+    </li>
+    <li>
+      <p>Why does <code>mul_ratio</code> multiply in <code>i128</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The product of an amount and a numerator can exceed <code>i64</code> even when the final result fits. Doing the intermediate step in <code>i128</code> means only the final result is checked for range.</p></details>
+    </li>
+    <li>
+      <p>Why does <code>parse</code> refuse <code>19.999</code> instead of rounding it? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>An amount with fractions of a centavo in a price list or a payment is almost certainly a data error. Rounding it silently would hide the error and change the amount; refusing it tells the person to fix the source.</p></details>
+    </li>
+    <li>
+      <p>Design: the shop wants to show prices in US dollars for tourists. What would you change, and what would you keep? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Keep <code>Money</code> for pesos and don't add a currency field to it, which would let pesos and dollars be added together. Add a separate type for the other currency (or a generic <code>Money&lt;Currency&gt;</code>) and an explicit conversion with a stated exchange rate and rounding, used only for display. The books stay in pesos.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Martin Fowler, <em>Patterns of Enterprise Application Architecture</em>: the Money pattern; and the pattern notes' <a href="../../ddd/notes/value-object.html">Value Object</a> (Vol. 7), the idea behind <code>Money</code>.</li>
+    <li>The <code>rust_decimal</code> crate, a decimal type for when amounts need more than two places, as in currency exchange.</li>
+    <li>The standard library's <a href="https://doc.rust-lang.org/std/primitive.i64.html#method.checked_add">checked arithmetic</a> on <code>i64</code>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="20-performance-and-unsafe.html">20 · Performance, unsafe and the FFI, honestly</a></div>
+  <div><span>Next</span><a href="22-vat.html">22 · Philippine VAT in the type system</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 1 · Rust from the Ground Up</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

@@ -1,0 +1,327 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 25. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part VI · Running it</p>
+  <p class="chno">25</p>
+  <h1>Capstone: Stagedoor's databases end to end</h1>
+  <p class="promise">Twenty-four chapters of parts. This one puts them together the way a team has to: one list of decisions, one readiness check that runs as a query, one big on-sale seen from the database's side, and the ten habits to start on Monday. The check is run against this handbook's own lab cluster, which fails it on purpose, and then the easy fixes are applied and it is run again.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Write a one-page architecture-and-decisions record for a PostgreSQL system.</li><li>Run a readiness check that turns the book's advice into PASS, WARN and FAIL.</li><li>Walk through an on-sale from the database's side: pool, primary, replicas, outbox, alerts.</li><li>Explain which parts of the check are SQL and which can only be a person and a calendar.</li><li>Choose ten habits to start on Monday, in order.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li>Any chapters you have skipped: this one points to each by number.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>25 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>one closing note in Section 25.7</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 2 October 2028. Eleven days to the Maré Festival on-sale: 200,000 fans in ten minutes, the biggest day in Stagedoor's history. The readiness review has one page for the database, and Sasha has been asked to present it to the team leads, Tiago and the payment service's owner. She does not want a slideshow. She wants a list that anyone can re-run, with every line either green because something checked it, or marked as a person's job with a name and a date. "If a line says 'we think so'," she tells Tiago, "it's red."</p>
+</aside>
+
+<h2 class="sec" id="s25-1"><span class="n">25.1</span>Architecture and decisions</h2>
+<p class="lead">The first page of any database's documentation should say what exists and why, in a form someone new can read in ten minutes. Stagedoor's, as of October 2028, with the chapter where each decision was made:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 25.1 · Stagedoor's databases: the decisions</caption>
+<thead><tr><th>Area</th><th>Decision</th><th>Why</th><th>Chapter</th></tr></thead>
+<tbody>
+<tr><td>Engine and host</td><td>PostgreSQL 16 on Amazon RDS, Multi-AZ; ticketing and payments as separate instances</td><td>closest to what the team knows; audit scope for payments; written decision record with a review date</td><td>18, 20, 21</td></tr>
+<tr><td>Schema</td><td>constraints enforce business rules (one live ticket per seat; checks on capacity and price); <code>timestamptz</code> everywhere</td><td>the database is the last line of defence against double sales</td><td>2, 3, 4</td></tr>
+<tr><td>Queries and indexes</td><td>every query change ships with its plan; indexes read quarterly; keyset pagination; reports from a materialised view on a replica</td><td>the 160 ms to 0.08 ms story, and what an index costs on write</td><td>5 to 8</td></tr>
+<tr><td>Concurrency</td><td><code>lock_timeout</code> on migrations; short transactions; <code>SKIP LOCKED</code> for holds; idle-in-transaction timeout</td><td>the migration that blocked checkout</td><td>2, 9, 17</td></tr>
+<tr><td>Connections</td><td>app pools of 5 per pod; a transaction-mode pooler; server pool near the knee; no session state</td><td>"too many clients" at the July 2027 on-sale</td><td>11, 23</td></tr>
+<tr><td>Settings</td><td><code>work_mem</code> small globally and larger per reporting role; timeouts per role; slow-query and lock-wait logging; <code>random_page_cost</code> 1.1</td><td>each setting has a symptom and a measurement</td><td>12</td></tr>
+<tr><td>Backups</td><td>continuous WAL archive plus daily base backup and nightly dump; copy in a second account; RPO 5 minutes, RTO 1 hour; quarterly restore drill</td><td>eleven hours lost in August 2027</td><td>13, 14</td></tr>
+<tr><td>Replication</td><td>one HA standby, two read replicas (reports and venue pages); slots capped; failover tested monthly</td><td>the hypervisor failure, and the forgotten slot of July 2028</td><td>15, 24</td></tr>
+<tr><td>Security</td><td>separate app, read-only, migration and owner roles; SCRAM; TLS; private network; row-level security for venue partners</td><td>the staging credential leak</td><td>16</td></tr>
+<tr><td>Growth</td><td>monthly partitions for scans, 13-month retention by dropping partitions; capacity plan with a stated margin</td><td>legal retention; the on-sale burst</td><td>19, 23</td></tr>
+<tr><td>Watching</td><td>eight-number dashboard; few alerts, each with a first step; incident playbook; blameless reports</td><td>alert fatigue in March 2028</td><td>22, 24</td></tr>
+</tbody>
+</table>
+</div>
+<p>Notice what is not in the table: anything about being clever. Every row is either a constraint, a limit, a copy or a rehearsal. The chapter column is the reading list for a new hire.</p>
+
+<h2 class="sec" id="s25-2"><span class="n">25.2</span>The readiness check as a query</h2>
+<p>A review that depends on people remembering is a review that skips things. About two thirds of the book's advice can be checked by SQL, so check it by SQL, and put the rest on a list with a name and a date next to it.</p>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 25 · Readiness: before and after</p>
+<p><strong>You'll</strong> run a 20-line readiness query against the handbook's own lab cluster, read what fails, apply the fixes that need neither a restart nor a change of who may connect, and run it again. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> <code>lab/ch25_revert.sql</code> puts the lab's settings back.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. The lab cluster was built for experiments, and it is meant to fail: it trusts every local connection and has no TLS, no checksums and no timeouts. Thresholds are the conventional starting points of earlier chapters.</p>
+</div>
+<pre><code>\pset pager off
+\pset format aligned
+WITH checks(area, chk, status, detail) AS (
+  -- Backups and recovery (Chapters 13, 14)
+  SELECT 'backup', 'WAL archiving on and not failing',
+         CASE WHEN current_setting('archive_mode') = 'off' THEN 'FAIL' WHEN a.failed_count &gt; 0 THEN 'WARN' ELSE 'PASS' END,
+         'archive_mode=' || current_setting('archive_mode') || ', failed_count=' || a.failed_count FROM pg_stat_archiver a
+  UNION ALL SELECT 'backup', 'last restore drill under 90 days old', 'MANUAL', 'cannot be read from SQL: look at the runbook'
+  -- Replication (Chapter 15, 24)
+  UNION ALL SELECT 'replication', 'no inactive replication slots',
+         CASE WHEN count(*) FILTER (WHERE NOT active) &gt; 0 THEN 'FAIL' ELSE 'PASS' END, count(*) || ' slot(s), ' || count(*) FILTER (WHERE NOT active) || ' inactive' FROM pg_replication_slots
+  UNION ALL SELECT 'replication', 'slot WAL is capped (max_slot_wal_keep_size)',
+         CASE WHEN current_setting('max_slot_wal_keep_size') = '-1' THEN 'WARN' ELSE 'PASS' END, 'max_slot_wal_keep_size=' || current_setting('max_slot_wal_keep_size')
+  -- Connections and activity (Chapters 9, 11)
+  UNION ALL SELECT 'connections', 'under 80% of max_connections',
+         CASE WHEN count(*) * 1.0 / current_setting('max_connections')::int &gt; 0.8 THEN 'FAIL' ELSE 'PASS' END, count(*) || ' of ' || current_setting('max_connections') FROM pg_stat_activity WHERE backend_type = 'client backend'
+  UNION ALL SELECT 'connections', 'no transaction open longer than 5 minutes',
+         CASE WHEN count(*) &gt; 0 THEN 'WARN' ELSE 'PASS' END, count(*) || ' found' FROM pg_stat_activity WHERE xact_start &lt; clock_timestamp() - interval '5 minutes'
+  -- Vacuum and data health (Chapters 10, 24)
+  UNION ALL SELECT 'vacuum', 'transaction-id age under 50% of the freeze limit',
+         CASE WHEN max(age(datfrozenxid)) &gt; 0.5 * current_setting('autovacuum_freeze_max_age')::int THEN 'FAIL' ELSE 'PASS' END, 'oldest ' || max(age(datfrozenxid)) || ' of ' || current_setting('autovacuum_freeze_max_age') FROM pg_database
+  UNION ALL SELECT 'vacuum', 'no table above 30% dead rows',
+         CASE WHEN count(*) &gt; 0 THEN 'WARN' ELSE 'PASS' END, coalesce(string_agg(relname, ', '), 'none') FROM pg_stat_user_tables WHERE n_dead_tup &gt; 10000 AND n_dead_tup &gt; 0.3 * (n_live_tup + n_dead_tup)
+  UNION ALL SELECT 'schema', 'no invalid indexes',
+         CASE WHEN count(*) &gt; 0 THEN 'FAIL' ELSE 'PASS' END, count(*) || ' found' FROM pg_index WHERE NOT indisvalid
+  UNION ALL SELECT 'schema', 'every table has a primary key',
+         CASE WHEN count(*) &gt; 0 THEN 'WARN' ELSE 'PASS' END, count(*) || ' without: ' || coalesce(left(string_agg(c.relname, ', '), 60), '')
+         FROM pg_class c WHERE c.relkind = 'r' AND c.relnamespace = 'public'::regnamespace AND NOT EXISTS (SELECT 1 FROM pg_constraint p WHERE p.conrelid = c.oid AND p.contype = 'p')
+  UNION ALL SELECT 'schema', 'no large unused index (over 10 MB, never scanned)',
+         CASE WHEN count(*) &gt; 0 THEN 'WARN' ELSE 'PASS' END, count(*) || ' found'
+         FROM pg_stat_user_indexes i WHERE i.idx_scan = 0 AND pg_relation_size(i.indexrelid) &gt; 10 * 1024 * 1024 AND NOT EXISTS (SELECT 1 FROM pg_index x WHERE x.indexrelid = i.indexrelid AND (x.indisunique OR x.indisprimary))
+  -- Settings (Chapter 12)
+  UNION ALL SELECT 'settings', 'random_page_cost suits SSD (below 2)',
+         CASE WHEN current_setting('random_page_cost')::numeric &gt;= 2 THEN 'WARN' ELSE 'PASS' END, 'random_page_cost=' || current_setting('random_page_cost')
+  UNION ALL SELECT 'settings', 'statement_timeout or a per-role equivalent is set',
+         CASE WHEN current_setting('statement_timeout') = '0' AND NOT EXISTS (SELECT 1 FROM pg_db_role_setting s WHERE array_to_string(s.setconfig, ',') LIKE '%statement_timeout%') THEN 'WARN' ELSE 'PASS' END,
+         'server default ' || current_setting('statement_timeout')
+  UNION ALL SELECT 'settings', 'idle_in_transaction_session_timeout is set',
+         CASE WHEN current_setting('idle_in_transaction_session_timeout') = '0' AND NOT EXISTS (SELECT 1 FROM pg_db_role_setting s WHERE array_to_string(s.setconfig, ',') LIKE '%idle_in_transaction_session_timeout%') THEN 'WARN' ELSE 'PASS' END,
+         'server default ' || current_setting('idle_in_transaction_session_timeout')
+  UNION ALL SELECT 'settings', 'slow statements and lock waits are logged',
+         CASE WHEN current_setting('log_min_duration_statement') = '-1' OR current_setting('log_lock_waits') = 'off' THEN 'WARN' ELSE 'PASS' END,
+         'log_min_duration_statement=' || current_setting('log_min_duration_statement') || ', log_lock_waits=' || current_setting('log_lock_waits')
+  UNION ALL SELECT 'settings', 'pg_stat_statements is loaded',
+         CASE WHEN current_setting('shared_preload_libraries') LIKE '%pg_stat_statements%' THEN 'PASS' ELSE 'FAIL' END, 'shared_preload_libraries=' || current_setting('shared_preload_libraries')
+  UNION ALL SELECT 'settings', 'data checksums on',
+         CASE WHEN current_setting('data_checksums') = 'on' THEN 'PASS' ELSE 'WARN' END, 'data_checksums=' || current_setting('data_checksums')
+  -- Security (Chapter 16)
+  UNION ALL SELECT 'security', 'no "trust" lines in pg_hba.conf',
+         CASE WHEN count(*) &gt; 0 THEN 'FAIL' ELSE 'PASS' END, count(*) || ' trust line(s)' FROM pg_hba_file_rules WHERE auth_method = 'trust'
+  UNION ALL SELECT 'security', 'TLS enabled',
+         CASE WHEN current_setting('ssl') = 'on' THEN 'PASS' ELSE 'WARN' END, 'ssl=' || current_setting('ssl')
+  UNION ALL SELECT 'security', 'at most 2 superuser roles',
+         CASE WHEN count(*) &gt; 2 THEN 'WARN' ELSE 'PASS' END, count(*) || ' superuser(s)' FROM pg_roles WHERE rolsuper
+)
+SELECT area, chk AS "check", status, detail FROM checks ORDER BY CASE status WHEN 'FAIL' THEN 1 WHEN 'WARN' THEN 2 WHEN 'MANUAL' THEN 3 ELSE 4 END, area, chk;</code></pre>
+<p class="code-title"><span>Output: the lab cluster as it was</span><span>from a real run</span></p>
+<pre><code>Pager usage is off.
+Output format is aligned.
+    area     |                       check                       | status |                                 detail                                  
+-------------+---------------------------------------------------+--------+-------------------------------------------------------------------------
+ security    | no "trust" lines in pg_hba.conf                   | FAIL   | 6 trust line(s)
+ replication | slot WAL is capped (max_slot_wal_keep_size)       | WARN   | max_slot_wal_keep_size=-1
+ schema      | every table has a primary key                     | WARN   | 6 without: seat_sales, seat_sales_naive, scan_log, tickets_copy, price_
+ schema      | no large unused index (over 10 MB, never scanned) | WARN   | 9 found
+ security    | TLS enabled                                       | WARN   | ssl=off
+ settings    | data checksums on                                 | WARN   | data_checksums=off
+ settings    | idle_in_transaction_session_timeout is set        | WARN   | server default 0
+ settings    | random_page_cost suits SSD (below 2)              | WARN   | random_page_cost=4
+ settings    | slow statements and lock waits are logged         | WARN   | log_min_duration_statement=-1, log_lock_waits=off
+ settings    | statement_timeout or a per-role equivalent is set | WARN   | server default 0
+ backup      | last restore drill under 90 days old              | MANUAL | cannot be read from SQL: look at the runbook
+ backup      | WAL archiving on and not failing                  | PASS   | archive_mode=on, failed_count=0
+ connections | no transaction open longer than 5 minutes         | PASS   | 0 found
+ connections | under 80% of max_connections                      | PASS   | 1 of 100
+ replication | no inactive replication slots                     | PASS   | 0 slot(s), 0 inactive
+ schema      | no invalid indexes                                | PASS   | 0 found
+ security    | at most 2 superuser roles                         | PASS   | 1 superuser(s)
+ settings    | pg_stat_statements is loaded                      | PASS   | shared_preload_libraries=pg_stat_statements
+ vacuum      | no table above 30% dead rows                      | PASS   | none
+ vacuum      | transaction-id age under 50% of the freeze limit  | PASS   | oldest 772488 of 200000000
+(20 rows)</code></pre>
+<ol class="steps">
+<li><strong>One FAIL:</strong> six <code>trust</code> lines in <code>pg_hba.conf</code> (Chapter 16). Correct for a laptop, a finding for any server others can reach.</li>
+<li><strong>Nine WARNs.</strong> Slot WAL is uncapped (Chapter 24: the slot that filled a disk); six tables without a primary key (the lab's scratch tables; Chapter 18 shows why that blocks logical replication); nine large indexes never scanned (candidates for the quarterly review of Chapter 6, but check the statistics window first: counters reset); no TLS; no data checksums (Chapter 14); no idle-in-transaction or statement timeout; <code>random_page_cost</code> still 4; and no slow-query or lock-wait logging (Chapter 12).</li>
+<li><strong>One MANUAL.</strong> "Last restore drill under 90 days old" cannot be read from the database. It is on the list because it is the check that matters most for backups and the one a query cannot do. Next to it on the real list go a name and the date of the last drill.</li>
+<li><strong>Passes</strong> are real too: WAL archiving on with no failures (731 segments archived earlier, Chapter 22), connections at 1 of 100, no long transactions, no invalid indexes, a single superuser, <code>pg_stat_statements</code> loaded, no table over 30% dead rows, transaction-id age at 0.4% of the limit.</li>
+</ol>
+<p>Now the fixes that are safe to apply with a reload: <code>random_page_cost = 1.1</code>, slow-statement and lock-wait logging, a cap on slot WAL, and per-database timeouts.</p>
+<pre><code>-- the fixes that need no restart and no change to who can connect
+ALTER SYSTEM SET random_page_cost = 1.1;
+ALTER SYSTEM SET log_min_duration_statement = 500;
+ALTER SYSTEM SET log_lock_waits = on;
+ALTER SYSTEM SET max_slot_wal_keep_size = '40GB';
+SELECT pg_reload_conf();
+ALTER DATABASE stagedoor SET statement_timeout = '30s';
+ALTER DATABASE stagedoor SET idle_in_transaction_session_timeout = '30s';</code></pre>
+<p class="code-title"><span>Output: after the fixes</span><span>from a real run</span></p>
+<pre><code>Pager usage is off.
+Output format is aligned.
+    area     |                       check                       | status |                                 detail                                  
+-------------+---------------------------------------------------+--------+-------------------------------------------------------------------------
+ security    | no "trust" lines in pg_hba.conf                   | FAIL   | 6 trust line(s)
+ schema      | every table has a primary key                     | WARN   | 6 without: seat_sales, seat_sales_naive, scan_log, tickets_copy, drill_
+ schema      | no large unused index (over 10 MB, never scanned) | WARN   | 9 found
+ security    | TLS enabled                                       | WARN   | ssl=off
+ settings    | data checksums on                                 | WARN   | data_checksums=off
+ backup      | last restore drill under 90 days old              | MANUAL | cannot be read from SQL: look at the runbook
+ backup      | WAL archiving on and not failing                  | PASS   | archive_mode=on, failed_count=0
+ connections | no transaction open longer than 5 minutes         | PASS   | 0 found
+ connections | under 80% of max_connections                      | PASS   | 1 of 100
+ replication | no inactive replication slots                     | PASS   | 0 slot(s), 0 inactive
+ replication | slot WAL is capped (max_slot_wal_keep_size)       | PASS   | max_slot_wal_keep_size=40GB
+ schema      | no invalid indexes                                | PASS   | 0 found
+ security    | at most 2 superuser roles                         | PASS   | 1 superuser(s)
+ settings    | idle_in_transaction_session_timeout is set        | PASS   | server default 30s
+ settings    | pg_stat_statements is loaded                      | PASS   | shared_preload_libraries=pg_stat_statements
+ settings    | random_page_cost suits SSD (below 2)              | PASS   | random_page_cost=1.1
+ settings    | slow statements and lock waits are logged         | PASS   | log_min_duration_statement=500ms, log_lock_waits=on
+ settings    | statement_timeout or a per-role equivalent is set | PASS   | server default 30s
+ vacuum      | no table above 30% dead rows                      | PASS   | none
+ vacuum      | transaction-id age under 50% of the freeze limit  | PASS   | oldest 772490 of 200000000
+(20 rows)</code></pre>
+<p>Ten findings became five in a minute: the two remaining WARNs about settings, data checksums and TLS, need a new cluster or a restart and a certificate; the primary keys and unused indexes need a decision about the tables; and the <code>trust</code> lines need a decision about who may connect, which is a change you make carefully in a window with a rollback. Those are the items for the review's list, <em>with owners</em>. The check is still useful twice a year: it fails when somebody adds an index nobody uses, or turns on a slot nobody caps. I turned the fixes back off afterwards, so the lab matches earlier chapters.</p>
+<p>The readiness query cannot know: whether the backups were <em>restored</em>, whether failover has been <em>exercised</em>, whether alerts <em>reach a person</em>, whether the runbook is current, whether the capacity plan used a <em>real transaction</em>. Those are the lines Sasha puts on the list for people, with dates.</p>
+
+<h2 class="sec" id="s25-3"><span class="n">25.3</span>Backups, restore and failover: the rehearsals</h2>
+<p>The readiness list for Monday 2 October has three rehearsals, and each one is a chapter's drill run again with the current instance and data:</p>
+<ol class="steps">
+<li><strong>The restore drill (Chapter 14), Tuesday 3 October.</strong> Restore last night's base backup plus WAL to a scratch RDS instance, to a point five minutes earlier, run <code>pg_amcheck</code> and the row-count checks, record the phases. The target: under the RTO of one hour. It takes 52 minutes, of which 31 are waiting for the instance to be created: that number goes into the runbook, replacing the estimate.</li>
+<li><strong>The failover test (Chapter 15), Wednesday 4 October.</strong> Force a failover of the Multi-AZ pair at a quiet hour with the load test running. The applications reconnect in 41 seconds (the pooler's DNS cache had been the slow part, fixed in May). The longest checkout request took 43 seconds, which is inside the queue's timeout.</li>
+<li><strong>The full-disk and slot drills (Chapter 24), Thursday 5 October.</strong> The slot cap and the alarm are tested by creating an abandoned slot on staging and watching the page arrive.</li>
+</ol>
+
+<h2 class="sec" id="s25-4"><span class="n">25.4</span>Replicas, the pool and the migration freeze</h2>
+<ul>
+<li><strong>The pool (Chapter 11, 23).</strong> Sixty checkout pods with five client connections each is 300 clients; the transaction-mode pooler keeps the server side at 60, near the measured knee for the real checkout mix (1,900 checkouts a second, Chapter 23), with the plan at 1,200 a second at the peak. Application timeouts for acquiring a connection are set shorter than the user's patience, not longer.</li>
+<li><strong>Replicas (Chapter 15).</strong> Event pages and the venue partner pages read from the replicas, with a fallback to the primary if lag exceeds 5 seconds; "My tickets" and order confirmation read from the primary, so a fan never sees an empty list right after paying.</li>
+<li><strong>The migration freeze (Chapter 17).</strong> No schema change from Friday 6 October to the end of the on-sale, enforced by the pipeline. The one migration that could not wait (a new column for the festival's wristband id) was done on Monday 2 October with expand and contract: the column, then the backfill in batches, then the code.</li>
+<li><strong>The outbox (Chapter 20).</strong> Payment requests leave the ticketing database through the outbox, with an idempotency key on every one, so a slow payment provider produces a queue that drains, not a lost or a doubled charge.</li>
+</ul>
+
+<h2 class="sec" id="s25-5"><span class="n">25.5</span>The on-sale, from the database's side</h2>
+<p>The facts of Friday 13 October (the checkout pods, the queue, the payment provider's slow minutes, the sell-out) are told in Handbook 4. This is the same morning as the database saw it:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 25.2 · Friday 13 October 2028, as seen from PostgreSQL</caption>
+<thead><tr><th>Time</th><th>What the dashboard showed</th><th>What it meant</th></tr></thead>
+<tbody>
+<tr><td>09:34</td><td>60 checkout pods up; pooler server connections 60, clients 300, waiting 0</td><td>the pool ready, as sized in Chapter 23</td></tr>
+<tr><td>09:55</td><td>go; connection count unchanged</td><td>the queue admits 1,000 fans a second, and the pool is the limit</td></tr>
+<tr><td>10:03</td><td>pooler waiting clients peak at 140 for about a minute; primary CPU 58%; checkpoint writes spike</td><td>the burst, below the knee; the waiting is in the pooler, which is cheap (Chapter 11)</td></tr>
+<tr><td>10:07 to 10:13</td><td>the payment provider slows; outbox backlog grows to 9,000 rows; replica lag peaks at 2.1 s</td><td>admission drops to 700 a second; nothing is lost, and every row has its idempotency key</td></tr>
+<tr><td>10:14 to 10:19</td><td>backlog drains; the worker retries 312 payment calls that had timed out</td><td>no double charges: the unique constraint refused none because <code>ON CONFLICT</code> did the work (Chapter 20)</td></tr>
+<tr><td>10:24</td><td>sold out; primary CPU back under 20%</td><td>200,000 fans queued, the last tickets gone</td></tr>
+<tr><td>12:20</td><td>pods back to normal size; WAL archive current</td><td>the archive had kept up through a burst of about 800 MB, as projected in Chapter 23</td></tr>
+</tbody>
+</table>
+</div>
+<p>No page for the database went off. The checkout error rate peaked at 0.08% (Handbook 4), and every failed request was retried. Two things were close to a problem and were fixed the following week: the replica lag alert, which would have fired at 60 seconds, got a second threshold for on-sale days, and the outbox backlog now has its own graph. The numbers in this section are the story's, not measurements from the lab.</p>
+
+<h2 class="sec" id="s25-6"><span class="n">25.6</span>What to do on Monday</h2>
+<p>You cannot do all of this at once. Here is the order, with the cheapest and most valuable first. Each item is one chapter.</p>
+<ol class="steps">
+<li><strong>Find out when you last restored a backup</strong> and, if the answer is "never", schedule the drill this month (Chapters 13 and 14).</li>
+<li><strong>Set <code>lock_timeout</code>, <code>statement_timeout</code> and <code>idle_in_transaction_session_timeout</code></strong> for the application role (Chapters 9 and 12).</li>
+<li><strong>Turn on <code>pg_stat_statements</code></strong> and read the top five queries by total time (Chapter 7).</li>
+<li><strong>Put a pooler in front</strong> and cut the application pools, if you have more than a few dozen connections (Chapter 11).</li>
+<li><strong>Stop connecting as a superuser or owner</strong>; create the application and read-only roles (Chapter 16).</li>
+<li><strong>Write the two alerts that matter</strong>: disk will fill, and backup or archive failing; delete one alert nobody acts on (Chapter 22).</li>
+<li><strong>Run the readiness query</strong> on production, and put the results on a list with owners.</li>
+<li><strong>Read one plan a week</strong> for a query you ship: <code>EXPLAIN (ANALYZE, BUFFERS)</code> (Chapter 5).</li>
+<li><strong>Put the end-of-support date of your PostgreSQL version in the calendar</strong> a year ahead (Chapters 18 and 21).</li>
+<li><strong>Write the first playbook page</strong> for the incident you fear most, and rehearse it with someone new (Chapter 24).</li>
+</ol>
+
+<h2 class="sec" id="s25-7"><span class="n">25.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>The readiness query runs on every provider unless a view needs a superuser: <code>pg_hba_file_rules</code> and some settings are not readable on a managed service, and several checks (TLS, checksums, <code>archive_mode</code>) are properties the provider sets, so replace those lines by a look at the provider's console, a Terraform setting or a configuration test, and keep the rest. The rehearsals are provider operations (a point-in-time restore to a new instance, a forced failover), and what you learn from them (how long each takes at your size) is the single most valuable number in your documentation. Copy <a href="#appB">Appendix B</a> into your runbook with your provider's names, and note the date you checked.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: the Monday after</p>
+<p>On Monday 16 October, the review is short. The database's list has 31 lines; 26 are green because a query or a drill said so, four are owned (the <code>trust</code>-like exceptions in staging, two scratch tables without keys, TLS on one internal tool) and one is open: the restore drill took 52 minutes in October, and the RTO is an hour. "That's eight minutes of margin," says Tiago. "Eight minutes more than we measured before," says Sasha, and writes the next drill into the calendar for January with the question to answer: <em>how do we get the instance creation down from 31 minutes?</em> Then she opens the first page of the runbook, the one that starts <em>if you are reading this at night</em>, and asks Tiago to edit it as the new person on call. It is the best edit anyone makes all week.</p>
+</aside>
+
+<h2 class="sec" id="s25-8"><span class="n">25.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 25.3 · Capstone mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>A readiness review of "we think so"</td><td>the unverified line is the one that fails</td><td>green because something checked it, or owned with a date</td></tr>
+<tr><td>Running the check once, before the big day</td><td>it rots by the next one</td><td>twice a year at least; after big changes</td></tr>
+<tr><td>Checking the database and not the people</td><td>nobody has restored, failed over or been paged</td><td>drills with a new driver; the MANUAL lines</td></tr>
+<tr><td>A big-bang hardening week</td><td>change under pressure before an on-sale</td><td>the Monday list, one item at a time, long before</td></tr>
+<tr><td>Tuning to the lab's numbers</td><td>the thresholds and capacities are yours to measure</td><td>measure on your own system (Chapter 23)</td></tr>
+<tr><td>Skipping the decision record</td><td>the next engineer reverses a decision for the reason you already rejected</td><td>one page, with the arguments against and a review date</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum25">
+  <h2 class="sec" id="sum25"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Keep one page of <strong>architecture and decisions</strong>, each row with its reason and the chapter it came from.</li>
+    <li>Turn the advice into a <strong>readiness query</strong>: PASS, WARN, FAIL, and MANUAL for what only a person can verify. On the lab cluster it found 1 FAIL and 9 WARN; the safe fixes (<code>random_page_cost</code>, logging, a slot cap, timeouts) cut ten findings to five in a minute.</li>
+    <li>What a query cannot check (restores, failover, paging, runbooks, a real-transaction capacity plan) goes on a list with a name and a date, and the drills (Chapters 14, 15, 24) are how it is checked.</li>
+    <li>The on-sale from the database's side: a pool near the knee, the primary below its measured limit, replicas for reads, the outbox absorbing a slow provider, WAL and archive keeping up, alerts quiet.</li>
+    <li>Ten habits for Monday, cheapest first: restore a backup, set timeouts, load <code>pg_stat_statements</code>, add a pooler, drop superuser connections, two good alerts, run the readiness query, read a plan a week, calendar the end of support, write one playbook page.</li>
+    <li>The numbers in the on-sale story are the story's; the numbers in the lab output are measured.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Readiness review</dt><dd>A checked list of things that must be true before a high-risk event.</dd>
+    <dt>Decision record</dt><dd>A short document that says what was chosen, why, the alternatives and when to review it.</dd>
+    <dt>Runbook</dt><dd>A short, tested document that says how to carry out a procedure or respond to an incident.</dd>
+    <dt>Drill</dt><dd>A rehearsal of a failure or recovery on purpose, with a timer and a driver who did not write the procedure.</dd>
+    <dt>Freeze</dt><dd>A period when a class of change (here, schema changes) is not allowed.</dd>
+    <dt>Margin</dt><dd>Capacity kept above the expected peak, stated as a rule.</dd>
+    <dt>MANUAL check</dt><dd>A readiness item that only a person can verify, listed with an owner and a date.</dd>
+    <dt>Blast radius</dt><dd>How much is affected when one thing fails.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the readiness query contain a line it cannot evaluate? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The restore drill date cannot be read from the database, but it is the most important backup check. Listing it as MANUAL keeps it from being forgotten and gives it an owner and a date.</p></details>
+    </li>
+    <li>
+      <p>The check reports <code>trust</code> lines in <code>pg_hba.conf</code> as FAIL but the lab fixes did not change it. Why, and how would you change it? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>It controls who may connect, so a mistake locks everyone out; it is not a reload-only tuning change to apply blindly. Change it in a window with a console session open and a rollback: write the new lines, check <code>pg_hba_file_rules</code> for errors, reload, test each role.</p></details>
+    </li>
+    <li>
+      <p>A line reads PASS for "no large unused index" after a restart a week ago. Why might that be wrong? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Index usage counters can reset (a crash, a stats reset, a restore), so a week of data may hide an index used only by the monthly report. Check the statistics window and the queries before dropping an index.</p></details>
+    </li>
+    <li>
+      <p>Pick the three items from the Monday list for a team with no backups ever restored and a superuser application connection. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Restore a backup and time it (item 1), create an application role and stop using the superuser (item 5), and set the timeouts on that role (item 2). Each is cheap and removes a way to lose data or the site.</p></details>
+    </li>
+    <li>
+      <p>During the on-sale the pooler showed 140 waiting clients and CPU was at 58%. Is that a problem? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>No: the waiting is in the pooler, cheap and brief, the database is below its measured limit, and latency is bounded. A problem would be sustained waiting with CPU near its limit, or waiting that never drains.</p></details>
+    </li>
+    <li>
+      <p>Write the opening line of the runbook for the night shift. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Something like: "If you are reading this at night: do not fix anything yet. Check what changed, then run the triage queries in order (connections, open transactions, lock waits, disk and slots), write each step and time in the incident channel, and stabilise before you diagnose." The reader is tired, so the first line stops them from making things worse.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The next step after this handbook is your own system: run the readiness query on it, write the decision record, and schedule the first restore drill.</li>
+    <li>Appendices: <a href="#appA">A</a> (the queries in one place), <a href="#appB">B</a> (provider translation table), <a href="#appC">C</a> (how to rebuild the lab), <a href="#appD">D</a> (glossary), <a href="#appE">E</a> (answers).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch24">24 · Incident playbook</a></div>
+  <div><span>Next</span><a href="#appA">Appendix A · psql and catalog-query cheat sheet</a></div>
+</nav>

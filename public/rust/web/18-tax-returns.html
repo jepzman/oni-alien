@@ -1,0 +1,592 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Tax returns data · Rust on the Web</title>
+<meta name="description" content="The figures for the quarterly VAT or percentage tax return, the summary list of sales, and withholding certificates received.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 3</a> · <a href="index.html">Rust on the Web</a></span><span>Part III · Chapter 18</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · The books</p>
+  <p class="chno">18</p>
+  <h1>Tax returns data</h1>
+  <p class="promise">Every quarter, Kape't Tinapay's accountant files the shop's VAT return with the BIR, and needs figures: VATable sales and their VAT, exempt and zero-rated sales, the input VAT on purchases. Some buyers need the summary list of sales; some hand over certificates of tax they withheld. This chapter produces those figures from the tills' own documents, worked out again with <code>pos-core</code> and checked against the ledger. It also shows what a non-VAT shop's percentage tax would be, and records the withholding certificates. The back office prepares; the accountant files.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Name the returns a small Philippine shop files quarterly, and the figures each needs.</li><li>Compute a quarter's VAT figures from documents, and check them against the books.</li><li>Keep tax rates as dated data, and mark what's still to verify.</li><li>Produce a summary list of sales by buyer.</li><li>Record certificates of tax withheld, and reconcile them with the cash.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="15-posting.html">Chapters 15</a> to <a href="17-closing.html">17</a>. Book 1, <a href="../ground-up/22-vat.html">chapter 22</a> (VAT) and <a href="../ground-up/23-statutory-discounts.html">chapter 23</a> (discounts).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>60 minutes: the quarter's tax figures</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch18/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Tax figures are where a shop's records are tested. A VAT return that doesn't agree with the invoices issued, or with the books, is a problem waiting for an audit. The back office has an advantage most shops don't: the invoices, the books and the returns all come from one computation, so they agree by construction. This chapter cashes that in.</p>
+
+<div class="box box-warn">
+<p class="label">Not filed, and to verify</p>
+<p>The back office prepares figures; it files nothing and isn't accredited by the BIR. The forms, rates and fields below are as this series understands them on 17 December 2026, from published summaries. Several are marked "to verify" and listed for a CPA in <code>docs/pos-reference.md</code> (questions 15 to 17, with 5 to 9 before them). Tax rules change: check the BIR's current issuances before relying on any of this.</p>
+</div>
+
+<h2 class="sec" id="s18-1"><span class="n">18.1</span>What a small shop files</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 18.1 · Quarterly returns and records this chapter prepares figures for (to verify)</caption>
+<thead><tr><th>Form or record</th><th>Who</th><th>What the back office provides</th></tr></thead>
+<tbody>
+<tr><td>2550Q, quarterly VAT return</td><td>VAT-registered sellers (the monthly return was dropped from 2023)</td><td>VATable, zero-rated and exempt sales; output VAT; input VAT; the difference</td></tr>
+<tr><td>2551Q, quarterly percentage tax return</td><td>non-VAT sellers, under the VAT threshold</td><td>gross sales and the tax at the dated rate</td></tr>
+<tr><td>Summary list of sales</td><td>VAT-registered sellers, as the BIR requires</td><td>sales per buyer TIN: exempt, zero-rated, taxable, output VAT</td></tr>
+<tr><td>2307, certificate of creditable tax withheld</td><td>received from business buyers who withhold</td><td>a register of certificates, claimed on the income tax return</td></tr>
+</tbody>
+</table>
+</div>
+<p>The income tax returns use the income statement of <a href="17-closing.html">chapter 17</a>, adjusted by the accountant, and the certificates below. They're outside this book.</p>
+
+<h2 class="sec" id="s18-2"><span class="n">18.2</span>From documents, checked against the books</h2>
+<p>The figures could be read from the ledger's accounts: 4010 for VATable sales, 2100 for output VAT. But the ledger lumps all returns into 4100, and the summary list needs sales by buyer, which accounts don't carry. The tills' documents carry everything. So the sales side of each return is computed from the quarter's sales and refunds, each worked out again with <code>pos-core</code>'s <code>breakdown</code>, the function that printed the invoice. A refund counts negative, for its sale's buyer:</p>
+<p class="code-title"><span>crates/back-office/src/taxes.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Every sale and refund of the quarter, worked out again: (buyer, breakdown), refunds with their sale&#x27;s buyer</span>
+<span class="c">/// and their amounts negative, so that summing gives the quarter&#x27;s net figures.</span>
+async <span class="k">fn</span> documents(
+    pool: &amp;PgPool,
+    q: Quarter,
+) -&gt; Result&lt;Vec&lt;(Option&lt;(String, String)&gt;, Breakdown)&gt;, Failure&gt; {
+    <span class="k">let</span> (from, to) = (date_text(q.first_day()), date_text(q.last_day()));
+    <span class="k">let</span> <span class="k">mut</span> out = Vec::new();
+    <span class="k">let</span> sales = sqlx::<span class="m">query_scalar!</span>(
+        <span class="s">&quot;SELECT document FROM till_sales WHERE sold_on BETWEEN $1::text::date AND $2::text::date&quot;</span>,
+        from,
+        to
+    )
+    .fetch_all(pool)
+    .await?;
+    <span class="k">for</span> document <span class="k">in</span> sales {
+        <span class="k">let</span> sale: Sale = serde_json::from_str(&amp;document).expect(<span class="s">&quot;stored sales are valid&quot;</span>);
+        <span class="k">let</span> buyer = sale.buyer.as_ref().map(|b| (b.tin.clone(), b.name.clone()));
+        out.push((buyer, breakdown_of(&amp;sale)?));
+    }
+    <span class="k">let</span> refunds = sqlx::<span class="m">query!</span>(
+        r#<span class="s">&quot;SELECT r.document AS refund, s.document AS sale
+           FROM till_refunds r JOIN till_sales s USING (till, invoice_no)
+           WHERE r.refunded_on BETWEEN $1::text::date AND $2::text::date&quot;</span>#,
+        from,
+        to
+    )
+    .fetch_all(pool)
+    .await?;
+    <span class="k">for</span> row <span class="k">in</span> refunds {
+        <span class="k">let</span> sale: Sale = serde_json::from_str(&amp;row.sale).expect(<span class="s">&quot;stored sales are valid&quot;</span>);
+        <span class="k">let</span> refund: Refund = serde_json::from_str(&amp;row.refund).expect(<span class="s">&quot;stored refunds are valid&quot;</span>);
+        <span class="k">let</span> lines = refund
+            .lines
+            .iter()
+            .map(|r| {
+                <span class="k">let</span> sold = sale
+                    .lines
+                    .iter()
+                    .find(|l| l.barcode == r.barcode)
+                    .expect(<span class="s">&quot;checked when posted&quot;</span>);
+                SaleLine {
+                    quantity: r.quantity,
+                    ..sold.clone()
+                }
+            })
+            .collect();
+        <span class="k">let</span> b = breakdown_of(&amp;Sale {
+            lines,
+            ..sale.clone()
+        })?;
+        <span class="k">let</span> buyer = sale.buyer.as_ref().map(|b| (b.tin.clone(), b.name.clone()));
+        out.push((buyer, negate(b)));
+    }
+    <span class="k">Ok</span>(out)
+}
+
+<span class="k">fn</span> negate(b: Breakdown) -&gt; Breakdown {
+    Breakdown {
+        gross: -b.gross,
+        vatable_sales: -b.vatable_sales,
+        vat_amount: -b.vat_amount,
+        vat_exempt_sales: -b.vat_exempt_sales,
+        zero_rated_sales: -b.zero_rated_sales,
+        less_vat: -b.less_vat,
+        less_discount: -b.less_discount,
+        amount_due: -b.amount_due,
+    }
+}
+
+<span class="c">/// An account&#x27;s credits less debits (or debits less credits) over the quarter, from the ledger.</span>
+async <span class="k">fn</span> ledger_net(
+    pool: &amp;PgPool,
+    account: &amp;str,
+    q: Quarter,
+    credit_normal: bool,
+) -&gt; Result&lt;Money, Failure&gt; {
+    <span class="k">let</span> net = sqlx::<span class="m">query_scalar!</span>(
+        r#<span class="s">&quot;SELECT coalesce(sum(l.credit_centavos - l.debit_centavos), 0)::bigint AS &quot;</span><span class="m">net!</span><span class="s">&quot;
+           FROM journal_lines l JOIN journal_entries e ON e.id = l.entry_id
+           WHERE l.account_code = $1 AND e.entry_date BETWEEN $2::text::date AND $3::text::date
+             AND e.source &lt;&gt; &#x27;closing&#x27;&quot;</span>#,
+        account,
+        date_text(q.first_day()),
+        date_text(q.last_day()),
+    )
+    .fetch_one(pool)
+    .await?;
+    <span class="k">Ok</span>(Money::centavos(<span class="k">if</span> credit_normal { net } <span class="k">else</span> { -net }))
+}</code></pre>
+<p>Quarters are parsed once and know their own dates:</p>
+<p class="code-title"><span>crates/back-office/src/taxes.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A calendar quarter, &quot;2026-Q4&quot;: the period of the quarterly returns.</span>
+<span class="m">#[derive(Debug, Clone, Copy, PartialEq, Eq)]</span>
+<span class="k">pub</span> <span class="k">struct</span> Quarter {
+    <span class="k">pub</span> year: u16,
+    <span class="k">pub</span> number: u8,
+}
+
+<span class="k">impl</span> Quarter {
+    <span class="k">pub</span> <span class="k">fn</span> parse(text: &amp;str) -&gt; Option&lt;Quarter&gt; {
+        <span class="k">let</span> (year, q) = text.trim().split_once(<span class="s">&quot;-Q&quot;</span>)?;
+        <span class="k">let</span> (year, number) = (year.parse().ok()?, q.parse().ok()?);
+        (1..=4)
+            .contains(&amp;number)
+            .then_some(Quarter { year, number })
+    }
+
+    <span class="k">pub</span> <span class="k">fn</span> first_day(<span class="k">self</span>) -&gt; Date {
+        Date::new(<span class="k">self</span>.year, <span class="k">self</span>.number * 3 - 2, 1).expect(<span class="s">&quot;a valid month&quot;</span>)
+    }
+
+    <span class="k">pub</span> <span class="k">fn</span> last_day(<span class="k">self</span>) -&gt; Date {
+        <span class="k">let</span> month = <span class="k">self</span>.number * 3;
+        <span class="k">let</span> day = <span class="k">if</span> <span class="m">matches!</span>(month, 6 | 9) { 30 } <span class="k">else</span> { 31 };
+        Date::new(<span class="k">self</span>.year, month, day).expect(<span class="s">&quot;a valid month end&quot;</span>)
+    }
+
+    <span class="k">pub</span> <span class="k">fn</span> text(<span class="k">self</span>) -&gt; String {
+        <span class="m">format!</span>(<span class="s">&quot;{}-Q{}&quot;</span>, <span class="k">self</span>.year, <span class="k">self</span>.number)
+    }
+}</code></pre>
+<p>Then the VAT return. Sales come from the documents; input VAT from the ledger, since purchases aren't till documents (<a href="16-inventory.html">chapter 16</a>). And the output VAT computed from the documents is compared with the output VAT in the ledger. They are two routes to one number, so they must agree, and the report says whether they do:</p>
+<p class="code-title"><span>crates/back-office/src/taxes.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The quarter&#x27;s VAT figures. Sales are summed from the documents, with the discounted senior citizen and PWD</span>
+<span class="c">/// items in exempt sales at their price net of VAT (Book 1, chapter 23); the output VAT must equal the ledger&#x27;s.</span>
+<span class="k">pub</span> async <span class="k">fn</span> vat_return(pool: &amp;PgPool, q: Quarter) -&gt; Result&lt;VatReturn, Failure&gt; {
+    <span class="k">let</span> docs = documents(pool, q).await?;
+    <span class="k">let</span> sum = |f: <span class="k">fn</span>(&amp;Breakdown) -&gt; Money| docs.iter().map(|(_, b)| f(b)).sum::&lt;Money&gt;();
+    <span class="k">let</span> vatable = sum(|b| b.vatable_sales);
+    <span class="k">let</span> output_vat = sum(|b| b.vat_amount);
+    <span class="k">let</span> zero_rated = sum(|b| b.zero_rated_sales);
+    <span class="k">let</span> exempt = sum(|b| b.vat_exempt_sales);
+    <span class="k">let</span> input_vat = ledger_net(pool, <span class="s">&quot;1300&quot;</span>, q, <span class="k">false</span>).await?;
+    <span class="k">let</span> ledger_vat = ledger_net(pool, <span class="s">&quot;2100&quot;</span>, q, <span class="k">true</span>).await?;
+    <span class="k">Ok</span>(VatReturn {
+        quarter: q.text(),
+        vatable_sales: api_amount(vatable),
+        output_vat: api_amount(output_vat),
+        zero_rated_sales: api_amount(zero_rated),
+        exempt_sales: api_amount(exempt),
+        total_sales: api_amount(vatable + zero_rated + exempt),
+        input_vat: api_amount(input_vat),
+        vat_payable: api_amount(output_vat - input_vat),
+        ledger_output_vat: api_amount(ledger_vat),
+        matches_ledger: ledger_vat == output_vat,
+    })
+}</code></pre>
+<p>Senior citizen and PWD sales show up as exempt sales, at their price net of VAT, because that's how the invoice and the entry recorded them (Book 1, <a href="../ground-up/23-statutory-discounts.html">chapter 23</a>). How the return presents them is part of CPA question 17.</p>
+
+<h2 class="sec" id="s18-3"><span class="n">18.3</span>Percentage tax, as dated data</h2>
+<p>Kape't Tinapay is VAT-registered, but many small shops aren't: below the VAT threshold they pay a <span class="term">percentage tax</span> on their gross sales instead. The rate has changed. It was lowered from 3% to 1% for three years by the CREATE Act, then went back. A rate in the code as a constant would be wrong for every return of those years, so it's data with dates, like Book 1's <code>TaxRules</code>:</p>
+<p class="code-title"><span>crates/back-office/src/taxes.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The percentage tax rate for non-VAT sellers, as dated data: 3%, lowered to 1% from 1 July 2020 to 30 June 2023</span>
+<span class="c">/// by the CREATE Act (to verify, CPA question 15).</span>
+<span class="k">pub</span> <span class="k">fn</span> percentage_tax_percent(on: Date) -&gt; i64 {
+    <span class="k">let</span> lowered = (
+        Date::new(2020, 7, 1).expect(<span class="s">&quot;valid&quot;</span>),
+        Date::new(2023, 6, 30).expect(<span class="s">&quot;valid&quot;</span>),
+    );
+    <span class="k">if</span> lowered.0 &lt;= on &amp;&amp; on &lt;= lowered.1 {
+        1
+    } <span class="k">else</span> {
+        3
+    }
+}
+
+<span class="c">/// What a non-VAT shop would pay: the rate on its gross sales for the quarter, less refunds. The amounts due</span>
+<span class="c">/// already exclude statutory discounts; whether the base is before or after them is part of CPA question 7.</span>
+<span class="k">pub</span> async <span class="k">fn</span> percentage_tax(pool: &amp;PgPool, q: Quarter) -&gt; Result&lt;PercentageTax, Failure&gt; {
+    <span class="k">let</span> docs = documents(pool, q).await?;
+    <span class="k">let</span> gross: Money = docs.iter().map(|(_, b)| b.amount_due).sum();
+    <span class="k">let</span> rate = percentage_tax_percent(q.last_day());
+    <span class="k">Ok</span>(PercentageTax {
+        quarter: q.text(),
+        gross_sales: api_amount(gross),
+        rate_percent: rate,
+        tax: api_amount(gross.mul_ratio(rate, 100)),
+    })
+}</code></pre>
+<p>The session computes it for Kape't Tinapay's quarter only to show the figure; a VAT-registered shop doesn't file 2551Q.</p>
+
+<h2 class="sec" id="s18-4"><span class="n">18.4</span>The summary list of sales</h2>
+<p>The <span class="term">summary list of sales</span> breaks the quarter's sales down by buyer: each business buyer by TIN, so the BIR can match them against that buyer's own list of purchases, and the rest together. The tills record the buyer's TIN on business invoices (Book 2, <a href="../desktop/12-invoice.html">chapter 12</a>), and chapter 15 stored it with each sale, so the list is a grouping of the same documents:</p>
+<p class="code-title"><span>crates/back-office/src/taxes.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The summary list of sales: one row per business buyer&#x27;s TIN, and one for all sales without a buyer&#x27;s TIN.</span>
+<span class="k">pub</span> async <span class="k">fn</span> summary_list_of_sales(
+    pool: &amp;PgPool,
+    q: Quarter,
+) -&gt; Result&lt;Vec&lt;SalesListRow&gt;, Failure&gt; {
+    <span class="k">let</span> <span class="k">mut</span> rows: std::collections::BTreeMap&lt;Option&lt;String&gt;, (String, Breakdown)&gt; =
+        Default::default();
+    <span class="k">for</span> (buyer, b) <span class="k">in</span> documents(pool, q).await? {
+        <span class="k">let</span> (tin, name) = <span class="k">match</span> buyer {
+            <span class="k">Some</span>((tin, name)) =&gt; (<span class="k">Some</span>(tin), name),
+            <span class="k">None</span> =&gt; (<span class="k">None</span>, <span class="s">&quot;Sales to customers without a TIN&quot;</span>.to_string()),
+        };
+        <span class="k">let</span> row = rows
+            .entry(tin)
+            .or_insert_with(|| (name, Breakdown::default()));
+        row.1.vat_exempt_sales += b.vat_exempt_sales;
+        row.1.zero_rated_sales += b.zero_rated_sales;
+        row.1.vatable_sales += b.vatable_sales;
+        row.1.vat_amount += b.vat_amount;
+    }
+    <span class="k">Ok</span>(rows
+        .into_iter()
+        .map(|(tin, (name, b))| SalesListRow {
+            tin,
+            name,
+            exempt: api_amount(b.vat_exempt_sales),
+            zero_rated: api_amount(b.zero_rated_sales),
+            taxable: api_amount(b.vatable_sales),
+            output_vat: api_amount(b.vat_amount),
+        })
+        .collect())
+}</code></pre>
+<h2 class="sec" id="s18-5"><span class="n">18.5</span>Certificates of tax withheld</h2>
+<p>Large companies withhold a small percentage of what they pay their suppliers and pay it to the BIR themselves. When Cafe Uno Inc. buys ten bags of coffee, it pays the invoice less the tax it withholds, and hands over a <span class="term">BIR Form 2307</span>, the certificate for the difference. The shop claims it against its own income tax, so it's an asset: <span class="term">creditable withholding tax</span>. The back office records the certificate against its invoice. It doesn't calculate it, because the buyer decides what to withhold:</p>
+<p class="code-title"><span>crates/back-office/migrations/0007_withholding.sql</span><span>from the repository</span></p>
+<pre><code>CREATE TABLE withholding_certificates (
+    id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    till              TEXT   NOT NULL,
+    invoice_no        BIGINT NOT NULL,
+    received_on       DATE   NOT NULL,
+    payor_tin         TEXT   NOT NULL CHECK (payor_tin ~ &#x27;^[0-9]{3}-[0-9]{3}-[0-9]{3}-[0-9]{5}$&#x27;),
+    payor_name        TEXT   NOT NULL CHECK (length(trim(payor_name)) &gt; 0),
+    atc               TEXT   NOT NULL CHECK (atc ~ &#x27;^[A-Z]{2}[0-9]{3}$&#x27;),  -- the alphanumeric tax code on the form
+    income_centavos   BIGINT NOT NULL CHECK (income_centavos &gt; 0),          -- the amount the tax was worked out on
+    withheld_centavos BIGINT NOT NULL CHECK (withheld_centavos &gt; 0 AND withheld_centavos &lt; income_centavos),
+    entry_id          BIGINT NOT NULL UNIQUE REFERENCES journal_entries (id),
+    UNIQUE (till, invoice_no),                                               -- one certificate per invoice
+    FOREIGN KEY (till, invoice_no) REFERENCES till_sales (till, invoice_no)
+);
+
+CREATE TRIGGER withholding_certificates_append_only BEFORE UPDATE OR DELETE ON withholding_certificates
+    FOR EACH ROW EXECUTE FUNCTION refuse_ledger_change();</code></pre>
+<p class="code-title"><span>crates/back-office/src/taxes.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Records a 2307 against the invoice it was withheld from. The buyer handed it over at the till instead of</span>
+<span class="c">/// part of the cash, so the entry is Dr creditable withholding tax, Cr cash on hand, and the day&#x27;s cash count</span>
+<span class="c">/// expects that much less in the drawer.</span>
+<span class="k">pub</span> async <span class="k">fn</span> record_certificate(
+    pool: &amp;PgPool,
+    c: Certificate,
+    posted_by: &amp;str,
+) -&gt; Result&lt;ledger::Entry, Failure&gt; {
+    <span class="k">let</span> date = parse_date(&amp;c.received_on)
+        .ok_or_else(|| invalid(<span class="s">&quot;received_on&quot;</span>, <span class="m">format!</span>(<span class="s">&quot;{:?} is not a date&quot;</span>, c.received_on)))?;
+    <span class="k">let</span> amount = |field, text: &amp;str| {
+        Money::parse(text)
+            .ok()
+            .filter(|m| *m &gt; Money::ZERO)
+            .ok_or_else(|| invalid(field, <span class="m">format!</span>(<span class="s">&quot;{text:?} is not an amount&quot;</span>)))
+    };
+    <span class="k">let</span> (income, withheld) = (
+        amount(<span class="s">&quot;income&quot;</span>, &amp;c.income)?,
+        amount(<span class="s">&quot;withheld&quot;</span>, &amp;c.withheld)?,
+    );
+    <span class="k">let</span> invoice_no = c.invoice <span class="k">as</span> i64;
+    <span class="k">let</span> <span class="k">mut</span> tx = pool.begin().await?;
+    <span class="k">let</span> sale = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;SELECT document, buyer_tin, paid_with FROM till_sales WHERE till = $1 AND invoice_no = $2&quot;</span>,
+        c.till,
+        invoice_no
+    )
+    .fetch_optional(&amp;<span class="k">mut</span> *tx)
+    .await?
+    .ok_or_else(|| Refused::Missing(<span class="m">format!</span>(<span class="s">&quot;{} has no invoice {invoice_no:010}&quot;</span>, c.till)))?;
+    <span class="k">if</span> sale.buyer_tin.as_deref() != <span class="k">Some</span>(c.payor_tin.as_str()) {
+        <span class="k">return</span> <span class="k">Err</span>(invalid(
+            <span class="s">&quot;payor_tin&quot;</span>,
+            <span class="m">format!</span>(
+                <span class="s">&quot;invoice {invoice_no:010} wasn&#x27;t issued to TIN {}&quot;</span>,
+                c.payor_tin
+            ),
+        ));
+    }
+    <span class="k">let</span> doc: Sale = serde_json::from_str(&amp;sale.document).expect(<span class="s">&quot;stored sales are valid&quot;</span>);
+    <span class="k">let</span> b = breakdown_of(&amp;doc)?;
+    <span class="c">// The tax is withheld on the sale&#x27;s amount net of VAT (to verify, CPA question 16).</span>
+    <span class="k">let</span> net = b.amount_due - b.vat_amount;
+    <span class="k">if</span> income != net {
+        <span class="k">return</span> <span class="k">Err</span>(invalid(
+            <span class="s">&quot;income&quot;</span>,
+            <span class="m">format!</span>(<span class="s">&quot;invoice {invoice_no:010} came to {net} net of VAT, not {income}&quot;</span>),
+        ));
+    }
+    <span class="k">if</span> sale.paid_with != <span class="s">&quot;cash&quot;</span> {
+        <span class="k">return</span> <span class="k">Err</span>(invalid(
+            <span class="s">&quot;invoice&quot;</span>,
+            <span class="s">&quot;only cash sales are paid partly by certificate here&quot;</span>.into(),
+        ));
+    }
+    <span class="k">let</span> entry = ValidEntry {
+        date,
+        memo: <span class="m">format!</span>(
+            <span class="s">&quot;BIR 2307 from {} ({}), {} invoice {invoice_no:010}&quot;</span>,
+            c.payor_name.trim(),
+            c.atc,
+            c.till
+        ),
+        lines: <span class="m">vec!</span>[
+            (<span class="s">&quot;1400&quot;</span>.into(), withheld, Money::ZERO),
+            (<span class="s">&quot;1010&quot;</span>.into(), Money::ZERO, withheld),
+        ],
+    };
+    <span class="k">let</span> entry_id =
+        ledger::post_in(&amp;<span class="k">mut</span> tx, &amp;entry, <span class="s">&quot;withholding certificate&quot;</span>, <span class="k">None</span>, posted_by).await?;
+    <span class="k">let</span> inserted = sqlx::<span class="m">query!</span>(
+        <span class="s">&quot;INSERT INTO withholding_certificates (till, invoice_no, received_on, payor_tin, payor_name, atc,
+                                               income_centavos, withheld_centavos, entry_id)
+         VALUES ($1, $2, $3::text::date, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING&quot;</span>,
+        c.till,
+        invoice_no,
+        date_text(date),
+        c.payor_tin,
+        c.payor_name.trim(),
+        c.atc,
+        income.as_centavos(),
+        withheld.as_centavos(),
+        entry_id,
+    )
+    .execute(&amp;<span class="k">mut</span> *tx)
+    .await?;
+    <span class="k">if</span> inserted.rows_affected() == 0 {
+        <span class="k">return</span> <span class="k">Err</span>(Refused::Conflict(<span class="m">format!</span>(
+            <span class="s">&quot;invoice {invoice_no:010} already has a certificate&quot;</span>
+        ))
+        .into());
+    }
+    tx.commit().await?;
+    <span class="k">Ok</span>(ledger::get(pool, entry_id).await?.expect(<span class="s">&quot;just posted&quot;</span>))
+}</code></pre>
+<p>Two checks catch the usual mistakes: the certificate must name the buyer the invoice was issued to, and its income must be the invoice's amount net of VAT, the base as this series understands it (CPA question 16). Because the certificate replaced part of the cash at the till, the day's cash count now expects that much less in the drawer, or every withholding buyer would show up as a shortage.</p>
+<p class="code-title"><span>crates/back-office/src/server.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// `?quarter=2026-Q4`</span>
+<span class="m">#[derive(Debug, Deserialize)]</span>
+<span class="k">pub</span> <span class="k">struct</span> QuarterQuery {
+    quarter: String,
+}
+
+<span class="k">impl</span> QuarterQuery {
+    <span class="k">fn</span> parse(&amp;<span class="k">self</span>) -&gt; Result&lt;taxes::Quarter, ApiError&gt; {
+        taxes::Quarter::parse(&amp;<span class="k">self</span>.quarter).ok_or_else(|| {
+            ApiError::Invalid(<span class="m">vec!</span>[catalogue::FieldError {
+                field: <span class="s">&quot;quarter&quot;</span>,
+                message: <span class="m">format!</span>(<span class="s">&quot;{:?} is not a quarter like 2026-Q4&quot;</span>, <span class="k">self</span>.quarter),
+            }])
+        })
+    }
+}
+
+async <span class="k">fn</span> vat_return(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Query(q): Query&lt;QuarterQuery&gt;,
+) -&gt; Answer&lt;Json&lt;taxes::VatReturn&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">Ok</span>(Json(taxes::vat_return(&amp;state.pool, q.parse()?).await?))
+}
+
+async <span class="k">fn</span> percentage_tax(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Query(q): Query&lt;QuarterQuery&gt;,
+) -&gt; Answer&lt;Json&lt;taxes::PercentageTax&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">Ok</span>(Json(taxes::percentage_tax(&amp;state.pool, q.parse()?).await?))
+}
+
+async <span class="k">fn</span> summary_list_of_sales(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Query(q): Query&lt;QuarterQuery&gt;,
+) -&gt; Answer&lt;Json&lt;Vec&lt;taxes::SalesListRow&gt;&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">Ok</span>(Json(
+        taxes::summary_list_of_sales(&amp;state.pool, q.parse()?).await?,
+    ))
+}
+
+async <span class="k">fn</span> list_certificates(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    Query(q): Query&lt;QuarterQuery&gt;,
+) -&gt; Answer&lt;Json&lt;Vec&lt;taxes::CertificateRow&gt;&gt;&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">Ok</span>(Json(taxes::certificates(&amp;state.pool, q.parse()?).await?))
+}
+
+async <span class="k">fn</span> record_certificate(
+    caller: Caller,
+    State(state): State&lt;AppState&gt;,
+    AppJson(certificate): AppJson&lt;taxes::Certificate&gt;,
+) -&gt; Answer&lt;(StatusCode, Json&lt;ledger::Entry&gt;)&gt; {
+    caller.require(Role::Manager)?;
+    <span class="k">let</span> entry = taxes::record_certificate(&amp;state.pool, certificate, &amp;caller.name()).await?;
+    <span class="k">Ok</span>((StatusCode::CREATED, Json(entry)))
+}</code></pre>
+<h2 class="sec" id="s18-6"><span class="n">18.6</span>The fourth quarter</h2>
+<p>The session posts December's documents as in chapter 17, then a business sale: ten bags of coffee to Cafe Uno Inc., paid in cash less 1% withheld. Ana records the certificate, first with the income VAT included, which is refused, then correctly. She counts the drawer, which is now exactly right. Then she asks for the quarter's VAT return, the summary list of sales, the percentage tax a non-VAT shop would pay, the certificates, and a quarter that doesn't exist:</p>
+<pre class="output"><code>$ curl -s http://127.0.0.1:3000/v1/sales -H &quot;authorization: Bearer $(cat till.token)&quot; -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;invoice&quot;:1028,&quot;at&quot;:&quot;2026-12-15 13:10&quot;,&quot;paid_with&quot;:&quot;cash&quot;,&quot;amount_due&quot;:&quot;3950.00&quot;,&quot;buyer&quot;:{&quot;name&quot;:&quot;Cafe Uno Inc.&quot;,&quot;address&quot;:&quot;Makati City&quot;,&quot;tin&quot;:&quot;987-654-321-00000&quot;},&quot;lines&quot;:[{&quot;barcode&quot;:&quot;4801000000061&quot;,&quot;quantity&quot;:10,&quot;unit_price&quot;:&quot;395.00&quot;,&quot;vat&quot;:&quot;V&quot;,&quot;discountable&quot;:false}]}&#x27; | jq -c
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;number&quot;:1028,&quot;entry&quot;:10,&quot;amount&quot;:&quot;3950.00&quot;,&quot;cost_entry&quot;:11}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/tax/certificates -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;till&quot;:&quot;Counter 1&quot;,&quot;invoice&quot;:1028,&quot;received_on&quot;:&quot;2026-12-15&quot;,&quot;payor_tin&quot;:&quot;987-654-321-00000&quot;,&quot;payor_name&quot;:&quot;Cafe Uno Inc.&quot;,&quot;atc&quot;:&quot;WC158&quot;,&quot;income&quot;:&quot;3950.00&quot;,&quot;withheld&quot;:&quot;39.50&quot;}&#x27; | jq -c &#x27;{status, errors: [.errors[].message]}&#x27;
+{&quot;status&quot;:422,&quot;errors&quot;:[&quot;invoice 0000001028 came to 3,526.79 net of VAT, not 3,950.00&quot;]}
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/tax/certificates -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;till&quot;:&quot;Counter 1&quot;,&quot;invoice&quot;:1028,&quot;received_on&quot;:&quot;2026-12-15&quot;,&quot;payor_tin&quot;:&quot;987-654-321-00000&quot;,&quot;payor_name&quot;:&quot;Cafe Uno Inc.&quot;,&quot;atc&quot;:&quot;WC158&quot;,&quot;income&quot;:&quot;3526.79&quot;,&quot;withheld&quot;:&quot;35.27&quot;}&#x27; | jq -r &#x27;.memo, (.lines[] | &quot;  \(.account) \(.name | .[0:28])  \(.debit // &quot;&quot;)  \(.credit // &quot;&quot;)&quot;)&#x27;
+BIR 2307 from Cafe Uno Inc. (WC158), Counter 1 invoice 0000001028
+  1400 Creditable withholding tax  35.27  
+  1010 Cash on hand    35.27
+$ curl -s -b ana.cookies http://127.0.0.1:3000/v1/cash-counts -H &#x27;content-type: application/json&#x27; -d &#x27;{&quot;till&quot;:&quot;Counter 1&quot;,&quot;date&quot;:&quot;2026-12-15&quot;,&quot;float&quot;:&quot;2000&quot;,&quot;counted&quot;:&quot;6640.73&quot;}&#x27; | jq -c
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;date&quot;:&quot;2026-12-15&quot;,&quot;expected&quot;:&quot;6640.73&quot;,&quot;counted&quot;:&quot;6640.73&quot;,&quot;difference&quot;:&quot;0.00&quot;}
+$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/tax/vat-return?quarter=2026-Q4&#x27; | jq
+{
+  &quot;quarter&quot;: &quot;2026-Q4&quot;,
+  &quot;vatable_sales&quot;: &quot;4928.57&quot;,
+  &quot;output_vat&quot;: &quot;591.43&quot;,
+  &quot;zero_rated_sales&quot;: &quot;0.00&quot;,
+  &quot;exempt_sales&quot;: &quot;583.75&quot;,
+  &quot;total_sales&quot;: &quot;5512.32&quot;,
+  &quot;input_vat&quot;: &quot;1152.00&quot;,
+  &quot;vat_payable&quot;: &quot;-560.57&quot;,
+  &quot;ledger_output_vat&quot;: &quot;591.43&quot;,
+  &quot;matches_ledger&quot;: true
+}
+$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/tax/summary-list-of-sales?quarter=2026-Q4&#x27; | jq -r &#x27;.[] | &quot;\(.tin // &quot;(no TIN)&quot;)  \(.name)  exempt \(.exempt)  zero-rated \(.zero_rated)  taxable \(.taxable)  VAT \(.output_vat)&quot;&#x27;
+(no TIN)  Sales to customers without a TIN  exempt 583.75  zero-rated 0.00  taxable 1401.78  VAT 168.22
+987-654-321-00000  Cafe Uno Inc.  exempt 0.00  zero-rated 0.00  taxable 3526.79  VAT 423.21
+$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/tax/percentage-tax?quarter=2026-Q4&#x27; | jq -c
+{&quot;quarter&quot;:&quot;2026-Q4&quot;,&quot;gross_sales&quot;:&quot;6011.00&quot;,&quot;rate_percent&quot;:3,&quot;tax&quot;:&quot;180.33&quot;}
+$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/tax/certificates?quarter=2026-Q4&#x27; | jq -c &#x27;.[]&#x27;
+{&quot;till&quot;:&quot;Counter 1&quot;,&quot;invoice&quot;:1028,&quot;received_on&quot;:&quot;2026-12-15&quot;,&quot;payor_tin&quot;:&quot;987-654-321-00000&quot;,&quot;payor_name&quot;:&quot;Cafe Uno Inc.&quot;,&quot;atc&quot;:&quot;WC158&quot;,&quot;income&quot;:&quot;3526.79&quot;,&quot;withheld&quot;:&quot;35.27&quot;}
+$ curl -s -b ana.cookies &#x27;http://127.0.0.1:3000/v1/tax/vat-return?quarter=2026-Q5&#x27; | jq -c &#x27;{status, errors: [.errors[].message]}&#x27;
+{&quot;status&quot;:422,&quot;errors&quot;:[&quot;\&quot;2026-Q5\&quot; is not a quarter like 2026-Q4&quot;]}</code></pre>
+<p>The VAT return's output VAT, ₱591.43, matches the ledger's: the documents and the books agree. VATable sales of ₱4,928.57 are the four sales' VATable amounts less the returned cappuccino's ₱133.93. Input VAT on the quarter's coffee, ₱1,152, is more than the output VAT, so the quarter shows ₱560.57 of excess input VAT. That's normal for a first quarter that bought stock for the months ahead, and how it's carried over is part of question 17. The summary list gives Cafe Uno's TIN its own row, and puts the counter sales together. The drawer count expected ₱6,640.73: the float, the cash sales and refund, less the ₱35.27 paid with the certificate.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Prepare returns from the same documents that printed the invoices, check them against the books, keep every rate as dated data, and mark what a professional must still confirm.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 18 · The quarter's tax figures</p>
+<p><strong>You'll</strong> give the accountant the quarter's figures. <strong>Time:</strong> about 60 minutes. The finished code is <code>rust/book3/ch18/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>Quarter</code></strong>, and <code>documents</code>, which works out every sale and refund of the quarter again.</li>
+  <li><strong>Write <code>vat_return</code></strong> and check its output VAT against account 2100.</li>
+  <li><strong>Write <code>percentage_tax</code></strong> with a dated rate, and <code>summary_list_of_sales</code>.</li>
+  <li><strong>Add the certificates</strong>: the migration, <code>record_certificate</code>, and the cash count's new deduction.</li>
+  <li><strong>Add the routes</strong>, post a quarter, and compare every figure with the invoices.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) A CSV of the summary list of sales, in the column order the BIR's validation tool expects (to verify). (2) The summary list of purchases, from the stock receipts. (3) Carry excess input VAT into the next quarter's return.</p>
+
+<h2 class="sec" id="s18-7"><span class="n">18.7</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 18.2 · Common mistakes with tax figures</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Typing totals from the Z readings into a spreadsheet</td><td>figures that don't match the invoices</td><td>compute from the documents, with the invoice's own code</td></tr>
+<tr><td>Not checking against the ledger</td><td>a return and books that disagree, found in an audit</td><td>two routes to output VAT, compared</td></tr>
+<tr><td>A tax rate as a constant</td><td>every return of another year wrong</td><td>dated rules</td></tr>
+<tr><td>Forgetting refunds in the quarter</td><td>output VAT overstated</td><td>refunds as negative documents</td></tr>
+<tr><td>Booking withheld tax as a cash shortage</td><td>a shortage that isn't one, and a credit not claimed</td><td>creditable withholding tax, and less cash expected</td></tr>
+<tr><td>Presenting prepared figures as filed</td><td>trust in numbers no professional checked</td><td>say "prepared, not filed", and mark what's to verify</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum18">
+  <h2 id="sum18">Summary</h2>
+  <ul>
+    <li>A VAT-registered shop files the quarterly VAT return; a non-VAT shop, the quarterly percentage tax return (to verify).</li>
+    <li>The sales figures are computed from the tills' documents with <code>pos-core</code>; input VAT from the ledger; output VAT is checked against account 2100.</li>
+    <li>The percentage tax rate is dated data; the summary list of sales groups sales by buyer TIN.</li>
+    <li>Withholding certificates are recorded against their invoice as creditable withholding tax, and the cash count allows for them.</li>
+    <li>The back office prepares; a professional files, and confirms what's marked "to verify".</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Output VAT</dt><dd>The VAT a seller charges on its sales and owes the BIR.</dd>
+    <dt>Excess input VAT</dt><dd>Input VAT above the period's output VAT, carried to later periods (rules to verify).</dd>
+    <dt>Percentage tax</dt><dd>A tax on the gross sales of sellers who aren't VAT-registered.</dd>
+    <dt>Summary list of sales</dt><dd>A list of a period's sales by buyer, submitted to the BIR for cross-checking.</dd>
+    <dt>BIR Form 2307</dt><dd>The certificate a withholding agent gives for tax it withheld from a payment.</dd>
+    <dt>Creditable withholding tax</dt><dd>Tax withheld by customers, which the seller claims against its own income tax.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the VAT return compute sales from documents rather than read account 4010? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The ledger lumps all returns into one account and has no buyers. The documents have every line, discount and buyer, and recomputing them with <code>pos-core</code> gives exactly what was invoiced. The ledger is then the check: its output VAT must match.</p></details>
+    </li>
+    <li>
+      <p>The report shows <code>"matches_ledger": false</code>. Name two things that could cause it. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>A manual entry to output VAT (2100) that no document explains, or a document posted in one quarter and dated in another. Either way it needs investigating before the return is filed.</p></details>
+    </li>
+    <li>
+      <p>Cafe Uno paid ₱3,914.73 cash for a ₱3,950 invoice and gave a 2307 for ₱35.27. What happens to the cash count if the certificate isn't recorded? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The drawer is ₱35.27 short of what the sales say, and the count posts it to cash short and over, an expense, instead of an asset the shop can claim.</p></details>
+    </li>
+    <li>
+      <p>The rate for percentage tax changes again next year. What changes in the code, and what doesn't? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>One dated entry is added to the rate data, with its effective date. Returns of earlier quarters still use their own dates' rates, and nothing else changes.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>The BIR's pages on the forms named here (2550Q, 2551Q, 2307) and on the summary lists, as current issuances say.</li>
+    <li><code>docs/pos-reference.md</code>, §4: the questions for the CPA.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="17-closing.html">17 · Closing a period</a></div>
+  <div><span>Next</span><a href="19-audit.html">19 · Books of accounts and the audit trail</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

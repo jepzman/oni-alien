@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Load, profiling and tuning · Rust on the Web</title>
+<meta name="description" content="Measuring the service under load, finding where the time goes, and fixing the right thing.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 3</a> · <a href="index.html">Rust on the Web</a></span><span>Part IV · Chapter 23</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · Shipping</p>
+  <p class="chno">23</p>
+  <h1>Load, profiling and tuning</h1>
+  <p class="promise">Rust is fast, and the back office was still slow in two places nobody had noticed with six products and one user. This chapter puts it under load with <code>oha</code>, on a catalogue of 200,000 products. It finds where the time goes: with <code>EXPLAIN ANALYZE</code> in the database, and with <code>perf</code> and a flame graph in the server. Then it fixes the right thing in each place. A trigram index makes product search twenty times faster. Moving Argon2 off Tokio's worker threads cuts the health check's latency during a burst of sign-ins from 12 ms to 0.2 ms, and the chapter is honest that sign-ins themselves got no faster.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Load test an HTTP service with oha, and read throughput and latency percentiles.</li><li>Find a slow query with <code>EXPLAIN ANALYZE</code>, and fix it with the right index.</li><li>Profile a running Rust server with perf and read a flame graph.</li><li>Recognize blocking work on an async runtime, and move it to <code>spawn_blocking</code>.</li><li>Measure before and after, on the same data, and report what didn't improve too.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="03-database.html">Chapter 3</a> (the search query), <a href="05-auth.html">chapter 5</a> (Argon2), Book 1's <a href="../ground-up/18-async.html">chapter 18</a> (async) and <a href="../ground-up/20-performance-and-unsafe.html">chapter 20</a> (measuring). <code>cargo install oha inferno rustfilt</code>, and <code>perf</code> from your distribution.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>45 minutes: measure, fix, measure</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch23</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">"Is it fast enough?" has no answer without numbers, and numbers from a development laptop with six products answer the wrong question. The back office will serve a few tills and a few staff, but its catalogue will grow, and it must stay responsive when several people do something expensive at once. So this chapter measures it the way it could fail: with much more data, and with many requests at the same time.</p>
+
+<h2 class="sec" id="s23-1"><span class="n">23.1</span>Measuring under load</h2>
+<p>A <span class="term">load test</span> sends many requests at once for a while and reports what came back. <code>oha</code> (written in Rust) keeps a number of connections busy for a duration and reports throughput, requests per second, and <span class="term">latency percentiles</span>: p50, the time half the requests beat, and p99, the time all but the slowest 1% beat. The p99 matters more than the average: it's what the unluckiest cashier waits.</p>
+<p>The script <code>measure.sh</code> runs the same tests against two builds of the server, before and after this chapter's changes, each on a fresh database with the same 200,000 products:</p>
+<p class="code-title"><span>book3/ch23/measure.sh</span><span>from the repository</span></p>
+<pre><code># 200,000 products: a catalogue far bigger than the shop&#x27;s, so that costs which grow with it show.
+seed() {
+  psql -d &quot;$1&quot; -c &quot;INSERT INTO products (barcode, name, price_centavos, vat)
+    SELECT (4900000000000 + g)::text,
+           (ARRAY[&#x27;Cappuccino&#x27;,&#x27;Latte&#x27;,&#x27;Ensaymada&#x27;,&#x27;Pandesal&#x27;,&#x27;Ube cake&#x27;,&#x27;Barako beans&#x27;,&#x27;Banana bread&#x27;,&#x27;Tablea&#x27;])
+             [1 + g % 8] || &#x27; &#x27; || g,
+           5000 + g % 50000, &#x27;V&#x27;
+    FROM generate_series(1, 200000) g&quot; -c &quot;ANALYZE products&quot;
+}</code></pre>
+<p>Load-test numbers vary from run to run and from machine to machine, so unlike every other output in this book, the ones below aren't replayed and checked: they're one run of the script, on the 4-CPU machine the book was built on. The ratios between before and after are what to take away, not the absolute figures.</p>
+
+<h2 class="sec" id="s23-2"><span class="n">23.2</span>A slow query</h2>
+<p>The first test is product search, as a till does it: 32 connections asking for one product by name, for 15 seconds.</p>
+<p class="code-title"><span>book3/ch23/measure.sh</span><span>from the repository</span></p>
+<pre><code>oha -z 15s -c 32 --no-tui --output-format json -H &quot;authorization: Bearer $token&quot; \
+    &#x27;http://127.0.0.1:3000/v1/products?q=Tablea%20187655&#x27; &gt; &quot;$work/$label-search.json&quot;</code></pre>
+<pre class="output"><code># product search, 32 connections for 15 s
+before: 47 requests/s, p50 690.4 ms, p99 926 ms
+after: 915 requests/s, p50 33.6 ms, p99 58.2 ms
+# before: the plan
+  -&gt;  Parallel Seq Scan on products  (actual time=50.162..51.289 rows=0 loops=2)
+  Execution Time: 60.512 ms
+# after: the plan
+  -&gt;  Bitmap Heap Scan on products  (actual time=6.592..6.593 rows=1 loops=1)
+  -&gt;  Bitmap Index Scan on products_name_trigrams  (actual time=6.545..6.546 rows=1 loops=1)
+  Execution Time: 6.719 ms</code></pre>
+<p>Before: 47 searches a second, each waiting most of a second. <code>EXPLAIN ANALYZE</code> runs the query and shows the plan Postgres chose with real timings: a <span class="term">sequential scan</span>, reading all 200,000 rows in two parallel workers to find one. The query is <code>name ILIKE '%Tablea 187655%'</code> (<a href="03-database.html">chapter 3</a>), and an ordinary b-tree index can't help with a pattern that starts with <code>%</code>: it can find names that <em>start</em> with something, not names that <em>contain</em> it.</p>
+<p>A <span class="term">trigram index</span> can (it was a stretch goal in <a href="03-database.html">chapter 3</a>). Postgres's <code>pg_trgm</code> extension splits each name into overlapping three-letter pieces and indexes them; a <code>LIKE</code> or <code>ILIKE</code> pattern of three letters or more becomes a lookup of its pieces. It's one migration:</p>
+<p class="code-title"><span>crates/back-office/migrations/0010_search_index.sql</span><span>from the repository</span></p>
+<pre><code>CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX products_name_trigrams ON products USING gin (name gin_trgm_ops);</code></pre>
+<p>After: a bitmap index scan, 6.7 ms instead of 61, and 915 searches a second instead of 47. The other 90% of each request's time before was waiting: with 32 requests and a pool of 10 connections, most requests queued for a connection that was busy scanning. Making the query fast shortened the queue too. That's typical: under load, one slow thing makes everything around it wait.</p>
+<div class="box box-warn">
+<p class="label">Indexes cost something</p>
+<p>Every insert and price change now updates the trigram index as well, and the index takes disk space. For a catalogue that's searched far more often than it changes, the trade is clear. Measure writes as well as reads before adding indexes to tables that change constantly, such as the journal.</p>
+</div>
+
+<h2 class="sec" id="s23-3"><span class="n">23.3</span>A blocked runtime</h2>
+<p>The second test is a <span class="term">sign-in storm</span>: eight connections signing in as fast as they can, the morning shift arriving at once, or someone guessing passwords. Meanwhile a monitor asks <code>/health</code>, which does almost nothing:</p>
+<p class="code-title"><span>book3/ch23/measure.sh</span><span>from the repository</span></p>
+<pre><code># Eight people signing in at once, again and again, while a monitor asks /health.
+oha -z 12s -c 8 --no-tui --output-format json -m POST -H &#x27;content-type: application/json&#x27; \
+    -d &#x27;{&quot;username&quot;:&quot;ana&quot;,&quot;password&quot;:&quot;ensaymada at seven&quot;}&#x27; http://127.0.0.1:3000/v1/sign-in \
+    &gt; &quot;$work/$label-signin.json&quot; &amp; local storm=$!
+sleep 1
+oha -z 10s -c 2 --no-tui --output-format json http://127.0.0.1:3000/health &gt; &quot;$work/$label-health.json&quot;
+wait &quot;$storm&quot;</code></pre>
+<pre class="output"><code># 8 connections signing in for 12 s, and a monitor on /health
+before: sign-ins 197 requests/s, p50 39.6 ms, p99 72.2 ms
+before: /health  162 requests/s, p50 11.9 ms, p99 38 ms
+after: sign-ins 137 requests/s, p50 58.4 ms, p99 97.5 ms
+after: /health  3588 requests/s, p50 0.2 ms, p99 6.9 ms
+# profile of the server during the storm (before)
+time on CPU inside argon2: 98%</code></pre>
+<p>Before: while sign-ins ran, the health check took 12 ms at the median and 38 at p99, and managed only 162 a second. Something was making requests that do nothing wait. A <span class="term">profiler</span> says what the server spends its time on. <code>perf</code> samples the process's call stacks hundreds of times a second, and a <span class="term">flame graph</span> draws them: each box is a function, its width the share of samples in which it was on the stack, callers below callees.</p>
+<figure class="wide" id="fig23-1">
+  <div class="fig-frame"><img src="img/ch23-flamegraph.svg" width="1100" height="630" alt="A flame graph titled back office during a sign-in storm (before). Almost the whole width is a tower on tokio-rt-worker: argon2::Argon2::fill_blocks, then argon2's memory segment loop, argon2::Argon2::compress and compress_avx2. A few thin towers at the edges are everything else." loading="lazy"></div>
+  <figcaption>Figure 23.1 · 98% of the server's time on CPU was inside Argon2, on Tokio's worker threads.</figcaption>
+</figure>
+<p>Almost the whole graph is one tower: <code>argon2::Argon2::fill_blocks</code>, called directly on <code>tokio-rt-worker</code>, Tokio's worker threads. That's the problem. Argon2 is <em>meant</em> to be slow, tens of milliseconds of CPU per check, so that stolen password hashes are expensive to guess (<a href="05-auth.html">chapter 5</a>). But an async runtime has only a few worker threads, one per CPU here, and expects every task to give its thread back quickly at each <code>.await</code>. A password check never awaits; it holds its thread for its whole duration. Eight of them hold all four threads, and the health checks queue behind them.</p>
+<p>The fix is to run blocking work where blocking is expected. <code>tokio::task::spawn_blocking</code> runs a closure on a separate pool of threads meant for it, and returns a future the handler can await:</p>
+<p class="code-title"><span>crates/back-office/src/auth.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">// Argon2 is meant to be slow: tens of milliseconds of CPU and 19 MB of memory per check. Run on an async</span>
+<span class="c">// worker thread, it holds that thread and every request queued on it (chapter 23); on the blocking pool it</span>
+<span class="c">// holds only itself.</span>
+<span class="k">let</span> (password, stored) = (password.to_string(), stored.to_string());
+<span class="k">let</span> matches = tokio::task::spawn_blocking(<span class="k">move</span> || password_matches(&amp;password, &amp;stored))
+    .await
+    .expect(<span class="s">&quot;the password check doesn&#x27;t panic&quot;</span>);</code></pre>
+<p>After: the health check's median fell from 11.9 ms to 0.2 ms, and its throughput rose from 162 to 3,588 a second, during the same storm. And the sign-ins? They got <em>slower</em>: 137 a second instead of 197. That's not a mistake to hide. The CPU work of hashing is the same; the fix only stops it from starving everything else, so now the health checks get their share of the four CPUs, and the hashing gets less. If sign-in throughput mattered, the answer would be more CPUs or a cheaper Argon2 setting, and the second is a security decision, not a performance one.</p>
+<div class="box box-from">
+<p class="label">Blocking in async code</p>
+<p>Anything that holds a thread without awaiting blocks an async runtime: password hashing, compression, image processing, large JSON documents, <code>std::fs</code> calls, a synchronous database driver, a long loop. Rough rule: more than a millisecond or so of work between two <code>.await</code>s belongs in <code>spawn_blocking</code> (or Rayon, for CPU work that can be split). Tokio's own documentation says the same.</p>
+</div>
+
+<h2 class="sec" id="s23-4"><span class="n">23.4</span>Tuning the right thing</h2>
+<p>Both fixes were small, and both came from looking before changing anything. Without the plan, the search might have been "fixed" with a cache. Without the flame graph, a bigger connection pool would have been the obvious guess for slow health checks, and it would have done nothing, because health checks weren't waiting for connections. The order is always the same: measure under realistic load, find where the time goes, fix that, measure again on the same data, and keep the numbers that didn't improve in the report too.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 23.1 · Where to look, by symptom</caption>
+<thead><tr><th>Symptom</th><th>Look with</th><th>Often</th></tr></thead>
+<tbody>
+<tr><td>One kind of request is slow, even alone</td><td><code>EXPLAIN ANALYZE</code>; the request's tracing spans (<a href="07-tracing.html">chapter 7</a>)</td><td>a missing index, a query per row in a loop</td></tr>
+<tr><td>Everything slows down under load</td><td>the pool's wait time; Postgres's <code>pg_stat_activity</code></td><td>too few connections, or connections held too long</td></tr>
+<tr><td>Cheap requests slow down when expensive ones run</td><td>perf and a flame graph of the server</td><td>blocking work on the async runtime</td></tr>
+<tr><td>Memory grows under load</td><td>a heap profiler (heaptrack, dhat)</td><td>unbounded queues or caches</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Measure under realistic load, find where the time goes (the query plan for the database, a flame graph for the server), fix that one thing, and measure again on the same data; keep blocking work off the async runtime's threads.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 23 · Measure, fix, measure</p>
+<p><strong>You'll</strong> find and fix the back office's two bottlenecks. <strong>Time:</strong> about 45 minutes. The finished code is <code>rust/book3/ch23/snapshot</code>, and the script is <code>rust/book3/ch23/measure.sh</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Build the current server</strong> in release mode with line tables (<code>CARGO_PROFILE_RELEASE_DEBUG=line-tables-only</code>), so perf can name functions.</li>
+  <li><strong>Seed 200,000 products</strong>, run the search test, and read the query's plan.</li>
+  <li><strong>Run the sign-in storm</strong> with the health monitor, and record a flame graph during it.</li>
+  <li><strong>Add the trigram index</strong> and <code>spawn_blocking</code>; build again.</li>
+  <li><strong>Run the same tests</strong> on the new build, and write down every change, including the slower sign-ins.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Limit concurrent password checks with a <code>tokio::sync::Semaphore</code>, and measure what that does to the storm. (2) Try pool sizes of 5, 10 and 20 (<a href="22-config.html">chapter 22</a>'s <code>BACK_OFFICE_POOL_SIZE</code>) under the search test. (3) Find the slowest query of a posted day with <code>pg_stat_statements</code>.</p>
+
+<h2 class="sec" id="s23-5"><span class="n">23.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 23.2 · Common mistakes with performance</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Testing with development data</td><td>costs that grow with the data stay hidden</td><td>a realistic (or larger) data set</td></tr>
+<tr><td>Reporting averages</td><td>a slow tail disappears into a good mean</td><td>p50 and p99</td></tr>
+<tr><td>Fixing before looking</td><td>a cache or a bigger pool that changes nothing</td><td>a plan and a profile first</td></tr>
+<tr><td>CPU-heavy or blocking work in async handlers</td><td>unrelated requests wait</td><td><code>spawn_blocking</code></td></tr>
+<tr><td>Profiling a debug build</td><td>a profile of code that never runs in production</td><td>release, with line tables for names</td></tr>
+<tr><td>Hiding what got worse</td><td>a decision made on half the facts</td><td>report every number that moved</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum23">
+  <h2 id="sum23">Summary</h2>
+  <ul>
+    <li>Load tests with oha report throughput and latency percentiles; p99 is what the unluckiest user waits.</li>
+    <li>Product search did a sequential scan of 200,000 rows; a trigram index made it a 6.7 ms index scan and raised throughput from 47 to 915 a second.</li>
+    <li>A flame graph showed 98% of the server's time in Argon2 on Tokio's worker threads; <code>spawn_blocking</code> cut the health check's median during a sign-in storm from 11.9 ms to 0.2 ms.</li>
+    <li>Sign-ins themselves got slower, because the same CPU is now shared fairly; that belongs in the report.</li>
+    <li>Measure, find, fix one thing, measure again, on the same data.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Load test</dt><dd>Sending many concurrent requests for a while to see how a service behaves under them.</dd>
+    <dt>Latency percentile</dt><dd>The response time a given share of requests beat: p50, p99.</dd>
+    <dt>Query plan</dt><dd>How the database will run (or, with ANALYZE, ran) a query: scans, joins, and their costs.</dd>
+    <dt>Trigram index</dt><dd>An index of three-letter pieces of text, which serves patterns like <code>%coffee%</code>.</dd>
+    <dt>Profiler</dt><dd>A tool that samples where a program spends its time.</dd>
+    <dt>Flame graph</dt><dd>A picture of sampled call stacks: width is time, callers below callees.</dd>
+    <dt>spawn_blocking</dt><dd>Tokio's way to run blocking work on a separate thread pool and await its result.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>The search query took 61 ms, but searches under load waited 690 ms at the median. Where did the rest go? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Waiting: 32 concurrent requests shared a pool of 10 connections, each busy for the length of a slow scan, so most requests queued for a connection. Postgres's CPUs were shared by the scans too. Faster queries shortened the queue.</p></details>
+    </li>
+    <li>
+      <p>Why can't an ordinary b-tree index on <code>name</code> serve <code>ILIKE '%Tablea 187655%'</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A b-tree orders whole values, so it can find values that start with a given prefix. A pattern that starts with <code>%</code> can match anywhere in the name, which no ordering helps with; a trigram index indexes pieces from every position.</p></details>
+    </li>
+    <li>
+      <p>A colleague adds image resizing for product photos inside an Axum handler. What will happen under load, and what do you suggest? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Resizing is CPU work that never awaits, so a few uploads at once occupy Tokio's worker threads and every other request waits, as with Argon2. Run it in <code>spawn_blocking</code> (or a Rayon pool), and perhaps limit how many run at once with a semaphore.</p></details>
+    </li>
+    <li>
+      <p>The owner reads "sign-ins got slower" and asks you to revert the fix. What do you tell her? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>That sign-ins use the same CPU either way; before the fix they took it from everyone, so a burst of sign-ins (or a password-guessing attack) slowed every till's request. Now other requests stay fast and sign-ins share the CPU. Sign-ins are rare and a fraction of a second either way; tills waiting behind them is what customers would notice. More CPUs would speed both.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://github.com/hatoo/oha">oha</a>; Brendan Gregg on <a href="https://www.brendangregg.com/flamegraphs.html">flame graphs</a>; <a href="https://github.com/jonhoo/inferno">inferno</a>.</li>
+    <li>PostgreSQL: <a href="https://www.postgresql.org/docs/16/using-explain.html">using EXPLAIN</a> and <a href="https://www.postgresql.org/docs/16/pgtrgm.html">pg_trgm</a>.</li>
+    <li>Tokio: <a href="https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html">spawn_blocking</a>, and Alice Ryhl's <a href="https://ryhl.io/blog/async-what-is-blocking/">Async: what is blocking?</a></li>
+    <li><a href="https://nnethercote.github.io/perf-book/">The Rust Performance Book</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="22-config.html">22 · Configuration and secrets</a></div>
+  <div><span>Next</span><a href="24-ci-cd.html">24 · CI/CD for a Rust web app</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 3 · Rust on the Web</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

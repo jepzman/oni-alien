@@ -1,0 +1,174 @@
+<!-- The Rust Workshop · Book 3 · Rust on the Web · Chapter 24. Body only.
+     Code: rust/book3/ch24/snapshot (deploy/deploy.sh, deploy/authorized_keys.example, Dockerfile's commit label,
+     /health's back-office-version header), .github/workflows/back-office.yml · outputs:
+     rust/book3/ch24/session/release.sh (needs dockerd: builds the image twice) · out/ch24-ci.txt is not a replayed
+     session: rust/book3/ch24/ci-timings.sh RUN_ID... prints the jobs of real runs of the workflow. -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Shipping</p>
+  <p class="chno">24</p>
+  <h1>CI/CD for a Rust web app</h1>
+  <p class="promise">Every piece is built: tests against a real Postgres (chapter 6), an image (chapter 20), a server that migrates before it serves (chapter 21), secrets (chapter 22). This chapter joins them into one pipeline that runs on every change. Lint and tests decide whether a change may ship. The image is built from the exact commit, labelled with it, and published to GitHub's registry. A deploy job puts that image on the server, by digest, over an SSH key that can do nothing else. A deploy script checks that the new build is the one answering, and puts the previous one back by itself when it isn't. Rolling back by hand is one command, and works because every migration only ever adds.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Split a workflow into lint, test, image and deploy jobs that depend on each other.</li><li>Build and publish a container image in GitHub Actions, with a layer cache and no stored registry password.</li><li>Deploy an image by digest, with a deploy key restricted to one command.</li><li>Check a deploy by asking the running service which build it is, and roll back automatically when it fails.</li><li>Write migrations that let the previous release keep running.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch6">Chapter 6</a> (the workflow this chapter extends), <a href="#ch20">chapter 20</a> (the image), <a href="#ch21">chapter 21</a> (the Compose server) and <a href="#ch22">chapter 22</a> (its secrets). Book 2's <a href="../desktop/21-ci.html">chapter 21</a> builds the till's installers in CI.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Build step</dt><dd>1 hour: a pipeline, a deploy, a rollback</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch24/snapshot</code>, <code>.github/workflows/back-office.yml</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">Until now a release of the back office was a series of commands someone remembered: run the tests, build the image, copy it to the server, migrate, restart, look at it. Each step is easy. Doing all of them, in order, every time, at the end of a long day, is not. <span class="term">Continuous integration</span> (CI) runs the checks on every change, so a broken change is found within minutes, by the person who made it. <span class="term">Continuous delivery</span> (CD) goes on to build and deploy what passed, the same way every time, so a release stops being an event.</p>
+
+<h2 class="sec" id="s24-1"><span class="n">24.1</span>A pipeline of jobs</h2>
+<p>A GitHub Actions workflow is made of <span class="term">jobs</span>, each on a fresh machine, which run in parallel unless one <code>needs</code> another. Chapter 6's workflow has one, <code>test</code>, with a Postgres service. This chapter adds three more, in a chain where each job runs only if the ones before it passed:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 24.1 · The back office's workflow</caption>
+<thead><tr><th>Job</th><th>Needs</th><th>Runs on</th><th>Does</th></tr></thead>
+<tbody>
+<tr><td><code>test</code></td><td></td><td>every change</td><td>migrations, <code>prepare --check</code>, every test against Postgres (chapter 6)</td></tr>
+<tr><td><code>lint</code></td><td></td><td>every change</td><td>rustfmt; clippy on the server and on the browser's build</td></tr>
+<tr><td><code>image</code></td><td>test, lint</td><td>every change; publishes from main</td><td>builds the image (chapter 20), labelled with the commit</td></tr>
+<tr><td><code>deploy</code></td><td>image</td><td>pushes to main, when configured</td><td>puts the published image on the server</td></tr>
+</tbody>
+</table>
+</div>
+<p>Lint runs separately from the tests, so a formatting slip and a failing test are reported together, not one after the other:</p>
+{{listing .github/workflows/back-office.yml#lint@book3-ch24}}
+<p>One line at the top of the workflow changes meaning now that it deploys. Chapter 6 cancelled a run in progress when a newer push came, which is right for checks: only the latest result matters. Cancelling a deploy halfway would leave the server between two releases, so on main, runs now wait their turn:</p>
+{{listing .github/workflows/back-office.yml#concurrency@book3-ch24}}
+
+<h2 class="sec" id="s24-2"><span class="n">24.2</span>Building and publishing the image</h2>
+<p>The image job builds chapter 20's Dockerfile with Docker's own actions. Three details matter more than the rest:</p>
+{{listing .github/workflows/back-office.yml#image@book3-ch24}}
+<ul>
+<li><strong>The cache.</strong> A fresh CI machine has no layers, so every build would compile hundreds of dependencies. <code>type=gha</code> keeps Docker's layer cache in GitHub's cache between runs; with chapter 20's cargo-chef layers, only a change to <code>Cargo.lock</code> rebuilds them. That cache is shared: GitHub keeps 10 GB per repository for all its workflows, and drops the least recently used entries beyond that. With <code>mode=max</code> each dependency change writes gigabytes of layers, and on this book's repository that pushed out the site workflow's own cache: its next run had to render every PDF again, and ran out of time. Give other workflows' jobs room for a cold start, or keep the image's cache in a registry instead (<code>type=registry</code>).</li>
+<li><strong>No stored password.</strong> <code>packages: write</code> lets the job's own short-lived <code>GITHUB_TOKEN</code> push to <code>ghcr.io</code>. There is no registry password in the repository's secrets to leak or rotate, and only this job has the permission.</li>
+<li><strong>The commit, inside.</strong> <code>BACK_OFFICE_COMMIT</code> reaches the build twice: compiled into the binary, and as a label on the image.</li>
+</ul>
+<p>Pull requests build the image too, without publishing it, so a change that breaks the Dockerfile is caught before it reaches main. Publishing is switched on by a repository variable, <code>PUBLISH_IMAGE</code>, which the book's own repository doesn't set: it builds, but publishes and deploys nothing.</p>
+<p>The binary learns its commit at compile time with <code>option_env!</code>, and <code>/health</code> sends it back in a header. That answers the question every deploy must ask, "is the new build the one answering?", from outside, through every proxy in between:</p>
+{{listing rust/crates/back-office/src/server.rs#version@book3-ch24}}
+<p>Here are two real runs of the workflow on this book's repository, job by job. The first was the first image build ever, with an empty cache: almost 19 minutes, nearly all of it compiling dependencies. The second built the same commit again, and every layer came from the cache. Lint got faster too, from <code>rust-cache</code>. A code change lands in between: dependencies cached, the last layer rebuilt, a few minutes. The book's repository doesn't set <code>PUBLISH_IMAGE</code>, so the deploy is skipped:</p>
+{{output ch24-ci}}
+
+<h2 class="sec" id="s24-3"><span class="n">24.3</span>Deploying, and checking the deploy</h2>
+<p>A tag like <code>:main</code> moves: by the time the server pulls it, it may name a newer image than the one that passed. A <span class="term">digest</span> (<code>@sha256:…</code>) names exactly one image, forever. The deploy job sends the digest that the image job just built:</p>
+{{listing .github/workflows/back-office.yml#deploy@book3-ch24}}
+<p>The job holds an SSH key, which is a risk: anyone who can change the workflow can use it. So the server lets that key do one thing. In <code>authorized_keys</code>, <code>command=</code> replaces whatever the client asks with the deploy script, given the request as its argument, and <code>restrict</code> turns off shells, port forwarding and the rest. The script refuses any argument that isn't an image name. A GitHub <span class="term">environment</span>, <code>production</code>, adds two more guards: its secrets reach only jobs that name it, and it can require someone's approval before each deploy.</p>
+<p>On the server, <code>deploy.sh</code> does what chapter 21 did by hand, in an order that keeps the old server running as long as possible: pull, migrate with the new image, then swap the server. Then it checks, and if the new build doesn't answer, it puts the previous one back:</p>
+{{listing rust/crates/back-office/deploy/deploy.sh#deploy@book3-ch24}}
+<p>"Answers" means <code>/health</code>, through Caddy, reports the new image's commit. A server that crashes at start, listens on the wrong port, can't reach the database or never becomes ready fails that check; so does a deploy that silently left the old container running:</p>
+{{listing rust/crates/back-office/deploy/deploy.sh#check@book3-ch24}}
+
+<h2 class="sec" id="s24-4"><span class="n">24.4</span>Rolling back</h2>
+<p>Rolling back means running the previous image again, without migrating:</p>
+{{listing rust/crates/back-office/deploy/deploy.sh#rollback@book3-ch24}}
+<p>That only works if the old code can run on the new schema, and that's a rule for writing migrations, not something a script can fix later. <span class="term">Expand, then contract</span>: a release may add tables, columns (nullable, or with defaults) and indexes, which old code ignores. Renaming or dropping something takes two releases: first stop using it, and only when no release that uses it can come back, drop it. Chapter 21's server already cooperates: it refuses a database that is <em>behind</em> its migrations, but runs on one that is ahead.</p>
+<p>Here it all is, on the Compose server of chapters 21 and 22, with three images: <code>1111111</code>, built without chapter 23's search index; <code>2222222</code>, with it; and <code>3333333</code>, a broken release: its server starts, but on port 3001, where Caddy doesn't look:</p>
+{{output ch24-release}}
+<p>Each line is one of the promises above. The first deploy migrated to 9 and the second to 10, before swapping the server. The broken release migrated (nothing to do) and started, but never answered, so the script put <code>2222222</code> back and failed, which in CI turns the run red and tells someone. The manual rollback put <code>1111111</code> back on a database at migration 10, which it runs on because migration 10 only added an index. And the deploy key's one command refuses to become two.</p>
+<div class="box box-warn">
+<p class="label">A few seconds of downtime</p>
+<p>The swap stops the old container before the new one starts: with chapter 20's graceful shutdown, requests in flight finish, but new ones get a 502 from Caddy for a second or two. For a back office that's acceptable. Zero-downtime deploys need two servers behind the proxy, started and stopped one at a time; the stretch goals start there.</p>
+</div>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Let the pipeline decide: lint and tests gate the image, the image is built once and named by digest, and a deploy isn't done until the running service reports the new build; migrations only ever add, so the previous release can always come back.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 24 · A pipeline, a deploy, a rollback</p>
+<p><strong>You'll</strong> extend the workflow and deploy through it. <strong>Time:</strong> about 1 hour. The finished code is <code>rust/book3/ch24/snapshot</code> and <code>.github/workflows/back-office.yml</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Add the commit</strong> to the Dockerfile and the <code>/health</code> header, with a test.</li>
+  <li><strong>Add the lint and image jobs</strong>, push to a branch, and watch both run on the pull request.</li>
+  <li><strong>Write <code>deploy.sh</code></strong>, and try it on chapter 21's Compose server with two good images and one broken one.</li>
+  <li><strong>On a real server</strong>, make a <code>deploy</code> user in the <code>docker</code> group, add CI's public key with the forced command, and sign it in to <code>ghcr.io</code> if the package is private.</li>
+  <li><strong>Set the repository's variables and secret</strong> and the <code>production</code> environment, merge, and watch a deploy. Then roll back by hand.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Run two back-office containers behind Caddy and swap them one at a time, for a deploy without a 502. (2) Deploy to a staging environment first, and to production only after approval. (3) Scan the image for known vulnerabilities in CI (Trivy or Grype), and fail on critical ones.</p>
+
+<h2 class="sec" id="s24-5"><span class="n">24.5</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 24.2 · Common mistakes with CI/CD</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Deploying a moving tag</td><td>the server runs an image that didn't pass, or a different one on each server</td><td>deploy by digest</td></tr>
+<tr><td>Building again for each environment</td><td>production runs a build nobody tested</td><td>build once, promote the same image</td></tr>
+<tr><td>Calling a deploy done when the command exits</td><td>a crashed server, reported as a success</td><td>check the running build's version</td></tr>
+<tr><td>A deploy key with a shell</td><td>whoever can change the workflow owns the server</td><td><code>command=</code> and <code>restrict</code>, an environment</td></tr>
+<tr><td>Renaming a column in one release</td><td>the old release can't run, so there is no rollback</td><td>expand, then contract</td></tr>
+<tr><td>Cancelling runs in progress on main</td><td>a deploy stopped halfway</td><td>cancel only pull requests' runs</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum24">
+  <h2 id="sum24">Summary</h2>
+  <ul>
+    <li>The workflow chains lint and tests, then the image, then the deploy; each runs only if the ones before passed.</li>
+    <li>The image is built with a layer cache in GitHub's cache, pushed with the job's own token, and labelled with its commit.</li>
+    <li>The deploy job sends a digest over SSH with a key restricted to one command, from a protected environment.</li>
+    <li><code>deploy.sh</code> migrates, swaps the server, checks <code>/health</code>'s version header, and rolls back by itself when the new build doesn't answer.</li>
+    <li>Migrations only add, so the previous release runs on the new schema and can always come back.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Continuous integration</dt><dd>Building and testing every change automatically, as it's made.</dd>
+    <dt>Continuous delivery</dt><dd>Building and deploying what passed automatically, the same way every time.</dd>
+    <dt>Job</dt><dd>A part of a workflow that runs on its own machine, after the jobs it needs.</dd>
+    <dt>Digest</dt><dd>An image's content hash, <code>sha256:…</code>, which names exactly one image.</dd>
+    <dt>Environment</dt><dd>In GitHub Actions, a named deploy target with its own secrets and protection rules.</dd>
+    <dt>Rollback</dt><dd>Putting the previous release back into service.</dd>
+    <dt>Expand, then contract</dt><dd>Changing a schema in steps that each work with the release before.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the deploy job send <code>@sha256:…</code> rather than <code>:main</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A tag can be moved, by a later run or by hand, so the server could pull an image other than the one this run built and tested. A digest is the image's hash: it can only ever name that image.</p></details>
+    </li>
+    <li>
+      <p><code>docker compose up</code> exited 0, but <code>deploy.sh</code> rolled back. How? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Compose only started the container; the server inside it then failed (a bad setting, here) and never answered. The script waits for <code>/health</code> to report the new commit, which never happened, so it put the previous image back.</p></details>
+    </li>
+    <li>
+      <p>A change renames <code>products.name</code> to <code>products.title</code>. Plan the releases so that each can be rolled back. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Release 1 adds <code>title</code>, fills it from <code>name</code>, and writes both (a trigger or the code). Release 2 reads <code>title</code> and still writes both. Release 3 stops writing <code>name</code>. Release 4, when no release that reads <code>name</code> can come back, drops it. Each step's previous release still finds the columns it uses.</p></details>
+    </li>
+    <li>
+      <p>Someone opens a pull request that adds <code>run: cat ~/.ssh/deploy</code> to the deploy job. What stops it? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>The deploy job runs only on pushes to main, so a pull request never runs it, and the <code>production</code> environment's secrets reach only jobs on the branches it allows, after any required approval. Even with the key, the server's <code>command=</code> lets it run only the deploy script with an image name. Branch protection, so changes to main need review, closes the circle.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>GitHub Docs: <a href="https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment">environments</a>, <a href="https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry">the container registry</a>, <a href="https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions">security hardening</a>.</li>
+    <li>Docker: <a href="https://docs.docker.com/build/ci/github-actions/">GitHub Actions</a> and the <a href="https://docs.docker.com/build/cache/backends/gha/">GitHub Actions cache</a>.</li>
+    <li><code>man sshd</code>, "AUTHORIZED_KEYS FILE FORMAT": <code>command=</code> and <code>restrict</code>.</li>
+    <li>Martin Fowler on <a href="https://martinfowler.com/bliki/ParallelChange.html">parallel change</a> (expand and contract).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch23">23 · Load, profiling and tuning</a></div>
+  <div><span>Next</span><a href="#appA">A · HTTP and REST, in brief</a></div>
+</nav>

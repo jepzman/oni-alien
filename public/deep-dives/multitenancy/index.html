@@ -1,0 +1,489 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Multitenancy · Deep dive · Jef’s Notes</title>
+<meta name="description" content="A deep dive on multitenancy: the data models and cells, where tenant isolation leaks beyond the database, row-level security in detail with its four bypasses, five failure drills, noisy neighbours and per-tenant limits, moving tenants, migrations and offboarding, per-tenant keys, cost and entitlements, testing isolation, and a lab run on PostgreSQL 16.">
+<meta name="theme-color" content="#E4E1D9">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Amatic+SC:wght@700&family=Caveat:wght@500;700&family=Courier+Prime:wght@400;700&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;0,7..72,700;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/dive.css?v=2b16c30ec1">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+<script src="../../assets/dive.js?v=03c39c00d2" defer></script>
+</head>
+<body class="dive">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs><marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path class="ah" d="M0 0 L10 4 L0 8z"/></marker><marker id="ar" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path class="ah-r" d="M0 0 L10 4 L0 8z"/></marker></defs></svg>
+<a class="skip-link" href="#main">Skip to the text</a>
+<header class="site" id="top">
+  <a class="brand" href="../../index.html"><b>Jef’s<span>.</span>Notes</b><small>deep dive 16</small></a>
+  <a class="site-link" href="../../index.html#deep-dives">Shelf</a>
+</header>
+<div class="strip" data-strip>
+  <div class="strip-in">
+    <nav aria-label="Chapters"><a href="#recap" data-ch="0"><b>1</b> Recap</a><a href="#walls" data-ch="1"><b>2</b> The walls</a><a href="#rls" data-ch="2"><b>3</b> Row-level security</a><a href="#drills" data-ch="3"><b>4</b> Failure drills</a><a href="#noisy" data-ch="4"><b>5</b> Noisy neighbour</a><a href="#models" data-ch="5"><b>6</b> Models</a><a href="#operating" data-ch="6"><b>7</b> Operating</a><a href="#costs" data-ch="7"><b>8</b> Keys &amp; cost</a><a href="#testing" data-ch="8"><b>9</b> Testing</a><a href="#tools" data-ch="9"><b>10</b> Tools &amp; lab</a></nav>
+    <button class="skim-btn" type="button" data-skim aria-pressed="false">Skim mode</button>
+  </div>
+  <div class="progress" aria-hidden="true"><i data-progress></i></div>
+</div>
+
+<main id="main" class="wrap"><article class="page"><div class="col">
+<p class="eyebrow">Deep dive 16 · builds on Vol. 3, note 7 and Vol. 5, note 3</p>
+<h1><span>Multitenancy</span></h1>
+<p class="sub">One system, many customers: where the walls really are, how a heavy tenant can still hurt the others, and how to run thousands of them.</p>
+<ul class="facts"><li><b>Full read</b> about 31 min</li><li><b>Skim</b> about 15 min: yellow boxes, tables and drill rules</li><li><b>Example</b> Ledgerly, an invoicing SaaS with 3,000 tenants</li></ul>
+<nav class="toc" aria-label="Contents">
+  <h2 class="toc-h">In this deep dive</h2>
+  <ol><li><a href="#recap" data-ch="0"><span class="n">1</span><span class="t">One note in sixty seconds</span><span class="m">1 min</span></a></li><li><a href="#walls" data-ch="1"><span class="n">2</span><span class="t">Where the walls really are</span><span class="m">2 min</span></a></li><li><a href="#rls" data-ch="2"><span class="n">3</span><span class="t">Row-level security, for real</span><span class="m">3 min</span></a></li><li><a href="#drills" data-ch="3"><span class="n">4</span><span class="t">Failure drills</span><span class="m">5 min</span></a></li><li><a href="#noisy" data-ch="4"><span class="n">5</span><span class="t">The noisy neighbour: the hard problem</span><span class="m">2 min</span></a></li><li><a href="#models" data-ch="5"><span class="n">6</span><span class="t">Pool, bridge, silo and cells</span><span class="m">3 min</span></a></li><li><a href="#operating" data-ch="6"><span class="n">7</span><span class="t">Running many tenants</span><span class="m">3 min</span></a></li><li><a href="#costs" data-ch="7"><span class="n">8</span><span class="t">Keys, cost and limits per tenant</span><span class="m">2 min</span></a></li><li><a href="#testing" data-ch="8"><span class="n">9</span><span class="t">Testing isolation</span><span class="m">2 min</span></a></li><li><a href="#tools" data-ch="9"><span class="n">10</span><span class="t">Tools, a lab and the checklist</span><span class="m">8 min</span></a></li></ol>
+  <p class="toc-src">Read first: <a href="../../data/notes/multitenancy.html">Multitenancy</a><a href="../../security/notes/least-privilege.html">Least Privilege</a></p>
+</nav>
+<section id="recap" data-title="Recap">
+<p class="ch">chapter 1 <span>· 1 min</span></p>
+<h2>One note in sixty seconds</h2>
+<div class="gist"><p><b>Gist</b> Multitenancy serves many customers from one system. Three data models (shared tables, schema per tenant, database per tenant) trade cost against isolation, and row-level security puts the tenant filter in the database. This dive is about the walls the database cannot build and the performance problem the note only names.</p></div>
+
+<p>Ledgerly sends invoices for small companies. It has 3,000 tenants. Acme has 40 seats and a few hundred invoices a month. Birch has 9,000 seats and sends four million. The data note, “the apartment block”, gave you the three data models and the lock on each door.</p>
+<div class="tbl"><table><thead><tr><th scope="col">From the note</th><th scope="col">In one line</th></tr></thead><tbody><tr><td>Shared tables</td><td>one set of tables, every row tagged with <code>tenant_id</code>; cheapest</td></tr><tr><td>Schema per tenant</td><td>one database, a copy of the tables for each tenant</td></tr><tr><td>Database per tenant</td><td>the strongest isolation, the highest cost</td></tr><tr><td>Row-level security</td><td>the database adds the tenant filter to every query, so a forgotten <code>WHERE</code> cannot leak</td></tr></tbody></table></div><figure class="fig"><div class="fig-scroll"><svg viewBox="0 0 760 230" role="img" aria-label="Three boxes from left to right. Shared tables: one database with rows from several tenants mixed. Schema per tenant: one database with a separate schema for Acme and for Birch. Database per tenant: a separate database for each. An arrow below points right: cheaper per tenant on the left, stronger walls and higher cost on the right.">
+  <rect class="bx" x="10" y="20" width="220" height="150" rx="8"/><text class="lbl" x="120" y="46" text-anchor="middle">shared tables</text>
+  <rect class="bx-y" x="30" y="62" width="180" height="24" rx="4"/><text class="soft" x="120" y="79" text-anchor="middle">t1 · t2 · t1 · t2 …</text>
+  <rect class="bx-y" x="30" y="92" width="180" height="24" rx="4"/><text class="soft" x="120" y="109" text-anchor="middle">t2 · t2 · t1 · t1 …</text>
+  <text class="soft" x="120" y="146" text-anchor="middle">one database, one set of tables</text>
+  <rect class="bx" x="270" y="20" width="220" height="150" rx="8"/><text class="lbl" x="380" y="46" text-anchor="middle">schema per tenant</text>
+  <rect class="bx-g" x="290" y="62" width="85" height="60" rx="4"/><text class="soft" x="332" y="96" text-anchor="middle">acme</text>
+  <rect class="bx-g" x="385" y="62" width="85" height="60" rx="4"/><text class="soft" x="427" y="96" text-anchor="middle">birch</text>
+  <text class="soft" x="380" y="146" text-anchor="middle">one database, copies of the tables</text>
+  <rect class="bx" x="530" y="20" width="220" height="150" rx="8"/><text class="lbl" x="640" y="46" text-anchor="middle">database per tenant</text>
+  <rect class="bx-r" x="550" y="62" width="85" height="60" rx="4"/><text class="soft" x="592" y="96" text-anchor="middle">acme</text>
+  <rect class="bx-r" x="645" y="62" width="85" height="60" rx="4"/><text class="soft" x="687" y="96" text-anchor="middle">birch</text>
+  <text class="soft" x="640" y="146" text-anchor="middle">a whole database each</text>
+  <path class="ln" d="M10 196 L750 196" marker-end="url(#a)"/><text class="soft" x="10" y="216">cheaper per tenant</text><text class="soft" x="750" y="216" text-anchor="end">stronger walls, higher cost</text>
+</svg></div><figcaption>Three data models. The note ends with “start shared, move the big ones out”. This dive is about the rest of the sentence.</figcaption></figure><aside class="mn">The data note ends with one paragraph on noisy neighbours. This dive gives them a chapter.</aside>
+
+
+<a class="next" href="#walls"><small>next · chapter 2</small>Where the walls really are →</a>
+</section>
+<section id="walls" data-title="The walls">
+<p class="ch">chapter 2 <span>· 2 min</span></p>
+<h2>Where the walls really are</h2>
+<div class="gist"><p><b>Gist</b> A request passes through ten places that need the tenant, and only the database can enforce it for you. The tenant comes from the signed token and nowhere else, and it is a required input everywhere, never an optional filter.</p></div>
+
+<p>Ask where Ledgerly's walls are, and most people point at the database. That is one wall, and it is the best one, because the database enforces it even when the code is wrong. A request touches nine other places on its way, and each needs the same tenant.</p>
+<figure class="fig"><div class="fig-scroll"><svg viewBox="0 0 760 250" role="img" aria-label="A request path drawn as two rows. Top row, left to right: browser, token with the tenant inside, app code, cache, job queue. A dashed line carries the tenant from the job queue down to the bottom row: database with row-level security, search index, file store, logs, exports and emails. Only the token and database are green, meaning enforced by the machine. The cache, queue, search index, file store, logs and exports are red, meaning each needs its own check.">
+  <rect class="bx" x="10" y="20" width="130" height="62" rx="8"/><text class="lbl" x="75" y="48" text-anchor="middle">browser</text><text class="soft" x="75" y="68" text-anchor="middle">sends a token</text>
+  <rect class="bx-g" x="170" y="20" width="130" height="62" rx="8"/><text class="lbl" x="235" y="48" text-anchor="middle">token</text><text class="soft" x="235" y="68" text-anchor="middle">tenant inside</text>
+  <rect class="bx-y" x="330" y="20" width="130" height="62" rx="8"/><text class="lbl" x="395" y="48" text-anchor="middle">app code</text><text class="soft" x="395" y="68" text-anchor="middle">reads the tenant</text>
+  <rect class="bx-r" x="490" y="20" width="130" height="62" rx="8"/><text class="lbl" x="555" y="48" text-anchor="middle">cache</text><text class="soft" x="555" y="68" text-anchor="middle">key needs tenant</text>
+  <rect class="bx-r" x="650" y="20" width="100" height="62" rx="8"/><text class="lbl" x="700" y="48" text-anchor="middle">job queue</text><text class="soft" x="700" y="68" text-anchor="middle">carry it</text>
+  <path class="ln" d="M140 51 L168 51" marker-end="url(#a)"/><path class="ln" d="M300 51 L328 51" marker-end="url(#a)"/><path class="ln" d="M460 51 L488 51" marker-end="url(#a)"/><path class="ln" d="M620 51 L648 51" marker-end="url(#a)"/>
+  <rect class="bx-g" x="10" y="150" width="150" height="62" rx="8"/><text class="lbl" x="85" y="178" text-anchor="middle">database</text><text class="soft" x="85" y="198" text-anchor="middle">row-level security</text>
+  <rect class="bx-r" x="190" y="150" width="140" height="62" rx="8"/><text class="lbl" x="260" y="178" text-anchor="middle">search index</text><text class="soft" x="260" y="198" text-anchor="middle">filter or index each</text>
+  <rect class="bx-r" x="360" y="150" width="140" height="62" rx="8"/><text class="lbl" x="430" y="178" text-anchor="middle">file store</text><text class="soft" x="430" y="198" text-anchor="middle">prefix + signed URL</text>
+  <rect class="bx-r" x="530" y="150" width="105" height="62" rx="8"/><text class="lbl" x="582" y="178" text-anchor="middle">logs</text><text class="soft" x="582" y="198" text-anchor="middle">customer data</text>
+  <rect class="bx-r" x="650" y="150" width="100" height="62" rx="8"/><text class="lbl" x="700" y="178" text-anchor="middle">exports</text><text class="soft" x="700" y="198" text-anchor="middle">and emails</text>
+  <path class="ln-d" d="M700 82 L700 118 L85 118 L85 148" marker-end="url(#a)"/><text class="soft" x="400" y="112" text-anchor="middle">the same tenant, carried by hand</text>
+  <text class="soft" x="10" y="238">green: the wall is enforced by the machine · yellow: your code · red: needs a check each time</text>
+</svg></div><figcaption>One request, ten places that need to know the tenant. The database enforces it for you; the others do not.</figcaption></figure>
+<p>The tenant comes from one place only: the signed token, checked by the sign-in system (deep dive 07). The app reads it once, at the edge of the request, and puts it somewhere every later step can find it. It never trusts a tenant id in a URL, a body, a header or a query string. Those values come from the caller.</p>
+<div class="tbl"><table><thead><tr><th scope="col">Place</th><th scope="col">How the tenant leaks</th><th scope="col">What a wall looks like</th></tr></thead><tbody><tr class=hot><td>Cache</td><td>a key like <code>invoice:42</code> serves Acme's invoice 42 to Birch</td><td>every key starts with <code>t:{tenant}:</code>, built in one helper that cannot be skipped</td></tr><tr class=hot><td>Job queue</td><td>a job carries an invoice id but no tenant, so the worker runs with no scope or all scope</td><td>the tenant is part of the job envelope; the worker sets it before any query</td></tr><tr><td>Search index</td><td>one shared index, results filtered by the app after the query</td><td>a mandatory filter added by the client library, or an index per large tenant</td></tr><tr><td>File store</td><td>a guessable path, or a signed URL that outlives the user's access</td><td>a prefix per tenant, short-lived signed URLs, checked against the token</td></tr><tr><td>Logs and traces</td><td>invoice text and customer emails written into logs that every engineer can read</td><td>log the ids, never the content; tag every line with the tenant so one tenant's logs can be found and deleted</td></tr><tr><td>Exports and emails</td><td>a nightly export built from a query that forgot the filter, or an email sent to the wrong tenant's list</td><td>the same helper as everything else, and a test that sends one tenant's export to a fake inbox</td></tr></tbody></table></div><aside class="mn">Most of these places are code you write, not the database.</aside><div class="full">
+<h3>The one rule behind all of them</h3>
+<p>Make the tenant a <b>required input</b>, not an optional filter. A function <code>getInvoice(id)</code> has nowhere to put a tenant, so it will one day be called without one. A function <code>getInvoice(tenant, id)</code>, or a repository object that already holds the tenant, cannot be called without it. The compiler or the first test then does the reviewing.</p>
+
+</div>
+<div class="check quiz"><h3>checkpoint</h3><details><summary>Where does the tenant id come from, and where must it never come from?</summary><p>From the signed token. Never from the URL, body, header or query string, which the caller controls.</p></details><details><summary>Why is a cache key like invoice:42 a leak even with row-level security on?</summary><p>The cache answers before the database is asked, and invoice numbers repeat across tenants.</p></details></div>
+<a class="next" href="#rls"><small>next · chapter 3</small>Row-level security, for real →</a>
+</section>
+<section id="rls" data-title="Row-level security">
+<p class="ch">chapter 3 <span>· 3 min</span></p>
+<h2>Row-level security, for real</h2>
+<div class="gist"><p><b>Gist</b> A policy with USING and WITH CHECK adds the tenant filter to every query, and an unset tenant returns no rows. Set the tenant with SET LOCAL or set_config inside a transaction, never plain SET. The owner, superusers, BYPASSRLS roles, views and SECURITY DEFINER functions all skip the policy unless you close the door.</p></div>
+
+<p>Row-level security (RLS) makes the database add the tenant filter to every query on a table, for every role it applies to. The policy is written once, next to the table. Here it is for Ledgerly's invoices, as run on a real PostgreSQL 16 cluster. The whole script is in the lab.</p>
+<div class="card"><div class="card-head"><span>01-setup.sql</span><span>the policy</span></div><pre><code><span class="k">ALTER</span> <span class="k">TABLE</span> invoices <span class="k">ENABLE</span> <span class="k">ROW</span> <span class="k">LEVEL</span> <span class="k">SECURITY</span>;
+
+<span class="k">CREATE</span> <span class="k">POLICY</span> tenant_isolation <span class="k">ON</span> invoices
+  <span class="k">USING</span>      (tenant_id = nullif(current_setting(<span class="s">'app.tenant_id'</span>, <span class="k">true</span>), <span class="s">''</span>)::bigint)
+  <span class="k">WITH</span> <span class="k">CHECK</span> (tenant_id = nullif(current_setting(<span class="s">'app.tenant_id'</span>, <span class="k">true</span>), <span class="s">''</span>)::bigint);</code></pre></div>
+<p>The <code>USING</code> part decides which rows a query may see, change or delete. The <code>WITH CHECK</code> part decides which rows may be written. The tenant comes from a setting of the session, <code>app.tenant_id</code>, that the application sets at the start of each request. If it is not set, the comparison is against nothing, and nothing matches.</p>
+<div class="card"><div class="card-head"><span>psql</span><span>as Acme, then with no tenant</span></div><pre><code>BEGIN;
+SET LOCAL app.tenant_id = &#x27;1&#x27;;
+SELECT tenant_id, id, amount_cents FROM invoices ORDER BY id;
+ tenant_id | id | amount_cents
+-----------+----+--------------
+         1 |  1 |        12000
+         1 |  2 |         8500
+COMMIT;
+
+-- a new transaction, nothing set:
+SELECT count(*) AS visible FROM invoices;
+ visible
+---------
+       0</code></pre></div><aside class="mn">No tenant set returns zero rows, not all rows. That is the whole point: forgetting fails closed.</aside>
+<h3>Setting the tenant, safely</h3>
+<p>Applications reuse database connections through a pool. How the tenant is set decides whether one request can see the last request's tenant.</p>
+<div class="tbl"><table><thead><tr><th scope="col">How</th><th scope="col">Lasts for</th><th scope="col">Safe with a pool in transaction mode?</th></tr></thead><tbody><tr><td><code>SET LOCAL app.tenant_id = '1'</code></td><td>this transaction only</td><td>yes: it is gone at <code>COMMIT</code> or <code>ROLLBACK</code></td></tr><tr><td><code>SELECT set_config('app.tenant_id', $1, true)</code></td><td>this transaction only</td><td>yes, and it takes a bind parameter; <code>SET LOCAL</code> does not</td></tr><tr class=hot><td><code>SET app.tenant_id = '1'</code></td><td>the whole connection</td><td><b>no</b>: the next request on that connection inherits it (drill 3)</td></tr></tbody></table></div><div class="full">
+<h3>What the policy does not stop</h3>
+<p>RLS applies to some roles and not others, and four doors skip it.</p>
+<div class="tbl"><table><thead><tr><th scope="col">Door</th><th scope="col">Result</th><th scope="col">Fix</th></tr></thead><tbody><tr><td>the table's owner</td><td>the owner sees every row, even with RLS on</td><td><code>ALTER TABLE … FORCE ROW LEVEL SECURITY</code>, and the app never connects as the owner</td></tr><tr><td>a superuser or a role with <code>BYPASSRLS</code></td><td>always skips every policy</td><td>never use for the application; keep for break-glass work with an audit trail</td></tr><tr><td>a view owned by its creator</td><td>runs as the owner, so it skips the policy for the caller</td><td><code>security_invoker = true</code> on the view (PostgreSQL 15 and later); FORCE closes it too</td></tr><tr><td>a <code>SECURITY DEFINER</code> function</td><td>runs as its owner, with the owner's rights</td><td>avoid; if needed, set the tenant check inside it and restrict who can call it</td></tr></tbody></table></div><p>The lab checks each. Of the four, “the application connects as the owner” is the one seen most often in real systems, because the same connection string was used for migrations and for the app.</p>
+<h3>The cost: indexes and plans</h3>
+<p>RLS adds a condition to every query, so the tenant must lead the indexes the policy can use. With Birch at 400,000 invoices and Acme at 2,000 on the same cluster, the query for amounts between 5,000 and 5,100 cents, run as Acme, plans in two ways.</p>
+<div class="tbl"><table><thead><tr><th scope="col">Index</th><th scope="col">Plan</th><th scope="col">Time</th></tr></thead><tbody><tr><td><code>(tenant_id, amount_cents)</code></td><td>one index-only scan, using both conditions</td><td>0.12 ms</td></tr><tr><td><code>(amount_cents)</code> only</td><td>two index scans combined; the amount index returns 8,080 entries from every tenant to find Acme's</td><td>0.38 ms</td></tr></tbody></table></div><p>The difference looks small on a laptop. The second plan grows with the total size of the table, the first with the size of one tenant. Put <code>tenant_id</code> first in every index and every primary key: <code>(tenant_id, id)</code>. It also makes every <code>JOIN</code> carry the tenant, and a composite foreign key <code>(tenant_id, customer_id)</code> stops a row from pointing at another tenant's parent (the last experiment in the lab).</p>
+</div>
+<div class="check quiz"><h3>checkpoint</h3><details><summary>Why does the policy use nullif(current_setting(...), '')?</summary><p>After a SET LOCAL, a session keeps the setting defined but empty, and casting an empty string to bigint raises an error instead of matching no rows.</p></details><details><summary>Name two ways the table owner or a view can skip the policy, and the fix.</summary><p>The owner skips it unless FORCE ROW LEVEL SECURITY is on; a view owned by its creator runs with the owner's rights unless it has security_invoker = true.</p></details></div>
+<a class="next" href="#drills"><small>next · chapter 4</small>Failure drills →</a>
+</section>
+<section id="drills" data-title="Failure drills">
+<p class="ch">chapter 4 <span>· 5 min</span></p>
+<h2>Failure drills</h2>
+<div class="gist"><p><b>Gist</b> Five ways the walls get walked around: a job with no tenant fixed by using the owner login, a cache key with no tenant, a tenant left on the connection, a unique constraint that tells one tenant about another, and a tenant id taken from the request body.</p></div>
+<aside class="mn">Each of these is easy to write, passes a happy-path test and is hard to see in review.</aside>
+<ul class="drill-index" aria-label="The five drills">
+  <li><a href="#drill-1">1 · the job with no tenant</a></li><li><a href="#drill-2">2 · the shared cache key</a></li><li><a href="#drill-3">3 · the leftover setting</a></li>
+  <li><a href="#drill-4">4 · the email that exists</a></li><li><a href="#drill-5">5 · the tenant in the body</a></li>
+</ul>
+<div class="drill" id="drill-1"><header><span>Drill 1</span><h3>The job with no tenant, and the owner login</h3></header><dl><dt>Timeline</dt><dd>A nightly job builds a summary. It runs in a worker that has just served another request. The first transaction sets no tenant, and the policy compares against an empty setting left behind: <code>ERROR: invalid input syntax for type bigint: ""</code>. The job fails. At 02:00 an engineer is paged, and the quick fix is to run the job with the owner's connection string, which has no such problem.</dd><dt class="full">Why</dt><dd class="full">The error came from the policy: after any <code>SET LOCAL</code>, the session keeps the setting defined but empty, so the cast fails instead of returning nothing. The policy in the chapter before uses <code>nullif(…, '')</code> for exactly this reason. And an owner connection skips the policy unless <code>FORCE</code> is on.</dd><dt>What saves you</dt><dd>Write the policy with <code>nullif</code>, so an empty setting means “no rows”. Turn on <code>FORCE ROW LEVEL SECURITY</code> so even the owner is filtered. Give the job its own role, and run it once for each tenant with the tenant set, not once for everyone. A cross-tenant report goes to the warehouse.</dd></dl><p class="rule">Rule: never fix an RLS error by using a role that skips RLS.</p></div><div class="drill" id="drill-2"><header><span>Drill 2</span><h3>The cache key with no tenant</h3></header><dl><dt>Timeline</dt><dd>Ledgerly caches invoice pages for 60 seconds under the key <code>invoice:1</code>. Acme's invoice 1 and Birch's invoice 1 are different rows with the same number. Birch's accountant opens invoice 1 at 10:00:05, just after Acme's at 10:00:00.</dd><dt class="full">Why</dt><dd class="full">Row-level security protects the database. A cache sits in front of it, and answers before the database is asked. Numbers per tenant start at 1 in most systems, so every cache key collides in the same way.</dd><dt>What saves you</dt><dd>The key is built in one helper, from the tenant in the request context: <code>t:{tenant}:invoice:{id}</code>. No code builds keys by hand. A test sets two tenants to the same ids and checks that the second request does not see the first's data (chapter 9).</dd></dl><p class="rule">Rule: every key, path and queue name that holds tenant data starts with the tenant.</p></div><div class="drill" id="drill-3"><header><span>Drill 3</span><h3>The tenant left on the connection</h3></header><dl><dt>Timeline</dt><dd>A new endpoint sets the tenant with <code>SET app.tenant_id = '2'</code>, without <code>LOCAL</code>, for Birch. The pooler hands that server connection to the next request, which is a health check for Acme that forgot to set a tenant.</dd><dt class="full">What you see</dt><dd class="full">The lab (experiment 5) shows it: connected as the app role, after a plain <code>SET</code> to tenant 2, <code>SELECT tenant_id, id FROM invoices</code> returns Birch's invoice, with no tenant set by this request.</dd><dt class="full">Why</dt><dd class="full">A plain <code>SET</code> lasts as long as the connection, and in transaction-pooling mode the connection outlives the request. The policy did its job for the wrong tenant.</dd><dt>What saves you</dt><dd>Always <code>SET LOCAL</code> or <code>set_config(…, true)</code>, inside an explicit transaction. Make the data layer the only place that sets it. Add a pooler setting that resets session state (<code>server_reset_query</code>, or <code>DISCARD ALL</code>) and a test that runs two tenants through one connection.</dd></dl><p class="rule">Rule: the tenant lives as long as the transaction, never longer.</p></div><div class="drill" id="drill-4"><header><span>Drill 4</span><h3>The email that already exists</h3></header><dl><dt>Timeline</dt><dd>Birch's admin invites <code>jo@shared.example</code>. The sign-up fails with “this email is already registered”. Jo works at Acme and at Birch, as a contractor. Birch now knows that Jo has an Acme account.</dd><dt class="full">What you see</dt><dd class="full">In the lab (experiment 6), a table with a global unique on email accepts the first row and refuses the second: <code>duplicate key value violates unique constraint "users_bad_email_key"</code>.</dd><dt class="full">Why</dt><dd class="full">A unique constraint is global unless it includes the tenant. It tells every tenant about every other tenant, through an error message, which is a leak without a single row being read.</dd><dt>What saves you</dt><dd>Unique on <code>(tenant_id, email)</code>. If one person must sign in once and belong to many tenants, keep a separate global <i>identity</i> table that stores only the sign-in, and a membership table that links it to tenants. The error message for a taken email says “check your invitations”, whether or not it exists elsewhere.</dd></dl><p class="rule">Rule: a constraint or an error message can leak as well as a query.</p></div><div class="drill" id="drill-5"><header><span>Drill 5</span><h3>The tenant in the request body</h3></header><dl><dt>Timeline</dt><dd>The export endpoint takes <code>{"tenantId": 2, "from": "2026-01-01"}</code>. It was written for the admin web app, which sends its own tenant. A customer's script sends tenant 2 with a token for tenant 1.</dd><dt class="full">Why</dt><dd class="full">The caller says who it is by what it sends. The token is signed, so the system knows who the caller really is. The body is only a claim.</dd><dt>What saves you</dt><dd>The tenant is read from the token and nowhere else; the body, path and query string never name it. If a tenant id does appear in a URL (<code>/tenants/2/invoices</code>), the code compares it with the token and answers 404 on a mismatch, not 403, so it does not confirm that tenant 2 exists.</dd></dl><p class="rule">Rule: the tenant comes from the token, and only from the token.</p></div>
+<div class="check quiz"><h3>checkpoint</h3><details><summary>A job fails because no tenant is set. What is the wrong fix?</summary><p>Running it as a role that skips row-level security. The right fix is to run it once per tenant with the tenant set.</p></details><details><summary>Why return 404 for another tenant's id, not 403?</summary><p>A 403 confirms that the thing exists, which is itself a leak.</p></details></div>
+<a class="next" href="#noisy"><small>next · chapter 5</small>The noisy neighbour: the hard problem →</a>
+</section>
+<section id="noisy" data-title="Noisy neighbour">
+<p class="ch">chapter 5 <span>· 2 min</span></p>
+<h2>The noisy neighbour: the hard problem</h2>
+<div class="gist"><p><b>Gist</b> Walls stop tenants seeing each other; they do not stop one tenant slowing the rest. Limit by tenant and tier, from rate limits and heavy-work concurrency to fair queueing, replicas, partitions and, last, moving the tenant out. A cap of three concurrent exports takes 22 % of the connections down to 3 %.</p></div>
+
+<p>The walls so far keep tenants from <i>seeing</i> each other. The second problem is that they can still <i>slow each other down</i>. Everyone shares the same CPUs, disks, connections, caches and job workers. On the 28th, Birch's finance team starts an export of four million invoices. Acme's page, which takes 80 ms on a normal day, takes 4 seconds. Acme never did anything.</p>
+<p>The hard part is that every shared resource is a place where it can happen. Work through them in order of cost, cheapest first.</p>
+<div class="tbl"><table><thead><tr><th scope="col">Lever</th><th scope="col">What it limits</th><th scope="col">Cost</th><th scope="col">Catch</th></tr></thead><tbody><tr class=hot><td><b>Per-tenant rate limits</b> at the edge</td><td>requests per second per tenant</td><td>low</td><td>limits calls, not what each call does; one export is one call</td></tr><tr class=hot><td><b>Per-tenant concurrency</b> for heavy work</td><td>how many exports, reports or imports run at once for a tenant</td><td>low</td><td>needs a queue that knows tenants</td></tr><tr><td><b>Fair queueing</b> in the job workers</td><td>a big tenant's 500 jobs cannot hold all workers for an hour</td><td>medium</td><td>a scheduler to build or buy; round-robin by tenant</td></tr><tr><td><b>Statement timeouts</b> and connection caps by tier</td><td>one query or one tenant holding the database</td><td>low</td><td>limits must be set per transaction, since the pool shares one role</td></tr><tr><td><b>Move the tenant out</b></td><td>gives them their own database or cell</td><td>high</td><td>an operations project (chapter 7); worth it only for the few</td></tr></tbody></table></div><aside class="mn">Tenants are not equal. A limit that suits Acme is useless for Birch, so limits come from the tenant's tier, stored as data.</aside>
+<h3>A worked connection budget</h3>
+<p>Ledgerly's pooler holds <b>100</b> server connections to the primary. Ten are kept for migrations and admin, so <b>90</b> serve the app. Today there is no limit per tenant, and an export holds one connection for about 40 minutes.</p>
+<div class="tbl"><table><thead><tr><th scope="col">Situation</th><th scope="col">Connections held by exports</th><th scope="col">Share of the 90</th></tr></thead><tbody><tr><td>20 tenants start month-end exports at once, no limit</td><td>20</td><td>22 %</td></tr><tr class=hot><td>the same, with a global cap of 3 concurrent exports, the rest queued</td><td>3</td><td>3.3 %</td></tr><tr><td>the cap, plus exports read from a replica</td><td>0 on the primary</td><td>0 %</td></tr></tbody></table></div><p>The cap costs the exporting tenants a few minutes of waiting. No limit costs everyone else a quarter of the database.</p>
+<p>The database's own per-role limits assume a role for each customer, and Ledgerly has one role for 3,000 tenants, so limits are set by the app, per transaction, from the tenant's tier (<code>SET LOCAL statement_timeout</code>) and counted per tenant in a gateway. Add the tenant as a label to slow queries, job metrics and latency: one graph of “time used per tenant” settles the argument about who is heavy.</p>
+<div class="check quiz"><h3>checkpoint</h3><details><summary>Why are per-role database limits no help in a shared-pool system?</summary><p>There is one role for every tenant, so limits must be set by the app per transaction, from the tenant's tier.</p></details><details><summary>Which lever is cheapest, and which is the most expensive?</summary><p>Per-tenant rate limits and concurrency caps are cheapest; moving the tenant to its own database or cell is the most expensive.</p></details></div>
+<a class="next" href="#models"><small>next · chapter 6</small>Pool, bridge, silo and cells →</a>
+</section>
+<section id="models" data-title="Models">
+<p class="ch">chapter 6 <span>· 3 min</span></p>
+<h2>Pool, bridge, silo and cells</h2>
+<div class="gist"><p><b>Gist</b> The models differ in cost per tenant, size of the largest mistake, migration effort and how far they scale. A cell is a complete copy of the stack serving a fixed group of tenants, so a failure stays in one cell. Real products use tiers: pooled cells for the many, a cell of one for the few.</p></div>
+
+<p>The note names three data models. Real systems have four, because a fourth idea sits between “one stack for everyone” and “one stack for each”. Ledgerly is built here four ways, and the same five drills are run against each.</p>
+<figure class="fig"><div class="fig-scroll"><svg viewBox="0 0 760 245" role="img" aria-label="Three groups. Pool: one stack holds 3,000 tenants, and a bug can reach everyone, blast radius 100 per cent. Cells: three cells of 250 tenants each, blast radius one cell. Silo: one stack each for Birch, Dune and others, blast radius one tenant. An arrow underneath points from cheaper to run on the left, to smaller damage but more to operate on the right.">
+  <text class="lbl" x="130" y="22" text-anchor="middle">pool</text>
+  <rect class="bx" x="20" y="34" width="220" height="130" rx="8"/><text class="soft" x="130" y="58" text-anchor="middle">one stack, 3,000 tenants</text>
+  <rect class="bx-r" x="40" y="72" width="180" height="38" rx="4"/><text class="soft" x="130" y="96" text-anchor="middle">a bug can reach everyone</text>
+  <text class="soft" x="130" y="186" text-anchor="middle">blast radius: 100 %</text>
+  <text class="lbl" x="390" y="22" text-anchor="middle">cells</text>
+  <rect class="bx" x="270" y="34" width="70" height="130" rx="8"/><text class="soft" x="305" y="60" text-anchor="middle">cell 1</text><text class="soft" x="305" y="80" text-anchor="middle">250</text>
+  <rect class="bx-y" x="350" y="34" width="70" height="130" rx="8"/><text class="soft" x="385" y="60" text-anchor="middle">cell 2</text><text class="soft" x="385" y="80" text-anchor="middle">250</text>
+  <rect class="bx" x="430" y="34" width="70" height="130" rx="8"/><text class="soft" x="465" y="60" text-anchor="middle">cell 3</text><text class="soft" x="465" y="80" text-anchor="middle">250</text>
+  <text class="soft" x="385" y="186" text-anchor="middle">blast radius: 1 cell</text>
+  <text class="lbl" x="650" y="22" text-anchor="middle">silo</text>
+  <rect class="bx-g" x="540" y="34" width="70" height="130" rx="8"/><text class="soft" x="575" y="60" text-anchor="middle">Birch</text>
+  <rect class="bx-g" x="620" y="34" width="70" height="130" rx="8"/><text class="soft" x="655" y="60" text-anchor="middle">Dune</text>
+  <rect class="bx-g" x="700" y="34" width="50" height="130" rx="8"/><text class="soft" x="725" y="60" text-anchor="middle">…</text>
+  <text class="soft" x="645" y="186" text-anchor="middle">blast radius: 1 tenant</text>
+  <path class="ln" d="M20 208 L750 208" marker-end="url(#a)"/><text class="soft" x="20" y="230">cheaper to run</text><text class="soft" x="750" y="230" text-anchor="end">smaller damage, more to operate</text>
+</svg></div><figcaption>The same system built three ways. The choice is how big a mistake is allowed to be, and what each tenant costs to run.</figcaption></figure>
+<p>A <b>cell</b> is a complete, independent copy of the whole stack (app, cache, queue and database) that serves a fixed group of tenants. It is the idea behind “cell-based architecture”. A router in front looks up the tenant and sends the request to its cell.</p>
+<figure class="fig"><div class="fig-scroll"><svg viewBox="0 0 760 250" role="img" aria-label="A box labelled router and tenant directory at the top, with three arrows to three cells below. Cell A holds Acme and 2,400 more tenants. Cell B holds 550 more tenants. Cell C holds Birch alone. A caption says the directory maps tenant to cell, and cells never talk to each other.">
+  <rect class="bx-y" x="270" y="12" width="220" height="44" rx="8"/><text class="lbl" x="380" y="40" text-anchor="middle">router + tenant directory</text>
+  <rect class="bx" x="40" y="110" width="190" height="86" rx="8"/><text class="lbl" x="135" y="136" text-anchor="middle">cell A</text><text class="soft" x="135" y="158" text-anchor="middle">app · cache · database</text><text class="soft" x="135" y="178" text-anchor="middle">Acme and 2,400 more</text>
+  <rect class="bx" x="285" y="110" width="190" height="86" rx="8"/><text class="lbl" x="380" y="136" text-anchor="middle">cell B</text><text class="soft" x="380" y="158" text-anchor="middle">app · cache · database</text><text class="soft" x="380" y="178" text-anchor="middle">550 more tenants</text>
+  <rect class="bx-g" x="530" y="110" width="190" height="86" rx="8"/><text class="lbl" x="625" y="136" text-anchor="middle">cell C (Birch alone)</text><text class="soft" x="625" y="158" text-anchor="middle">app · cache · database</text><text class="soft" x="625" y="178" text-anchor="middle">a cell of one tenant</text>
+  <path class="ln" d="M330 56 L170 108" marker-end="url(#a)"/><path class="ln" d="M380 56 L380 108" marker-end="url(#a)"/><path class="ln" d="M430 56 L590 108" marker-end="url(#a)"/>
+  <text class="soft" x="380" y="228" text-anchor="middle">the directory maps tenant → cell; cells never talk to each other</text>
+</svg></div><figcaption>Cells. A cell is as big as you decide: many tenants, or one.</figcaption></figure><div class="tbl"><table><thead><tr><th scope="col"></th><th scope="col">Pool (shared tables)</th><th scope="col">Bridge (schema per tenant)</th><th scope="col">Silo (database per tenant)</th><th scope="col">Cells (stacks of tenants)</th></tr></thead><tbody><tr><td>Cost per tenant</td><td>lowest</td><td>low</td><td>highest</td><td>low, grows with cell count</td></tr><tr><td>Wall against leaks</td><td>RLS and code, everywhere</td><td>schema permissions, plus code</td><td>the database itself</td><td>a cell boundary, plus RLS inside</td></tr><tr><td>Noisy neighbour</td><td>worst: everyone shares everything</td><td>same CPU and disk; separate tables</td><td>none from other tenants</td><td>limited to the cell</td></tr><tr><td>Migrations</td><td>one migration, run once</td><td>one per schema; thousands of runs</td><td>one per database</td><td>one per cell, in waves</td></tr><tr><td>Ceiling</td><td>high; limited by one database's size</td><td>low thousands of schemas, before the catalog and <code>pg_dump</code> suffer</td><td>cost, and the number of databases to run</td><td>add cells without limit</td></tr><tr><td>Best for</td><td>thousands of small tenants</td><td>hundreds of mid-sized, with a strong need for per-tenant restore</td><td>a few regulated or huge tenants</td><td>a large fleet where one failure must stay small</td></tr></tbody></table></div><aside class="mn">Rule of thumb, not a law: past a few thousand schemas, catalog size and dump times hurt. Measure your own database before relying on it.</aside>
+<h3>Tiered products</h3>
+<p>Few real products use one model. Ledgerly's plan is a <b>tier</b> per kind of tenant, stored in the directory:</p>
+<ul>
+  <li><b>Free and standard</b> (about 2,950 tenants): pooled, in cells of about 500 tenants.</li>
+  <li><b>Business</b> (about 40 tenants): in cells with fewer tenants and higher limits.</li>
+  <li><b>Enterprise</b> (Birch and about 9 others): a cell of their own, in the region they pick, with their own key (chapter 8).</li>
+</ul>
+<p>The code is the same in every tier; the directory says where it runs. A tenant moves up a tier by being moved, not rewritten (chapter 7).</p>
+<div class="full">
+<h3>The migration arithmetic</h3>
+<p>A change to a table in a pool runs once, in the expand–contract steps of deep dive 06. In a schema-per-tenant model it runs 3,000 times. If one migration takes 2 seconds, that is 6,000 seconds, or <b>1 hour 40 minutes</b> in a row, with a lock on each schema in turn. Eight in parallel is about 12 minutes. In every model, the migration must be written so that code at version N and N+1 both work, because tenants will be on both for a while.</p>
+</div>
+<div class="check quiz"><h3>checkpoint</h3><details><summary>What is the main extra cost of schema per tenant?</summary><p>Every migration runs once per schema, and the catalog and dump times grow with the schema count.</p></details><details><summary>What does a router in a cell-based system need to know?</summary><p>Which cell holds each tenant: the tenant directory.</p></details></div>
+<a class="next" href="#operating"><small>next · chapter 7</small>Running many tenants →</a>
+</section>
+<section id="operating" data-title="Operating">
+<p class="ch">chapter 7 <span>· 3 min</span></p>
+<h2>Running many tenants</h2>
+<div class="gist"><p><b>Gist</b> Keep a small directory that says where each tenant lives and what its tier and status are. Move a tenant in five steps (copy, catch up, pause, switch, verify) with seconds of visible pause. Migrate in waves with a record per tenant, and treat offboarding, backups included, as a procedure with a certificate.</p></div>
+
+<p>Three thousand tenants are three thousand reasons for something to be different. Running them well comes down to four things: knowing where each tenant lives, changing the schema across all of them, moving one safely, and ending a tenant's life on purpose.</p>
+<h3>The tenant directory</h3>
+<p>The directory is a small table, read on almost every request and cached, and the one place that answers “where does this tenant live?”</p>
+<div class="tbl"><table><thead><tr><th scope="col">Column</th><th scope="col">Example</th><th scope="col">Used for</th></tr></thead><tbody><tr><td><code>tenant_id</code></td><td><code>2</code> (Birch)</td><td>the key</td></tr><tr><td><code>cell</code> or <code>database</code></td><td><code>cell-c</code></td><td>routing every request</td></tr><tr><td><code>tier</code></td><td><code>enterprise</code></td><td>limits, features and price</td></tr><tr><td><code>status</code></td><td><code>active</code> · <code>moving</code> · <code>suspended</code> · <code>closing</code></td><td>pausing writes during a move, blocking a suspended tenant</td></tr></tbody></table></div><aside class="mn">The directory is the one thing that must be more available than any cell. Keep it small, cached and replicated.</aside>
+<h3>Moving a tenant</h3>
+<p>Birch has outgrown the pool, and is moving to a cell of its own. The same five steps work for moving a tenant between any two homes, and they are the sharding move of deep dive 09 at the scale of one tenant.</p>
+<figure class="fig"><div class="fig-scroll"><svg viewBox="0 0 760 150" role="img" aria-label="Five boxes in a row. Step 1, copy: the tenant keeps working, takes hours. Step 2, catch up: replay changes, takes minutes. Step 3, pause: writes held for seconds, and this is the only visible gap. Step 4, switch: the directory points to the new cell, instant. Step 5, verify: compare counts and checksums, and delete the old copy days later.">
+  <rect class="bx" x="7" y="40" width="138" height="60" rx="8"/><text class="lbl" x="76" y="66" text-anchor="middle">1 · copy</text><text class="soft" x="76" y="86" text-anchor="middle">still serving</text>
+  <rect class="bx" x="159" y="40" width="138" height="60" rx="8"/><text class="lbl" x="228" y="66" text-anchor="middle">2 · catch up</text><text class="soft" x="228" y="86" text-anchor="middle">replay changes</text>
+  <rect class="bx-r" x="311" y="40" width="138" height="60" rx="8"/><text class="lbl" x="380" y="66" text-anchor="middle">3 · pause</text><text class="soft" x="380" y="86" text-anchor="middle">writes held</text>
+  <rect class="bx-y" x="463" y="40" width="138" height="60" rx="8"/><text class="lbl" x="532" y="66" text-anchor="middle">4 · switch</text><text class="soft" x="532" y="86" text-anchor="middle">directory → new</text>
+  <rect class="bx-g" x="615" y="40" width="138" height="60" rx="8"/><text class="lbl" x="684" y="66" text-anchor="middle">5 · verify</text><text class="soft" x="684" y="86" text-anchor="middle">compare counts</text>
+  <path class="ln" d="M145 70 L157 70" marker-end="url(#a)"/><path class="ln" d="M297 70 L309 70" marker-end="url(#a)"/><path class="ln" d="M449 70 L461 70" marker-end="url(#a)"/><path class="ln" d="M601 70 L613 70" marker-end="url(#a)"/>
+  <text class="soft" x="76" y="130" text-anchor="middle">hours</text><text class="soft" x="228" y="130" text-anchor="middle">minutes</text><text class="soft bad" x="380" y="130" text-anchor="middle">seconds, visible</text><text class="soft" x="532" y="130" text-anchor="middle">instant</text><text class="soft" x="684" y="130" text-anchor="middle">delete old copy later</text>
+</svg></div><figcaption>Moving Birch. Only step three is visible, and it is seconds long.</figcaption></figure>
+<p>Between steps 3 and 4 the status is <code>moving</code>, and any write answers “try again in a moment”, which the client retries. After step 4, every router that still holds the old directory entry is told by the old cell to reload, because the old cell refuses the write (the fence from deep dive 09). Step 5 compares row counts and checksums per table, and keeps the old copy for a week before deleting it.</p>
+<div class="full">
+<h3>Migrating the schema across tenants</h3>
+<p>In a pool there is one migration. In every other model there are many, and some of them will fail. The rules that keep it safe:</p>
+<ul>
+  <li><b>Expand, then contract.</b> Each migration adds before it removes, so code at the old and the new version both run (deep dive 06).</li>
+  <li><b>Waves.</b> An internal tenant, then 1 %, then 10 %, then the rest; a cell is the natural wave.</li>
+  <li><b>A record per tenant</b> of who is done; a failed tenant is retried alone.</li>
+  <li><b>Tolerate both versions</b> until the last tenant has moved, and only then contract.</li>
+</ul>
+<h3>Offboarding is a feature, not an afterthought</h3>
+<p>A tenant leaves, and the contract says their data is deleted. The steps: <b>export</b> their data in an open format; <b>suspend</b> sign-in and keep the data through a grace period (30 days is common), with the directory status at <code>closing</code> so no job touches it; <b>delete live data</b> everywhere, including caches, search indexes, files, logs and warehouse rows; <b>let backups expire</b> and say so in the contract (“removed from backups within 35 days”); and <b>keep a certificate</b> of what was deleted and when, never the data itself.</p>
+<p>Siloed tenants are simple to delete: drop the database. Pooled tenants need a delete job across every table, so <code>tenant_id</code> on every table is a business requirement too. The test: <i>delete a tenant, then look for any trace</i>.</p>
+</div>
+<div class="check quiz"><h3>checkpoint</h3><details><summary>Which step of a tenant move is visible to the tenant?</summary><p>The pause, while writes are held, which is seconds long.</p></details><details><summary>Why must the app tolerate two schema versions during a rollout?</summary><p>Tenants are migrated in waves, so some are on the old version while others are on the new.</p></details></div>
+<a class="next" href="#costs"><small>next · chapter 8</small>Keys, cost and limits per tenant →</a>
+</section>
+<section id="costs" data-title="Keys &amp; cost">
+<p class="ch">chapter 8 <span>· 2 min</span></p>
+<h2>Keys, cost and limits per tenant</h2>
+<div class="gist"><p><b>Gist</b> A key per tenant allows crypto-shredding, which also covers backups; a key the tenant holds lets them revoke access at the price of a dependency. Metering allocates shared cost to tenants so prices follow reality. Limits and features belong in a table of entitlements, not in if-statements.</p></div>
+
+<p>Large tenants ask for things small ones never do: their own key, their own region, proof that nobody else saw their data, and a price based on what they use. Each is a feature in the same place as the walls, and each needs the tenant to be a first-class idea in the system.</p>
+<h3>A key per tenant</h3>
+<p>Envelope encryption (Vol. 5) already uses a small key to lock each piece of data and a master key to lock the small keys. For a tenant who wants control, the master key becomes <b>theirs</b>, or at least per tenant.</p>
+<div class="tbl"><table><thead><tr><th scope="col">Option</th><th scope="col">Who holds the key</th><th scope="col">What it gives</th><th scope="col">What it costs</th></tr></thead><tbody><tr><td>one platform key</td><td>Ledgerly</td><td>encryption at rest, simple</td><td>no tenant can be cut off from the data by key alone</td></tr><tr><td>a key per tenant, held by Ledgerly</td><td>Ledgerly, in a key service</td><td><b>crypto-shredding</b>: delete the key, and the data (even in old backups) cannot be read</td><td>key management for thousands of keys; a cache of data keys for speed</td></tr><tr><td>a key the tenant controls (“bring your own key”)</td><td>the tenant, in their key service</td><td>the tenant can revoke access</td><td>a dependency on their service being up; if they delete the key, the data is gone</td></tr></tbody></table></div><aside class="mn">Crypto-shredding answers the awkward “and the backups?” question in chapter 7: if the key is gone, the backups are noise.</aside>
+<h3>Metering and cost per tenant</h3>
+<p>The price of a tier is a guess until the cost of a tenant is known. The cost of a pooled system is shared, so it must be <b>allocated</b>.</p>
+<ul>
+  <li><b>Count what the tenant does</b> (requests, rows stored, jobs, export minutes), with the tenant id on every metric.</li>
+  <li><b>Split shared costs by those counts</b>, and charge a cell or a silo straight to its tenant.</li>
+</ul>
+<div class="tbl"><table><thead><tr><th scope="col">Tenant</th><th scope="col">Share of invoices</th><th scope="col">Share of database time</th><th scope="col">Monthly price</th><th scope="col">Cost to serve</th></tr></thead><tbody><tr><td>Acme (small, 40 seats)</td><td>0.1 %</td><td>0.05 %</td><td>€290</td><td>€7</td></tr><tr><td>Typical standard tenant</td><td>0.03 %</td><td>0.02 %</td><td>€290</td><td>€3</td></tr><tr class=hot><td>Birch (enterprise)</td><td>21 %</td><td>34 %</td><td>€3,900</td><td>€2,100 in a cell of its own</td></tr></tbody></table></div><p>The table is made up for this book, but the shape is real. The big tenant is a third of the load and, while pooled, a hidden loss. Once it is in its own cell, its cost is visible, and the price follows it.</p>
+<p>Limits and features for each tenant (“Birch: 20 concurrent exports, SSO, audit export”) are rows in a table of <b>entitlements</b>, not <code>if (tenant == 2)</code> in code. The same table drives the rate limits of chapter 5 and the invoice Ledgerly sends to its own customers.</p>
+<div class="check quiz"><h3>checkpoint</h3><details><summary>What does deleting a tenant's key do to their backups?</summary><p>It makes them unreadable: crypto-shredding.</p></details><details><summary>Why must a feature for one enterprise tenant be data, not code?</summary><p>Otherwise every special case becomes an if-statement on a tenant id; a table of entitlements also drives limits and pricing.</p></details></div>
+<a class="next" href="#testing"><small>next · chapter 9</small>Testing isolation →</a>
+</section>
+<section id="testing" data-title="Testing">
+<p class="ch">chapter 9 <span>· 2 min</span></p>
+<h2>Testing isolation</h2>
+<div class="gist"><p><b>Gist</b> Tests must ask whether Acme ever sees Birch's data. Generate a cross-tenant canary from the route list, with the same ids in two tenants, no tenant set, and two tenants on one connection. Lint the queries, break the walls on purpose, and write the results down.</p></div>
+
+<p>An isolation bug does not fail loudly. Every request that works looks fine, so a test that only checks “does Acme see Acme's invoices?” passes with or without the wall. The tests that matter ask the opposite question: <b>does Acme ever see anything of Birch's?</b></p>
+<h3>Five tests worth having</h3>
+<div class="tbl"><table><thead><tr><th scope="col">Test</th><th scope="col">What it does</th><th scope="col">Catches</th></tr></thead><tbody><tr><td><b>The cross-tenant canary</b></td><td>for every endpoint, sign in as Acme, request Birch's ids, and expect <b>404</b> (not 403, and never data)</td><td>drills 2 and 5, and every endpoint added later</td></tr><tr><td><b>Same ids, two tenants</b></td><td>create invoice 1 in both tenants, read it through the cache and through search in turn</td><td>cache and index keys with no tenant (drill 2)</td></tr><tr><td><b>No tenant, no rows</b></td><td>run each query path with the tenant unset and assert zero rows, and no error</td><td>drills 1 and 3; the <code>nullif</code> case</td></tr><tr><td><b>One connection, two tenants</b></td><td>run request A for Birch, then request B for Acme on the same connection</td><td>the leftover setting (drill 3)</td></tr><tr><td><b>The query linter</b></td><td>fail the build for a table with a <code>tenant_id</code> column, queried without a tenant predicate or outside the data layer</td><td>new code that skips the wall</td></tr></tbody></table></div><aside class="mn">Return 404 for another tenant's id. A 403 says “it exists, but not for you”, which is a leak too.</aside>
+<h3>Generate the canary from the routes</h3>
+<p>Hand-writing a canary per endpoint stops being done by the tenth. Generate it: the test walks the list of routes, creates one row of each kind in two tenants, and calls every route that takes an id with the wrong tenant's token.</p>
+<div class="card"><div class="card-head"><span>isolation.test.ts</span><span>one test, every route</span></div><pre><code><span class="k">for</span> (<span class="k">const</span> route <span class="k">of</span> allRoutesWithAnId()) {
+  test(<span class="s">`${route.method} ${route.path} hides other tenants`</span>, <span class="k">async</span> () =&gt; {
+    <span class="k">const</span> acme  = <span class="k">await</span> signInAs(<span class="s">"acme"</span>);
+    <span class="k">const</span> birch = <span class="k">await</span> signInAs(<span class="s">"birch"</span>);
+    <span class="k">const</span> birchId = <span class="k">await</span> createFixtureFor(birch, route.resource);
+
+    <span class="k">const</span> res = <span class="k">await</span> call(route, { token: acme, id: birchId });
+    expect(res.status).toBe(404);              <span class="c">// not 200, not 403</span>
+    expect(JSON.stringify(res.body)).not.toContain(<span class="s">"birch"</span>);
+  });
+}</code></pre></div><p>Also break a wall on purpose in a test database (drop one policy, connect as the owner, give one job the wrong tenant) and check that something notices. Keep the dated results: when an enterprise customer asks you to prove isolation, they are the answer.</p>
+
+<a class="next" href="#tools"><small>next · chapter 10</small>Tools, a lab and the checklist →</a>
+</section>
+<section id="tools" data-title="Tools &amp; lab">
+<p class="ch">chapter 10 <span>· 8 min</span></p>
+<h2>Tools, a lab and the checklist</h2>
+<div class="gist"><p><b>Gist</b> Row-level security, sharding extensions, framework filters and key services each cover a row or two of the leak map. The lab builds Ledgerly's tables with a policy on a real PostgreSQL 16 cluster and breaks the wall five ways; the checklist turns the dive into review questions.</p></div>
+
+<h3>Tools</h3>
+<div class="tbl"><table><thead><tr><th scope="col">Kind</th><th scope="col">Examples</th><th scope="col">What it does for you, and what it leaves</th></tr></thead><tbody><tr><td>Row-level security</td><td>PostgreSQL RLS, SQL Server security predicates, Oracle VPD</td><td>filters at the database; leaves caches, queues, files and constraints to you</td></tr><tr><td>Sharded Postgres by tenant</td><td>Citus (distributed tables by <code>tenant_id</code>)</td><td>puts one tenant's rows together and routes by tenant; the key decision stays yours</td></tr><tr><td>Cell infrastructure</td><td>your own routing layer, or the platform's account/project per cell</td><td>separation of blast radius; the directory and the moves are yours to build</td></tr></tbody></table></div><aside class="mn">None of these removes the leak map of chapter 2. They each cover a row or two of it.</aside>
+<h3>Lab</h3>
+<p>This lab runs on a scratch PostgreSQL 16 cluster. Build Ledgerly's tables with a policy, then break the wall five ways, and watch each fix. The two scripts were run, in this order, and the output below is what they printed. First the setup, as a superuser, in an empty database:</p>
+<div class="card"><div class="card-head"><span>01-setup.sql</span><span>run as a superuser</span></div><pre><code><span class="c">-- run as a superuser, in a scratch database</span>
+<span class="k">CREATE</span> ROLE ledgerly_owner LOGIN;          <span class="c">-- owns the tables; the migration tool connects as this</span>
+<span class="k">CREATE</span> ROLE ledgerly_app LOGIN;            <span class="c">-- what the application connects as: no BYPASSRLS, owns nothing</span>
+
+<span class="k">CREATE</span> <span class="k">TABLE</span> tenants (
+  id    BIGINT <span class="k">PRIMARY</span> <span class="k">KEY</span>,
+  name  TEXT <span class="k">NOT</span> <span class="k">NULL</span>
+);
+
+<span class="k">CREATE</span> <span class="k">TABLE</span> customers (
+  tenant_id BIGINT <span class="k">NOT</span> <span class="k">NULL</span> <span class="k">REFERENCES</span> tenants(id),
+  id        BIGINT <span class="k">NOT</span> <span class="k">NULL</span>,
+  email     TEXT   <span class="k">NOT</span> <span class="k">NULL</span>,
+  <span class="k">PRIMARY</span> <span class="k">KEY</span> (tenant_id, id),
+  <span class="k">UNIQUE</span> (tenant_id, email)                <span class="c">-- unique inside a tenant, not across them</span>
+);
+
+<span class="k">CREATE</span> <span class="k">TABLE</span> invoices (
+  tenant_id    BIGINT <span class="k">NOT</span> <span class="k">NULL</span>,
+  id           BIGINT <span class="k">NOT</span> <span class="k">NULL</span>,
+  customer_id  BIGINT <span class="k">NOT</span> <span class="k">NULL</span>,
+  amount_cents BIGINT <span class="k">NOT</span> <span class="k">NULL</span>,
+  <span class="k">PRIMARY</span> <span class="k">KEY</span> (tenant_id, id),
+  FOREIGN <span class="k">KEY</span> (tenant_id, customer_id) <span class="k">REFERENCES</span> customers (tenant_id, id)
+);
+
+<span class="k">ALTER</span> <span class="k">TABLE</span> tenants   OWNER <span class="k">TO</span> ledgerly_owner;
+<span class="k">ALTER</span> <span class="k">TABLE</span> customers OWNER <span class="k">TO</span> ledgerly_owner;
+<span class="k">ALTER</span> <span class="k">TABLE</span> invoices  OWNER <span class="k">TO</span> ledgerly_owner;
+GRANT <span class="k">SELECT</span>, <span class="k">INSERT</span>, <span class="k">UPDATE</span>, <span class="k">DELETE</span> <span class="k">ON</span> customers, invoices <span class="k">TO</span> ledgerly_app;
+GRANT <span class="k">SELECT</span> <span class="k">ON</span> tenants <span class="k">TO</span> ledgerly_app;
+
+<span class="c">-- the policy: a row is visible, and writable, only for the tenant named in the session</span>
+<span class="k">ALTER</span> <span class="k">TABLE</span> customers <span class="k">ENABLE</span> <span class="k">ROW</span> <span class="k">LEVEL</span> <span class="k">SECURITY</span>;
+<span class="k">ALTER</span> <span class="k">TABLE</span> invoices  <span class="k">ENABLE</span> <span class="k">ROW</span> <span class="k">LEVEL</span> <span class="k">SECURITY</span>;
+
+<span class="k">CREATE</span> <span class="k">POLICY</span> tenant_isolation <span class="k">ON</span> customers
+  <span class="k">USING</span>      (tenant_id = nullif(current_setting(<span class="s">'app.tenant_id'</span>, <span class="k">true</span>), <span class="s">''</span>)::bigint)
+  <span class="k">WITH</span> <span class="k">CHECK</span> (tenant_id = nullif(current_setting(<span class="s">'app.tenant_id'</span>, <span class="k">true</span>), <span class="s">''</span>)::bigint);
+<span class="k">CREATE</span> <span class="k">POLICY</span> tenant_isolation <span class="k">ON</span> invoices
+  <span class="k">USING</span>      (tenant_id = nullif(current_setting(<span class="s">'app.tenant_id'</span>, <span class="k">true</span>), <span class="s">''</span>)::bigint)
+  <span class="k">WITH</span> <span class="k">CHECK</span> (tenant_id = nullif(current_setting(<span class="s">'app.tenant_id'</span>, <span class="k">true</span>), <span class="s">''</span>)::bigint);
+
+<span class="c">-- seed: Acme (tenant 1) is small, Birch (tenant 2) is large</span>
+<span class="k">INSERT</span> <span class="k">INTO</span> tenants <span class="k">VALUES</span> (1, <span class="s">'Acme'</span>), (2, <span class="s">'Birch'</span>);
+<span class="k">INSERT</span> <span class="k">INTO</span> customers <span class="k">VALUES</span> (1, 1, <span class="s">'ops@northwind.example'</span>), (1, 2, <span class="s">'ap@fabrikam.example'</span>),
+                             (2, 1, <span class="s">'ops@northwind.example'</span>), (2, 7, <span class="s">'cfo@contoso.example'</span>);
+<span class="k">INSERT</span> <span class="k">INTO</span> invoices <span class="k">VALUES</span> (1, 1, 1, 12000), (1, 2, 2, 8500), (2, 1, 1, 990000);</code></pre></div>
+<p>Then the experiments. Each starts with <code>\echo</code>, which prints its own heading. The connections change role with <code>\c</code>, so each runs as the role named.</p>
+<div class="card"><div class="card-head"><span>02-experiments.sql</span><span>psql, role by role</span></div><pre><code>\echo <span class="s">'--- 1. as Acme, inside a transaction'</span>
+\c ledgerly ledgerly_app
+<span class="k">BEGIN</span>;
+<span class="k">SET</span> LOCAL app.tenant_id = <span class="s">'1'</span>;
+<span class="k">SELECT</span> tenant_id, id, amount_cents <span class="k">FROM</span> invoices <span class="k">ORDER</span> <span class="k">BY</span> id;
+<span class="k">COMMIT</span>;
+
+\echo <span class="s">'--- 2. no tenant set: zero rows, not all rows'</span>
+<span class="k">SELECT</span> count(*) <span class="k">AS</span> visible <span class="k">FROM</span> invoices;
+
+\echo <span class="s">'--- 3. a view run as its owner skips the policy; security_invoker restores it'</span>
+\c ledgerly postgres
+<span class="k">CREATE</span> <span class="k">VIEW</span> big_invoices_bad <span class="k">AS</span> <span class="k">SELECT</span> * <span class="k">FROM</span> invoices <span class="k">WHERE</span> amount_cents &gt; 1000;
+<span class="k">ALTER</span> <span class="k">VIEW</span> big_invoices_bad OWNER <span class="k">TO</span> ledgerly_owner;
+GRANT <span class="k">SELECT</span> <span class="k">ON</span> big_invoices_bad <span class="k">TO</span> ledgerly_app;
+<span class="k">CREATE</span> <span class="k">VIEW</span> big_invoices <span class="k">AS</span> <span class="k">SELECT</span> * <span class="k">FROM</span> invoices <span class="k">WHERE</span> amount_cents &gt; 1000;
+<span class="k">ALTER</span> <span class="k">VIEW</span> big_invoices OWNER <span class="k">TO</span> ledgerly_owner;
+<span class="k">ALTER</span> <span class="k">VIEW</span> big_invoices <span class="k">SET</span> (security_invoker = <span class="k">true</span>);
+GRANT <span class="k">SELECT</span> <span class="k">ON</span> big_invoices <span class="k">TO</span> ledgerly_app;
+\c ledgerly ledgerly_app
+<span class="k">BEGIN</span>;
+<span class="k">SET</span> LOCAL app.tenant_id = <span class="s">'1'</span>;
+<span class="k">SELECT</span> <span class="s">'owner view'</span> <span class="k">AS</span> kind, count(*) <span class="k">FROM</span> big_invoices_bad
+UNION <span class="k">ALL</span> <span class="k">SELECT</span> <span class="s">'invoker view'</span>, count(*) <span class="k">FROM</span> big_invoices;
+<span class="k">COMMIT</span>;
+
+\echo <span class="s">'--- 4. the table owner is not stopped by the policy, until you FORCE it'</span>
+\c ledgerly ledgerly_owner
+<span class="k">SELECT</span> count(*) <span class="k">AS</span> visible_to_owner <span class="k">FROM</span> invoices;
+<span class="k">ALTER</span> <span class="k">TABLE</span> invoices FORCE <span class="k">ROW</span> <span class="k">LEVEL</span> <span class="k">SECURITY</span>;
+<span class="k">SELECT</span> count(*) <span class="k">AS</span> visible_to_owner_after_force <span class="k">FROM</span> invoices;
+\c ledgerly ledgerly_app
+<span class="k">BEGIN</span>;
+<span class="k">SET</span> LOCAL app.tenant_id = <span class="s">'1'</span>;
+<span class="k">SELECT</span> <span class="s">'owner view, after force'</span> <span class="k">AS</span> kind, count(*) <span class="k">FROM</span> big_invoices_bad;
+<span class="k">COMMIT</span>;
+
+\echo <span class="s">'--- 5. plain SET on a pooled connection leaks into the next request'</span>
+<span class="k">SET</span> app.tenant_id = <span class="s">'2'</span>;
+<span class="k">SELECT</span> tenant_id, id <span class="k">FROM</span> invoices;
+
+\echo <span class="s">'--- 6. a unique email across tenants tells Birch who Acme works with'</span>
+\c ledgerly postgres
+<span class="k">CREATE</span> <span class="k">TABLE</span> users_bad (id serial <span class="k">PRIMARY</span> <span class="k">KEY</span>, tenant_id bigint, email text <span class="k">UNIQUE</span>);
+<span class="k">INSERT</span> <span class="k">INTO</span> users_bad (tenant_id, email) <span class="k">VALUES</span> (1, <span class="s">'jo@shared.example'</span>);
+<span class="k">INSERT</span> <span class="k">INTO</span> users_bad (tenant_id, email) <span class="k">VALUES</span> (2, <span class="s">'jo@shared.example'</span>);
+
+\echo <span class="s">'--- 7. a foreign key cannot point at another tenant'</span>
+<span class="k">INSERT</span> <span class="k">INTO</span> invoices <span class="k">VALUES</span> (1, 9, 7, 100);</code></pre></div>
+<p>What it printed (connection messages and status lines left out):</p>
+<div class="card"><div class="card-head"><span>output</span><span>PostgreSQL 16.15</span></div><pre><code>--- 1. as Acme, inside a transaction
+ tenant_id | id | amount_cents
+-----------+----+--------------
+         1 |  1 |        12000
+         1 |  2 |         8500
+(2 rows)
+
+--- 2. no tenant set: zero rows, not all rows
+ visible
+---------
+       0
+(1 row)
+
+--- 3. a view run as its owner skips the policy; security_invoker restores it
+     kind     | count
+--------------+-------
+ owner view   |     3
+ invoker view |     2
+(2 rows)
+
+--- 4. the table owner is not stopped by the policy, until you FORCE it
+ visible_to_owner
+------------------
+                3
+(1 row)
+
+ visible_to_owner_after_force
+------------------------------
+                            0
+(1 row)
+
+          kind           | count
+-------------------------+-------
+ owner view, after force |     2
+(1 row)
+
+--- 5. plain SET on a pooled connection leaks into the next request
+ tenant_id | id
+-----------+----
+         2 |  1
+(1 row)
+
+--- 6. a unique email across tenants tells Birch who Acme works with
+psql:02-experiments.sql:46: ERROR:  duplicate key value violates unique constraint &quot;users_bad_email_key&quot;
+DETAIL:  Key (email)=(jo@shared.example) already exists.
+--- 7. a foreign key cannot point at another tenant
+psql:02-experiments.sql:49: ERROR:  insert or update on table &quot;invoices&quot; violates foreign key constraint &quot;invoices_tenant_id_customer_id_fkey&quot;
+DETAIL:  Key (tenant_id, customer_id)=(1, 7) is not present in table &quot;customers&quot;.</code></pre></div>
+<ol class="keep">
+  <li>In experiment 3, why does the owner's view count 3 and the invoker's view 2? Which tenant's row is the third?</li>
+  <li>In experiment 4, what changed between the first and second count, and what should the migration tool use for that role instead?</li>
+  <li>Experiment 5 returns Birch's row to a request that never named Birch. Write the two changes that make it impossible, not just unlikely.</li>
+  <li>Add a table <code>payments</code> that belongs to a tenant. List everything you must do so it behaves like <code>invoices</code>.</li>
+</ol>
+<div class="check quiz"><h3>model answer</h3>
+<details><summary>1 · Owner view and invoker view</summary><p>The view was owned by <code>ledgerly_owner</code> and ran with its rights, which skip the policy, so it also counted Birch's 990,000 invoice: three. With <code>security_invoker = true</code> it ran as the caller and saw Acme's two. After <code>FORCE</code>, even the owner's view returned two.</p></details>
+<details><summary>2 · FORCE</summary><p>The owner saw all 3 invoices, then 0 once <code>FORCE ROW LEVEL SECURITY</code> was on, because no tenant was set. The migration tool connects as the owner (it must change tables); anything that must read every tenant gets a separate, audited role with <code>BYPASSRLS</code>.</p></details>
+<details><summary>3 · The leftover setting</summary><p>Set the tenant only with <code>SET LOCAL</code> or <code>set_config(…, true)</code> inside a transaction, in the data layer alone; and have the pooler reset session state when it returns a connection, with the two-tenants-one-connection test of chapter 9.</p></details>
+<details><summary>4 · A new tenant table</summary><p><code>tenant_id</code> first in the primary key and the indexes; <code>ENABLE</code> and <code>FORCE</code> row-level security with the policy; composite foreign keys to tenant-owned parents; <code>UNIQUE</code> as <code>(tenant_id, …)</code>; grants to the app role only; a row in the isolation tests; a delete step in offboarding.</p></details>
+</div>
+<h3>The review checklist</h3>
+<div class="checklist"><div class="cl"><h3>The walls</h3><ul><li>The tenant is read from the signed token, and nowhere else</li><li>Cache keys, queue names, search filters and file paths are built by a helper that requires the tenant</li><li>Errors and unique constraints do not reveal other tenants</li></ul></div><div class="cl"><h3>The database</h3><ul><li>Every tenant table has <code>tenant_id</code> first in its keys and indexes</li><li>RLS is enabled and forced, with <code>USING</code>, <code>WITH CHECK</code> and <code>nullif</code></li><li>The app connects as a role that does not own tables and has no <code>BYPASSRLS</code></li><li>The tenant is set with <code>SET LOCAL</code> or <code>set_config(…, true)</code> only</li></ul></div><div class="cl"><h3>Performance</h3><ul><li>Limits and concurrency caps come from the tenant's tier</li><li>Heavy reads and exports use a replica or the warehouse</li><li>The heaviest tenants are known by name and watched</li></ul></div><div class="cl"><h3>Models and moves</h3><ul><li>The directory says where each tenant lives, is cached and replicated</li><li>A tenant can be moved with the five steps, and one move has been rehearsed</li><li>Migrations run in waves with a record per tenant</li><li>The app tolerates two schema versions at once</li></ul></div><div class="cl"><h3>Keys, cost and exit</h3><ul><li>Cost per tenant can be measured, and entitlements are data</li><li>The key model per tier is chosen, with crypto-shredding where promised</li><li>Offboarding is a written procedure with a certificate</li></ul></div><div class="cl"><h3>Testing</h3><ul><li>The cross-tenant canary is generated from the routes</li><li>Tests cover same ids in two tenants, no tenant, and one connection with two tenants</li><li>A linter fails queries on tenant tables with no tenant</li></ul></div></div>
+
+<a class="next" href="#top"><small>the end</small>Back to the top ↑</a>
+</section>
+<p class="sources"><b>Sources.</b> The PostgreSQL 16 documentation on row security policies (<code>CREATE POLICY</code>, <code>ALTER TABLE … FORCE ROW LEVEL SECURITY</code>) and on <code>CREATE VIEW</code>'s <code>security_invoker</code> option. Amazon Web Services, <i>SaaS Lens</i> for the Well-Architected Framework, and the SaaS Factory material on pool, bridge and silo models. Microsoft, <i>Architecture approaches for multitenant solutions</i>. Amazon Web Services, <i>Reducing the Scope of Impact with Cell-Based Architecture</i>. Martin Kleppmann, <i>Designing Data-Intensive Applications</i> (2017), for replication and partitioning background.</p>
+</div></article>
+<footer class="foot"><span>Jef’s Notes · deep dive 16 · Multitenancy</span></footer>
+</main>
+
+<div class="dock" data-dock>
+  <div class="progress" aria-hidden="true"><i data-progress></i></div>
+  <div class="dock-in">
+    <a class="dock-arrow" data-prev href="#top" aria-label="Previous chapter">‹</a>
+    <button class="dock-mid" type="button" data-open aria-haspopup="dialog" aria-expanded="false">
+      <small data-count>1 / 10</small><span data-current>Recap</span><i aria-hidden="true">☰</i>
+    </button>
+    <a class="dock-arrow" data-next href="#walls" aria-label="Next chapter">›</a>
+  </div>
+</div>
+<div class="sheet-back" data-close hidden></div>
+<div class="sheet" data-sheet role="dialog" aria-modal="true" aria-label="Chapters" hidden>
+  <div class="sheet-head"><b>Chapters</b><button type="button" data-close aria-label="Close">×</button></div>
+  <ol><li><a href="#recap" data-ch="0"><span class="n">1</span><span class="t">One note in sixty seconds</span><span class="m">1 min</span></a></li><li><a href="#walls" data-ch="1"><span class="n">2</span><span class="t">Where the walls really are</span><span class="m">2 min</span></a></li><li><a href="#rls" data-ch="2"><span class="n">3</span><span class="t">Row-level security, for real</span><span class="m">3 min</span></a></li><li><a href="#drills" data-ch="3"><span class="n">4</span><span class="t">Failure drills</span><span class="m">5 min</span></a></li><li><a href="#noisy" data-ch="4"><span class="n">5</span><span class="t">The noisy neighbour: the hard problem</span><span class="m">2 min</span></a></li><li><a href="#models" data-ch="5"><span class="n">6</span><span class="t">Pool, bridge, silo and cells</span><span class="m">3 min</span></a></li><li><a href="#operating" data-ch="6"><span class="n">7</span><span class="t">Running many tenants</span><span class="m">3 min</span></a></li><li><a href="#costs" data-ch="7"><span class="n">8</span><span class="t">Keys, cost and limits per tenant</span><span class="m">2 min</span></a></li><li><a href="#testing" data-ch="8"><span class="n">9</span><span class="t">Testing isolation</span><span class="m">2 min</span></a></li><li><a href="#tools" data-ch="9"><span class="n">10</span><span class="t">Tools, a lab and the checklist</span><span class="m">8 min</span></a></li></ol>
+  <div class="sheet-foot">
+    <button class="skim-btn" type="button" data-skim aria-pressed="false">Skim mode</button>
+    <a href="#top" data-close>Top of page ↑</a>
+  </div>
+</div>
+</body>
+</html>

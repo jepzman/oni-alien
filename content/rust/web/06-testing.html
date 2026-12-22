@@ -1,0 +1,149 @@
+<!-- The Rust Workshop · Book 3 · Rust on the Web · Chapter 6. Body only.
+     Code: rust/book3/ch06/snapshot, .github/workflows/back-office.yml · outputs: rust/book3/ch06/session/tests.sh -->
+<header class="opener">
+  <p class="eyebrow">Part I · The server</p>
+  <p class="chno">6</p>
+  <h1>Testing a web service</h1>
+  <p class="promise">The back office already has tests: validation tests, router tests without a network, database tests with a fresh Postgres each. This chapter puts them in order, from fast and narrow to slow and broad. It adds SQL fixtures, so tests start from a known shop instead of building one line by line, and end-to-end tests that run the real server on a real port and talk to it like a browser. A CI workflow runs all of them against a Postgres service on every change.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Choose the narrowest kind of test that can catch a given bug.</li><li>Load test data with <code>#[sqlx::test]</code> fixtures.</li><li>Run the real server on a free port and test it over HTTP.</li><li>Test concurrency with many requests in flight.</li><li>Run database tests in CI with a service container.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch5">Chapter 5</a>. Book 1's <a href="../ground-up/15-testing.html">chapter 15</a> (testing).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes: fixtures, end to end, CI</dd>
+      <dt>Code</dt><dd><code>rust/book3/ch06/snapshot</code>, <code>.github/workflows/back-office.yml</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">A web service fails in more places than a library. The logic can be wrong; so can the routing, the JSON, the SQL, the cookie, the transaction, or the way two requests interleave. No single kind of test reaches all of those cheaply, so the back office has four.</p>
+
+<h2 class="sec" id="s6-1"><span class="n">6.1</span>Four kinds of test</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 6.1 · The back office's tests, narrowest first</caption>
+<thead><tr><th>Kind</th><th>Reaches</th><th>Needs</th><th>Example</th></tr></thead>
+<tbody>
+<tr><td>Unit</td><td>one function</td><td>nothing</td><td>every invalid field reported at once; passwords salted</td></tr>
+<tr><td>Router, no database</td><td>routing, extractors, auth refusals, error shapes</td><td>a lazy pool that never connects</td><td>unknown paths and missing credentials get problem details</td></tr>
+<tr><td>Router with a database</td><td>handlers, SQL, constraints, transactions</td><td>Postgres; a fresh database per test</td><td>who may do what; price history</td></tr>
+<tr><td>End to end</td><td>the real server over TCP: cookies, headers, concurrency</td><td>Postgres and a free port</td><td>sign in, change a price, sign out</td></tr>
+</tbody>
+</table>
+</div>
+<p>Write each test at the narrowest level that can catch the bug it's for: a validation rule doesn't need a database, and a cookie attribute can't be checked without a real HTTP response. Most tests should be near the top of the table; a few at the bottom prove the pieces fit.</p>
+
+<h2 class="sec" id="s6-2"><span class="n">6.2</span>Fixtures: a known shop</h2>
+<p>The tests in Chapter 5 built their own data: add a staff member, sign in, insert a product. That's fine once; by the fifth test it's noise. <code>#[sqlx::test]</code> can load SQL files into each fresh database before the test runs. The back office's fixtures are the sample shop's products and three staff members, one per role, all with a known test password:</p>
+{{listing rust/crates/back-office/src/fixtures/products.sql@book3-ch06}}
+<p>The staff fixture holds a real Argon2id hash, made once by <code>auth::hash_password</code> and pasted in, because the database stores only hashes and the fixture must match what the code would have written. The roles test now starts from that shop:</p>
+{{listing rust/crates/back-office/src/lib.rs#auth_test@book3-ch06}}
+
+<h2 class="sec" id="s6-3"><span class="n">6.3</span>End to end, over a real port</h2>
+<p>The router tests call the app directly, with no network. That skips the layers that are easiest to get wrong between a browser and a handler: real HTTP parsing, real connections, and cookies kept and sent back by a client. The end-to-end tests run the real server, on a port the operating system picks (asking for port 0 gets a free one), in the same process as the test:</p>
+{{listing rust/crates/back-office/tests/end_to_end.rs#spawn@book3-ch06}}
+<p>The client is <code>reqwest</code> with a cookie store, so it behaves like a browser: it keeps the session cookie from sign-in and sends it back. The first test is a manager's whole visit; the second sends twenty tills' requests at once, each over its own connection, to show the pool and the server handle concurrent readers:</p>
+{{listing rust/crates/back-office/tests/end_to_end.rs#test@book3-ch06}}
+<p>These live in <code>tests/</code>, as an integration test crate: they can use only the back office's public API, exactly like a separate program would.</p>
+
+<h2 class="sec" id="s6-4"><span class="n">6.4</span>All of them, locally</h2>
+{{output ch06-tests}}
+<p>Ten tests in under two seconds of test time, each database test on its own throwaway database. <code>SQLX_OFFLINE=true</code> builds from the saved query checks (<a href="#ch3">Chapter 3</a>), while <code>DATABASE_URL</code> tells <code>#[sqlx::test]</code> which server to create its databases on.</p>
+
+<h2 class="sec" id="s6-5"><span class="n">6.5</span>In CI, with a real Postgres</h2>
+<p>Book 2's workflow runs the workspace's tests on three systems with no database, so there the database tests are skipped, and say why. A second workflow runs the back office's tests on Linux with a Postgres <span class="term">service container</span>: GitHub starts the database image beside the job, waits for its health check, and throws it away afterwards.</p>
+{{listing .github/workflows/back-office.yml#job@book3-ch06}}
+<p>Before the tests, <code>cargo sqlx prepare --check</code> compares the committed <code>.sqlx</code> folder with what the queries need now. If someone changed a query and forgot to run <code>prepare</code>, the build on a machine without a database would fail; this step fails first, with a clearer message.</p>
+<p>The workflow's first run, on the commit that added it, passed on the first try in three minutes: about 13 seconds to start the Postgres container, a minute to restore the Rust cache, a second to migrate, 28 seconds for the <code>.sqlx</code> check (it compiles the crate against the live database), and 22 seconds to build and run all ten tests. The run is on the repository's Actions tab, under "Back office".</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Test each thing at the narrowest level that can catch its bugs, start from known data, and run the whole set, database included, on every change.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 6 · Fixtures, end to end, CI</p>
+<p><strong>You'll</strong> add fixtures, end-to-end tests and the CI workflow. <strong>Time:</strong> about 40 minutes. The finished code is <code>rust/book3/ch06/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write the fixtures</strong> in <code>src/fixtures/</code>, making the staff hash with <code>auth::hash_password</code>.</li>
+  <li><strong>Move a test onto fixtures</strong> with <code>#[sqlx::test(fixtures("staff", "products"))]</code>.</li>
+  <li><strong>Add <code>tests/end_to_end.rs</code></strong> with <code>reqwest</code> (features <code>json</code>, <code>cookies</code>) and <code>futures-util</code> as dev-dependencies.</li>
+  <li><strong>Run everything</strong>: <code>SQLX_OFFLINE=true DATABASE_URL=… cargo test -p back-office -- --include-ignored</code>.</li>
+  <li><strong>Add the workflow</strong>, push, and read the run. Then change a query without re-running <code>prepare</code>, push to a branch, and watch the check fail.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) A test that sends every route without credentials and expects 401 from all of them. (2) A test that runs two price changes for the same product at once and checks the history has two consistent rows. (3) Measure the tests' coverage with <code>cargo llvm-cov</code>.</p>
+
+<h2 class="sec" id="s6-6"><span class="n">6.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 6.2 · Common mistakes testing a web service</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Every test end to end</td><td>slow, flaky suites that nobody runs</td><td>most tests narrow, a few broad</td></tr>
+<tr><td>Tests sharing one database</td><td>results depend on order; parallel runs collide</td><td>a database per test</td></tr>
+<tr><td>A fixed port in tests</td><td>two test runs, or a running server, collide</td><td>bind port 0 and read the address back</td></tr>
+<tr><td>Mocking the database for SQL logic</td><td>tests pass, queries fail in production</td><td>a real Postgres, in a container in CI</td></tr>
+<tr><td>Database tests that fail without a database</td><td>contributors can't run <code>cargo test</code></td><td>skip them, saying why; run them where the database is</td></tr>
+<tr><td>Forgetting <code>prepare</code> after a query change</td><td>offline builds break later, somewhere else</td><td><code>cargo sqlx prepare --check</code> in CI</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum6">
+  <h2 id="sum6">Summary</h2>
+  <ul>
+    <li>Unit, router, router-with-database and end-to-end tests each catch different bugs; most should be narrow.</li>
+    <li><code>#[sqlx::test]</code> fixtures load a known shop into each fresh database.</li>
+    <li>End-to-end tests run the real server on a free port, with a cookie-keeping client, and can test concurrency.</li>
+    <li>A CI service container gives the tests a real Postgres; <code>prepare --check</code> keeps <code>.sqlx</code> honest.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Fixture</dt><dd>Known data loaded before a test runs.</dd>
+    <dt>End-to-end test</dt><dd>A test that drives the whole system through its real interface, here HTTP over TCP.</dd>
+    <dt>Integration test crate</dt><dd>A test in <code>tests/</code>, compiled separately and limited to the crate's public API.</dd>
+    <dt>Service container</dt><dd>A container CI starts beside a job, such as a database, and removes afterwards.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>At which level would you test that the session cookie is <code>HttpOnly</code>, and why? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>End to end (or at least through the router with a database): the attribute is only visible in a real sign-in response's <code>set-cookie</code> header, which needs a staff member in the database.</p></details>
+    </li>
+    <li>
+      <p>Why bind the test server to port 0? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The operating system then picks a free port, so parallel tests and a server already running on 3000 don't collide; the test reads the actual address back from the listener.</p></details>
+    </li>
+    <li>
+      <p>Why does the staff fixture contain a hash rather than a password? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The database stores only hashes; the fixture must contain what the code would have stored, so that signing in with the test password works exactly as in production.</p></details>
+    </li>
+    <li>
+      <p>What does <code>cargo sqlx prepare --check</code> catch that the tests wouldn't? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>A <code>.sqlx</code> cache that no longer matches the queries. The CI tests have a database and would pass, but builds without one (other jobs, contributors) would fail.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://docs.rs/sqlx/latest/sqlx/attr.test.html">#[sqlx::test]</a>: fixtures, migrations and pool options.</li>
+    <li>GitHub Docs: <a href="https://docs.github.com/en/actions/use-cases-and-examples/using-containerized-services/creating-postgresql-service-containers">PostgreSQL service containers</a>.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch5">5 · Sign-in, sessions and tokens</a></div>
+  <div><span>Next</span><a href="#ch7">7 · Tracing and metrics</a></div>
+</nav>

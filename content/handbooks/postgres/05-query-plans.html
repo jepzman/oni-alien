@@ -1,0 +1,381 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 5. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part II · Queries and indexes</p>
+  <p class="chno">5</p>
+  <h1>Reading a query plan</h1>
+  <p class="promise">SQL says what you want; the planner decides how to get it, and the plan is its answer. Reading one is the single most useful skill in running a database, because it turns "this query is slow" into "this query reads a million rows to return four". This chapter teaches you to read a plan from the inside out, to tell a good estimate from a bad one, and to see where the time and the page reads go.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Run <code>EXPLAIN</code> and <code>EXPLAIN (ANALYZE, BUFFERS)</code> and say which one actually runs the query.</li><li>Read a plan tree from the innermost node outwards.</li><li>Name the common scan and join nodes and say when each is the right choice.</li><li>Compare estimated and actual rows, and explain what a large gap means.</li><li>Use buffer counts and "rows removed by filter" to find where the work is.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch1">Chapter 1</a> (pages and shared buffers), <a href="#ch4">Chapter 4</a> (the schema).</li><li>The scratch cluster from Lab 1.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 45 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, run for real; the data load takes about half a minute</dd>
+      <dt>Provider</dt><dd>none; plans are the same on every managed service</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Tuesday 4 May 2027. Diogo Ramos, who leads the Fans team, brings Tiago a graph. The "My tickets" page is fine on a quiet afternoon and falls over during on-sales. Each load runs one query: find this fan's orders, and their tickets. Tiago runs it by hand on the staging copy of the database and it takes 160 milliseconds. "That's not slow," he says. Sasha asks how many people open that page during the first minute of an on-sale. "Say three hundred a second." She takes the marker: <em>160 ms of work, three hundred times a second, is forty-eight CPU cores.</em> Then she asks the question that starts this chapter: "How many rows does it read to return four?"</p>
+</aside>
+
+<h2 class="sec" id="s5-1"><span class="n">5.1</span>What a plan is</h2>
+<p class="lead">Between your SQL and the answer sits the <span class="term">planner</span>. For every query it considers many ways of doing the work, guesses the cost of each, and picks the cheapest guess. The result is a <span class="term">query plan</span>: a tree of small operations, called <em>nodes</em>, each of which takes rows from the nodes below it and passes rows up.</p>
+<p>You ask to see the plan with <code>EXPLAIN</code>. There are two forms, and the difference is important:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 5.1 · The two ways to explain</caption>
+<thead><tr><th>Command</th><th>Runs the query?</th><th>Shows</th><th>Use it for</th></tr></thead>
+<tbody>
+<tr><td><code>EXPLAIN SELECT …</code></td><td>no</td><td>the plan and its <em>estimated</em> costs and row counts</td><td>a first look; safe on anything</td></tr>
+<tr><td><code>EXPLAIN (ANALYZE, BUFFERS) SELECT …</code></td><td><strong>yes</strong></td><td>the same plan plus <em>actual</em> rows, actual time and page reads for each node</td><td>finding out what really happened</td></tr>
+</tbody>
+</table>
+</div>
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>Watch out: <code>ANALYZE</code> really executes the statement</p>
+<p><code>EXPLAIN ANALYZE UPDATE …</code> or <code>DELETE …</code> changes the data. To look at a write's plan, wrap it so the change is thrown away: <code>BEGIN; EXPLAIN (ANALYZE) UPDATE …; ROLLBACK;</code>. A <code>SELECT</code> that runs for ten minutes also takes ten minutes to analyse. (Do not confuse it with the separate <code>ANALYZE</code> command that refreshes statistics, in Section 5.5.)</p>
+</div>
+
+<h2 class="sec" id="s5-2"><span class="n">5.2</span>Reading a plan from the inside out</h2>
+<p>Take the query behind "My tickets": all the tickets for one fan, found through their orders.</p>
+<pre><code>SELECT t.id, t.seat_id
+FROM orders o JOIN tickets t ON t.order_id = o.id
+WHERE o.fan_id = 4242;</code></pre>
+<p>On a million-row copy of Stagedoor's data (the lab builds it), the plan is this tree:</p>
+
+<figure class="wide" id="fig5-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 330" role="img" aria-labelledby="fig5-1-t fig5-1-d">
+      <title id="fig5-1-t">The plan for the My tickets query</title>
+      <desc id="fig5-1-d">A tree. At the top a hash join returns 4 rows. Its two children are a sequential scan of tickets that reads 1,019,157 rows, and a hash built from a sequential scan of orders that reads 1,019,157 rows to keep 4. Numbers beside the nodes show the order in which to read the plan, starting from the orders scan.</desc>
+      <defs>
+        <marker id="c5ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="currentColor"/></marker>
+      </defs>
+      <rect class="node-accent" x="250" y="14" width="260" height="56" rx="6"/>
+      <text class="t-label on-accent" x="380" y="38" text-anchor="middle">Hash Join</text>
+      <text class="t-small on-accent" x="380" y="57" text-anchor="middle">returns 4 rows · 160 ms in total</text>
+      <rect class="pub" x="60" y="140" width="250" height="60" rx="6"/>
+      <text class="t-label" x="185" y="164" text-anchor="middle">Seq Scan on tickets</text>
+      <text class="t-small" x="185" y="184" text-anchor="middle">reads all 1,019,157 rows · 61 ms</text>
+      <rect class="priv" x="450" y="140" width="250" height="40" rx="6"/>
+      <text class="t-label" x="575" y="165" text-anchor="middle">Hash (keeps 4 rows)</text>
+      <rect class="pub" x="450" y="236" width="250" height="68" rx="6"/>
+      <text class="t-label" x="575" y="260" text-anchor="middle">Seq Scan on orders</text>
+      <text class="t-small" x="575" y="279" text-anchor="middle">filter fan_id = 4242</text>
+      <text class="t-small t-warn" x="575" y="296" text-anchor="middle">1,019,153 rows thrown away · 46 ms</text>
+      <path class="wire" d="M185 140C185 100 300 90 330 72" marker-end="url(#c5ah1)"/>
+      <path class="wire" d="M575 140C575 100 460 90 430 72" marker-end="url(#c5ah1)"/>
+      <path class="wire" d="M575 236V182" marker-end="url(#c5ah1)"/>
+      <circle class="node" cx="446" cy="270" r="13"/><text class="t-label" x="446" y="275" text-anchor="middle">1</text>
+      <circle class="node" cx="446" cy="160" r="13"/><text class="t-label" x="446" y="165" text-anchor="middle">2</text>
+      <circle class="node" cx="56" cy="170" r="13"/><text class="t-label" x="56" y="175" text-anchor="middle">3</text>
+      <circle class="node" cx="246" cy="42" r="13"/><text class="t-label" x="246" y="47" text-anchor="middle">4</text>
+    </svg>
+  </div>
+  <figcaption>Figure 5.1 · The plan as a tree. Rows flow up the arrows. Read it in the numbered order, innermost node first.</figcaption>
+</figure>
+
+<p>Three reading rules that cover nearly everything:</p>
+<ol>
+<li><strong>In the text output, indentation is nesting.</strong> The most deeply indented node runs first; <code>-&gt;</code> marks a child of the node above it. Rows flow <em>up</em>, as in Figure 5.1.</li>
+<li><strong>Every node shows two sets of numbers.</strong> <code>cost=22264.54..44656.41</code> is the planner's guess, in arbitrary units: the first number is the cost to produce the first row, the second to finish. <code>actual time=58.851..156.782</code> (with ANALYZE) is real milliseconds for the same two points. Do not compare cost to time; compare nodes with each other.</li>
+<li><strong><code>rows=</code> and <code>loops=</code></strong>: <code>rows</code> is how many rows the node produced <em>per loop</em>. A node that runs inside a loop (below a nested loop) reports its row count per iteration, so multiply by <code>loops</code> for the total.</li>
+</ol>
+
+<h2 class="sec" id="s5-3"><span class="n">5.3</span>The nodes you'll meet</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 5.2 · The common nodes and what they say about the query</caption>
+<thead><tr><th>Node</th><th>What it does</th><th>Good when</th><th>A warning sign when</th></tr></thead>
+<tbody>
+<tr><td><strong>Seq Scan</strong></td><td>reads every page of the table</td><td>you need most of the rows, or the table is tiny</td><td>it throws away almost everything ("Rows Removed by Filter" is huge)</td></tr>
+<tr><td><strong>Index Scan</strong></td><td>walks an index, fetches each matching row from the table</td><td>few rows match</td><td>it fetches a large fraction of the table, row by row</td></tr>
+<tr><td><strong>Index Only Scan</strong></td><td>answers from the index without visiting the table</td><td>the index holds every column you need</td><td><code>Heap Fetches</code> is high (table not vacuumed)</td></tr>
+<tr><td><strong>Bitmap Heap Scan</strong></td><td>collects matching pages from an index first, then reads them in order</td><td>a medium number of rows, or several indexes combined</td><td>"lossy" blocks: <code>work_mem</code> too small</td></tr>
+<tr><td><strong>Nested Loop</strong></td><td>for each row on one side, look up matches on the other</td><td>the outer side is small and the inner side is indexed</td><td>the outer side is much bigger than estimated</td></tr>
+<tr><td><strong>Hash Join</strong></td><td>builds a hash table of one side, probes it with the other</td><td>both sides are large and unsorted</td><td>"Batches: &gt; 1": the hash spilled to disk</td></tr>
+<tr><td><strong>Merge Join</strong></td><td>walks two sorted inputs together</td><td>both sides are already sorted (by an index, say)</td><td>an expensive sort sits underneath it</td></tr>
+<tr><td><strong>Sort</strong></td><td>orders rows</td><td>small inputs</td><td><code>Sort Method: external merge  Disk</code>: it spilled</td></tr>
+<tr><td><strong>HashAggregate / GroupAggregate</strong></td><td>groups rows for <code>GROUP BY</code> or <code>count</code></td><td>—</td><td>input is huge because a filter was missed below it</td></tr>
+</tbody>
+</table>
+</div>
+<p>A sequential scan is not a bug. The planner chooses one when it estimates that reading the whole table is cheaper than hopping through an index, which really is true when you want a big share of the rows. The warning sign is a sequential scan that <em>throws almost all the rows away</em>, which is what Figure 5.1 shows.</p>
+
+<h2 class="sec" id="s5-4"><span class="n">5.4</span>Where did the work go?</h2>
+<p>Once a plan is on screen, four things tell you where to look.</p>
+<ol class="steps">
+<li><strong>The slowest node, by <code>actual time</code>.</strong> Subtract the times of a node's children to find the time spent in the node itself. In Figure 5.1 the two scans take 61 ms and 46 ms of the 160, so the scans are the problem, not the join.</li>
+<li><strong><code>Rows Removed by Filter</code>.</strong> A scan that reads a million rows and removes 1,019,153 of them is doing a million rows' work to return four. The fix is almost always an index (<a href="#ch6">Chapter 6</a>).</li>
+<li><strong><code>Buffers: shared hit=… read=…</code>.</strong> Each buffer is one 8 kB page. <code>hit</code> means it was already in shared buffers; <code>read</code> means it came from the operating system or the disk. This is a measure of work that does not depend on how busy the machine was when you ran the query, so it is the best number for comparing a plan before and after a change. This plan touched 19,050 pages (about 150 MB) to return four rows.</li>
+<li><strong>Estimated rows against actual rows.</strong> The next section.</li>
+</ol>
+
+<h2 class="sec" id="s5-5"><span class="n">5.5</span>When the estimate is wrong</h2>
+<p class="lead">The planner chooses a plan from its <em>estimates</em>. If the estimate of how many rows a node will produce is badly wrong, every decision above it can be wrong too: the wrong join type, the wrong order, a nested loop over a million rows.</p>
+<p>The estimates come from <span class="term">statistics</span> that PostgreSQL gathers about each column: how many distinct values there are, the most common values and how often they occur, and a histogram of the rest. The <code>ANALYZE</code> command samples a table and stores them (<code>pg_stats</code> shows them). <strong>Autovacuum runs <code>ANALYZE</code> for you</strong>, but only after enough rows have changed; a table that was just bulk loaded, or that has just changed shape, has no statistics yet and the planner falls back on crude defaults.</p>
+<p>Look at the gap between the estimate and the actual number. A <strong>factor of ten or more</strong> is worth chasing. The usual causes:</p>
+<ul>
+<li><strong>Missing or stale statistics</strong> after a big load or delete: run <code>ANALYZE table</code>.</li>
+<li><strong>Columns that move together</strong> (city and country, say): the planner multiplies their separate probabilities as though they were independent. <span class="term">Extended statistics</span> (<code>CREATE STATISTICS</code>) tell it about the link.</li>
+<li><strong>An expression or a function</strong> in the <code>WHERE</code> clause, about which it knows nothing: an expression index (Chapter 6) gives it statistics for it.</li>
+<li><strong>A skewed value</strong>: one fan with a million orders and the rest with five. A single estimate for "rows per fan" cannot be right for both.</li>
+</ul>
+
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>A plan is only as good as its row estimates. When a query is slower than it should be, put <code>actual rows</code> next to <code>estimated rows</code> at each node. The first node where they differ by ten times or more is usually where the plan went wrong.</p>
+</div>
+
+<h2 class="sec" id="s5-6"><span class="n">5.6</span>Lab: reading the plan for "My tickets"</h2>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 5 · A million tickets, a plan, and a bad estimate</p>
+<p><strong>You'll</strong> load a realistic data set into the Chapter 4 schema, run the "My tickets" query, read its plan, and then watch the planner's estimate change when you give it statistics. <strong>You need</strong> the scratch cluster, <code>lab/schema.sql</code> from Chapter 4, and about 300 MB of disk. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the data stays for chapters 6 to 8, and <code>~/pglab</code> is deleted at the end of the book.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. Timings come from a 4-core cloud container and will differ on your machine; the shape of the plans and the row counts should match. The load uses a fixed random seed but row counts can differ slightly between runs, so yours may be a little off.</p>
+</div>
+<ol class="steps">
+  <li><strong>Load the data</strong> (<code>lab/ch05_load.sql</code>; it recreates the schema, so it replaces anything from Chapter 4, and takes about half a minute): 50 venues of 1,000 seats, 1,200 events, 200,000 fans, and about a million orders with one ticket each.
+<pre><code>\i lab/schema.sql
+SELECT setseed(0.42);
+
+INSERT INTO venues (name, city, country, capacity)
+  SELECT 'Venue ' || n, (ARRAY['Lisboa','Porto','Madrid','Barcelona','Faro'])[1 + n % 5],
+         CASE WHEN n % 5 IN (2,3) THEN 'ES' ELSE 'PT' END, 1000
+  FROM generate_series(1, 50) AS n;
+
+INSERT INTO seats (venue_id, section, row_label, number)
+  SELECT v.id, 'floor', chr(65 + r), n
+  FROM venues v, generate_series(0, 24) AS r, generate_series(1, 40) AS n;       -- 1,000 seats each
+
+INSERT INTO events (venue_id, title, starts_at, on_sale_at, status)
+  SELECT v.id, 'Show ' || v.id || '-' || e,
+         '2025-01-10 21:00+00'::timestamptz + (e * 12 + v.id % 12) * interval '1 day',
+         '2025-01-10 21:00+00'::timestamptz + (e * 12 + v.id % 12) * interval '1 day' - interval '60 days',
+         'done'
+  FROM venues v, generate_series(0, 23) AS e;                                    -- 1,200 events
+
+INSERT INTO fans (email, name, created_at)
+  SELECT 'fan' || n || '@example.org', 'Fan ' || n, now() - random() * interval '3 years'
+  FROM generate_series(1, 200000) AS n;
+
+CREATE TEMP TABLE pairs AS
+  SELECT row_number() OVER () AS rn, e.id AS event_id, s.id AS seat_id, e.on_sale_at AS on_sale_at
+  FROM events e JOIN seats s ON s.venue_id = e.venue_id
+  WHERE random() &lt; 0.85;
+
+INSERT INTO orders (fan_id, event_id, status, total, created_at)
+  SELECT 1 + floor(random() * 200000)::bigint, event_id, 'paid', 25, on_sale_at + random() * interval '50 days'
+  FROM pairs ORDER BY rn;
+
+INSERT INTO tickets (order_id, event_id, seat_id, price, status, created_at)
+  SELECT p.rn, p.event_id, p.seat_id, 25, CASE WHEN random() &lt; 0.03 THEN 'cancelled' ELSE 'valid' END, o.created_at
+  FROM pairs p JOIN orders o ON o.id = p.rn;
+
+ANALYZE;
+SELECT 'tickets' AS "table", count(*) FROM tickets UNION ALL SELECT 'orders', count(*) FROM orders
+UNION ALL SELECT 'fans', count(*) FROM fans UNION ALL SELECT 'events', count(*) FROM events UNION ALL SELECT 'seats', count(*) FROM seats;
+SELECT relname, pg_size_pretty(pg_total_relation_size(oid)) AS size FROM pg_class WHERE relname IN ('tickets','orders','fans') ORDER BY relname;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code> setseed 
+---------
+ 
+(1 row)
+
+  table  |  count  
+---------+---------
+ events  |    1200
+ seats   |   50000
+ fans    |  200000
+ tickets | 1019157
+ orders  | 1019157
+(5 rows)
+
+ relname |  size  
+---------+--------
+ fans    | 33 MB
+ orders  | 96 MB
+ tickets | 125 MB
+(3 rows)</code></pre></li>
+  <li><strong>Plan it, then run it.</strong> <code>lab/ch05a.sql</code>. We turn off parallel scans (<code>max_parallel_workers_per_gather = 0</code>) only to keep the plan small enough to read; on a real server leave them on.
+<pre><code>SET max_parallel_workers_per_gather = 0;      -- keep the plans small for reading
+EXPLAIN SELECT t.id, t.seat_id
+FROM orders o JOIN tickets t ON t.order_id = o.id
+WHERE o.fan_id = 4242;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT t.id, t.seat_id
+FROM orders o JOIN tickets t ON t.order_id = o.id
+WHERE o.fan_id = 4242;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run: first <code>EXPLAIN</code>, then <code>EXPLAIN (ANALYZE, BUFFERS)</code></span></p>
+<pre><code>SET
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Hash Join  (cost=22264.54..44656.41 rows=6 width=12)
+   Hash Cond: (t.order_id = o.id)
+   -&gt;  Seq Scan on tickets t  (cost=0.00..19716.57 rows=1019157 width=20)
+   -&gt;  Hash  (cost=22264.46..22264.46 rows=6 width=8)
+         -&gt;  Seq Scan on orders o  (cost=0.00..22264.46 rows=6 width=8)
+               Filter: (fan_id = 4242)
+(6 rows)
+
+                                                        QUERY PLAN                                                         
+---------------------------------------------------------------------------------------------------------------------------
+ Hash Join  (cost=22264.54..44656.41 rows=6 width=12) (actual time=61.858..159.808 rows=4 loops=1)
+   Hash Cond: (t.order_id = o.id)
+   Buffers: shared hit=11643 read=7407
+   -&gt;  Seq Scan on tickets t  (cost=0.00..19716.57 rows=1019157 width=20) (actual time=0.013..61.029 rows=1019157 loops=1)
+         Buffers: shared hit=2118 read=7407
+   -&gt;  Hash  (cost=22264.46..22264.46 rows=6 width=8) (actual time=45.805..45.807 rows=4 loops=1)
+         Buckets: 1024  Batches: 1  Memory Usage: 9kB
+         Buffers: shared hit=9525
+         -&gt;  Seq Scan on orders o  (cost=0.00..22264.46 rows=6 width=8) (actual time=3.723..45.785 rows=4 loops=1)
+               Filter: (fan_id = 4242)
+               Rows Removed by Filter: 1019153
+               Buffers: shared hit=9525
+ Planning:
+   Buffers: shared hit=8
+ Planning Time: 0.072 ms
+ Execution Time: 159.828 ms
+(16 rows)</code></pre></li>
+  <li><strong>Read it.</strong> This is Figure 5.1. Start at the most indented node: <code>Seq Scan on orders o</code> reads the whole table to keep rows with <code>fan_id = 4242</code>, and <code>Rows Removed by Filter: 1019153</code> says it threw away all but four. Those four go into a hash; <code>Seq Scan on tickets t</code> reads <em>all</em> 1,019,157 tickets and probes the hash for each. The planner's estimate for the filter was <code>rows=6</code> and the actual was 4: close enough. <code>Buffers: shared hit=11643 read=7407</code> is 19,050 pages touched for four rows. In <code>Execution Time</code> the query took about 160 ms. Nothing in the plan is a mistake. It is the best plan for the schema as it stands, and the schema has no index to help.</li>
+  <li><strong>Watch an estimate go wrong, then right.</strong> <code>lab/ch05b.sql</code> copies the tickets table, asks for the 3% of cancelled tickets before and after giving the planner statistics:
+<pre><code>SET max_parallel_workers_per_gather = 0;
+DROP TABLE IF EXISTS tickets_copy;
+CREATE TABLE tickets_copy AS SELECT * FROM tickets;
+
+EXPLAIN SELECT * FROM tickets_copy WHERE status = 'cancelled';
+
+ANALYZE tickets_copy;
+EXPLAIN SELECT * FROM tickets_copy WHERE status = 'cancelled';
+SELECT most_common_vals, most_common_freqs FROM pg_stats WHERE tablename = 'tickets_copy' AND attname = 'status';</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>SET
+DROP TABLE
+SELECT 1019157
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Seq Scan on tickets_copy  (cost=0.00..18714.40 rows=3671 width=78)
+   Filter: (status = 'cancelled'::text)
+(2 rows)
+
+ANALYZE
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Seq Scan on tickets_copy  (cost=0.00..22275.46 rows=30643 width=43)
+   Filter: (status = 'cancelled'::text)
+(2 rows)
+
+ most_common_vals  |    most_common_freqs     
+-------------------+--------------------------
+ {valid,cancelled} | {0.96993333,0.030066667}
+(1 row)</code></pre></li>
+  <li><strong>Read it.</strong> A freshly created table has no statistics, so the first plan guesses <code>rows=3671</code>. After <code>ANALYZE</code> the guess is <code>rows=30643</code>, which matches <code>pg_stats</code>: 3.0% of 1,019,157. The planner learned that a value occurs in about three in a hundred rows, so it was ten times off before. Here both estimates lead to the same sequential scan, but with a join on top, a tenfold underestimate can choose a nested loop where a hash join belongs.</li>
+  <li><strong>Break it on purpose.</strong> Run <code>EXPLAIN (ANALYZE)</code> on <code>SELECT * FROM tickets WHERE status = 'valid'</code> and ask yourself why the planner will not use an index even if one exists. (Ninety-seven percent of the rows match; reading the whole table is cheaper.)</li>
+</ol>
+
+<h2 class="sec" id="s5-7"><span class="n">5.7</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Cloud SQL, Azure and Aurora</p>
+<p>Plans, <code>EXPLAIN</code> and <code>pg_stats</code> are identical, because they come from the same planner. What differs is access: you cannot read the server log, but you can usually load <code>auto_explain</code> (which logs the plan of any query that runs longer than a threshold) through the provider's parameter settings, and each provider has a performance dashboard that shows the top queries. Aurora's planner is the PostgreSQL one; its storage layer changes the cost of reading pages but not the shape of a plan. Chapter 7 uses <code>pg_stat_statements</code> to find which queries deserve a plan reading.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: the answer to Sasha's question</p>
+<p>Tiago runs the plan and reads it aloud. "It reads a million orders to return four, then a million tickets to match them." Sasha writes the two numbers on the board: 19,050 pages. "A fan has four orders. Why does the database read all of everyone's?" Tiago says what he now knows: "Because I never told it how to find a fan's orders any other way." That evening he adds the <code>EXPLAIN</code> output to the pull request description, which becomes the team's habit: <em>a pull request that touches a query shows its plan before and after.</em> Chapter 6 is the fix.</p>
+</aside>
+
+<h2 class="sec" id="s5-8"><span class="n">5.8</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 5.3 · Plan-reading mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Running <code>EXPLAIN ANALYZE</code> on a write</td><td>the change is applied for real</td><td>wrap in <code>BEGIN; … ROLLBACK;</code></td></tr>
+<tr><td>Reading a plan from the top</td><td>you look at the summary, not the work</td><td>start at the most indented node</td></tr>
+<tr><td>Comparing <code>cost</code> to milliseconds</td><td>meaningless conclusions</td><td>compare nodes to each other; compare actual time to actual time</td></tr>
+<tr><td>Ignoring <code>loops</code></td><td>a node that looks cheap runs thousands of times</td><td>multiply per-loop numbers by <code>loops</code></td></tr>
+<tr><td>Timing a query once, cold</td><td>the first run reads from disk; later runs hit the cache</td><td>run it a few times, and compare buffers, not just time</td></tr>
+<tr><td>Fixing a slow query with an index when the estimate is the problem</td><td>the planner still chooses badly</td><td>check estimated against actual first; <code>ANALYZE</code> or add statistics</td></tr>
+<tr><td>Treating every Seq Scan as a bug</td><td>a pointless index that slows writes</td><td>check what share of rows it returns</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum5">
+  <h2 class="sec" id="sum5"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>The planner turns a query into a <strong>tree of nodes</strong>, chosen by estimated cost. <code>EXPLAIN</code> shows it without running; <code>EXPLAIN (ANALYZE, BUFFERS)</code> <strong>runs the query</strong> and adds actual rows, time and page reads.</li>
+    <li>Read the tree <strong>from the most indented node outwards</strong>; rows flow up. Multiply a node's per-loop numbers by <code>loops</code>.</li>
+    <li>A <strong>Seq Scan</strong> is right when you need most rows, and a warning when it throws nearly everything away (<code>Rows Removed by Filter</code>).</li>
+    <li><strong>Buffers</strong> count 8 kB pages touched and make the best before-and-after comparison, since they do not depend on how busy the machine was.</li>
+    <li>The planner works from <strong>statistics</strong>. A gap of ten times or more between estimated and actual rows usually means missing or stale statistics, columns that move together, an unindexed expression or skewed values.</li>
+    <li>Wrap <code>EXPLAIN ANALYZE</code> of writes in a transaction you roll back.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Planner</dt><dd>The part of PostgreSQL that chooses how to run a query, by estimating the cost of alternatives.</dd>
+    <dt>Query plan</dt><dd>The tree of operations the planner chose, shown by <code>EXPLAIN</code>.</dd>
+    <dt>Node</dt><dd>One operation in a plan, such as a scan, a join or a sort.</dd>
+    <dt>Sequential scan</dt><dd>A scan that reads every page of a table.</dd>
+    <dt>Index scan</dt><dd>A scan that follows an index to find matching rows.</dd>
+    <dt>Bitmap scan</dt><dd>A scan that collects matching pages from an index and then reads them in physical order.</dd>
+    <dt>Nested loop</dt><dd>A join that looks up matches on the inner side for each row of the outer side.</dd>
+    <dt>Hash join</dt><dd>A join that builds a hash table from one side and probes it with the other.</dd>
+    <dt>Cost</dt><dd>The planner's estimate of the work for a node, in arbitrary units.</dd>
+    <dt>Statistics</dt><dd>Per-column facts the planner uses to estimate row counts; refreshed by <code>ANALYZE</code>.</dd>
+    <dt>Extended statistics</dt><dd>Statistics on several columns together, created with <code>CREATE STATISTICS</code>, for columns that are correlated.</dd>
+    <dt>Buffers</dt><dd>In a plan, the count of 8 kB pages a node found in memory (hit) or had to read.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>You want to see the plan for a slow <code>DELETE</code> without deleting anything. What do you run? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Plain <code>EXPLAIN DELETE …</code> shows the estimated plan and changes nothing. For actual numbers use <code>BEGIN; EXPLAIN (ANALYZE, BUFFERS) DELETE …; ROLLBACK;</code>.</p></details>
+    </li>
+    <li>
+      <p>A scan node shows <code>Rows Removed by Filter: 1019153</code> and <code>rows=4</code>. What does that say about the query? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The scan read all the rows of the table and discarded all but four. The work is proportional to table size, not to the result. An index on the filter column would let it find the four directly.</p></details>
+    </li>
+    <li>
+      <p>A nested loop node reports <code>rows=3 loops=500</code>. How many rows did it produce in total? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>About 1,500: <code>rows</code> is per loop, so multiply by <code>loops</code>.</p></details>
+    </li>
+    <li>
+      <p>The estimate is <code>rows=50</code> and the actual is <code>rows=48000</code>. What do you check first, and why does it matter? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Statistics: has the table been analysed since a big change? Are the filtered columns correlated, or is an expression involved? A big underestimate can make the planner pick a nested loop or an index scan that is far worse than a hash join or sequential scan.</p></details>
+    </li>
+    <li>
+      <p>Why are buffer counts a better way to compare two versions of a query than elapsed time? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Elapsed time depends on caching, other load and noise; buffers count the pages the plan touches, which depends only on the plan and the data. A change that halves the buffers is a real improvement even if the timings on a noisy machine look similar.</p></details>
+    </li>
+    <li>
+      <p>Why would the planner correctly choose a sequential scan for <code>WHERE status = 'valid'</code> when 97% of rows are valid and there is an index on <code>status</code>? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Following an index to fetch almost every row costs more than reading the pages once in order, so the sequential scan is cheaper. An index only helps when it narrows the result.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/using-explain.html">using EXPLAIN</a>, <a href="https://www.postgresql.org/docs/16/planner-stats.html">statistics used by the planner</a> and <a href="https://www.postgresql.org/docs/16/sql-createstatistics.html">CREATE STATISTICS</a>.</li>
+    <li>The deep dive on indexes and query plans in the notebooks shelf, which compares plan shapes at a higher level.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch4">4 · Schema design for an application that will grow</a></div>
+  <div><span>Next</span><a href="#ch6">6 · Indexes</a></div>
+</nav>

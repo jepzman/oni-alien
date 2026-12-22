@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>One test suite for three front ends · One Core, Every Screen</title>
+<meta name="description" content="Tests that run the real back office and real tills together, property tests that both compute the same totals, and browsers driving both screens.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 4</a> · <a href="index.html">One Core, Every Screen</a></span><span>Part III · Chapter 9</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part III · Every screen</p>
+  <p class="chno">9</p>
+  <h1>One test suite for three front ends</h1>
+  <p class="promise">Each program has its own tests, and each passes. But the bugs that cost a shop money live between the programs: a till and a back office that disagree by a centavo, a price that reached one and not the other, a sale that left the till and never arrived. This chapter adds a crate of system tests. A property test checks that for any catalogue and any cart the back office's own arithmetic matches the till's invoice, and it catches a planted bug in a few hundredths of a second. An end-to-end test runs a whole day with the real back office and a real till in one process: price change, offline sales, recovery, Z reading, books. A browser drives the web app while the till pulls the result. Along the way the chapter covers what makes such tests flaky, with an example from writing them.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Decide what the system's tests should check that each program's tests can't.</li><li>Write a property test that spans two programs' crates.</li><li>Run two programs' real code together in one test, on real databases.</li><li>Drive a web app with Playwright and check the effect in another program.</li><li>Recognize the usual causes of flaky tests, clocks included, and remove them.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li>Part II (<a href="04-outbox.html">chapters 4</a> to 8). Book 3's <a href="../web/06-testing.html">chapter 6</a> (tests against Postgres) and <a href="../web/12-forms.html">chapter 12</a> (Playwright).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Build step</dt><dd>45 minutes: a crate of system tests</dd>
+      <dt>Code</dt><dd><code>rust/book4/ch09/snapshot</code></dd>
+    </dl>
+  </div>
+</section>
+
+<p class="lead">The workspace already runs hundreds of tests: <code>pos-core</code>'s arithmetic, the till's store, the back office's postings against Postgres, the protocol's golden files, Part II's rules with their fakes. Every one of them checks a program against what its author expected. None checks one program against the other, and the other is the one that matters: the back office doesn't care what the till's author expected, only what the till sends.</p>
+
+<h2 class="sec" id="s9-1"><span class="n">9.1</span>What only the system's tests can see</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 9.1 · Where each kind of bug is caught</caption>
+<thead><tr><th>A bug in…</th><th>Caught by</th><th>Example</th></tr></thead>
+<tbody>
+<tr><td>one function</td><td>its unit tests</td><td>a VAT rounding rule in <code>pos-core</code></td></tr>
+<tr><td>one program and its database</td><td>that program's integration tests</td><td>a posting that doesn't balance</td></tr>
+<tr><td>the format between programs</td><td>golden files and contract tests (<a href="03-protocol.html">chapter 3</a>)</td><td>a renamed field</td></tr>
+<tr><td>the programs' <em>meaning</em> of the same data</td><td>a property test across both</td><td>a zero-rated line read as exempt</td></tr>
+<tr><td>the programs working together over time</td><td>an end-to-end test</td><td>a price applied on one side only; a sale lost between them</td></tr>
+<tr><td>what a person sees and does</td><td>a browser test</td><td>a form that saves nothing</td></tr>
+</tbody>
+</table>
+</div>
+<p>The system's tests go in a crate of their own, <code>crates/system-tests</code>, with no code, only tests, and every crate of the system as a development dependency. A workspace makes that free: the tests use the till's and the back office's real libraries, not copies or mocks.</p>
+
+<h2 class="sec" id="s9-2"><span class="n">9.2</span>Both programs, any sale</h2>
+<p><a href="03-protocol.html">Chapter 3</a>'s contract test checked one sale. A property test checks the claim behind it: for <em>any</em> catalogue the feed could deliver and <em>any</em> cart a cashier could ring up, including a price change halfway through, the back office works the till's message out to exactly the till's amounts. The strategies generate prices, VAT treatments and scans:</p>
+<p class="code-title"><span>crates/system-tests/tests/agreement.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// A product as the catalogue feed could deliver it: any price up to ₱5,000, any VAT treatment.</span>
+<span class="k">fn</span> product() -&gt; <span class="k">impl</span> Strategy&lt;Value = (i64, TaxTreatment, bool)&gt; {
+    <span class="k">let</span> treatment = <span class="m">prop_oneof!</span>[
+        Just(TaxTreatment::Vatable),
+        Just(TaxTreatment::Exempt),
+        Just(TaxTreatment::ZeroRated)
+    ];
+    (1i64..500_000, treatment, any::&lt;bool&gt;())
+}
+
+<span class="c">/// The sample catalogue&#x27;s six barcodes and names, with generated prices and treatments.</span>
+<span class="k">fn</span> catalogue(products: &amp;[(i64, TaxTreatment, bool)]) -&gt; Vec&lt;(String, Line)&gt; {
+    <span class="k">let</span> names = [
+        <span class="s">&quot;Cappuccino 12 oz&quot;</span>,
+        <span class="s">&quot;Iced coffee 16 oz&quot;</span>,
+        <span class="s">&quot;Ensaymada, ube&quot;</span>,
+        <span class="s">&quot;Pandesal, 10 pcs&quot;</span>,
+        <span class="s">&quot;Lakatan bananas, kg&quot;</span>,
+        <span class="s">&quot;Ground coffee 250 g&quot;</span>,
+    ];
+    <span class="k">let</span> codes = [
+        <span class="s">&quot;4801000000016&quot;</span>,
+        <span class="s">&quot;4801000000023&quot;</span>,
+        <span class="s">&quot;4801000000030&quot;</span>,
+        <span class="s">&quot;4801000000047&quot;</span>,
+        <span class="s">&quot;4802000000051&quot;</span>,
+        <span class="s">&quot;4801000000061&quot;</span>,
+    ];
+    products
+        .iter()
+        .zip(names.iter().zip(codes))
+        .map(|(&amp;(price, treatment, discountable), (name, code))| {
+            <span class="k">let</span> line = Line {
+                description: (*name).into(),
+                quantity: 1,
+                unit_price: Money::centavos(price),
+                treatment,
+                discountable,
+            };
+            (code.to_string(), line)
+        })
+        .collect()
+}</code></pre>
+<p class="code-title"><span>crates/system-tests/tests/agreement.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">proptest!</span> {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    <span class="c">/// Whatever the prices, the treatments and the cart, including a price change in the middle of the sale, the</span>
+    <span class="c">/// back office works the till&#x27;s sale out to exactly the till&#x27;s amounts.</span>
+    <span class="m">#[test]</span>
+    <span class="k">fn</span> the_back_office_agrees_with_the_till(
+        before <span class="k">in</span> proptest::collection::vec(product(), 6),
+        after <span class="k">in</span> proptest::collection::vec(product(), 6),
+        scans <span class="k">in</span> proptest::collection::vec((0usize..6, any::&lt;bool&gt;()), 1..15),
+    ) {
+        <span class="k">let</span> <span class="k">mut</span> till = Till::new();
+        till.set_catalogue(catalogue(&amp;before));
+        <span class="k">for</span> (product, reprice_first) <span class="k">in</span> scans {
+            <span class="k">if</span> reprice_first {
+                till.set_catalogue(catalogue(&amp;after)); <span class="c">// the feed changed prices mid-sale (chapter 5)</span>
+            }
+            till.add(product).unwrap();
+        }
+        <span class="k">let</span> (invoice, _) = till.checkout(at(9, 42), &amp;BuyerInput::default(), 32).unwrap();
+        <span class="k">let</span> sale = till.sale_message(&amp;invoice, <span class="s">&quot;cash&quot;</span>).unwrap();
+        <span class="k">let</span> worked_out = posting::breakdown(&amp;sale).expect(<span class="s">&quot;the back office refused the till&#x27;s sale&quot;</span>);
+        <span class="m">prop_assert_eq!</span>(worked_out, invoice.amounts);
+    }
+}</code></pre>
+<p>It runs 500 cases in about a fifth of a second, with no server and no database. To see what it guards, the session plants a bug of the kind a careful review misses: in <code>pos-protocol</code>, a zero-rated line goes on the wire as "E", exempt. Both are VAT-free, so totals still match and every existing test passes, but the back office would report the sale under the wrong heading in the VAT return. The property test fails at once:</p>
+<pre class="output"><code>$ SQLX_OFFLINE=true cargo test -q -p system-tests --test agreement 2&gt;&amp;1 | grep &#x27;test result&#x27;
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+$ sed -i &#x27;s/TaxTreatment::ZeroRated =&gt; &quot;Z&quot;,/TaxTreatment::ZeroRated =&gt; &quot;E&quot;,/&#x27; crates/pos-protocol/src/lib.rs
+$ SQLX_OFFLINE=true cargo test -q -p system-tests --test agreement 2&gt;&amp;1 | grep &#x27;test result&#x27;
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+$ DATABASE_URL=postgres://workshop:workshop@127.0.0.1/back_office SQLX_OFFLINE=true cargo test -q -p system-tests --test a_day -- --include-ignored 2&gt;&amp;1 | grep &#x27;test result&#x27;
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+$ node book4/ch09/drive.cjs http://127.0.0.1:3000/ 165
+web app: Saved: ₱165.00 from now on.
+$ bin/till till.db pull http://127.0.0.1:3000 &quot;$(cat till.token)&quot; now | grep -E &quot;^(pulled|applied)|Cappuccino&quot;
+pulled 1 change(s); cursor 7
+applied 1 change(s) at now
+  4801000000016  Cappuccino 12 oz        165.00</code></pre>
+<p>(The rest of the session's output is explained in sections 9.3 and 9.4.)</p>
+
+<h2 class="sec" id="s9-3"><span class="n">9.3</span>A day, end to end</h2>
+<p>The end-to-end test runs both programs' real code in one test: the back office's router on a real port and a Postgres database that <code>#[sqlx::test]</code> creates for this test alone, and a till with its own SQLite file, outbox and HTTP uplink. The helpers start the server on port 0, so the system picks a free one, and sell the way the till's checkout does:</p>
+<p class="code-title"><span>crates/system-tests/tests/a_day.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// The back office on a port the system chooses (port 0: never &quot;address already in use&quot;), until the test ends.</span>
+async <span class="k">fn</span> back_office(pool: PgPool) -&gt; String {
+    back_office::einvoice::install_crypto_provider();
+    <span class="k">let</span> listener = tokio::net::TcpListener::bind(<span class="s">&quot;127.0.0.1:0&quot;</span>).await.unwrap();
+    <span class="k">let</span> address = listener.local_addr().unwrap();
+    <span class="k">let</span> state = AppState {
+        pool,
+        metrics: <span class="k">None</span>,
+        site: <span class="s">&quot;target/site&quot;</span>.into(),
+    };
+    tokio::spawn(axum::serve(listener, app(state)).into_future());
+    <span class="m">format!</span>(<span class="s">&quot;http://{address}&quot;</span>)
+}
+
+<span class="k">fn</span> uplink(server: &amp;str, token: &amp;str) -&gt; HttpUplink {
+    <span class="k">let</span> settings = SyncSettings {
+        server: server.into(),
+        name: <span class="s">&quot;till-1&quot;</span>.into(),
+        token: token.into(),
+        send_crash_reports: <span class="k">false</span>,
+    };
+    HttpUplink::new(settings)
+}
+
+<span class="c">/// One sale of the given products, rung up at `at`, saved with its message as the till&#x27;s checkout does.</span>
+async <span class="k">fn</span> sell(store: &amp;Store, products: &amp;[usize], at: &amp;str) -&gt; u64 {
+    <span class="k">let</span> <span class="k">mut</span> till = Till::from_parts(store.catalogue().await.unwrap(), 1_024);
+    <span class="k">for</span> &amp;p <span class="k">in</span> products {
+        till.add(p).unwrap();
+    }
+    <span class="k">let</span> sale = store.begin_sale(1_024).await.unwrap();
+    <span class="k">let</span> at: DateTime = at.parse().unwrap();
+    <span class="k">let</span> (invoice, view) = till
+        .checkout_numbered(sale.number(), at, &amp;BuyerInput::default(), 32)
+        .unwrap();
+    <span class="k">let</span> message = serde_json::to_string(&amp;till.sale_message(&amp;invoice, <span class="s">&quot;cash&quot;</span>).unwrap()).unwrap();
+    sale.save(&amp;invoice, &amp;view.receipt, &amp;message).await.unwrap();
+    invoice.number
+}</code></pre>
+<p>Then the day. A manager raises a price; the till pulls and applies it; three sales are made while the back office is unreachable; the till sends when it's back; and the till's Z reading must match the back office's books:</p>
+<p class="code-title"><span>crates/system-tests/tests/a_day.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[sqlx::test(
+    migrations = &quot;../back-office/migrations&quot;,
+    fixtures(path = &quot;../../back-office/src/fixtures&quot;, scripts(&quot;staff&quot;, &quot;products&quot;))
+)]</span>
+<span class="m">#[ignore = &quot;needs Postgres: set DATABASE_URL and pass --include-ignored&quot;]</span>
+async <span class="k">fn</span> a_day_at_the_till_reaches_the_books(pool: PgPool) {
+    <span class="k">let</span> server = back_office(pool.clone()).await;
+    <span class="k">let</span> token = auth::new_till_token(&amp;pool, <span class="s">&quot;Counter 1&quot;</span>).await.unwrap();
+    <span class="k">let</span> dir = std::env::temp_dir().join(<span class="m">format!</span>(<span class="s">&quot;a-day-{}&quot;</span>, std::process::id()));
+    std::fs::create_dir_all(&amp;dir).unwrap();
+    <span class="k">let</span> store = Store::open(&amp;<span class="m">format!</span>(<span class="s">&quot;sqlite://{}&quot;</span>, dir.join(<span class="s">&quot;till.db&quot;</span>).display()))
+        .await
+        .unwrap();
+
+    <span class="c">// The day happens now, by the real clock: the back office stamps an immediate price change with *its* clock,</span>
+    <span class="c">// so a till applying changes &quot;as of&quot; a fixed date in the past would never see it (the first version did).</span>
+    <span class="k">let</span> now = philippine_time(SystemTime::now()).to_string();
+
+    <span class="c">// Morning: the manager raises the cappuccino&#x27;s price; the till pulls the catalogue and applies it.</span>
+    db::set_price(&amp;pool, <span class="s">&quot;4801000000016&quot;</span>, <span class="s">&quot;160&quot;</span>, <span class="s">&quot;ana&quot;</span>)
+        .await
+        .unwrap();
+    sync::pull(&amp;store, &amp;uplink(&amp;server, &amp;token)).await.unwrap();
+    store.apply_due_changes(now.parse().unwrap()).await.unwrap();
+
+    <span class="c">// The network is down (a port nobody listens on): three sales go into the outbox, nothing is lost.</span>
+    <span class="k">for</span> products <span class="k">in</span> [&amp;[0, 4][..], &amp;[1][..], &amp;[0, 0, 2][..]] {
+        sell(&amp;store, products, &amp;now).await;
+    }
+    <span class="k">let</span> <span class="k">mut</span> offline = uplink(<span class="s">&quot;http://127.0.0.1:9&quot;</span>, &amp;token);
+    <span class="k">let</span> round = drain(&amp;<span class="k">mut</span> store.outbox(), &amp;<span class="k">mut</span> offline, 1_000, || 0.0).await;
+    <span class="m">assert_eq!</span>((round.delivered, round.retrying), (0, 1));
+
+    <span class="c">// Back online, later: everything is delivered, in order.</span>
+    <span class="k">let</span> round = drain(
+        &amp;<span class="k">mut</span> store.outbox(),
+        &amp;<span class="k">mut</span> uplink(&amp;server, &amp;token),
+        2_000,
+        || 0.0,
+    )
+    .await;
+    <span class="m">assert_eq!</span>(round.delivered, 3);
+
+    <span class="c">// The till&#x27;s Z reading and the back office&#x27;s books tell the same story.</span>
+    <span class="k">let</span> (z, _) = store.z_reading(&amp;now, 32).await.unwrap();
+    <span class="k">let</span> posted: i64 = sqlx::query_scalar(
+        <span class="s">&quot;SELECT sum(amount_due_centavos)::bigint FROM till_sales WHERE till = &#x27;Counter 1&#x27;&quot;</span>,
+    )
+    .fetch_one(&amp;pool)
+    .await
+    .unwrap();
+    <span class="m">assert_eq!</span>(z.sales, 3);
+    <span class="m">assert_eq!</span>(
+        z.net.as_centavos(),
+        posted,
+        <span class="s">&quot;the till&#x27;s Z reading and the back office&#x27;s sales differ&quot;</span>
+    );
+    <span class="m">assert_eq!</span>(
+        z.net.to_string(),
+        <span class="s">&quot;850.00&quot;</span>,
+        <span class="s">&quot;160 + 120, 165, 160 + 160 + 85: the new cappuccino price everywhere&quot;</span>
+    );
+    std::fs::remove_dir_all(dir).ok();
+}</code></pre>
+<p>The first version of this test failed, and the failure is a lesson about time. It dated the day 15 December 2026, as the rest of the book does, and the Z reading came to 820.00 instead of the expected total: the till had charged the old cappuccino price. The back office stamps an immediate price change with <em>its own</em> clock, which said 22 December, and a till applying changes "as of" 15 December rightly found it not yet due. Neither program was wrong; the test mixed a fixed clock with a real one. The fix makes the test's day happen now, by the real clock. Writing the expected total down checked the arithmetic too: the first version's comment said 760.00, which was simply a wrong sum.</p>
+
+<h2 class="sec" id="s9-4"><span class="n">9.4</span>A browser on one side, the till on the other</h2>
+<p>The last test is a person's path through both programs. A Playwright script signs in to the back office's web app in a real Chromium, opens the cappuccino and sets a new price through the form (Book 3, <a href="../web/12-forms.html">chapter 12</a>); then the till pulls the catalogue:</p>
+<p class="code-title"><span>book4/ch09/drive.cjs</span><span>from the repository</span></p>
+<pre><code>await page.goto(url);
+await page.waitForLoadState(&quot;networkidle&quot;); // hydrated: the page&#x27;s WebAssembly has taken over
+await page.fill(&quot;input[name=username]&quot;, &quot;ana&quot;);
+await page.fill(&quot;input[name=password]&quot;, &quot;ensaymada at seven&quot;);
+await page.click(&quot;button[type=submit]&quot;);
+await page.waitForSelector(&quot;.who&quot;); // wait for what the person would wait for, never for a number of seconds
+await page.click(&quot;text=Cappuccino 12 oz&quot;);
+await page.waitForSelector(&quot;.price-form&quot;);
+await page.fill(&quot;input[name=price]&quot;, price);
+await page.click(&quot;.price-form button&quot;);
+await page.waitForSelector(&quot;.outcome:not(:empty)&quot;);
+console.log(&quot;web app:&quot;, (await page.textContent(&quot;.outcome&quot;)).trim());</code></pre>
+<p>In the session's output above, the web app says the price is saved "from now on", and the till's next pull brings exactly one change and shows the cappuccino at 165.00. Three programs, three languages in the path (TypeScript in the browser's script, Rust compiled to WebAssembly in the page, Rust on both servers), and one check at the end.</p>
+
+<h2 class="sec" id="s9-5"><span class="n">9.5</span>Flaky tests</h2>
+<p>A <span class="term">flaky test</span> passes and fails on the same code. End-to-end tests are the most likely kind, because they depend on the most things, and a flaky test is worse than none: people learn to re-run it, then to ignore it. These tests avoid the usual causes on purpose:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 9.2 · Causes of flaky tests, and what these tests do</caption>
+<thead><tr><th>Cause</th><th>Symptom</th><th>Here</th></tr></thead>
+<tbody>
+<tr><td>Fixed ports</td><td>"address already in use" when tests run together</td><td>port 0, the address read back</td></tr>
+<tr><td>Shared state</td><td>a test passes alone and fails after another</td><td>a database per test (<code>#[sqlx::test]</code>), a till file per test</td></tr>
+<tr><td>Sleeping for a while</td><td>too short on a slow CI machine, too long everywhere else</td><td>wait for what a person would wait for (<code>waitForSelector</code>); call the outbox's round directly</td></tr>
+<tr><td>Two clocks</td><td>a test that depends on today's date</td><td>one clock for the whole day, the real one, after section 9.3's lesson</td></tr>
+<tr><td>Randomness</td><td>a failure nobody can reproduce</td><td>fixed jitter; proptest prints and saves the failing input</td></tr>
+<tr><td>Order of parallel work</td><td>results in a different order each run</td><td>assert on sets or sums, not on arrival order</td></tr>
+</tbody>
+</table>
+</div>
+<p>In CI, the system's tests get a job of their own in the Back office workflow, with a Postgres service and the libraries the till's web view needs to compile:</p>
+<p class="code-title"><span>.github/workflows/back-office.yml</span><span>from the repository</span></p>
+<pre><code># Book 4, chapter 9: the system&#x27;s tests, with the real back office on a real Postgres and the real till (whose
+# build needs the web view&#x27;s libraries and its page built).
+system:
+  runs-on: ubuntu-24.04
+  services:
+    postgres:
+      image: postgres:16
+      env:
+        POSTGRES_USER: workshop
+        POSTGRES_PASSWORD: workshop
+        POSTGRES_DB: back_office
+      ports: [&quot;5432:5432&quot;]
+      options: &gt;-
+        --health-cmd &quot;pg_isready -U workshop&quot;
+        --health-interval 5s --health-timeout 5s --health-retries 10
+  env:
+    DATABASE_URL: postgres://workshop:workshop@localhost:5432/back_office
+    SQLX_OFFLINE: &quot;true&quot;
+  steps:
+    - uses: actions/checkout@v4
+    - name: Linux libraries for the till&#x27;s web view
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev \
+          libayatana-appindicator3-dev librsvg2-dev
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: rust
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: rust/crates/pos-till/ui/package-lock.json
+    - name: The till&#x27;s page
+      working-directory: rust/crates/pos-till/ui
+      run: npm ci &amp;&amp; npm run build
+    - name: The till and the back office, together
+      working-directory: rust
+      run: cargo test -p system-tests -- --include-ignored</code></pre>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Test the system where its bugs live, between the programs: a property test that any input means the same to both, an end-to-end day that runs both programs' real code on real databases, and a browser path a person would take; and keep them deterministic, with free ports, a database per test, waits for events and one clock.</p>
+</div>
+
+<div class="box box-build">
+<p class="label">Build step 9 · A crate of system tests</p>
+<p><strong>You'll</strong> test the till and the back office together. <strong>Time:</strong> about 45 minutes. The finished code is <code>rust/book4/ch09/snapshot</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Create <code>crates/system-tests</code></strong>, with the system's crates as development dependencies.</li>
+  <li><strong>Write the agreement property</strong>, then plant the zero-rated bug and watch it fail.</li>
+  <li><strong>Write the day test</strong> with <code>#[sqlx::test(migrations = …)]</code> pointing at the back office's migrations.</li>
+  <li><strong>Write the Playwright script</strong>, and run it with the till pulling after it.</li>
+  <li><strong>Add the <code>system</code> CI job.</strong></li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Add refunds to the property: a refund of any part of any sale is accepted and posts the right amount. (2) Run the day test with two tills, and check that the back office keeps their invoice numbers apart. (3) Drive the till's own page in a browser by replacing Tauri's <code>invoke</code> with a fake that calls the till's commands over HTTP.</p>
+
+<h2 class="sec" id="s9-6"><span class="n">9.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 9.3 · Common mistakes with system tests</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Only each program's own tests</td><td>both green, the two disagree</td><td>tests that run one program's output through the other</td></tr>
+<tr><td>End-to-end tests for every case</td><td>slow suites people stop running</td><td>properties for breadth, a few end-to-end paths for wiring</td></tr>
+<tr><td>Mocks between the programs</td><td>the test checks your idea of the other program</td><td>the other program's real code, in a workspace</td></tr>
+<tr><td>A fixed date next to a real clock</td><td>a test that fails one day and passes the next</td><td>one clock for the whole test</td></tr>
+<tr><td>Expected values computed by the code under test</td><td>a test that always agrees</td><td>expected values written down by hand, and checked</td></tr>
+<tr><td>Re-running flaky tests until green</td><td>real failures hidden among the flaky ones</td><td>fix the cause, or delete the test</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum9">
+  <h2 id="sum9">Summary</h2>
+  <ul>
+    <li>The system's bugs live between the programs; <code>crates/system-tests</code> tests them with both programs' real crates.</li>
+    <li>A property test checks that, for any catalogue and cart, the back office agrees with the till to the centavo; it caught a zero-rated line sent as exempt that every other test missed.</li>
+    <li>An end-to-end test runs a day (price change, offline sales, recovery, Z reading) with the real back office on Postgres and a real till; its first version taught that a fixed test date and a server's real clock don't mix.</li>
+    <li>Playwright drove the web app's price form, and the till pulled the new price.</li>
+    <li>Flaky tests come from ports, shared state, sleeps, clocks, randomness and order; these tests avoid each, and run in CI with a Postgres service.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>System test</dt><dd>A test of several programs working together, with their real code.</dd>
+    <dt>End-to-end test</dt><dd>A test of a whole path, from the first input to the last effect.</dd>
+    <dt>Property test across crates</dt><dd>A property whose two sides are computed by different programs' code.</dd>
+    <dt>Flaky test</dt><dd>A test that passes and fails on the same code.</dd>
+    <dt>Port 0</dt><dd>Asking the operating system for any free port, then reading which one it gave.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>The zero-rated bug passed every test the two programs had. Why did the property test catch it? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Totals were unchanged, so the programs' own tests (and the contract test's one sale without zero-rated items) saw nothing. The property compares the whole breakdown, VAT category by category, and generates zero-rated products, so the first such cart shows the back office putting the amount under "exempt".</p></details>
+    </li>
+    <li>
+      <p>Why did the first version of the day test charge the old cappuccino price? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The back office stamped the price change with its real clock (22 December), and the test asked the till to apply what was due as of a fixed 15 December. The change wasn't due yet, so the till rightly kept the old price.</p></details>
+    </li>
+    <li>
+      <p>Someone proposes replacing the day test's port 9 (nothing listening) with stopping the server for a moment. What could go wrong? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>It brings timing into the test: whether the till's request arrives before or after the stop, and how long the restart takes, depend on the machine. A port nobody listens on fails the same way every time, at once.</p></details>
+    </li>
+    <li>
+      <p>A browser test fails one run in twenty with "element not found". What do you look for? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>A step that acts before the page is ready: a click right after navigation, before hydration, or reading a result before the server answered. Replace any fixed wait with a wait for the thing a person would see (<code>waitForSelector</code>, <code>networkidle</code>), and check that the test doesn't share data with another one running at the same time.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Martin Fowler, <a href="https://martinfowler.com/articles/practical-test-pyramid.html">The practical test pyramid</a>.</li>
+    <li>Google Testing Blog, <a href="https://testing.googleblog.com/2016/05/flaky-tests-at-google-and-how-we.html">Flaky tests at Google</a>.</li>
+    <li>Playwright's <a href="https://playwright.dev/docs/actionability">actionability checks</a>, the waiting it does for you.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="08-e-invoicing.html">8 · Electronic invoicing</a></div>
+  <div><span>Next</span><a href="10-mobile.html">10 · Mobile, briefly</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 4 · One Core, Every Screen</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>The invoice · Rust on the Desktop</title>
+<meta name="description" content="What the BIR requires on an invoice, the VAT breakdown, buyer details at ₱1,000 and over, printed on a real receipt layout.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;700;800&family=JetBrains+Mono:wght@400;600&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&display=swap">
+<link rel="stylesheet" href="../../assets/book.css?v=9d6fcaa6f7">
+<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml">
+</head>
+<body class="handbook theme-rust">
+<header class="runhead"><span><a href="../../index.html#rust">The Rust Workshop · 2</a> · <a href="index.html">Rust on the Desktop</a></span><span>Part IV · Chapter 12</span></header>
+<main class="page">
+<header class="opener">
+  <p class="eyebrow">Part IV · A BIR-ready till</p>
+  <p class="chno">12</p>
+  <h1>The invoice</h1>
+  <p class="promise">Book 1 built the invoice itself: its fields, its VAT breakdown, its printed layout. This part puts it to work in the till, and this chapter starts with the parts a real sale needs. The till gets a clock that tells Philippine time whatever the machine's settings, a business buyer's name, address and TIN when the rules ask for them, and a fix for a bug that the stricter rules exposed: a refused sale used to empty the cart.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>List what a Philippine invoice must show, and which of those rules are still to be verified.</li><li>Date invoices in Philippine time from the system clock, without a time-zone library.</li><li>Collect a business buyer's details and let the invoice rules decide when they're required.</li><li>Make an operation leave its state unchanged when it fails.</li><li>Print the same invoice on 58 mm and 80 mm paper.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="08-security.html">Chapter 8</a>. Book 1's chapters <a href="../ground-up/22-vat.html">22</a> (VAT and the invoice) and <a href="../ground-up/23-statutory-discounts.html">23</a> (discounts).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 30 minutes</dd>
+      <dt>Build step</dt><dd>40 minutes: real dates and business buyers</dd>
+      <dt>Code</dt><dd><code>rust/book2/ch12/</code>: the till and its crates at the end of this chapter</dd>
+    </dl>
+  </div>
+</section>
+
+<div class="box box-warn">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 14H1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6v4M8 11.5v.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>A teaching system, not tax advice</p>
+<p>The till follows the BIR's invoicing rules as this series understands them, with every rule's source and certainty kept in <code>docs/pos-reference.md</code>. Rules marked "to verify" there are waiting for a CPA's review. The till is not accredited and must not be used for real sales.</p>
+</div>
+
+<p class="lead">Since the Ease of Paying Taxes Act and RR 7-2024, the document a Philippine shop hands over for a sale of goods or services is an <em>invoice</em>. Book 1 put the rules for it into <code>pos-core</code>. What was missing was everything around a real sale: the actual date and time, and the customer.</p>
+
+<h2 class="sec" id="s12-1"><span class="n">12.1</span>What the invoice must show</h2>
+<p>Book 1's <a href="../ground-up/22-vat.html">chapter 22</a> built each of these into <code>pos-core</code>'s types and its printed layout. Here they are in one place, with how sure we are of each:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 12.1 · The invoice's contents (from <code>docs/pos-reference.md</code> §1)</caption>
+<thead><tr><th>What</th><th>In the code</th><th>Status</th></tr></thead>
+<tbody>
+<tr><td>The title "Invoice"</td><td><code>render</code></td><td>confirmed</td></tr>
+<tr><td>Seller's registered name, business name, address</td><td><code>Seller</code></td><td>confirmed</td></tr>
+<tr><td>"VAT REG TIN" with TIN and branch code</td><td><code>Tin</code>, <code>VatStatus</code></td><td>confirmed (exact label wording to verify)</td></tr>
+<tr><td>Date of the transaction</td><td><code>InvoiceDraft::at</code></td><td>confirmed</td></tr>
+<tr><td>A serial number, consecutive, never skipped or reused</td><td><code>InvoiceSeries</code></td><td>confirmed (<a href="13-serial-numbers.html">Chapter 13</a> makes it crash-proof)</td></tr>
+<tr><td>Quantity, unit price and description of each item</td><td><code>Line</code></td><td>confirmed</td></tr>
+<tr><td>VATable, VAT-exempt and zero-rated sales, and the VAT, shown separately</td><td><code>Breakdown</code></td><td>confirmed</td></tr>
+<tr><td>Buyer's name, address and TIN for a business sale of ₱1,000 or more</td><td><code>Buyer</code>, <code>buyer_details_threshold</code></td><td><strong>to verify</strong> (CPA question 1)</td></tr>
+<tr><td>Machine identification number and serial number</td><td><code>PosRegistration</code></td><td>to verify (<a href="16-registration.html">Chapter 16</a>)</td></tr>
+<tr><td>Acknowledgement certificate number and date; software provider's details</td><td><code>PosRegistration</code>, <code>SoftwareProvider</code></td><td>to verify</td></tr>
+</tbody>
+</table>
+</div>
+<p>The till adds two of these for real in this chapter: the date, from a clock instead of Book 1's fixed sample time, and the buyer.</p>
+
+<h2 class="sec" id="s12-2"><span class="n">12.2</span>A clock in Philippine time</h2>
+<p>An invoice is dated where the sale happens. A till's computer might be set to UTC, or to another time zone by whoever installed it, so the till doesn't trust the machine's zone: it takes the time as a count of seconds since 1970 (which doesn't depend on any zone) and adds eight hours. That's always right for the Philippines, which keeps UTC+8 all year, with no daylight saving time. Turning a count of days into a calendar date is a well-known small algorithm, which spares the till a date-time dependency:</p>
+<p class="code-title"><span>crates/pos-till-logic/src/clock.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Philippine Standard Time is UTC+8 all year: the Philippines has no daylight saving time.</span>
+<span class="k">const</span> PHT_OFFSET_SECONDS: u64 = 8 * 60 * 60;
+
+<span class="c">/// The date and time in the Philippines at the given instant, to the minute.</span>
+<span class="k">pub</span> <span class="k">fn</span> philippine_time(instant: SystemTime) -&gt; DateTime {
+    <span class="k">let</span> seconds = instant
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs()
+        + PHT_OFFSET_SECONDS;
+    <span class="k">let</span> (days, of_day) = (seconds / 86_400, seconds % 86_400);
+    <span class="k">let</span> (year, month, day) = civil_from_days(days);
+    <span class="k">let</span> date = Date::new(year, month, day).expect(<span class="s">&quot;a calendar date&quot;</span>);
+    DateTime::new(date, (of_day / 3_600) <span class="k">as</span> u8, (of_day % 3_600 / 60) <span class="k">as</span> u8).expect(<span class="s">&quot;a time of day&quot;</span>)
+}
+
+<span class="c">/// Days since 1970-01-01 to a (year, month, day), by Howard Hinnant&#x27;s `civil_from_days` algorithm.</span>
+<span class="k">fn</span> civil_from_days(days: u64) -&gt; (u16, u8, u8) {
+    <span class="k">let</span> z = days <span class="k">as</span> i64 + 719_468;
+    <span class="k">let</span> era = z.div_euclid(146_097);
+    <span class="k">let</span> doe = z.rem_euclid(146_097); <span class="c">// day of the 400-year era</span>
+    <span class="k">let</span> yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    <span class="k">let</span> doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    <span class="k">let</span> mp = (5 * doy + 2) / 153;
+    <span class="k">let</span> day = (doy - (153 * mp + 2) / 5 + 1) <span class="k">as</span> u8;
+    <span class="k">let</span> month = <span class="k">if</span> mp &lt; 10 { mp + 3 } <span class="k">else</span> { mp - 9 } <span class="k">as</span> u8;
+    <span class="k">let</span> year = (yoe + era * 400 + i64::from(month &lt;= 2)) <span class="k">as</span> u16;
+    (year, month, day)
+}
+
+<span class="c">/// Reads &quot;YYYY-MM-DD HH:MM&quot;, the way invoices print the date and time.</span>
+<span class="k">pub</span> <span class="k">fn</span> parse(text: &amp;str) -&gt; Option&lt;DateTime&gt; {
+    <span class="k">let</span> (date, time) = text.trim().split_once(&#x27; &#x27;)?;
+    <span class="k">let</span> <span class="k">mut</span> d = date.split(&#x27;-&#x27;).map(str::parse::&lt;u32&gt;);
+    <span class="k">let</span> (year, month, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    <span class="k">let</span> (hour, minute) = time.split_once(&#x27;:&#x27;)?;
+    <span class="k">let</span> date = Date::new(
+        year.try_into().ok()?,
+        month.try_into().ok()?,
+        day.try_into().ok()?,
+    )
+    .ok()?;
+    DateTime::new(date, hour.parse().ok()?, minute.parse().ok()?).ok()
+}</code></pre>
+<p class="code-title"><span>crates/pos-till-logic/src/clock.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> philippine_time_is_utc_plus_eight() {
+    <span class="k">let</span> at = |secs| philippine_time(UNIX_EPOCH + Duration::from_secs(secs)).to_string();
+    <span class="m">assert_eq!</span>(at(0), <span class="s">&quot;1970-01-01 08:00&quot;</span>);
+    <span class="c">// 2026-12-15 01:42 UTC is 09:42 in Manila; 16:30 UTC is already the next day there.</span>
+    <span class="m">assert_eq!</span>(at(1_797_298_920), <span class="s">&quot;2026-12-15 09:42&quot;</span>);
+    <span class="m">assert_eq!</span>(at(1_797_352_200), <span class="s">&quot;2026-12-16 00:30&quot;</span>);
+    <span class="m">assert_eq!</span>(at(1_709_164_800), <span class="s">&quot;2024-02-29 08:00&quot;</span>); <span class="c">// a leap day</span>
+}
+
+<span class="m">#[test]</span>
+<span class="k">fn</span> parse_reads_what_display_writes() {
+    <span class="m">assert_eq!</span>(
+        parse(<span class="s">&quot;2026-12-15 09:42&quot;</span>).unwrap().to_string(),
+        <span class="s">&quot;2026-12-15 09:42&quot;</span>
+    );
+    <span class="m">assert_eq!</span>(parse(<span class="s">&quot;2026-02-30 09:42&quot;</span>), <span class="k">None</span>);
+    <span class="m">assert_eq!</span>(parse(<span class="s">&quot;today&quot;</span>), <span class="k">None</span>);
+}</code></pre>
+<p>The test pins the awkward cases: midnight in Manila when it's still the previous afternoon in UTC, and a leap day. The Tauri till asks the clock for <code>now()</code> when it issues an invoice and when it adds up today's sales, which until now used Book 1's sample date:</p>
+<p class="code-title"><span>crates/pos-till/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Now, in Philippine time. Setting TILL_CLOCK=&quot;2026-12-15 09:42&quot; stops the clock at that minute: for screenshots</span>
+<span class="c">/// and demonstrations only, never on a till that issues real invoices.</span>
+<span class="k">fn</span> now() -&gt; DateTime {
+    std::env::var(<span class="s">&quot;TILL_CLOCK&quot;</span>)
+        .ok()
+        .and_then(|text| till::clock::parse(&amp;text))
+        .unwrap_or_else(|| till::clock::philippine_time(std::time::SystemTime::now()))
+}</code></pre>
+<p><code>TILL_CLOCK</code> stops the clock at a given minute, which is how this book's screenshots show the same date every time they're taken. A till that issues real invoices must never have it set, and the machine's own clock must be right: the till can correct the time zone, not a clock that's twenty minutes slow. Keep the operating system's time synchronisation on.</p>
+<aside class="side"><b>Why not a crate?</b><code>chrono</code> or <code>jiff</code> would do this in a line, and a till that handled several countries should use one. With a single fixed offset, twenty lines and four tests are easier to audit than a dependency.</aside>
+
+<h2 class="sec" id="s12-3"><span class="n">12.3</span>Business buyers</h2>
+<p>Most customers are consumers buying for themselves, and their invoice leaves the "Sold to" lines blank. A business that will claim the VAT on its purchase needs its registered name, address and TIN on the invoice. As this series reads the rules (still to verify), they're required from ₱1,000; <code>pos-core</code> holds that threshold as data in <code>TaxRules</code> and refuses a business invoice of that size without them.</p>
+<p>The page sends what the cashier entered as a <code>BuyerInput</code>, and the logic crate turns it into <code>pos-core</code>'s <code>Buyer</code>. It checks only what it can check on its own (a business needs all three details, and a TIN must parse); whether the details are <em>required</em> is left to <code>pos-core</code>, the one place that knows the threshold:</p>
+<p class="code-title"><span>crates/pos-till-logic/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Who the sale is for, as the cashier entered it. Comes from the page as JSON.</span>
+<span class="m">#[derive(Debug, Clone, Default, Deserialize, PartialEq)]</span>
+<span class="m">#[cfg_attr(
+    test,
+    derive(ts_rs::TS),
+    ts(export, export_to = &quot;../../pos-till/ui/src/lib/bindings/&quot;)
+)]</span>
+<span class="m">#[serde(rename_all = &quot;camelCase&quot;)]</span>
+<span class="k">pub</span> <span class="k">struct</span> BuyerInput {
+    <span class="c">/// A business buying for its business (it may claim the VAT), not a consumer.</span>
+    <span class="k">pub</span> business: bool,
+    <span class="k">pub</span> name: String,
+    <span class="k">pub</span> address: String,
+    <span class="k">pub</span> tin: String,
+}
+
+<span class="k">impl</span> BuyerInput {
+    <span class="c">/// The buyer for pos-core: a consumer, a business without details yet, or a business with all three.</span>
+    <span class="k">fn</span> to_buyer(&amp;<span class="k">self</span>) -&gt; Result&lt;Buyer, TillError&gt; {
+        <span class="k">if</span> !<span class="k">self</span>.business {
+            <span class="k">return</span> <span class="k">Ok</span>(Buyer::Consumer);
+        }
+        <span class="k">let</span> (name, address, tin) = (<span class="k">self</span>.name.trim(), <span class="k">self</span>.address.trim(), <span class="k">self</span>.tin.trim());
+        <span class="k">if</span> name.is_empty() &amp;&amp; address.is_empty() &amp;&amp; tin.is_empty() {
+            <span class="k">return</span> <span class="k">Ok</span>(Buyer::Business(<span class="k">None</span>)); <span class="c">// pos-core decides whether that&#x27;s enough</span>
+        }
+        <span class="k">if</span> name.is_empty() || address.is_empty() {
+            <span class="k">return</span> <span class="k">Err</span>(TillError::IncompleteBuyer);
+        }
+        <span class="k">let</span> tin = Tin::parse(tin).map_err(|_| TillError::BadTin(tin.to_string()))?;
+        <span class="k">Ok</span>(Buyer::Business(<span class="k">Some</span>(BuyerDetails {
+            name: name.to_string(),
+            address: address.to_string(),
+            tin,
+        })))
+    }
+}</code></pre>
+<p>On the page, a checkbox shows the three fields:</p>
+<p class="code-title"><span>crates/pos-till/ui/src/App.svelte</span><span>from the repository</span></p>
+<pre><code>&lt;fieldset class=&quot;buyer&quot;&gt;
+  &lt;label&gt;&lt;input type=&quot;checkbox&quot; bind:checked={buyer.business} /&gt; Business buyer (claims the VAT)&lt;/label&gt;
+  {#if buyer.business}
+    &lt;input placeholder=&quot;Registered name&quot; aria-label=&quot;Buyer&#x27;s registered name&quot; bind:value={buyer.name} /&gt;
+    &lt;input placeholder=&quot;Address&quot; aria-label=&quot;Buyer&#x27;s address&quot; bind:value={buyer.address} /&gt;
+    &lt;input placeholder=&quot;TIN, e.g. 987-654-321-00000&quot; aria-label=&quot;Buyer&#x27;s TIN&quot; bind:value={buyer.tin} /&gt;
+  {/if}
+&lt;/fieldset&gt;</code></pre>
+<p>Three bags of ground coffee, ₱1,185, for a business that didn't give its details, are refused with <code>pos-core</code>'s own message:</p>
+<figure class="wide" id="fig12-1">
+  <div class="fig-frame"><img src="img/ch12-refused.png" width="900" height="600" alt="The till with three bags of ground coffee, total ₱1,185.00, and the Business buyer box ticked with empty name, address and TIN fields. A message reads: the invoice was refused: a sale of ₱1,185.00 to a business needs the buyer's name, address and TIN (from ₱1,000.00)." loading="lazy"></div>
+  <figcaption>Figure 12.1 · A business sale over the threshold, without the buyer's details: refused, and the cart is still there.</figcaption>
+</figure>
+<figure class="wide" id="fig12-2">
+  <div class="fig-frame"><img src="img/ch12-business-invoice.png" width="900" height="600" alt="The till after paying with the details filled in. Invoice 0000001024 · ₱1,185.00, dated 2026-12-15 10:05. The receipt's Sold to block reads Cafe Uno Inc., 88 Ayala Ave., Makati City, TIN 987-654-321-00000." loading="lazy"></div>
+  <figcaption>Figure 12.2 · The same sale with the buyer's details: invoice 0000001024, still the first number, because the refusal used none.</figcaption>
+</figure>
+
+<h2 class="sec" id="s12-4"><span class="n">12.4</span>A refused sale keeps its cart</h2>
+<p>Figure 12.1 shows the cart still holding the coffee after the refusal. The first version of this chapter didn't: since <a href="05-state-and-events.html">Chapter 5</a>, <code>checkout</code> had moved the lines out of the cart with <code>std::mem::take</code> before <code>pos-core</code> checked them. As long as nothing could be refused, nobody noticed. Once a sale could fail for a missing TIN, a refusal emptied the cart, and the cashier would have had to scan everything again.</p>
+<p>The fix is a rule worth keeping in general: an operation that can fail should change nothing until it can't fail any more. <code>checkout</code> now issues the invoice from a <em>copy</em> of the cart, and empties the cart only after <code>issue</code> succeeds:</p>
+<p class="code-title"><span>crates/pos-till-logic/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="c">/// Turns the cart into a numbered invoice dated `at` and empties the cart, ready for the next customer.</span>
+<span class="c">/// If pos-core refuses the invoice, the cart stays as it was, so the cashier can fix the problem and pay again.</span>
+<span class="c">/// Printing is not done here: it&#x27;s slow, and happens in the background (lib.rs).</span>
+<span class="k">pub</span> <span class="k">fn</span> checkout(
+    &amp;<span class="k">mut</span> <span class="k">self</span>,
+    at: DateTime,
+    buyer: &amp;BuyerInput,
+    width: usize,
+) -&gt; Result&lt;(Invoice, CheckoutView), TillError&gt; {
+    <span class="k">if</span> <span class="k">self</span>.cart.is_empty() {
+        <span class="k">return</span> <span class="k">Err</span>(TillError::EmptySale);
+    }
+    <span class="k">let</span> draft = InvoiceDraft {
+        at,
+        lines: <span class="k">self</span>.cart.clone(), <span class="c">// a copy: the cart is only emptied once the invoice is issued</span>
+        buyer: buyer.to_buyer()?,
+        discount: <span class="k">None</span>,
+    };
+    <span class="k">let</span> s = &amp;<span class="k">self</span>.shop;
+    <span class="k">let</span> invoice = draft
+        .issue(&amp;<span class="k">mut</span> <span class="k">self</span>.series, &amp;s.rules, &amp;s.seller, &amp;s.pos, &amp;s.provider)
+        .map_err(|e| TillError::InvoiceRefused(e.to_string()))?;
+    <span class="k">self</span>.cart.clear();
+    <span class="k">let</span> view = CheckoutView {
+        invoice_number: invoice.number_text(),
+        total: invoice.amounts.amount_due.to_string(),
+        receipt: render(&amp;invoice, width.max(32)),
+    };
+    <span class="k">Ok</span>((invoice, view))
+}</code></pre>
+<p>The test walks the whole story, and checks the number too: two refusals, then invoice 0000001024. <code>issue</code> takes a number only after every check passes (Book 1, <a href="../ground-up/22-vat.html">chapter 22</a>), so a refused sale leaves no gap in the series.</p>
+<p class="code-title"><span>crates/pos-till-logic/src/lib.rs</span><span>compiles</span></p>
+<pre><code class="lang-rust"><span class="m">#[test]</span>
+<span class="k">fn</span> a_business_sale_from_1000_pesos_needs_the_buyers_details() {
+    <span class="k">let</span> <span class="k">mut</span> till = Till::new();
+    <span class="k">for</span> _ <span class="k">in</span> 0..3 {
+        till.add(5).unwrap(); <span class="c">// ground coffee, ₱395: ₱1,185 in all</span>
+    }
+    <span class="k">let</span> <span class="k">mut</span> buyer = BuyerInput {
+        business: <span class="k">true</span>,
+        ..BuyerInput::default()
+    };
+    <span class="k">let</span> refused = till.checkout(at(10, 5), &amp;buyer, 32).unwrap_err();
+    <span class="m">assert!</span>(
+        refused
+            .to_string()
+            .contains(<span class="s">&quot;needs the buyer&#x27;s name, address and TIN&quot;</span>)
+    );
+    <span class="m">assert_eq!</span>(till.cart_view().total, <span class="s">&quot;1,185.00&quot;</span>); <span class="c">// refused: the cart is still there</span>
+
+    buyer.name = <span class="s">&quot;Cafe Uno Inc.&quot;</span>.into();
+    buyer.address = <span class="s">&quot;88 Ayala Ave., Makati City&quot;</span>.into();
+    buyer.tin = <span class="s">&quot;987-654-321&quot;</span>.into();
+    <span class="m">assert_eq!</span>(
+        till.checkout(at(10, 5), &amp;buyer, 32).unwrap_err(),
+        TillError::BadTin(<span class="s">&quot;987-654-321&quot;</span>.into())
+    );
+    buyer.tin = <span class="s">&quot;987-654-321-00000&quot;</span>.into();
+    <span class="k">let</span> (invoice, view) = till.checkout(at(10, 6), &amp;buyer, 32).unwrap();
+    <span class="m">assert_eq!</span>(invoice.number_text(), <span class="s">&quot;0000001024&quot;</span>); <span class="c">// the refusals used no number</span>
+    <span class="m">assert!</span>(view.receipt.contains(<span class="s">&quot;Cafe Uno Inc.&quot;</span>));
+    <span class="m">assert!</span>(till.cart_view().lines.is_empty());
+}</code></pre>
+<pre class="output"><code>$ cargo test -p pos-till-logic 2&gt;/dev/null | grep -E &quot;^test |^test result&quot; | sort
+test clock::tests::parse_reads_what_display_writes ... ok
+test clock::tests::philippine_time_is_utc_plus_eight ... ok
+test export_bindings_buyerinput ... ok
+test export_bindings_cartlineview ... ok
+test export_bindings_cartview ... ok
+test export_bindings_checkoutview ... ok
+test export_bindings_productview ... ok
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test tests::a_business_sale_from_1000_pesos_needs_the_buyers_details ... ok
+test tests::a_second_scan_raises_the_quantity ... ok
+test tests::checkout_numbers_the_invoice_and_empties_the_cart ... ok
+test tests::quantities_and_lines ... ok
+test tests::scans_are_checked_before_they_are_looked_up ... ok</code></pre>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p class="big">Fail without side effects. Check everything first, take the invoice number and empty the cart last, so a refused sale can be corrected and paid again.</p>
+</div>
+
+<h2 class="sec" id="s12-5"><span class="n">12.5</span>58 and 80 mm paper</h2>
+<p>Receipt printers take paper 58 mm or 80 mm wide, which fits 32 or 42 to 48 characters a line in the printer's standard font. The till's width is a setting (<a href="07-till-hardware.html">Chapter 7</a>), passed to <code>pos-core</code>'s renderer, which re-flows long lines and keeps the amounts in a right-hand column. Book 1's <code>pos</code> command prints the same layout, and is the quickest way to see a business invoice at 42 columns:</p>
+<pre class="output"><code>$ cargo run --quiet -p pos-cli -- invoice --business --width 42
+       Kape&#x27;t Tinapay Cafe &amp; Pantry
+ Operated by Bahay Kalakal Trading Corp.
+ 12 Mabini St., Brgy. San Roque, Marikina
+                City 1801
+      VAT REG TIN: 123-456-789-00000
+            MIN: SAMPLE000001
+              SN: WS-TILL-01
+
+                 INVOICE
+Invoice No.                     0000001024
+Date                      2026-12-15 09:42
+------------------------------------------
+Cappuccino 12 oz
+2 x 150.00                        300.00 V
+Ensaymada, ube
+1 x 85.00                          85.00 V
+Lakatan bananas (per kg)
+1 x 120.00                        120.00 E
+Ground coffee 250 g, Benguet
+1 x 395.00                        395.00 V
+Coffee beans 1 kg, Sagada (wholesale)
+1 x 1,150.00                    1,150.00 V
+------------------------------------------
+6 item(s)
+TOTAL                           2,050.00
+------------------------------------------
+VATable sales                   1,723.21
+VAT amount (12%)                  206.79
+VAT-exempt sales                  120.00
+Zero-rated sales                    0.00
+------------------------------------------
+Sold to: Cafe Uno Inc.
+Address: 5 Jupiter St., Bel-Air, Makati
+City 1209
+TIN: 111-222-333-00000
+------------------------------------------
+POS provider: The Rust Workshop (sample,
+not accredited)
+github.com/jepzman/oni-alien
+TIN: 000-000-000-00000
+Accred. No.: NOT ACCREDITED
+Date issued: 2026-12-15
+Ack. Cert. No.: SAMPLE-AC-0001
+Date issued: 2026-01-05
+
+                Thank you!</code></pre>
+<div class="box box-build">
+<p class="label">Build step 12 · Real dates and business buyers</p>
+<p><strong>You'll</strong> add the clock, the buyer and the cart fix. <strong>Time:</strong> about 40 minutes. The finished code is <code>rust/book2/ch12/</code>.</p>
+</div>
+<ol class="steps">
+  <li><strong>Write <code>clock.rs</code></strong> in the logic crate, with its tests, and check one of the dates against <code>date -u</code>.</li>
+  <li><strong>Add <code>BuyerInput</code></strong> and the two new errors; give <code>checkout</code> a date and a buyer, and make it work from a copy of the cart.</li>
+  <li><strong>Update the callers</strong>: the Tauri command (with <code>now()</code>), and the egui and Slint tills (with <code>philippine_time</code> and a consumer buyer).</li>
+  <li><strong>Add the buyer fields</strong> to the page; regenerate the bindings; <code>npm run check</code>.</li>
+  <li><strong>Try it</strong>: a business sale under ₱1,000 without details (issued), one over (refused), then with details (issued, no number skipped).</li>
+  <li><strong>Change the width</strong> to 42 in <code>settings.json</code> and look at the receipt.</li>
+</ol>
+<p><strong>Stretch goals.</strong> (1) Remember the last few business buyers and offer them when the cashier starts typing a name. (2) Show a hint under the checkbox when the total reaches the threshold, reading the threshold from Rust rather than writing 1,000 in the page. (3) Add the senior citizen and PWD discount from Book 1's chapter 23 to the page, with the holder's name and ID.</p>
+
+<h2 class="sec" id="s12-6"><span class="n">12.6</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 12.2 · Common mistakes with invoices on a till</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Dating invoices in the machine's time zone</td><td>wrong dates on a machine set to UTC; sales near midnight land on the wrong day</td><td>Philippine time from the UTC instant</td></tr>
+<tr><td>A fixed or fake clock left on in production</td><td>every invoice has the same date</td><td>test-only switches that are off unless set</td></tr>
+<tr><td>Changing state before the last check</td><td>a refused sale loses its cart, or worse, its number</td><td>check, then commit the changes</td></tr>
+<tr><td>Writing the threshold into the page</td><td>the page and the rules disagree after a change</td><td>one source: <code>TaxRules</code></td></tr>
+<tr><td>Validating a TIN only in the page</td><td>bad TINs from any other caller reach the invoice</td><td>parse it in Rust (<code>Tin::parse</code>)</td></tr>
+<tr><td>Printing "Official Receipt" for sales</td><td>not valid for input tax since RR 7-2024</td><td>"Invoice"</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum12">
+  <h2 id="sum12">Summary</h2>
+  <ul>
+    <li>The invoice's contents are in <code>pos-core</code>; their sources and certainty are in <code>docs/pos-reference.md</code>.</li>
+    <li>The till dates invoices in Philippine time (UTC+8, no daylight saving), from the UTC instant.</li>
+    <li>Business buyers give a name, address and TIN; <code>pos-core</code> decides when they're required.</li>
+    <li>A refused sale changes nothing: the cart stays, and no number is used.</li>
+    <li>One layout serves 58 and 80 mm paper, by width.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Philippine Standard Time</dt><dd>UTC+8, used all year round in the Philippines.</dd>
+    <dt>Unix time</dt><dd>Seconds since 1 January 1970 UTC: an instant that doesn't depend on any time zone.</dd>
+    <dt>Business buyer</dt><dd>A buyer purchasing for its business, who may claim the input VAT and needs its details on the invoice.</dd>
+    <dt>Failure atomicity</dt><dd>The property that an operation which fails leaves the state as it was before it began.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why does the clock add eight hours to Unix time instead of using the machine's local time? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The machine's time zone may be set wrongly; Unix time is the same everywhere, and the Philippines is always UTC+8, so adding eight hours gives the right local time whatever the setting.</p></details>
+    </li>
+    <li>
+      <p>Why doesn't <code>BuyerInput::to_buyer</code> check the ₱1,000 threshold itself? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The threshold is a tax rule, held as data in <code>pos-core</code>'s <code>TaxRules</code>, and <code>issue</code> already applies it. Checking it again in the till would create a second copy that could drift when the rule changes.</p></details>
+    </li>
+    <li>
+      <p>What went wrong when <code>checkout</code> used <code>std::mem::take</code> on the cart, and why didn't it show earlier? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The cart was emptied before <code>issue</code> could refuse the sale, so a refusal lost the cart. Until buyers were added, nothing the till sent could be refused, so the path was never taken.</p></details>
+    </li>
+    <li>
+      <p>A sale is rung up at 23:58 and paid at 00:01. Which date goes on the invoice? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The new day's: the till asks for <code>now()</code> when it issues the invoice, at payment. (Whether that's right for the shop's daily reports is a question for Chapter 14's Z reading.)</p></details>
+    </li>
+    <li>
+      <p>The CPA answers that the buyer threshold applies only to VAT-registered buyers. What changes? <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>The rule in <code>pos-core</code> (the buyer would carry its VAT status, and <code>issue</code> would check it), the page's checkbox wording, and the reference's row 9. The till's flow stays the same: the page collects, Rust decides.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Howard Hinnant, <a href="https://howardhinnant.github.io/date_algorithms.html">chrono-compatible low-level date algorithms</a>, where <code>civil_from_days</code> comes from.</li>
+    <li>The sources for the invoice rules: <code>docs/pos-reference.md</code> §5.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="11-choosing.html">11 · When to choose which</a></div>
+  <div><span>Next</span><a href="13-serial-numbers.html">13 · Serial numbers that never skip</a></div>
+</nav>
+
+</main>
+<footer class="colophon"><span>The Rust Workshop · Book 2 · Rust on the Desktop</span><span>by Jefrey Romel Tagunicar</span></footer>
+</body>
+</html>

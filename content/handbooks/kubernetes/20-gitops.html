@@ -1,0 +1,408 @@
+<!-- Handbook 4 · Kubernetes in Practice · Chapter 20. Body only. Generated into 20-gitops.html by scripts/gen_lab_appendix.py. -->
+<header class="opener">
+  <p class="eyebrow">Part V · Security and a platform for teams</p>
+  <p class="chno">20</p>
+  <h1>Packaging and GitOps</h1>
+  <p class="promise">By now a single service is a Deployment, a Service, a budget, a route, a policy, configuration and a service account, in two environments that differ in a handful of values. This chapter shows how to package that without copying it: Helm for software other people publish, Kustomize for your own. Then it hands the applying to a controller: with GitOps, the cluster follows a Git repository, every change is a reviewed commit, and drift is undone by itself, which is excellent until two controllers disagree about the same field.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Explain what Helm and Kustomize each do well, and choose between them.</li>
+      <li>Structure a service as a Kustomize base with an overlay per environment, and promote a release by changing one digest.</li>
+      <li>Explain the GitOps loop, and set up Argo CD to sync, prune and self-heal an application.</li>
+      <li>Keep GitOps from fighting autoscalers and other controllers.</li>
+      <li>Lay out repositories for several teams and clusters.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch5">Chapter 5</a> (rollouts, rollback), <a href="#ch6">Chapter 6</a> (generated ConfigMaps), <a href="#ch15">Chapter 15</a> (KEDA), <a href="#ch19">Chapter 19</a> (<code>admit.py</code>).</li>
+      <li><code>kubectl</code> (Kustomize is built in) and Python 3; for the cluster steps, the lab cluster, the <code>posters:after</code> image from Lab 2, and a Git repository you can push to.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>50 minutes, Kustomize and kind, free; EKS variant in sitting 4</dd>
+      <dt>Provider</dt><dd>any; Argo CD as a managed EKS capability noted</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>Since September 2028, both of Stagedoor's clusters follow a Git repository through Argo CD, with automatic sync and self-healing: changes go through pull requests, and anything changed by hand in the cluster is put back. On Wednesday 20 September, an afternoon presale was due at 14:00. At 13:30, KEDA raised checkout to 40 pods, as <a href="#ch15">Chapter 15</a> arranged. Seconds later Argo CD saw that the Deployment had 40 replicas where Git said 6, and corrected it to 6. KEDA raised it to 40 again; Argo CD lowered it again. For twelve minutes checkout swung between 6 and 40 pods, until Tiago found two controllers taking turns on one number. About 2% of the presale's checkout attempts failed.</p>
+</aside>
+
+<!-- ======================================================== 20.1 -->
+<h2 class="sec" id="s20-1"><span class="n">20.1</span>Packaging: Helm and Kustomize</h2>
+
+<p class="lead">Copying manifests per environment, with search and replace, produces exactly the drift <a href="#ch1">Chapter 1</a>'s decision record complained about on ECS. Two tools avoid it, with different ideas:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 20.1 · Helm and Kustomize</caption>
+    <thead><tr><th></th><th>Helm</th><th>Kustomize</th></tr></thead>
+    <tbody>
+      <tr><td>Idea</td><td><strong>templates</strong>: manifests with placeholders, filled from a <em>values</em> file; packaged as a versioned <em>chart</em></td><td><strong>overlays</strong>: plain YAML bases, changed by patches and transformers per environment; no templating</td></tr>
+      <tr><td>Good at</td><td>distributing software to strangers: a chart with documented values, installed and upgraded as a <em>release</em></td><td>your own services: readable YAML, small per-environment differences, generated ConfigMaps with hashed names</td></tr>
+      <tr><td>Watch for</td><td>templates that grow into a programming language; values that expose every field; secrets in values files</td><td>overlays that grow into deep hierarchies; transformers with surprising reach (<a href="#s20-6">this chapter's lab</a> meets one)</td></tr>
+      <tr><td>Built into kubectl</td><td>no</td><td>yes: <code>kubectl kustomize</code>, <code>kubectl apply -k</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>A common split, and Stagedoor's: <strong>Helm for third-party software</strong> (KEDA, Karpenter, External Secrets, Kyverno, Envoy Gateway, the load balancer controller), installed from their charts with pinned chart versions and values files kept in Git; <strong>Kustomize for Stagedoor's own services</strong>, a base per service and an overlay per environment. Argo CD can render either, and Kustomize can even inflate a Helm chart.</p>
+
+<!-- ======================================================== 20.2 -->
+<h2 class="sec" id="s20-2"><span class="n">20.2</span>A base and an overlay per environment</h2>
+
+<p>A Kustomize <strong>base</strong> holds what every environment runs: the Deployment with Parts II–IV's defaults, the Service, the budget, and a generated ConfigMap. An <strong>overlay</strong> per environment holds only what differs, usually the namespace, the replica count, the image and a few settings:</p>
+
+<figure class="wide" id="fig20-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 220" role="img" aria-labelledby="fig20-1-t fig20-1-d">
+      <title id="fig20-1-t">A Kustomize base and two overlays</title>
+      <desc id="fig20-1-d">At the top, the base for posters: a kustomization adding app and team labels, a Deployment with the platform's defaults, a Service, a PodDisruptionBudget, and a generated ConfigMap with LOG_LEVEL info. Below, two overlays that each include the base: staging sets two replicas, the staging image digest, and BUCKET posters-staging with LOG_LEVEL debug; production sets four replicas, the production image digest, and BUCKET posters-prod. Promoting a release from staging to production means copying one digest from the staging overlay to the production overlay in a pull request. kubectl kustomize renders each overlay into complete manifests.</desc>
+      <defs><marker id="c20ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="node-accent" x="170" y="10" width="420" height="70" rx="5"/><text class="t-label on-accent" x="184" y="32">base: posters as every environment runs it</text><text class="t-small on-accent" x="184" y="52">labels app, team · Deployment with defaults · Service · PDB</text><text class="t-small on-accent" x="184" y="70">ConfigMap generator: LOG_LEVEL=info</text>
+      <path class="wire" d="M280 80 L190 116" marker-end="url(#c20ah)"/><path class="wire" d="M480 80 L580 116" marker-end="url(#c20ah)"/>
+      <rect class="node" x="10" y="120" width="320" height="80" rx="5"/><text class="t-label" x="22" y="142">overlays/staging</text><text class="t-small" x="22" y="162">replicas 2 · image @sha256:9b2e…</text><text class="t-small" x="22" y="180">BUCKET=posters-staging, LOG_LEVEL=debug</text>
+      <rect class="pub" x="430" y="120" width="320" height="80" rx="5"/><text class="t-label" x="442" y="142">overlays/production</text><text class="t-small" x="442" y="162">replicas 4 · image @sha256:4c8a…</text><text class="t-small" x="442" y="180">BUCKET=posters-prod</text>
+      <path class="wire-dash" d="M330 160 H426" marker-end="url(#c20ah)"/><text class="t-small" x="344" y="150">promote:</text><text class="t-small" x="344" y="178">one digest</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 20.1</b> Everything shared is written once; each environment says only how it differs. Promotion is a one-line pull request.</figcaption>
+</figure>
+
+<p>Promotion becomes a review of one line: the pipeline builds and signs an image (<a href="#ch19">Chapter 19</a>), writes its digest into the staging overlay, and after staging's checks, a pull request copies the same digest to production. What runs in production is exactly what ran in staging, by digest.</p>
+
+<!-- ======================================================== 20.3 -->
+<h2 class="sec" id="s20-3"><span class="n">20.3</span>GitOps</h2>
+
+<p>Until now, something pushed changes into the cluster: a person with <code>kubectl apply</code>, or a pipeline with credentials to the cluster. <span class="term">GitOps</span> turns that around: a controller in the cluster <strong>pulls</strong> the desired state from Git and keeps the cluster matching it, the reconciliation loop of <a href="#ch3">Chapter 3</a> one level up.</p>
+
+<figure class="wide" id="fig20-2">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 200" role="img" aria-labelledby="fig20-2-t fig20-2-d">
+      <title id="fig20-2-t">The GitOps loop with Argo CD</title>
+      <desc id="fig20-2-d">A developer opens a pull request changing an overlay; after review and checks, it's merged into the main branch of the deployment repository. Argo CD, running in the cluster, watches the repository, renders the application's manifests with Kustomize or Helm, and compares them with the live objects in the cluster. If they differ, the application is OutOfSync; with automatic sync, Argo CD applies the difference. With prune, objects removed from Git are deleted. With self-heal, changes made directly in the cluster are reverted. The cluster's credentials never leave the cluster; the pipeline only needs to push to Git.</desc>
+      <defs><marker id="c20ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="pub" x="10" y="60" width="140" height="70" rx="5"/><text class="t-label" x="22" y="84">pull request</text><text class="t-small" x="22" y="104">reviewed, checked</text><text class="t-small" x="22" y="120">(Ch. 19 rules in CI)</text>
+      <path class="wire" d="M150 95 H186" marker-end="url(#c20ah2)"/>
+      <rect class="node" x="190" y="60" width="150" height="70" rx="5"/><text class="t-label" x="202" y="84">Git: main</text><text class="t-small" x="202" y="104">the desired state</text><text class="t-small" x="202" y="120">of every cluster</text>
+      <path class="wire" d="M376 95 H344" marker-end="url(#c20ah2)"/><text class="t-small" x="350" y="86">pull</text>
+      <rect class="node-accent" x="380" y="40" width="200" height="110" rx="5"/><text class="t-label on-accent" x="392" y="62">Argo CD (in the cluster)</text><text class="t-small on-accent" x="392" y="84">render, compare, apply</text><text class="t-small on-accent" x="392" y="104">prune: delete what left Git</text><text class="t-small on-accent" x="392" y="124">self-heal: undo manual changes</text>
+      <path class="wire" d="M580 95 H616" marker-end="url(#c20ah2)"/>
+      <rect class="ext" x="620" y="60" width="130" height="70" rx="5"/><text class="t-label" x="632" y="84">live objects</text><text class="t-small" x="632" y="104">Synced, or</text><text class="t-small" x="632" y="120">OutOfSync</text>
+      <text class="t-small" x="10" y="182">No cluster credentials in the pipeline; every change has a commit, an author and a review; rolling back is reverting a commit.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 20.2</b> Git says what should run; Argo CD makes it so, and keeps it so.</figcaption>
+</figure>
+
+<p><span class="term">Argo CD</span> models each deployable unit as an <strong>Application</strong>: a source (repository, revision, path, and how to render it) and a destination (cluster and namespace). It shows each application's sync and health status, and with <code>syncPolicy.automated</code> applies changes as soon as they're merged; <code>prune</code> deletes objects removed from Git; <code>selfHeal</code> reverts manual changes. <strong>ApplicationSets</strong> generate Applications from patterns (one per service directory, per cluster), and a root application can own the others (“app of apps”), so adding a service or a cluster is a commit too. Flux is the other widely used GitOps tool, with the same principles and a more Kubernetes-native, UI-less style.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">With GitOps, Git is the only way in. Then every field must have exactly one owner: if another controller manages a field, such as replicas under an autoscaler, take it out of Git or tell the GitOps tool to ignore it.</p>
+</div>
+
+<!-- ======================================================== 20.4 -->
+<h2 class="sec" id="s20-4"><span class="n">20.4</span>Two controllers, one field</h2>
+
+<p>Stagedoor's twelve minutes are the classic GitOps mistake. KEDA (through its HPA) owns checkout's <code>replicas</code>; the manifests in Git also set <code>replicas: 6</code>; with self-healing on, Argo CD treats the autoscaler's change as drift. The fix has two parts: <strong>remove <code>replicas</code> from the manifests</strong> of any autoscaled workload (the autoscaler's minimum takes its place), and, as a safety net, tell Argo CD to ignore the field with <code>ignoreDifferences</code> on <code>/spec/replicas</code>. The same applies to anything another controller writes: fields mutating webhooks add, resources a controller creates (an HPA from a ScaledObject, an EndpointSlice), and annotations tools stamp on objects.</p>
+
+<!-- ======================================================== 20.5 -->
+<h2 class="sec" id="s20-5"><span class="n">20.5</span>Repositories and promotion</h2>
+
+<ul>
+  <li><strong>Application code and deployment state in different repositories</strong>, or at least different paths: the application repository builds and signs images; the deployment repository holds bases, overlays and Argo CD's Applications. A merge to the application's main branch doesn't deploy production by itself.</li>
+  <li><strong>One directory per service, one overlay per environment</strong> (<code>services/posters/overlays/production</code>), and one Application per service and cluster, generated by an ApplicationSet.</li>
+  <li><strong>Promotion by pull request</strong>: the pipeline proposes the digest change; the owning team approves production. Tools such as Argo CD Image Updater or Kargo can automate the proposal; the approval stays human for production.</li>
+  <li><strong>Secrets never in the repository</strong>: ExternalSecrets in Git, values in Secrets Manager (<a href="#ch6">Chapter 6</a>).</li>
+  <li><strong>Break-glass</strong> changes made directly in an emergency (<a href="#ch17">Chapter 17</a>) are reverted by self-heal unless the fix is committed: pause auto-sync for that application, fix, commit, resume.</li>
+</ul>
+
+<div class="box box-provider">
+  <p class="label">On EKS, AKS and GKE</p>
+  <p>Argo CD and Flux run on any cluster. AWS also offers Argo CD as a managed capability of EKS, run outside your cluster; AKS offers a GitOps extension based on Flux, and GKE has Config Sync, which applies configuration from Git across fleets of clusters. The ideas in this chapter, and the replicas trap, are the same on all of them.</p>
+</div>
+
+<!-- ======================================================== 20.6 -->
+<h2 class="sec" id="s20-6"><span class="n">20.6</span>Lab: render, compare, check, then let Argo CD apply</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 20 · Kustomize overlays, a broken budget, Argo CD</p>
+  <p><strong>You'll</strong> render posters for two environments, compare them, check the result against <a href="#ch19">Chapter 19</a>'s rules, find a budget that protects nothing, then install Argo CD on the lab cluster, point it at your own repository and watch it sync and self-heal. <strong>You need</strong> <code>kubectl</code>, Python 3, the <code>posters-deploy</code> folder and <code>admit.py</code> from the book's lab folder; for steps 5–7, the lab cluster with <code>posters:after</code> loaded (<code>kind load docker-image posters:after --name lab</code>) and a Git repository you can push to. <strong>Cost:</strong> nothing.</p>
+  <p><strong>What was run for this book:</strong> steps 1–4 with <code>kubectl</code> v1.37.3 (Kustomize v5.8.1), outputs as printed. Steps 5–7 on kind are <strong>written, not yet run</strong>.</p>
+</div>
+
+<ol class="steps">
+  <li><strong>The base and two overlays.</strong>
+<p class="code-title"><span>posters-deploy/base/kustomization.yaml</span><span>Kustomize</span></p>
+<pre><code><span class="c"># base/kustomization.yaml · posters as every environment runs it</span>
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs: {app: posters, team: venues}
+    includeSelectors: true
+resources: [deployment.yaml, service.yaml, pdb.yaml]
+configMapGenerator:
+  - name: posters-config
+    literals: [LOG_LEVEL=info]</code></pre>
+<p class="code-title"><span>posters-deploy/base/deployment.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code><span class="c"># base/deployment.yaml · the platform's defaults from Parts II–IV, written once</span>
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: posters}
+spec:
+  strategy: {rollingUpdate: {maxSurge: 25%, maxUnavailable: 0}}
+  minReadySeconds: 10
+  template:
+    spec:
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: posters
+          image: posters
+          ports: [{name: http, containerPort: 8080}]
+          envFrom: [{configMapRef: {name: posters-config}}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 256Mi}}
+          readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
+          lifecycle: {preStop: {sleep: {seconds: 5}}}</code></pre>
+<p class="code-title"><span>posters-deploy/base/service.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code>apiVersion: v1
+kind: Service
+metadata: {name: posters}
+spec:
+  ports: [{port: 80, targetPort: http}]</code></pre>
+<p class="code-title"><span>posters-deploy/base/pdb.yaml</span><span>Kubernetes manifest</span></p>
+<pre><code>apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: posters}
+spec:
+  maxUnavailable: 1
+  selector: {matchLabels: {app: posters}}   <span class="c"># Kustomize doesn't add one to a budget that has none</span>
+  unhealthyPodEvictionPolicy: AlwaysAllow</code></pre>
+<p class="code-title"><span>posters-deploy/overlays/staging/kustomization.yaml</span><span>Kustomize</span></p>
+<pre><code><span class="c"># overlays/staging/kustomization.yaml · what's different in staging: count, image, settings</span>
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: venues
+resources: [../../base]
+replicas: [{name: posters, count: 2}]
+images:
+  - name: posters
+    newName: 111122223333.dkr.ecr.eu-west-1.amazonaws.com/posters
+    digest: sha256:9b2e4d6f8a0c1e3f5a7b9d1f3e5c7a9b2d4f6e8a0c2e4f6a8b0d2f4e6a8c0e2f
+configMapGenerator:
+  - name: posters-config
+    behavior: merge
+    literals: [BUCKET=posters-staging, LOG_LEVEL=debug]</code></pre>
+<p class="code-title"><span>posters-deploy/overlays/production/kustomization.yaml</span><span>Kustomize</span></p>
+<pre><code><span class="c"># overlays/production/kustomization.yaml · promoted from staging by changing one digest</span>
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: venues
+resources: [../../base]
+replicas: [{name: posters, count: 4}]
+images:
+  - name: posters
+    newName: 111122223333.dkr.ecr.eu-west-1.amazonaws.com/posters
+    digest: sha256:4c8a1e3f5b7d9a2c4e6f8b0d1a3c5e7f9b2d4a6c8e0f2b4d6a8c0e2f4b6d8a1c
+configMapGenerator:
+  - name: posters-config
+    behavior: merge
+    literals: [BUCKET=posters-prod]</code></pre>
+  The <code>labels</code> transformer adds <code>app</code> and <code>team</code> to every object and to the Deployment's and Service's selectors; the <code>images</code> transformer replaces the placeholder image <code>posters</code> with a registry address and digest; the generators name each ConfigMap after a hash of its content (<a href="#ch6">Chapter 6</a>).</li>
+  <li><strong>Render and compare.</strong> From the <code>posters-deploy</code> folder, <code>kubectl kustomize overlays/production</code> prints the complete manifests (about a hundred lines). What actually differs between the environments:
+<pre><code>diff &lt;(kubectl kustomize overlays/staging) &lt;(kubectl kustomize overlays/production)</code></pre>
+<pre><code>3,4c3,4
+&lt;   BUCKET: posters-staging
+&lt;   LOG_LEVEL: debug
+---
+&gt;   BUCKET: posters-prod
+&gt;   LOG_LEVEL: info
+10c10
+&lt;   name: posters-config-b9kkkh5c5g
+---
+&gt;   name: posters-config-9k8m25gk8t
+39c39
+&lt;   replicas: 2
+---
+&gt;   replicas: 4
+57,58c57,58
+&lt;             name: posters-config-b9kkkh5c5g
+&lt;         image: 111122223333.dkr.ecr.eu-west-1.amazonaws.com/posters@sha256:9b2e4d6f8a0c1e3f5a7b9d1f3e5c7a9b2d4f6e8a0c2e4f6a8b0d2f4e6a8c0e2f
+---
+&gt;             name: posters-config-9k8m25gk8t
+&gt;         image: 111122223333.dkr.ecr.eu-west-1.amazonaws.com/posters@sha256:4c8a1e3f5b7d9a2c4e6f8b0d1a3c5e7f9b2d4a6c8e0f2b4d6a8c0e2f4b6d8a1c</code></pre>
+  Settings, the ConfigMap's hashed name (so a settings change rolls the pods), the replica count and the digest: nothing else. That's the review a promotion needs.</li>
+  <li><strong>Check before it reaches a cluster.</strong> Run <a href="#ch19">Chapter 19</a>'s rules on the rendered output, as CI would:
+<pre><code>kubectl kustomize overlays/production &gt; prod.yaml &amp;&amp; python3 ../admit.py prod.yaml; rm prod.yaml</code></pre>
+<pre><code>Deployment posters: admitted</code></pre></li>
+  <li><strong>Break it on purpose: a budget that protects nothing.</strong> Delete the selector from the base's budget, as the first draft of this chapter's own example had it, and render:
+<pre><code>sed -i.bak '/selector:/d' base/pdb.yaml
+kubectl kustomize overlays/production | grep -A9 "^kind: PodDisruptionBudget"
+mv base/pdb.yaml.bak base/pdb.yaml</code></pre>
+<pre><code>kind: PodDisruptionBudget
+metadata:
+  labels:
+    app: posters
+    team: venues
+  name: posters
+  namespace: venues
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow</code></pre>
+  The labels transformer filled in the Deployment's and the Service's selectors, but left the budget without one, and the API server accepts a budget with no selector. It selects no pods: every drain of <a href="#ch16">Chapter 16</a> would go ahead unprotected. Rendering and reading the output, or checking it in CI, is how you catch transformers doing less (or more) than you assumed. (The last command puts the file back.)</li>
+  <li><strong>Argo CD on the lab cluster.</strong> Push the <code>posters-deploy</code> folder, including the kind overlay below, to a repository of your own, then install Argo CD:
+<p class="code-title"><span>posters-deploy/overlays/kind/kustomization.yaml</span><span>Kustomize</span></p>
+<pre><code><span class="c"># overlays/kind/kustomization.yaml · the lab cluster: Chapter 2's image, loaded into kind</span>
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: venues
+resources: [../../base]
+replicas: [{name: posters, count: 2}]
+images:
+  - {name: posters, newTag: after}</code></pre>
+<pre><code>kubectl create namespace argocd
+kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+kubectl wait -n argocd deployment --all --for=condition=Available --timeout=5m</code></pre>
+  Then an Application pointing at your repository (replace the URL):
+<p class="code-title"><span>posters-app.yaml</span><span>Argo CD Application</span></p>
+<pre><code><span class="c"># posters-app.yaml · Argo CD keeps venues/posters in step with the kind overlay in Git</span>
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: posters, namespace: argocd}
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/YOUR-NAME/hb4-gitops.git
+    targetRevision: main
+    path: posters-deploy/overlays/kind
+  destination: {server: https://kubernetes.default.svc, namespace: venues}
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [CreateNamespace=true]</code></pre>
+<pre><code>kubectl apply -f posters-app.yaml
+kubectl get application posters -n argocd -w</code></pre>
+<p class="code-title"><span>Expected output</span><span>not from a recorded run</span></p>
+<pre><code>NAME      SYNC STATUS   HEALTH STATUS
+posters   OutOfSync     Missing
+posters   Synced        Progressing
+posters   Synced        Healthy</code></pre>
+  Argo CD created the namespace and everything in the overlay; <code>kubectl get all -n venues</code> shows two posters pods from Chapter 2's image. (Argo CD's web interface shows the same as a tree: <code>kubectl port-forward -n argocd svc/argocd-server 8080:443</code>, user <code>admin</code>, password from the <code>argocd-initial-admin-secret</code> Secret.)</li>
+  <li><strong>Self-heal, and the fight.</strong> Change the cluster by hand, the way an autoscaler would:
+<pre><code>kubectl scale deployment posters -n venues --replicas=5
+sleep 10; kubectl get deployment posters -n venues</code></pre>
+  Expect <code>READY 2/2</code> again within seconds: self-heal put back what Git says. That's the Wednesday at Stagedoor in miniature: an autoscaler making this change every 15 seconds would be undone every time. Fix it the two ways of <a href="#s20-4">Section 20.4</a>: remove the <code>replicas</code> line from the kind overlay (commit and push), and add to the Application's <code>spec</code>:
+<pre><code>  ignoreDifferences:
+    - {group: apps, kind: Deployment, jsonPointers: [/spec/replicas]}</code></pre>
+  Apply it, scale by hand again, and expect 5 to stay.</li>
+  <li><strong>Prune, and clean up.</strong> Delete <code>pdb.yaml</code> from the base's <code>resources</code> list in your repository, push, and expect <code>kubectl get pdb -n venues</code> to show nothing within a few minutes: prune deleted what left Git. Then:
+<pre><code>kubectl delete application posters -n argocd
+kubectl delete namespace venues
+kubectl delete namespace argocd</code></pre></li>
+</ol>
+
+<div class="box box-provider">
+  <p class="label">On EKS (written, not yet run)</p>
+  <p>Repeat steps 5–7 on the sitting's cluster, with an overlay whose image is your ECR copy of posters (<a href="#ch2">Chapter 2</a>'s EKS box) by digest, and your repository reachable from the cluster (a public repository, or Argo CD's repository credentials for a private one). Nothing else changes: that's the point of GitOps. Delete the Application and the <code>argocd</code> namespace before <code>./lab-down.sh</code>, so Argo CD doesn't recreate anything while the cluster is being taken apart.</p>
+</div>
+
+<p><strong>Stretch goals.</strong> (1) Promote: copy the staging digest into the production overlay and run the diff of step 2 again: one line left. (2) Write an ApplicationSet with a Git directory generator that creates one Application per folder under <code>services/*/overlays/kind</code>. (3) Install a Helm chart through Argo CD (an Application with a <code>chart</code>, <code>repoURL</code> of a Helm repository and <code>targetRevision</code> of a chart version), for example KEDA from <a href="#ch15">Chapter 15</a>.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: one owner per field</p>
+  <p>The fix went in the same afternoon: <code>replicas</code> was removed from every manifest whose workload has a ScaledObject or HPA, and Argo CD's applications ignore <code>/spec/replicas</code> on Deployments as a safety net. A CI check now fails any pull request that sets <code>replicas</code> on an autoscaled workload. The rest of the setup stayed: a deployment repository with a directory per service and an overlay per environment, an ApplicationSet per cluster, Helm charts for third-party software pinned to versions in Git, and promotion to production as a pull request the owning team approves, proposed automatically by the pipeline with the digest staging ran.</p>
+  <p>Rolling back, which in <a href="#ch5">Chapter 5</a> was a <code>kubectl rollout undo</code> that the next pipeline run reverted, is now a revert of the promotion commit. And nobody on the product teams holds credentials that can change production directly.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s20-7"><span class="n">20.7</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 20.2 · Packaging and GitOps symptoms, first commands, likely causes</caption>
+    <thead><tr><th>Symptom</th><th>First command</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>A value flips back and forth</td><td>the application's sync history; the object's <code>managedFields</code></td><td>two controllers own one field (replicas and an autoscaler); remove it from Git or ignore it</td></tr>
+      <tr><td>Application stuck <code>OutOfSync</code> right after syncing</td><td>Argo CD's diff for the object</td><td>a field defaulted or mutated by the cluster (a webhook, a default value) that Git doesn't have; add it, or ignore it</td></tr>
+      <tr><td>A rendered object isn't what you expected</td><td><code>kubectl kustomize &lt;overlay&gt;</code></td><td>a transformer that does less or more than assumed (selectors, labels, name prefixes); read the rendered output</td></tr>
+      <tr><td>A manual fix keeps disappearing</td><td>the application's <code>selfHeal</code></td><td>working as designed: commit the fix, or pause auto-sync during the emergency</td></tr>
+      <tr><td>Deleted from Git, still in the cluster</td><td>the application's <code>prune</code> setting</td><td>prune is off, or the object isn't tracked by the application</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum20">
+  <h2 class="sec" id="sum20"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Helm</strong> templates and packages software for others; <strong>Kustomize</strong> overlays plain YAML for your own. Many teams use Helm for third-party charts and Kustomize for their services.</li>
+    <li>A base plus an overlay per environment keeps differences small; promotion is copying one digest in a pull request.</li>
+    <li>Render and check manifests before they reach a cluster: transformers can surprise you.</li>
+    <li><strong>GitOps</strong>: a controller pulls desired state from Git and reconciles; <strong>Argo CD</strong> syncs, prunes and self-heals.</li>
+    <li>Every field needs one owner: don't put autoscaled <code>replicas</code> in Git, and ignore fields other controllers manage.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Helm chart</dt><dd>A versioned package of templated Kubernetes manifests with default values, installed as a release.</dd>
+    <dt>Kustomize</dt><dd>A tool built into kubectl that customises plain YAML bases with overlays, patches, generators and transformers.</dd>
+    <dt>Overlay</dt><dd>A Kustomize directory that includes a base and changes only what differs for one environment.</dd>
+    <dt>GitOps</dt><dd>Operating a system by declaring its desired state in Git and letting a controller continuously reconcile the live state to it.</dd>
+    <dt>Argo CD</dt><dd>A GitOps controller for Kubernetes that renders applications from Git and syncs, prunes and self-heals them.</dd>
+    <dt>Self-heal</dt><dd>A GitOps setting that reverts changes made directly in the cluster to match Git.</dd>
+    <dt>Promotion</dt><dd>Moving a tested release from one environment to the next, here by copying its image digest from one overlay to another.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Which tool would you use to install KEDA, and which for Stagedoor's posters service, and why? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Helm for KEDA: its maintainers publish a versioned chart with documented values, and upgrading is changing the chart version. Kustomize for posters: Stagedoor owns the YAML, the environments differ in a few values, and plain YAML with overlays is easier to read and review than templates.</p></details>
+    </li>
+    <li>
+      <p>Explain why Argo CD with self-heal and a KEDA ScaledObject made checkout's replica count swing between 6 and 40. <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Both controllers own the Deployment's <code>replicas</code>: KEDA's HPA set it to 40 for the presale, while the manifest in Git said 6. Argo CD saw the live value differ from Git and, with self-heal, reverted it to 6; the HPA's next loop set 40 again. Each undid the other. The field must have one owner: remove <code>replicas</code> from Git for autoscaled workloads, and have Argo CD ignore it.</p></details>
+    </li>
+    <li>
+      <p>Write the production overlay change that promotes posters to the digest staging has run since yesterday. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>In <code>overlays/production/kustomization.yaml</code>, set the <code>images</code> entry for <code>posters</code> to the same <code>newName</code> and the <code>digest</code> currently in <code>overlays/staging/kustomization.yaml</code>, in a pull request the owning team approves. Rendering both overlays and diffing should then show only the settings and replica differences, not the image.</p></details>
+    </li>
+    <li>
+      <p>An Argo CD application shows <code>OutOfSync</code> again a few seconds after every successful sync, on a Deployment's <code>spec.template.spec.containers[0].env</code>. What's likely happening? <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>Something in the cluster changes that field after Argo CD applies it: a mutating webhook (for example one adding the Pod Identity variables, or a sidecar injector) or a controller. Argo CD then sees a difference from Git. Check the object's <code>managedFields</code> for who wrote the field; either make Git match, configure the mutator differently, or add an <code>ignoreDifferences</code> rule for exactly that path.</p></details>
+    </li>
+    <li>
+      <p>Design the repositories and Argo CD setup for four teams' services on staging and production clusters. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Application repositories build, test, sign and push images. One deployment repository: <code>services/&lt;name&gt;/base</code> and <code>overlays/{staging,production}</code>; <code>platform/</code> with Helm-based Applications for third-party software pinned to chart versions; ownership via a CODEOWNERS file (each team owns its services, the platform owns <code>platform/</code>). Argo CD per cluster (or a central one) with an ApplicationSet generating an Application per service for that cluster's overlay, auto-sync with prune and self-heal in both, <code>ignoreDifferences</code> on replicas. Promotion by pull request proposed by the pipeline; CI renders every overlay and runs the admission rules; no human cluster credentials for changes, break-glass aside.</p></details>
+    </li>
+    <li>
+      <p>Compare a pipeline that runs <code>kubectl apply</code> with GitOps through Argo CD. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Push: the pipeline needs cluster credentials, applies once, and doesn't notice later drift or manual changes; the cluster's state is whatever was last applied by anyone. GitOps: the controller in the cluster pulls from Git, so credentials stay in the cluster; it reconciles continuously (drift is reverted), prunes what's removed, shows sync and health, and makes rollback a revert. GitOps adds a controller to run and the discipline that every field has one owner.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><a href="https://kubectl.docs.kubernetes.io/references/kustomize/">Kustomize reference</a> (labels, images, replicas, generators) and <a href="https://helm.sh/docs/">Helm documentation</a>.</li>
+    <li><a href="https://argo-cd.readthedocs.io/">Argo CD documentation</a>: automated sync, <code>ignoreDifferences</code>, ApplicationSets; and <a href="https://opengitops.dev/">OpenGitOps</a>'s principles.</li>
+    <li>On this shelf: the Cloud &amp; DevOps notebook (GitOps) and Handbook 8 (pipelines end to end).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Kubernetes in Practice</a></div>
+  <div><span>Next</span><a href="#ch21">21 · A golden path</a></div>
+</nav>

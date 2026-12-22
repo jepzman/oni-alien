@@ -1,0 +1,438 @@
+<!-- Handbook 5 · Terraform for Teams · Chapter 24. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part VI · Running it</p>
+  <p class="chno">24</p>
+  <h1>Blast radius and speed</h1>
+  <p class="promise">Everything in one state is changed together, locked together and, when something goes wrong, broken together. This chapter is about keeping that unit small: how to tell when a state has grown too big, how to split it along the lines that matter, how the pieces share values without sharing secrets, why <code>-target</code> is an emergency tool and not a shortcut, and a checklist for the change you can't afford to get wrong.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul>
+      <li>Define blast radius, and list the four things that shape it: state size, credentials, protections and rollout order.</li>
+      <li>Recognise a state that is too big from its symptoms, and propose a split by change rate, owner and risk.</li>
+      <li>Share values between states through a published contract rather than reading another state.</li>
+      <li>Use <code>-target</code>, <code>-replace</code> and <code>-refresh=false</code> correctly, and say when each is a mistake.</li>
+      <li>Apply a written checklist to a risky change.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul>
+      <li><a href="#ch6">Chapter 6</a>: states and locks. <a href="#ch8">Chapter 8</a>: splitting a state. <a href="#ch13">Chapter 13</a>: layers. <a href="#ch18">Chapter 18</a>: roles per layer. <a href="#ch19">Chapter 19</a>: protections.</li>
+    </ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>part A (a split advisor) 15 minutes, Python only, run; part B (<code>-target</code> with local files) 15 minutes, free</dd>
+      <dt>Provider</dt><dd>any; AWS in the examples</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+  <p class="label">At Stagedoor</p>
+  <p>On Tuesday 9 November 2027 Tiago opens a pull request that changes one alarm threshold for the events service. The plan job takes eleven minutes. It's slow because the production <code>services</code> directory is now one state of two hundred and fifty resources, with ten services, Spain's four more and everything they share, and every plan refreshes every one of them. Two other pull requests are waiting behind his lock.</p>
+  <p>At 15:20 a service in that same state gets stuck draining after a failed deploy, and nothing in the directory can be applied: every plan waits on it. Sasha needs a one-line fix to checkout's task count, unrelated to the stuck service. This is the moment people reach for <code>-target</code>. Rafaela lets Tiago use it, once, with conditions, and then spends the week making sure the state never gets that big again.</p>
+</aside>
+
+<!-- ======================================================== 24.1 -->
+<h2 class="sec" id="s24-1"><span class="n">24.1</span>Blast radius</h2>
+
+<p class="lead">The <span class="term">blast radius</span> of a change or a credential is the most that can be damaged if it goes wrong. For Terraform it's set by four things, and you control all of them.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 24.1 · What sets the blast radius</caption>
+    <thead><tr><th>Factor</th><th>Worst case if you ignore it</th><th>Where it's handled</th></tr></thead>
+    <tbody>
+      <tr><td><strong>The state's size</strong></td><td>one mistaken apply can touch every resource in it; one lock blocks them all</td><td>this chapter</td></tr>
+      <tr><td><strong>The credentials</strong></td><td>a pipeline that can change anything, in any account</td><td>narrow roles per layer (<a href="#ch18">Chapter 18</a>)</td></tr>
+      <tr><td><strong>The protections</strong></td><td>a replace takes data with it</td><td><a href="#ch19">Chapter 19</a></td></tr>
+      <tr><td><strong>The rollout order</strong></td><td>a change reaches production, and every country, at once</td><td>staging first, one environment at a time (<a href="#ch12">Chapters 12</a>, <a href="#ch22">22</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>None of these is about being careful. Each is about arranging things so that the worst mistake you could make is small, because over enough changes you will make one.</p>
+
+<!-- ======================================================== 24.2 -->
+<h2 class="sec" id="s24-2"><span class="n">24.2</span>When a state is too big</h2>
+
+<p>There's no fixed number, because it depends on the provider's API speed, the resources' types and your tolerance. But the symptoms are the same everywhere:</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 24.2 · Symptoms of an oversized state</caption>
+    <thead><tr><th>Symptom</th><th>Why</th></tr></thead>
+    <tbody>
+      <tr><td>Plans take many minutes</td><td>every plan refreshes every resource with API calls; time grows with the count, and rate limits slow it further</td></tr>
+      <tr><td>People wait for each other's locks</td><td>one state, one lock: unrelated changes queue</td></tr>
+      <tr><td>A pull request's plan is long and unrelated lines appear</td><td>drift or provider noise in resources the author never touched</td></tr>
+      <tr><td>One broken resource blocks all changes</td><td>a failing refresh or a stuck object fails the whole plan (the 9 November afternoon)</td></tr>
+      <tr><td>Nobody can say who owns a change</td><td>teams share a directory, so <code>CODEOWNERS</code> can't separate them</td></tr>
+      <tr><td>Fear of refactoring</td><td>a mistake could reach everything</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Any two of these is reason enough to split. The usual split follows the layers of Chapter <a href="#ch13">13</a>, on three questions:</p>
+
+<ol class="steps">
+  <li><strong>Change rate.</strong> Things that change daily (services) shouldn't share a state with things that change twice a year (network, identity).</li>
+  <li><strong>Ownership.</strong> Things owned by different teams belong in different states, so that each team's pipeline, permissions and reviewers match their own resources (Chapter <a href="#ch18">18</a>).</li>
+  <li><strong>Risk.</strong> Things that can't be recreated (databases, keys, zones: Chapter <a href="#ch19">19</a>) deserve a state of their own, with tighter approval, away from the churn.</li>
+</ol>
+
+<figure class="wide" id="fig24-1">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 760 290" role="img" aria-labelledby="fig24-1-t fig24-1-d">
+      <title id="fig24-1-t">One big state, then split by change rate, owner and risk</title>
+      <desc id="fig24-1-d">Left: a single large box labelled production, 250 resources, one lock, eleven-minute plans, containing network, identity, data and ten services. An arrow labelled split points right to a set of smaller boxes: network (about 40 resources, changes rarely), identity (about 15), data (about 10, protected), and one box per team's services (checkout, fans, venues, door, each about 40 to 60). Each smaller box has its own lock and its own pipeline role. Arrows from the lower layers to the services show values being published and read.</desc>
+      <defs><marker id="c24ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowhead" d="M0 0 L10 5 L0 10 z"/></marker></defs>
+      <rect class="priv" x="10" y="30" width="190" height="200" rx="6"/><text class="t-label" x="24" y="56">production</text><text class="t-small" x="24" y="80">one state, one lock</text><text class="t-small" x="24" y="98">250 resources</text><text class="t-small" x="24" y="116">11-minute plans</text><text class="t-small" x="24" y="144">network · identity · data</text><text class="t-small" x="24" y="162">ten services · Spain's four</text><text class="t-small t-warn" x="24" y="196">one mistake reaches</text><text class="t-small t-warn" x="24" y="212">everything</text>
+      <path class="wire-accent" d="M200 130 H260" marker-end="url(#c24ah)"/><text class="t-small t-accent" x="212" y="122">split</text>
+      <rect class="node" x="270" y="20" width="140" height="48" rx="5"/><text class="t-label" x="282" y="42">network/</text><text class="t-small" x="282" y="58">~40 · changes rarely</text>
+      <rect class="node" x="270" y="76" width="140" height="48" rx="5"/><text class="t-label" x="282" y="98">identity/</text><text class="t-small" x="282" y="114">~15 · second reviewer</text>
+      <rect class="node" x="270" y="132" width="140" height="48" rx="5"/><text class="t-label" x="282" y="154">data/</text><text class="t-small" x="282" y="170">~10 · protected</text>
+      <rect class="pub" x="440" y="20" width="150" height="48" rx="5"/><text class="t-label" x="452" y="42">services/checkout</text><text class="t-small" x="452" y="58">~50 · Sasha's team</text>
+      <rect class="pub" x="440" y="76" width="150" height="48" rx="5"/><text class="t-label" x="452" y="98">services/fans</text><text class="t-small" x="452" y="114">~60 · Diogo's team</text>
+      <rect class="pub" x="440" y="132" width="150" height="48" rx="5"/><text class="t-label" x="452" y="154">services/venues</text><text class="t-small" x="452" y="170">~40 · Inês's team</text>
+      <rect class="pub" x="440" y="188" width="150" height="48" rx="5"/><text class="t-label" x="452" y="210">services/door</text><text class="t-small" x="452" y="226">~40 · Javier's team</text>
+      <rect class="pub" x="610" y="20" width="140" height="48" rx="5"/><text class="t-label" x="622" y="42">countries/es</text><text class="t-small" x="622" y="58">~49 · one module call</text>
+      <path class="wire" d="M410 44 H438" marker-end="url(#c24ah)"/><path class="wire" d="M410 100 H438" marker-end="url(#c24ah)"/><path class="wire" d="M410 156 H438" marker-end="url(#c24ah)"/>
+      <text class="t-small" x="270" y="262">Each box: its own state, lock, role and reviewers.</text>
+      <text class="t-small t-accent" x="270" y="282">A stuck or mistaken apply now affects one box, not the company.</text>
+    </svg>
+  </div>
+  <figcaption><b>Figure 24.1</b> The same resources, in states sized by change rate, owner and risk.</figcaption>
+</figure>
+
+<p>The mechanics of the move are Chapter <a href="#ch8">8</a>'s: for each group, write the new configuration with <code>import</code> blocks, apply it, then replace the old resource blocks with <code>removed</code> blocks (with <code>destroy = false</code>) and apply that, in a short freeze, finishing with a clean plan on both sides. Do one group at a time, slowest-changing and lowest-risk first, so you've practised before you move the database.</p>
+
+<!-- ======================================================== 24.3 -->
+<h2 class="sec" id="s24-3"><span class="n">24.3</span>Sharing values between states</h2>
+
+<p>Split states still need each other: services need the network's subnet IDs, and the data layer needs the identity layer's roles. There are three ways to pass values, with different costs.</p>
+
+<div class="table-wrap">
+  <table>
+    <caption>Table 24.3 · Ways to read another layer's values</caption>
+    <thead><tr><th>Way</th><th>How</th><th>Good</th><th>Costly</th></tr></thead>
+    <tbody>
+      <tr><td><code>terraform_remote_state</code></td><td>read another state's outputs directly</td><td>simple; typed outputs; no extra resources</td><td>the reader needs <em>read access to the whole other state</em>, secrets included (<a href="#ch5">Chapter 5</a>); couples the reader to the writer's output names and backend</td></tr>
+      <tr><td><strong>Data sources</strong> (look it up by tag or name)</td><td><code>data "aws_subnets"</code> with a tag filter</td><td>no coupling to another state; reads reality</td><td>needs a naming and tagging discipline; slower; the object must already exist</td></tr>
+      <tr><td><strong>A published contract</strong> (a parameter store)</td><td>the lower layer writes <code>/stagedoor/prod/network/app_subnet_ids</code>; readers read the parameter</td><td>an explicit interface; readers need only the parameter, not the state; works across tools</td><td>one more resource per value; the writer must remember to publish</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Within one team, <code>terraform_remote_state</code> is often fine. <strong>Across teams, publish a contract.</strong> The network layer writes the values other layers need, and nothing else:</p>
+
+<pre><code># in network/ (the writer)
+resource "aws_ssm_parameter" "app_subnet_ids" {
+  name  = "/stagedoor/${var.environment}/network/app_subnet_ids"
+  type  = "String"
+  value = join(",", [for s in aws_subnet.app : s.id])
+}
+
+# in services/checkout/ (a reader)
+data "aws_ssm_parameter" "app_subnet_ids" {
+  name = "/stagedoor/${var.environment}/network/app_subnet_ids"
+}
+
+locals {
+  app_subnet_ids = split(",", data.aws_ssm_parameter.app_subnet_ids.insecure_value)
+}</code></pre>
+
+<p>The reader's role needs <code>ssm:GetParameter</code> on that path and no access to the network layer's state. The parameters are the layer's <em>public interface</em>: renaming one is a breaking change (<a href="#ch10">Chapter 10</a>'s rules apply), so they get versioned names or a changelog like a module's inputs. Use <code>insecure_value</code> only for values that aren't secret; the plain <code>value</code> attribute of the data source is marked sensitive.</p>
+
+<div class="box box-key">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h7M12.5 8v3M15 8v2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Key idea</p>
+  <p class="big">Split states along change, owner and risk, and let them talk through a small published interface, not by reading each other's files.</p>
+</div>
+
+<!-- ======================================================== 24.4 -->
+<h2 class="sec" id="s24-4"><span class="n">24.4</span><code>-target</code>, <code>-replace</code> and <code>-refresh=false</code></h2>
+
+<p>Three flags change <em>what</em> Terraform does in a run. Each has a legitimate use, and each is the source of a class of incident.</p>
+
+<p><strong><code>-target=ADDRESS</code></strong> plans and applies only the named resource and what it depends on, ignoring the rest of the configuration. Terraform says so every time: <em>“Warning: Resource targeting is in effect… This is a risky operation.”</em> The risk is real. The apply changes the state and the world but not the rest of the code's intentions, so the next full plan shows everything you skipped, and a change that depended on something you targeted but didn't plan can be applied half-way. Acceptable uses are narrow:</p>
+
+<ul>
+  <li><strong>An emergency</strong> where one broken resource blocks unrelated, urgent work (the 9 November afternoon), with the full plan run immediately after.</li>
+  <li><strong>Recovering from a partial failure</strong>, to finish creating something an interrupted apply left half-made.</li>
+  <li><strong>Bootstrapping a <code>for_each</code></strong> whose keys come from a resource that doesn't exist yet (<a href="#ch3">Chapter 3</a>'s “keys cannot be determined”): target the dependency first, then apply normally. Better to restructure the keys, but it unblocks.</li>
+</ul>
+
+<p>It is <strong>never</strong> a way to make a slow plan faster in routine work (split the state), never in an automated pipeline (a pipeline that targets has lost the guarantee that its plan is the whole truth), and never without saying so in the team channel and following with a full plan.</p>
+
+<p><strong><code>-replace=ADDRESS</code></strong> (which replaced the old <code>terraform taint</code>) forces one resource to be destroyed and recreated in this plan: for a corrupted instance, a stuck load balancer, a secret you want regenerated. It shows up in the plan, is reviewed like any plan, and works with a saved plan. It is safe where the resource can be replaced and dangerous where it can't (Chapter <a href="#ch19">19</a>).</p>
+
+<p><strong><code>-refresh=false</code></strong> skips reading the real objects. It makes a plan much faster and makes it <em>blind</em>: it compares the code with the state as last recorded, not with reality, so drift (<a href="#ch21">Chapter 21</a>) is invisible and a plan can be wrong. It's a developer's tool for a quick edit-and-check loop in a sandbox, and has no place in a pipeline that plans production. If refresh is the slow part, the answer is smaller states.</p>
+
+<aside class="side"><b>OpenTofu</b>OpenTofu adds an <code>-exclude</code> flag, the opposite of <code>-target</code>: plan everything except the named resources. It has the same risks for the same reasons.</aside>
+
+<!-- ======================================================== 24.5 -->
+<h2 class="sec" id="s24-5"><span class="n">24.5</span>Making plans faster, honestly</h2>
+
+<ol class="steps">
+  <li><strong>Measure first.</strong> Time <code>terraform plan</code> and <code>terraform plan -refresh=false</code> in a sandbox copy. The difference is how much of the time is reading the real world (usually most of it); the rest is graph building and your configuration's own computation.</li>
+  <li><strong>Split the state</strong> (section 24.2). Time is roughly proportional to the number of resources refreshed, so halving the state roughly halves the wait and removes the lock contention.</li>
+  <li><strong>Trim what you refresh unnecessarily.</strong> Data sources that read large listings, or one per item in a loop, are a common hidden cost.</li>
+  <li><strong>Check provider rate limits.</strong> Throttling errors (a flurry of retries in the log) mean you are limited by the API, not by Terraform; raising <code>-parallelism</code> then makes it worse. The AWS provider has <code>max_retries</code> for the case where retries are the bottleneck.</li>
+  <li><strong>Raise <code>-parallelism</code> carefully</strong> (default 10) only when you are not rate-limited and have many independent resources. It speeds applies of wide, shallow graphs, not deep chains.</li>
+  <li><strong>Cache providers</strong> (<code>TF_PLUGIN_CACHE_DIR</code>, <a href="#appC">Appendix C</a>) so CI doesn't download hundreds of megabytes at the start of every job.</li>
+</ol>
+
+<!-- ======================================================== 24.6 -->
+<h2 class="sec" id="s24-6"><span class="n">24.6</span>A checklist for the change you can't afford to get wrong</h2>
+
+<p>Most changes are routine and deserve the routine process. Some (a network change, a provider major, an IAM change, anything touching a protected resource) deserve a few extra minutes written down. The checklist Stagedoor keeps in the pull-request template:</p>
+
+<ol class="steps">
+  <li><strong>Scope.</strong> Which state and which environment? Staging has already had this change for at least a day?</li>
+  <li><strong>Plan read.</strong> Every <code>-</code> and <code>-/+</code> explained in the description; summary line pasted; no unexplained changes (<a href="#ch2">Chapter 2</a>).</li>
+  <li><strong>Protected resources untouched.</strong> The policy and the summariser pass without an exception, or the exception is approved and has an expiry (Chapters <a href="#ch14">14</a>, <a href="#ch16">16</a>).</li>
+  <li><strong>What depends on it?</strong> Services, partners' allow-lists, DNS, other layers (<a href="#ch17">Chapter 17</a>); who has been told?</li>
+  <li><strong>Way back.</strong> Revert in Git, a snapshot, a backout plan: written down before the apply.</li>
+  <li><strong>Timing.</strong> Not during an on-sale, and not on a Friday evening; the freeze calendar checked.</li>
+  <li><strong>Approvals.</strong> The owners of the layer and, for production, Platform.</li>
+  <li><strong>After.</strong> A confirming plan with no changes, the alarms quiet for an agreed period, a note in the channel.</li>
+</ol>
+
+<!-- ======================================================== 24.7 -->
+<h2 class="sec" id="s24-7"><span class="n">24.7</span>Lab: where would you split?</h2>
+
+<div class="box box-lab">
+  <p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 24 · A split advisor, and <code>-target</code> done carefully</p>
+  <p><strong>You'll</strong> (A) save a script that reads <code>terraform state list</code> output and suggests how to split a state, run it on a sample list of 88 resources, and (B) practise <code>-target</code> and <code>-replace</code> on local files. <strong>You need</strong> Python 3 for part A; Terraform 1.10+ with the <code>local</code> provider for part B. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the last step.</p>
+  <p><strong>Part A was run; part B was not.</strong> The script was run on a hand-made list of addresses in the form <code>terraform state list</code> prints. Part B is written, not yet run, and its outputs are marked <em>Expected output</em>.</p>
+</div>
+
+<h3>Part A · The split advisor</h3>
+
+<ol class="steps">
+  <li><strong>The script.</strong> In a new directory <code>lab24</code> save <code>split-advisor.py</code>:
+<p class="code-title"><span>split-advisor.py</span><span>Python 3</span></p>
+<pre><code>#!/usr/bin/env python3
+"""split-advisor.py: summarises `terraform state list` output by module and by kind, and says where to split.
+Usage: terraform state list | python3 split-advisor.py [--max N]     (N: resources one state should hold; default 100)"""
+import re
+import sys
+from collections import Counter
+
+limit = int(sys.argv[sys.argv.index("--max") + 1]) if "--max" in sys.argv else 100
+addresses = [l.strip() for l in sys.stdin if l.strip() and not l.startswith("data.")]
+
+KINDS = {"network": r"aws_(vpc|subnet|route|nat|internet|eip|vpc_endpoint|security_group)",
+         "identity": r"aws_iam_|aws_ssoadmin_|aws_organizations_",
+         "data": r"aws_(db_|rds_|dynamodb|s3_bucket|kms_)",
+         "compute": r"aws_(ecs_|lb|alb|cloudwatch_|appautoscaling)"}
+
+def kind(address):
+    kind_type = re.sub(r"^(module\.[^.]+(\[[^\]]*\])?\.)*", "", address).split(".")[0]
+    return next((k for k, pat in KINDS.items() if re.match(pat, kind_type)), "other")
+
+by_module = Counter(a.split(".")[1] if a.startswith("module.") else "(root)" for a in addresses)
+by_kind = Counter(kind(a) for a in addresses)
+
+print(f"{len(addresses)} resources in this state (limit {limit})\n")
+print("by module:")
+for name, n in by_module.most_common():
+    print(f"  {n:&gt;4}  {name}")
+print("\nby kind:")
+for name, n in by_kind.most_common():
+    print(f"  {n:&gt;4}  {name}")
+
+print()
+if len(addresses) &lt;= limit:
+    print("OK: small enough to keep as one state")
+else:
+    print(f"SPLIT: {len(addresses) - limit} over the limit. Suggested states, slowest-changing first:")
+    for k in ("network", "identity", "data", "compute", "other"):
+        if by_kind[k]:
+            print(f"  {k + '/':&lt;10} {by_kind[k]:&gt;4} resources")</code></pre></li>
+  <li><strong>A state list.</strong> Save this script as <code>make-state-list.py</code> and run it. It writes <code>state-list.txt</code>, 89 lines (88 resources and one data source, which the advisor ignores) in the form <code>terraform state list</code> prints for a state like Stagedoor's production (a network module, a data module, an identity module and ten services). With a real project, produce the file with <code>terraform state list &gt; state-list.txt</code> instead:
+<p class="code-title"><span>make-state-list.py</span><span>Python 3</span></p>
+<pre><code>#!/usr/bin/env python3
+"""make-state-list.py: writes state-list.txt, a sample of what `terraform state list` prints for Stagedoor's production state."""
+lines = ["module.network.aws_vpc.this", "module.network.aws_internet_gateway.this"]
+for z in "abc":
+    zone = f"eu-west-1{z}"
+    lines += [f'module.network.aws_subnet.app["{zone}"]', f'module.network.aws_subnet.public["{zone}"]',
+              f'module.network.aws_subnet.data["{zone}"]', f'module.network.aws_route_table.app["{zone}"]',
+              f'module.network.aws_nat_gateway.this["{zone}"]', f'module.network.aws_eip.nat["{zone}"]']
+lines += ["module.data.aws_db_instance.tickets", "module.data.aws_db_subnet_group.tickets",
+          "module.data.aws_kms_key.db", "module.data.aws_s3_bucket.uploads"]
+lines += ["module.identity.aws_iam_role.terraform_plan", "module.identity.aws_iam_role.terraform_apply",
+          "module.identity.aws_iam_openid_connect_provider.github"]
+for service in ["posters", "events", "checkout", "payouts", "reports", "scan", "accounts", "notifications", "search", "waiting-room"]:
+    m = service.replace("-", "_")
+    lines += [f"module.{m}.{t}" for t in ("aws_ecs_service.this", "aws_ecs_task_definition.this", "aws_cloudwatch_log_group.this",
+                                          "aws_iam_role.task", "aws_cloudwatch_metric_alarm.cpu", "aws_security_group.this")]
+lines += ["data.aws_region.current", "aws_s3_bucket.legacy_uploads"]
+open("state-list.txt", "w").write("\n".join(lines) + "\n")
+print(f"wrote state-list.txt with {len(lines)} lines")</code></pre></li>
+  <li><strong>Run it with a limit of 80, and with the default of 100.</strong>
+<pre><code>python3 make-state-list.py
+python3 split-advisor.py --max 80 &lt; state-list.txt
+python3 split-advisor.py &lt; state-list.txt | tail -2</code></pre>
+<p class="code-title"><span>Output</span><span>from a recorded run</span></p>
+<pre><code>$ python3 make-state-list.py
+wrote state-list.txt with 89 lines
+
+$ python3 split-advisor.py --max 80 &lt; state-list.txt
+88 resources in this state (limit 80)
+
+by module:
+    20  network
+     6  posters
+     6  events
+     6  checkout
+     6  payouts
+     6  reports
+     6  scan
+     6  accounts
+     6  notifications
+     6  search
+     6  waiting_room
+     4  data
+     3  identity
+     1  (root)
+
+by kind:
+    40  compute
+    30  network
+    13  identity
+     5  data
+
+SPLIT: 8 over the limit. Suggested states, slowest-changing first:
+  network/     30 resources
+  identity/    13 resources
+  data/         5 resources
+  compute/     40 resources
+
+$ python3 split-advisor.py &lt; state-list.txt | tail -2
+
+OK: small enough to keep as one state</code></pre>
+  Read the two views. By <em>module</em> the state is mostly services (ten modules of six resources each); by <em>kind</em> it's compute, network and identity: the same resources grouped two ways, which is why “split by kind” and “split by team” are separate decisions. The advice lists the slowest-changing group first.</li>
+  <li><strong>Teach it your teams.</strong> Add a mapping from service module names to teams (<code>checkout → checkout</code>, <code>posters → venues</code>…) and print the split <em>by owner</em> as well, to compare with the kind-based suggestion.</li>
+  <li><strong>Add change rate.</strong> Feed it the number of pull requests per directory over the last quarter (from <code>git log --since="3 months ago" --oneline -- environments/prod/ | wc -l</code> for each) and flag a group that changes weekly but shares a state with one that changes yearly.</li>
+</ol>
+
+<h3>Part B · <code>-target</code> and <code>-replace</code>, carefully</h3>
+
+<ol class="steps" start="5">
+  <li><strong>Two unrelated things.</strong> In a new directory <code>real</code> with the <code>versions.tf</code> of Chapter 2:
+<pre><code>resource "local_file" "stuck"  { filename = "${path.module}/out/stuck.txt"  content = "v1\n" }
+resource "local_file" "urgent" { filename = "${path.module}/out/urgent.txt" content = "v1\n" }</code></pre>
+<pre><code>terraform init &amp;&amp; terraform apply -auto-approve</code></pre></li>
+  <li><strong>The emergency.</strong> Pretend <code>stuck</code> is broken and <code>urgent</code> must change now. Change <em>both</em> contents to <code>v2</code>, then apply only the urgent one:
+<pre><code>terraform apply -target=local_file.urgent
+terraform plan</code></pre>
+<p class="code-title"><span>Expected output (abridged)</span><span>not from a recorded run</span></p>
+<pre><code>Warning: Resource targeting is in effect
+…
+Apply complete! Resources: 1 added, 0 changed, 1 destroyed.
+
+  # local_file.stuck must be replaced
+  …
+Plan: 1 to add, 0 to change, 1 to destroy.</code></pre>
+  The warning is Terraform telling you it's an exception. The follow-up plan is the discipline: it shows what you skipped, so you can't forget it. Say aloud what you'd now write in the channel.</li>
+  <li><strong>Force one replacement.</strong> Run <code>terraform apply -replace=local_file.stuck</code> (with the plan shown first) and see it as an ordinary reviewed plan with one resource marked as replaced. Run <code>terraform plan</code> afterwards: no changes.</li>
+  <li><strong>Blind plans.</strong> Change <code>out/urgent.txt</code> by hand and run <code>terraform plan -refresh=false</code>: it says <code>No changes</code>, because it never looked. Run <code>terraform plan</code> and see the drift. Say why you wouldn't use the first form to plan production.</li>
+  <li><strong>Clean up.</strong> <code>terraform destroy -auto-approve</code>; <code>cd ../.. &amp;&amp; rm -rf lab24</code>.</li>
+</ol>
+
+<p><strong>Stretch goals.</strong> (1) Write the Conftest rule that fails a pipeline whose plan was made with <code>-target</code> (the plan JSON records this, in the top-level <code>applyable</code> and <code>errored</code> fields and, in recent versions, a note that the plan is incomplete; check your version's output). (2) Write the parameter-store contract for the network layer's public values and a table of who reads which. (3) Do a dry run of the checklist on a past change of your own.</p>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+  <p class="label">At Stagedoor: once, with conditions</p>
+  <p>Rafaela lets Tiago run <code>terraform apply -target=module.checkout.aws_ecs_service.this</code> on the condition that he posts in the channel first, pastes the warning, and runs the full plan the moment it finishes. Sasha's fix goes in, and the plan afterwards shows exactly one thing waiting: the stuck service, which they then repair by <code>-replace</code> after a drain, with the plan reviewed. It takes forty minutes. Total damage: none.</p>
+  <p>The week after, they split production's one state of 250 resources into five, in the order of Figure 24.1: network, identity and data first (low change, high risk), then one state per team's services, with the Spain environment in its own. Each move is a ten-minute freeze using import-first, remove-second; each team's plan drops from eleven minutes to under two. The shared values go through parameters with a short README per layer. The checklist from section 24.6 joins the pull-request template, and <code>-target</code> joins the list of things that need a message in the channel.</p>
+</aside>
+
+<!-- ======================================================== troubleshooting -->
+<h2 class="sec" id="s24-8"><span class="n">24.8</span>When it goes wrong</h2>
+<div class="table-wrap">
+  <table>
+    <caption>Table 24.4 · Blast radius and speed problems</caption>
+    <thead><tr><th>Symptom</th><th>First check</th><th>Likely cause</th></tr></thead>
+    <tbody>
+      <tr><td>A plan takes ten minutes</td><td><code>plan -refresh=false</code> time, and the resource count</td><td>too many resources in one state; split</td></tr>
+      <tr><td>After a <code>-target</code> apply the next plan is full of changes</td><td>what you skipped</td><td>expected: run the full plan and finish the rest properly</td></tr>
+      <tr><td>A plan after a split wants to create what moved</td><td>whether both the import and the removed block were applied</td><td>the new state doesn't own the objects yet (import not applied) or the old still does</td></tr>
+      <tr><td>A reader can't find another layer's value</td><td>the parameter's path and the role's permission</td><td>the writer hasn't applied, or the reader's role lacks <code>ssm:GetParameter</code> on the path</td></tr>
+      <tr><td>Throttling errors in a big apply</td><td>the retry messages in the log</td><td>provider API rate limits; lower <code>-parallelism</code> or split</td></tr>
+      <tr><td>Two layers each wait for the other</td><td>the direction of the published values</td><td>a cycle between layers; move the shared piece to the lower layer (<a href="#ch13">Chapter 13</a>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ======================================================== summary -->
+<section class="summary" aria-labelledby="sum24">
+  <h2 class="sec" id="sum24"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li><strong>Blast radius</strong> is the most that can be damaged by one mistake or credential. It's set by state size, credentials, protections and rollout order, and all four are yours to control.</li>
+    <li>A state is too big when <strong>plans are slow, locks queue, one broken resource blocks all, or ownership is unclear</strong>. Split by <strong>change rate, owner and risk</strong>, using import first and <code>removed</code> second.</li>
+    <li>Share values through a <strong>published contract</strong> (parameters) across teams; <code>terraform_remote_state</code> gives read access to a whole state and fits only within one team.</li>
+    <li><strong><code>-target</code></strong> is for emergencies, partial failures and bootstrapping keys, always followed by a full plan and a message to the team, never in a pipeline. <strong><code>-replace</code></strong> forces one reviewed replacement. <strong><code>-refresh=false</code></strong> makes plans blind: for sandboxes only.</li>
+    <li><strong>Measure before optimising</strong>; the real cure for slow plans is smaller states.</li>
+    <li>For risky changes use a <strong>written checklist</strong>: scope, plan read, protections, dependants, way back, timing, approvals, confirmation.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Blast radius</dt><dd>The maximum damage a single mistaken change or compromised credential can cause.</dd>
+    <dt>State split</dt><dd>Moving resources from one state into several, grouped by change rate, ownership and risk.</dd>
+    <dt>Published contract</dt><dd>The small set of values (for example, parameters) that a layer deliberately offers to others, treated like an interface.</dd>
+    <dt>terraform_remote_state</dt><dd>A data source that reads another state's outputs, which requires read access to that state.</dd>
+    <dt>-target</dt><dd>A flag that limits a plan or apply to the named resources and their dependencies, ignoring the rest of the configuration.</dd>
+    <dt>-replace</dt><dd>A flag that forces a named resource to be destroyed and recreated in the plan.</dd>
+    <dt>-refresh=false</dt><dd>A flag that skips reading real objects, making a plan faster but blind to drift.</dd>
+    <dt>Freeze</dt><dd>A short period when nobody applies to the affected states, used while a state is split.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Name the four things that set Terraform's blast radius. <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>The state's size, the credentials the pipeline holds, the protections on important resources, and the order in which changes are rolled out (staging first, one environment at a time).</p></details>
+    </li>
+    <li>
+      <p>Why does a plan's time grow with the size of the state, and why does splitting help more than tuning? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Each plan refreshes every resource in the state with API calls, so time grows with the count (and with rate limits). Splitting reduces the resources each plan refreshes, and also removes lock contention and shrinks the blast radius, while tuning only shaves constant factors.</p></details>
+    </li>
+    <li>
+      <p>Give two acceptable uses of <code>-target</code> and one unacceptable one. <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Acceptable: an emergency where one broken resource blocks urgent unrelated work (followed by a full plan), and bootstrapping a <code>for_each</code> whose keys depend on a resource that doesn't exist yet. Unacceptable: using it routinely to make plans faster, or in an automated pipeline.</p></details>
+    </li>
+    <li>
+      <p>A <code>-refresh=false</code> plan shows no changes but a console edit was made yesterday. Explain. <span class="lvl">debug</span></p>
+      <details><summary>Show answer</summary><p>The flag skips reading real objects, so Terraform compared the code with its stored state, which doesn't know about the edit. The plan is blind to drift. A normal plan refreshes and shows it.</p></details>
+    </li>
+    <li>
+      <p>Compare <code>terraform_remote_state</code> with a parameter-store contract for sharing the network layer's values with four teams. <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p><code>terraform_remote_state</code> is simple but requires every reader to have read access to the network state (and so its secrets) and couples them to its output names. A parameter contract needs one resource per value and discipline to publish, but readers need only <code>GetParameter</code> on a path, the interface is explicit and versionable, and it works across tools. For four teams, publish a contract.</p></details>
+    </li>
+    <li>
+      <p>Design how to split a 300-resource production state with one team-owned service group, shared network and identity, and a database. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>Separate states for network, identity, data (protected, tighter approval) and one per team's services; move the slowest-changing, lowest-risk group first (network), using import blocks in the new state then <code>removed</code> blocks in the old, in a short freeze, with clean plans both sides; publish values through parameters; give each state its own role and <code>CODEOWNERS</code> entry; test the process in staging first; update the pipelines and the drift checks per state.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>HashiCorp documentation: <a href="https://developer.hashicorp.com/terraform/cli/commands/plan#resource-targeting">resource targeting</a>, <a href="https://developer.hashicorp.com/terraform/cli/commands/plan#replace-address">the replace option</a> and <a href="https://developer.hashicorp.com/terraform/language/state/remote-state-data">terraform_remote_state</a>.</li>
+    <li>On this shelf: the Cloud &amp; DevOps notebook (blast radius, cell-based architecture) and Handbook 6, Chapter 20 (splitting a database).</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Contents</span><a href="index.html">Terraform for Teams</a></div>
+  <div><span>Next</span><a href="#ch25">25 · Capstone: Stagedoor's infrastructure end to end</a></div>
+</nav>

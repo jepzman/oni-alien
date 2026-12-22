@@ -1,0 +1,418 @@
+<!-- Handbook 7 · Running PostgreSQL in Production · Chapter 16. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Survival</p>
+  <p class="chno">16</p>
+  <h1>Security</h1>
+  <p class="promise">Most database breaches are not clever. A password is in a repository, the database listens on the internet, the application connects as a superuser, or a query is built by gluing strings together. This chapter covers the controls that stop those: roles and least privilege, authentication, encryption in transit and at rest, injection, row-level security and auditing. Two labs show the difference between a role that can do everything and one that can do only its job, and what an injection looks like against both a careless and a careful query.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Design roles so each service has only the privileges it needs, including column-level grants.</li><li>Read a <code>pg_hba.conf</code> line and spot the dangerous ones.</li><li>Explain how passwords are stored and why <code>scram-sha-256</code> is the choice.</li><li>Show an injection and the parameterised query that prevents it.</li><li>Use row-level security for tenant isolation, and know when it does not apply.</li><li>List what to encrypt, audit and monitor, and what a managed provider does for you.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch3">Chapter 3</a> (constraints), <a href="#ch11">Chapter 11</a> (poolers and session state) and <a href="#ch13">Chapter 13</a> (backups).</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>35 minutes, run for real on PostgreSQL 16.15</dd>
+      <dt>Provider</dt><dd>IAM authentication, network and encryption options in Section 16.8</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Wednesday 15 September 2027. A security researcher emails Stagedoor, politely: a staging environment's connection string, with a password, is visible in a public code sample, and it points to a host that is reachable from the internet. The staging database has a copy of last month's production data, <em>including fans' email addresses</em>. Nothing was taken, as far as the logs show. Sasha does not sleep much that night. The checklist she writes the next morning is this chapter.</p>
+</aside>
+
+<h2 class="sec" id="s16-1"><span class="n">16.1</span>Layers, not a wall</h2>
+<p class="lead">Treat database security as several independent layers, each of which should still hold if another fails.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 16.1 · The layers</caption>
+<thead><tr><th>Layer</th><th>Question it answers</th><th>Where in this chapter</th></tr></thead>
+<tbody>
+<tr><td>Network</td><td>Who can reach the server at all?</td><td>16.3</td></tr>
+<tr><td>Authentication</td><td>Who are you, and how do you prove it?</td><td>16.3</td></tr>
+<tr><td>Authorisation</td><td>What may you do?</td><td>16.2, 16.6</td></tr>
+<tr><td>Application</td><td>Can untrusted input change what a query means?</td><td>16.5</td></tr>
+<tr><td>Encryption</td><td>Can someone who sees the wire or the disk read the data?</td><td>16.4</td></tr>
+<tr><td>Audit and monitoring</td><td>Would we know, and could we reconstruct what happened?</td><td>16.7</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s16-2"><span class="n">16.2</span>Roles and least privilege</h2>
+<p>In PostgreSQL users and groups are both <strong>roles</strong>. A role can own objects, hold privileges, and be a member of other roles. The principle is <strong>least privilege</strong>: each service gets the smallest set that lets it work, so a stolen credential does limited damage.</p>
+<ul>
+<li><strong>Never connect an application as a superuser or as the table owner.</strong> A superuser bypasses every check, including row-level security, and can read files and run programs on the server in some configurations. The owner can drop and alter tables. A web application needs <code>SELECT</code>, <code>INSERT</code>, <code>UPDATE</code> and sometimes <code>DELETE</code> on specific tables, and nothing else.</li>
+<li><strong>Separate roles by job:</strong> one owner role (runs migrations, nobody logs in as it), an application role, a read-only reporting role, a backup role, and a role for each human who needs access.</li>
+<li><strong>Grant on schemas and tables, not on everything.</strong> Since PostgreSQL 15 the <code>public</code> schema no longer lets every role create objects in it, which closes an old hole. The lab confirms this on 16.</li>
+<li><strong>Column-level grants</strong> expose some columns and hide others, which is how a reporting role can see fans without seeing their email addresses.</li>
+</ul>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 16a · An application role and a read-only role</p>
+<p><strong>You'll</strong> create two roles, check what they can do before any grant, check how a password is stored, grant least privilege (including a column-level grant), and then try to exceed it as each role. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> <code>lab/ch16_cleanup.sql</code> revokes and drops everything.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. The four <code>ERROR</code> lines in the output are the point of the lab: they are the system refusing.</p>
+</div>
+<pre><code>\pset pager off
+-- 1. out of the box, every role can create objects in public? (PostgreSQL 15+: no)
+CREATE ROLE stagedoor_app LOGIN PASSWORD 'lab-only-secret';
+CREATE ROLE stagedoor_readonly LOGIN;
+SELECT has_schema_privilege('stagedoor_app','public','CREATE') AS can_create_in_public,
+       has_table_privilege('stagedoor_app','fans','SELECT')    AS can_read_fans_yet;
+
+-- 2. how the password is stored
+SELECT left(rolpassword, 14) AS stored_as, rolpassword = 'lab-only-secret' AS plaintext
+FROM pg_authid WHERE rolname = 'stagedoor_app';
+
+-- 3. grant only what each role needs
+GRANT USAGE ON SCHEMA public TO stagedoor_app, stagedoor_readonly;
+GRANT SELECT, INSERT, UPDATE ON orders, tickets TO stagedoor_app;
+GRANT SELECT ON fans, events, venues, seats TO stagedoor_app;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO stagedoor_readonly;
+-- fans.email is personal data: the read-only role gets every column except email
+REVOKE SELECT ON fans FROM stagedoor_readonly;
+GRANT SELECT (id, name, created_at) ON fans TO stagedoor_readonly;
+
+\echo == as stagedoor_app
+SET ROLE stagedoor_app;
+SELECT count(*) AS orders_visible FROM orders;
+DELETE FROM orders WHERE id = 1;
+DROP TABLE orders;
+RESET ROLE;
+\echo == as stagedoor_readonly
+SET ROLE stagedoor_readonly;
+SELECT id, name FROM fans LIMIT 1;
+SELECT email FROM fans LIMIT 1;
+UPDATE orders SET status = 'x' WHERE id = 1;
+RESET ROLE;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>Pager usage is off.
+CREATE ROLE
+CREATE ROLE
+ can_create_in_public | can_read_fans_yet 
+----------------------+-------------------
+ f                    | f
+(1 row)
+
+   stored_as    | plaintext 
+----------------+-----------
+ SCRAM-SHA-256$ | f
+(1 row)
+
+GRANT
+GRANT
+GRANT
+GRANT
+REVOKE
+GRANT
+== as stagedoor_app
+SET
+ orders_visible 
+----------------
+        1019157
+(1 row)
+
+ERROR:  permission denied for table orders
+ERROR:  must be owner of table orders
+RESET
+== as stagedoor_readonly
+SET
+ id | name  
+----+-------
+  1 | Fan 1
+(1 row)
+
+ERROR:  permission denied for table fans
+ERROR:  permission denied for table orders
+RESET</code></pre>
+<ol class="steps">
+<li><strong>A new role starts with nothing.</strong> Before any grant, <code>stagedoor_app</code> can neither create objects in <code>public</code> nor read <code>fans</code> (both <code>f</code>).</li>
+<li><strong>The password is not stored as text.</strong> <code>pg_authid</code> shows a verifier beginning <code>SCRAM-SHA-256$</code>, and comparing it to the plaintext gives <code>false</code>. See Section 16.3.</li>
+<li><strong>The application role can do its job and no more.</strong> It reads the 1,019,157 orders, but <code>DELETE FROM orders</code> fails with <code>permission denied for table orders</code> (it was granted <code>SELECT, INSERT, UPDATE</code> only) and <code>DROP TABLE orders</code> with <code>must be owner of table orders</code>.</li>
+<li><strong>The read-only role is narrower still.</strong> It reads <code>id</code> and <code>name</code> from <code>fans</code>, but <code>SELECT email FROM fans</code> fails with <code>permission denied for table fans</code>, because the column-level grant leaves out <code>email</code>. It cannot <code>UPDATE</code> orders either.</li>
+</ol>
+<p>Two habits make this sustainable. Use <strong>group roles</strong> (a role with <code>NOLOGIN</code> that holds the privileges, and individual roles that are members of it), so that a new analyst gets one membership and not forty grants. And use <code>ALTER DEFAULT PRIVILEGES</code> so that tables created later by the owner role are granted to the right roles automatically; otherwise the next migration silently breaks the application, or silently leaves a table open.</p>
+
+<h2 class="sec" id="s16-3"><span class="n">16.3</span>Who can connect, and how: pg_hba.conf and passwords</h2>
+<p><code>pg_hba.conf</code> decides, line by line and first match wins, which connections are accepted and how they must authenticate. A line has a connection type, a database, a user, an address and a method. The lab server's file is the opposite of what you want in production:</p>
+<pre><code>local   all   all                   trust
+host    all   all   127.0.0.1/32  trust
+host    all   all   ::1/128       trust</code></pre>
+<p><code>trust</code> means "let them in with no password", which is acceptable for a throwaway lab reachable only from the machine itself, and is how this book's labs run. (Chapter 11's PgBouncer used <code>auth_type = trust</code> for the same reason.) <strong>It is a serious fault on a server that anyone else can reach.</strong> Compare what a production file looks like:</p>
+<pre><code>hostssl  stagedoor  stagedoor_app       10.0.1.0/24   scram-sha-256
+hostssl  stagedoor  stagedoor_readonly  10.0.2.0/24   scram-sha-256
+host     all        all                 0.0.0.0/0     reject</code></pre>
+<p>This says: applications connect only over TLS (<code>hostssl</code>), only from their own subnet, only as their own role, with <code>scram-sha-256</code>, and anything else is rejected explicitly. I did not test this file, because the lab server runs with <code>trust</code> and no TLS; it is an illustration of the shape. After editing <code>pg_hba.conf</code> a reload is enough, and <code>SELECT * FROM pg_hba_file_rules</code> shows how the server parsed it, including errors, before you rely on it.</p>
+<ul>
+<li><strong>Authentication methods.</strong> Use <code>scram-sha-256</code> for passwords. The older <code>md5</code> is weaker and deprecated. Avoid <code>password</code> (sent as text unless TLS) and <code>trust</code>. Also available: client certificates (<code>cert</code>), Kerberos (<code>gss</code>), LDAP and, on managed services, cloud IAM tokens (Section 16.8).</li>
+<li><strong>How passwords are stored.</strong> With <code>password_encryption = scram-sha-256</code> (the default since PostgreSQL 14) the server stores a salted, iterated verifier, not the password and not a plain hash, as Lab 16a showed. A stolen copy of the catalogue is far harder to crack, and the password is never sent over the wire in a form that can be replayed.</li>
+<li><strong>Network.</strong> <code>listen_addresses</code> should list only the interfaces needed, and the firewall or security group should allow only the application hosts, the pooler and the administrators. A database on a public IP is the single most common finding in incident write-ups.</li>
+<li><strong>Secrets.</strong> Passwords belong in a secret manager or an injected environment, never in a repository, an image or a chat. Rotate them, which is easy if each service has its own role, and have a way to rotate without downtime (two valid credentials for a while). If a credential has been exposed, treat it as compromised, even if "nothing seems to have happened".</li>
+</ul>
+
+<h2 class="sec" id="s16-4"><span class="n">16.4</span>Encryption</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 16.2 · What to encrypt</caption>
+<thead><tr><th>What</th><th>Protects against</th><th>How</th></tr></thead>
+<tbody>
+<tr><td><strong>In transit</strong></td><td>anyone on the network path reading or changing traffic</td><td>TLS: <code>ssl = on</code>, a certificate, <code>hostssl</code> lines, and clients using <code>sslmode=verify-full</code> (which also checks the server's identity; plain <code>require</code> does not)</td></tr>
+<tr><td><strong>At rest</strong></td><td>a stolen disk, snapshot or backup</td><td>disk, volume or storage-level encryption; encrypted backups. PostgreSQL itself has no built-in transparent data encryption</td></tr>
+<tr><td><strong>Specific columns</strong></td><td>the database administrator, a leaked dump, a SQL injection that reads a table</td><td>encrypt in the application with keys the database never sees; <code>pgcrypto</code> exists, but then the key is in your queries</td></tr>
+<tr><td><strong>Backups and the WAL archive</strong></td><td>the copies, which are often less protected than the database</td><td>encryption in the backup tool; separate credentials; write-only access from the database host (<a href="#ch13">Chapter 13</a>)</td></tr>
+</tbody>
+</table>
+</div>
+<p>The lab server has <code>ssl = off</code>, so I did not run a TLS test for this chapter; the configuration steps above are standard and documented. One thing to be clear about: <strong>encryption at rest does not help against an attacker who has valid credentials or an injection</strong>, because the database decrypts for any authorised query. It protects the media, not the application.</p>
+
+<h2 class="sec" id="s16-5"><span class="n">16.5</span>SQL injection</h2>
+<p>An <strong>injection</strong> happens when untrusted input becomes part of the SQL text, so that input can change what the query <em>means</em>. The cause is always string concatenation. The cure is always the same: pass values as <strong>parameters</strong>, separately from the SQL text, so the server never parses them as SQL.</p>
+<div class="box box-lab">
+<p class="label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5h4M6.8 1.5v4.2L2.5 13a1.2 1.2 0 0 0 1 1.8h9a1.2 1.2 0 0 0 1-1.8L9.2 5.7V1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Lab 16b · One lookup, two ways</p>
+<p><strong>You'll</strong> define two functions that count fans by email, one that glues the input into the query and one that passes it as a parameter, and feed both a normal email and a hostile string. Then you'll try row-level security (Section 16.6). <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> <code>lab/ch16_cleanup.sql</code>.</p>
+<p><strong>Run for real</strong> on PostgreSQL 16.15. The attack string is the classic always-true condition. It is run only against this lab database, and it only reads and counts.</p>
+</div>
+<pre><code>\pset pager off
+-- A. SQL injection, done safely in a lab: the "application" builds a query from user input
+CREATE OR REPLACE FUNCTION lookup_concat(p_email text) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE n bigint;
+BEGIN
+  EXECUTE 'SELECT count(*) FROM fans WHERE email = ''' || p_email || '''' INTO n;   -- WRONG: string concatenation
+  RETURN n;
+END $$;
+CREATE OR REPLACE FUNCTION lookup_param(p_email text) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE n bigint;
+BEGIN
+  EXECUTE 'SELECT count(*) FROM fans WHERE email = $1' INTO n USING p_email;         -- RIGHT: parameter
+  RETURN n;
+END $$;
+SELECT email AS a_real_email FROM fans WHERE id = 7 \gset
+SELECT lookup_concat(:'a_real_email') AS concat_real, lookup_param(:'a_real_email') AS param_real;
+SELECT lookup_concat($$' OR '1'='1$$) AS concat_attack, lookup_param($$' OR '1'='1$$) AS param_attack;
+
+-- B. Row-level security: a venue partner sees only its own events
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+CREATE ROLE venue_partner LOGIN;
+GRANT SELECT ON events TO venue_partner;
+CREATE POLICY partner_own_venue ON events FOR SELECT TO venue_partner
+  USING (venue_id = current_setting('app.venue_id', true)::int);
+SELECT count(*) AS events_total_as_owner FROM events;
+SET ROLE venue_partner;
+SELECT count(*) AS no_venue_set FROM events;
+BEGIN; SET LOCAL app.venue_id = '3'; SELECT count(*) AS venue_3, min(venue_id), max(venue_id) FROM events; COMMIT;
+RESET ROLE;
+-- the table owner bypasses RLS too, unless it is forced (superusers always bypass)
+CREATE ROLE rls_owner;
+CREATE TABLE rls_demo (id int, venue_id int);
+INSERT INTO rls_demo VALUES (1,1),(2,2);
+ALTER TABLE rls_demo OWNER TO rls_owner;
+ALTER TABLE rls_demo ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON rls_demo FOR SELECT TO venue_partner USING (venue_id = 1);
+SET ROLE rls_owner;
+SELECT count(*) AS owner_sees FROM rls_demo;
+RESET ROLE;
+ALTER TABLE rls_demo FORCE ROW LEVEL SECURITY;
+SET ROLE rls_owner;
+SELECT count(*) AS owner_sees_when_forced FROM rls_demo;
+RESET ROLE;
+SELECT count(*) AS superuser_sees_when_forced FROM rls_demo;</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>Pager usage is off.
+CREATE FUNCTION
+CREATE FUNCTION
+ concat_real | param_real 
+-------------+------------
+           1 |          1
+(1 row)
+
+ concat_attack | param_attack 
+---------------+--------------
+        200000 |            0
+(1 row)
+
+ALTER TABLE
+CREATE ROLE
+GRANT
+CREATE POLICY
+ events_total_as_owner 
+-----------------------
+                  1200
+(1 row)
+
+SET
+ no_venue_set 
+--------------
+            0
+(1 row)
+
+BEGIN
+SET
+ venue_3 | min | max 
+---------+-----+-----
+      24 |   3 |   3
+(1 row)
+
+COMMIT
+RESET
+CREATE ROLE
+CREATE TABLE
+INSERT 0 2
+ALTER TABLE
+ALTER TABLE
+CREATE POLICY
+SET
+ owner_sees 
+------------
+          2
+(1 row)
+
+RESET
+ALTER TABLE
+SET
+ owner_sees_when_forced 
+------------------------
+                      0
+(1 row)
+
+RESET
+ superuser_sees_when_forced 
+----------------------------
+                          2
+(1 row)</code></pre>
+<ol class="steps">
+<li><strong>With a normal email, both functions agree:</strong> 1 and 1.</li>
+<li><strong>With the hostile input <code>' OR '1'='1</code>,</strong> the concatenated query counts <strong>200,000</strong>, every fan in the table, because the input closed the string and added a condition that is always true. The parameterised one counts <strong>0</strong>: it looked for a fan whose email is literally that string and found none.</li>
+</ol>
+<p>That is a read, and the real attack goes further: another statement appended to the query, or a <code>UNION</code> that reads other tables. A least-privilege role (Lab 16a) limits how far that goes, which is why the layers matter. The fixes:</p>
+<ul>
+<li><strong>Parameterised queries or prepared statements</strong> in every driver and ORM, for every value. In PL/pgSQL use <code>EXECUTE … USING</code> as the lab's safe function does.</li>
+<li><strong>Identifiers cannot be parameters</strong> (table and column names, <code>ORDER BY</code> direction). If the application lets a user pick a sort column, map the input to a fixed list in code. In dynamic SQL use <code>format('%I', …)</code> for identifiers and <code>%L</code> for literals, never raw concatenation.</li>
+<li><strong>Do not rely on escaping or blocklists.</strong> A parameter is not "escaped" input; it is data that never reaches the SQL parser.</li>
+<li><strong>Limit the damage.</strong> The application role cannot drop, cannot read other schemas, has a <code>statement_timeout</code> (<a href="#ch12">Chapter 12</a>), and cannot run <code>COPY … PROGRAM</code> (superuser or <code>pg_execute_server_program</code> only).</li>
+</ul>
+
+<h2 class="sec" id="s16-6"><span class="n">16.6</span>Row-level security</h2>
+<p>Privileges decide which <em>tables and columns</em> a role can touch. <strong>Row-level security</strong> (RLS) decides which <em>rows</em>. Stagedoor lets venue partners see their own events and not their competitors', and RLS is a way to enforce that inside the database, so a bug in one query cannot leak the other venues' rows.</p>
+<p>The second half of Lab 16b did this on the <code>events</code> table: a policy lets <code>venue_partner</code> read only rows where <code>venue_id</code> equals a session setting the application sets for each request (<code>app.venue_id</code>).</p>
+<ol class="steps">
+<li><strong>The owner sees everything</strong> (1,200 events).</li>
+<li><strong>The partner role with no venue set sees 0.</strong> The policy fails closed: no setting, no rows.</li>
+<li><strong>With <code>SET LOCAL app.venue_id = '3'</code></strong> inside a transaction, the partner sees <strong>24 events, all with <code>venue_id</code> 3</strong> (minimum and maximum are both 3).</li>
+<li><strong>The owner of a table bypasses its policies</strong> unless the table is set to <code>FORCE ROW LEVEL SECURITY</code>: the table owner saw both rows of <code>rls_demo</code> (2), saw none with FORCE on (0), and a <strong>superuser still saw both</strong> (2). Superusers and roles with <code>BYPASSRLS</code> always bypass.</li>
+</ol>
+<p>Two points to take away. First, the pooler caveat from <a href="#ch11">Chapter 11</a> applies directly: the venue setting must be <code>SET LOCAL</code> inside a transaction (as the lab does), not a plain <code>SET</code>, or in transaction pooling mode one tenant's setting could leak to the next client. Second, RLS has a cost: the policy expression is added to every query, so it must be cheap and the columns it tests must be indexed. I did not benchmark that, so measure it with <code>EXPLAIN</code> before turning it on for a hot table. RLS also does not replace application checks, and it does not make a superuser's connection safe.</p>
+
+<h2 class="sec" id="s16-7"><span class="n">16.7</span>Auditing, logging and monitoring</h2>
+<ul>
+<li><strong>Connection and statement logging.</strong> <code>log_connections</code>, <code>log_disconnections</code>, and <code>log_statement = 'ddl'</code> (all schema changes) are cheap and answer "who connected and who changed the schema". <code>log_statement = 'all'</code> is expensive and will log secrets that appear in queries.</li>
+<li><strong>The <code>pgaudit</code> extension</strong> adds detailed session and object audit logging (which role read which table), which compliance regimes often ask for. It is not available in the lab container (<code>pg_available_extensions</code> does not list it), so <strong>I did not run it</strong>. Most managed providers offer it as a loadable option, to be confirmed for your engine version.</li>
+<li><strong>Review who has what.</strong> Query <code>pg_roles</code>, <code>pg_auth_members</code> and <code>information_schema.role_table_grants</code> regularly. List superusers and roles with <code>CREATEROLE</code>, <code>CREATEDB</code> or <code>BYPASSRLS</code>; the list should be short and every entry explained.</li>
+<li><strong>Patch.</strong> Minor releases of PostgreSQL carry security fixes. Subscribe to the announcements, and run a patch drill like the restore drill, so applying a fix is routine.</li>
+<li><strong>Extensions are code.</strong> Each extension you load runs inside the server process. Load only what you need, from sources you trust.</li>
+<li><strong>Test access paths.</strong> Run a scan from outside your network against the database port, and try to log in as each role from where it should <em>not</em> be able to. The test that matters is the one that is supposed to fail.</li>
+</ul>
+
+<h2 class="sec" id="s16-8"><span class="n">16.8</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">On RDS, Aurora, Cloud SQL, Azure and AlloyDB</p>
+<p>The provider takes some layers and leaves others with you. <strong>Network:</strong> you choose whether the instance has a public address and which security groups, firewall rules or private networks may reach it. Keeping it private is the single most useful setting, and I would check it first. <strong>Authentication:</strong> you can still use passwords with <code>scram-sha-256</code>, and most providers also offer <strong>IAM-style authentication</strong> that replaces the password with a short-lived token tied to a cloud identity (for example, AWS IAM database authentication for RDS and Aurora, and Cloud SQL IAM database authentication); the application then has no long-lived password to leak. Check its connection limits and how it works with your pooler. <strong>Encryption:</strong> encryption at rest is normally available with provider-managed or customer-managed keys, chosen at creation time and often impossible to add later; TLS is available and you should require it and verify certificates. <strong>Privileges:</strong> there is no true superuser; the provider gives a powerful but restricted admin role, which affects which extensions and settings you can use. <strong>Audit:</strong> check whether <code>pgaudit</code> and the provider's own audit logs are available, and where the logs are stored and for how long. The provider secures the platform (hardware, hypervisor, patching of the engine if you enable it); you remain responsible for roles, grants, networks, application queries and secrets. The translation table is in <a href="#appB">Appendix B</a>.</p>
+</div>
+
+<aside class="box box-story" aria-label="Stagedoor, solved">
+<p class="label">At Stagedoor: the Thursday checklist</p>
+<p>The staging credential is rotated in an hour, the staging host is moved to a private network the same day, and the staging database is rebuilt from <em>masked</em> data, with the fans' emails replaced, so a leak like this one could not expose real addresses again. Then Sasha and Leonor go through the list. The application connects as <code>stagedoor_app</code> (no <code>DELETE</code> on orders, no DDL), reports as <code>stagedoor_readonly</code> (no email column), and migrations as an owner role nobody can log in as. <code>pg_hba.conf</code> has three lines and a final <code>reject</code>. TLS is on, with <code>verify-full</code> in the connection strings. Venue partners move to row-level security with <code>SET LOCAL</code> in the pooler-safe transaction wrapper. Secrets come from the secret manager. A monthly job lists superusers and role memberships and posts the diff in the team channel. Nothing dramatic happens, which is the intended result.</p>
+</aside>
+
+<h2 class="sec" id="s16-9"><span class="n">16.9</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 16.3 · Security mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>The application connects as a superuser or as the owner</td><td>any bug or injection can drop tables and bypass RLS</td><td>an application role with the smallest grants</td></tr>
+<tr><td><code>trust</code> or <code>0.0.0.0/0</code> in <code>pg_hba.conf</code></td><td>anyone who can reach the port is in</td><td><code>hostssl</code>, <code>scram-sha-256</code>, narrow addresses, a final <code>reject</code></td></tr>
+<tr><td>A public IP on the database</td><td>constant scanning and password guessing</td><td>private networking; access through a bastion or a VPN</td></tr>
+<tr><td>Building SQL with string concatenation</td><td>injection (Lab 16b: 200,000 rows for 0 expected)</td><td>parameters everywhere; map user choices of identifiers to a fixed list</td></tr>
+<tr><td>Passwords in repositories, images or chat</td><td>one leak exposes the database (the Stagedoor story)</td><td>a secret manager; rotation; one role per service</td></tr>
+<tr><td>Production data in staging or test</td><td>the least protected copy leaks real personal data</td><td>masked or synthetic data</td></tr>
+<tr><td>Plain <code>SET</code> for RLS settings behind a transaction pooler</td><td>one tenant's setting leaks to another client</td><td><code>SET LOCAL</code> in the transaction</td></tr>
+<tr><td>Believing encryption at rest protects against the application</td><td>an injection reads everything, decrypted</td><td>least privilege, parameterised queries and column encryption where needed</td></tr>
+<tr><td>Unprotected backups</td><td>the backup bucket is the weakest copy</td><td>encrypt, separate credentials, write-only from the database host</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum16">
+  <h2 class="sec" id="sum16"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>Security is <strong>layers</strong>: network, authentication, authorisation, application, encryption, audit. Each should hold if another fails.</li>
+    <li><strong>Least privilege:</strong> the application is never a superuser or the owner. In the lab the app role was refused <code>DELETE</code> and <code>DROP</code>, and the read-only role was refused the <code>email</code> column through a column-level grant.</li>
+    <li>Passwords are stored as <strong><code>SCRAM-SHA-256</code></strong> verifiers; use that method in <code>pg_hba.conf</code>, with <code>hostssl</code>, narrow addresses and a final <code>reject</code>. The lab's <code>trust</code> file is for throwaway machines only.</li>
+    <li><strong>Encrypt in transit</strong> with TLS and <code>verify-full</code>, and <strong>at rest</strong> at the storage level; neither stops an authorised query or an injection.</li>
+    <li><strong>Injection</strong> comes from concatenating input into SQL: 200,000 rows came back for one hostile string, against 0 for the parameterised version. Use parameters; map identifiers to a fixed list.</li>
+    <li><strong>Row-level security</strong> restricts rows per role: 0 rows with no setting, 24 for venue 3. Owners and superusers bypass it unless forced (and superusers always); use <code>SET LOCAL</code> behind a pooler.</li>
+    <li>Log connections and DDL; use <code>pgaudit</code> where you need detail (not run here); review roles regularly; patch; keep backups and staging as protected as production.</li>
+    <li>Providers secure the platform and give IAM authentication, private networking and encryption options; roles, grants, queries and secrets stay yours.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Role</dt><dd>A PostgreSQL user or group that can own objects and hold privileges.</dd>
+    <dt>Least privilege</dt><dd>Granting only the access a task needs.</dd>
+    <dt>pg_hba.conf</dt><dd>The file that controls which clients may connect and how they authenticate.</dd>
+    <dt>SCRAM-SHA-256</dt><dd>A password-authentication method that stores a salted verifier and never sends the password.</dd>
+    <dt>TLS</dt><dd>Transport encryption for the client connection; <code>verify-full</code> also checks the server's identity.</dd>
+    <dt>SQL injection</dt><dd>Untrusted input changing the meaning of a query because it was concatenated into the SQL text.</dd>
+    <dt>Parameterised query</dt><dd>A query whose values are sent separately from its text and never parsed as SQL.</dd>
+    <dt>Row-level security</dt><dd>Per-row access rules (policies) enforced by the database.</dd>
+    <dt>BYPASSRLS</dt><dd>A role attribute that exempts a role from row-level security policies.</dd>
+    <dt>pgaudit</dt><dd>An extension that logs detailed audit records of sessions and objects.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Why should the web application never connect as the role that owns the tables? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>An owner can alter and drop its tables and grant access to others, so any bug, injection or leaked password gives the attacker that power. A separate application role holds only the DML privileges it needs, as in Lab 16a.</p></details>
+    </li>
+    <li>
+      <p>What does the line <code>hostssl stagedoor stagedoor_app 10.0.1.0/24 scram-sha-256</code> allow, and what does a following <code>host all all 0.0.0.0/0 reject</code> do? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>It allows the role <code>stagedoor_app</code> to connect to <code>stagedoor</code> from that subnet over TLS with a SCRAM password. The <code>reject</code> line refuses every other connection explicitly, since the first matching line wins.</p></details>
+    </li>
+    <li>
+      <p>Why did the concatenated function count 200,000 fans for <code>' OR '1'='1</code> and the parameterised one 0? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>Concatenation put the input into the SQL text, where the quote closed the string and <code>OR '1'='1'</code> became part of the condition. A parameter is passed as data after parsing, so the whole string was compared to emails as a value.</p></details>
+    </li>
+    <li>
+      <p>An endpoint lets users sort by a column name they supply. Parameters cannot be used for column names. What do you do? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Map the user's input to a fixed list of allowed columns in code and use the matching literal name (and a fixed ASC/DESC). In dynamic SQL build identifiers with <code>format('%I')</code>; never concatenate raw input.</p></details>
+    </li>
+    <li>
+      <p>You enable row-level security with a tenant setting but the tenant still sees other tenants' rows when connected as the table owner or as <code>postgres</code>. Why? <span class="lvl">compare</span></p>
+      <details><summary>Show answer</summary><p>Owners bypass policies unless the table is <code>FORCE ROW LEVEL SECURITY</code>, and superusers and <code>BYPASSRLS</code> roles always bypass them. Applications must connect as a plain role without those attributes.</p></details>
+    </li>
+    <li>
+      <p>Write a six-item review for a new database, in order of how much risk each removes. <span class="lvl">design</span></p>
+      <details><summary>Show answer</summary><p>One reasonable order: (1) no public address, narrow firewall; (2) <code>scram-sha-256</code> or IAM authentication and a final <code>reject</code>; (3) application and read-only roles with least privilege, no superuser; (4) parameterised queries and <code>statement_timeout</code>; (5) TLS with verification, encrypted storage and backups; (6) connection and DDL logging, secret rotation and a role review job.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>PostgreSQL documentation: <a href="https://www.postgresql.org/docs/16/client-authentication.html">client authentication</a>, <a href="https://www.postgresql.org/docs/16/ddl-priv.html">privileges</a>, <a href="https://www.postgresql.org/docs/16/ddl-rowsecurity.html">row security policies</a>, <a href="https://www.postgresql.org/docs/16/ssl-tcp.html">SSL/TLS</a>.</li>
+    <li>The OWASP SQL Injection Prevention Cheat Sheet, and your provider's security best-practice page for your engine.</li>
+    <li>The Data patterns notebook covers parameterised queries from the application side.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch15">15 · Replication and failover</a></div>
+  <div><span>Next</span><a href="#ch17">17 · Schema migrations without downtime</a></div>
+</nav>

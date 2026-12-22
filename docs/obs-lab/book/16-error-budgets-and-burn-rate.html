@@ -1,0 +1,260 @@
+<!-- Handbook 8 · Observability from Scratch · Chapter 16. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Service-level objectives and alerts</p>
+  <p class="chno">16</p>
+  <h1>Error budgets and burn-rate alerts</h1>
+  <p class="promise">An objective of 99.8 per cent also says how much failure is allowed: 0.2 per cent, the <em>error budget</em>. The useful question is not "are we above the line?" but "how fast are we spending the budget?" A burn-rate alert answers it in a way that pages quickly for a real outage, ignores a one-minute blip, and tells you when a slow leak will use up the month. This chapter explains the arithmetic, the multi-window rules, and how to test them. The lab runs real alert rules through <code>promtool</code>'s unit tests, then breaks them on purpose.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Express an error budget in events and in minutes, and say how much an incident spent.</li><li>Define a burn rate and say how long the budget lasts at each rate.</li><li>Write the three standard burn-rate alerts with a long and a short window each.</li><li>Unit-test alert rules, and show a test catches a deliberately broken rule.</li><li>Write an error-budget policy that tells people what to do when the budget runs low.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch15">Chapter 15</a> (SLIs and SLOs) and <a href="#ch10">Chapter 10</a> (recording rules).</li><li>For the lab: <code>promtool</code> (and Prometheus instance A for part 2), Python 3.9 or newer.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 40 minutes</dd>
+      <dt>Lab</dt><dd>30 minutes, run for real: five rule unit tests, two deliberate breakages, and a per-segment burn on the Friday data</dd>
+      <dt>Provider</dt><dd>burn-rate alerts in CloudWatch and Google Cloud</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 19 February 2029. Tiago writes Checkout's first SLO alerts from a table in the <em>Site Reliability Workbook</em> and shows them to Rafaela, expecting a review of the YAML. She asks a different question: "How do you know they work?" He points at the rules. "No: how do you know. You'd like to find out the first time checkout breaks?" She opens <code>promtool test rules</code> in a terminal and has him write a test that feeds a fake hour of traffic to the rules and says what should fire.</p>
+<p>The first test fails, and teaches him more than the alert did. His long and short windows were the wrong way round; a one-minute blip paged, and the real outage paged four minutes late. By the end of the day there are five tests, and Joana's earlier question, "what happens if we miss?", has an answer on a page: a budget policy with four rows. Tiago has also worked out what the new rules would have done on 17 November. For fans in Madrid on Android 5.3.0 the burn rate was above 80, and the fast alert would have paged within the first minutes of the on-sale (Chapter 18 replays it). "Not three days," says Rafaela. "Minutes."</p>
+</aside>
+
+<h2 class="sec" id="s16-1"><span class="n">16.1</span>The error budget</h2>
+<p class="lead">If the objective is 99.8 per cent, then 0.2 per cent of requests may fail, and the service is still keeping its promise. That 0.2 per cent is the <span class="term">error budget</span>: what you are <em>allowed</em> to get wrong, and so what you may spend on changes, experiments and bad luck.</p>
+<p>It is a budget in the ordinary sense: it can be expressed in events (with the lab's assumed 2 million requests a month, 4,000 failed requests for availability and 20,000 slow ones for latency) or in time (86 minutes of total outage-equivalent at 99.8 per cent). It is spent by incidents, by risky releases and by background errors, and it refills as bad events leave the 30-day window. Friday's half hour spent about 2 per cent of the availability budget and 5 per cent of the latency budget (Chapter 15's lab). That is a useful number: small enough not to matter alone, large enough that three more like it would be a conversation.</p>
+<p>A budget changes the argument between "ship faster" and "be more reliable". Both are legitimate; the budget says <em>when</em> each wins. While there is plenty left, take risks and ship. When it is nearly gone, slow down. The rest of the chapter is how to know which situation you are in, soon enough to act.</p>
+
+<h2 class="sec" id="s16-2"><span class="n">16.2</span>Why a threshold alert does not work</h2>
+<p>The simplest alert is "page if the error ratio is above X for five minutes". It has a built-in tension. Set X high (say 5 per cent) and it misses slow, steady damage that nonetheless uses up the month. Set it low (0.2 per cent) and it fires on every blip. Lengthen the window and the alert is quiet but slow; shorten it and it is fast but noisy. The <em>Site Reliability Workbook</em> compares several approaches on four properties:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 16.1 · What a good alert needs</caption>
+<thead><tr><th>Property</th><th>Question</th></tr></thead>
+<tbody>
+<tr><td><strong>Precision</strong></td><td>Of the alerts that fire, how many reflect real budget consumption? (Few false alarms.)</td></tr>
+<tr><td><strong>Recall</strong></td><td>Of the real problems, how many does it catch? (Few missed ones.)</td></tr>
+<tr><td><strong>Detection time</strong></td><td>How long after a problem starts does it fire?</td></tr>
+<tr><td><strong>Reset time</strong></td><td>How long after the problem ends does the alert stop? (Long resets teach people to ignore pages.)</td></tr>
+</tbody>
+</table>
+</div>
+<p>No single threshold and window wins on all four. The combination that does is called a <strong>multi-window, multi-burn-rate</strong> alert, and the idea behind it is simple.</p>
+
+<h2 class="sec" id="s16-3"><span class="n">16.3</span>Burn rate</h2>
+<p>The <span class="term">burn rate</span> is how fast the budget is being spent, compared with spending it evenly over the window:</p>
+<pre><code>burn rate = error ratio (over some window) / error budget</code></pre>
+<p>A burn rate of 1 uses the budget exactly over 30 days: sustainable. A burn rate of 10 would use it in three days; 100, in about seven hours. With a 99.8 per cent objective (budget 0.002), an error ratio of 0.5 per cent is a burn rate of 2.5, and a total outage (100 per cent) is a burn rate of 500.</p>
+<div class="table-wrap">
+<table>
+<caption>Table 16.2 · Burn rate, and how long a 30-day budget lasts</caption>
+<thead><tr><th>Burn rate</th><th>Time to spend the whole budget</th><th>Example at 99.8%</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>30 days</td><td>0.2% of requests failing</td></tr>
+<tr><td>2.5</td><td>12 days</td><td>0.5% failing</td></tr>
+<tr><td>6</td><td>5 days</td><td>1.2% failing</td></tr>
+<tr><td>14.4</td><td>about 2 days (50 hours)</td><td>2.9% failing</td></tr>
+<tr><td>100</td><td>7.2 hours</td><td>20% failing</td></tr>
+<tr><td>500</td><td>86 minutes</td><td>everything failing</td></tr>
+</tbody>
+</table>
+</div>
+<p>This gives a natural way to set thresholds: pick how much of the budget you are willing to lose before someone is woken. The <em>Workbook</em>'s choices, which Stagedoor adopted, are in Table 16.3.</p>
+
+<h2 class="sec" id="s16-4"><span class="n">16.4</span>Multi-window, multi-burn-rate alerts</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 16.3 · The three standard alerts for a 30-day objective</caption>
+<thead><tr><th>Severity</th><th>Burn rate</th><th>Long window</th><th>Short window</th><th>Budget gone when it fires</th><th>Catches</th></tr></thead>
+<tbody>
+<tr><td>Page</td><td>14.4</td><td>1 hour</td><td>5 minutes</td><td>2%</td><td>a sharp outage; a total outage in about two minutes</td></tr>
+<tr><td>Page</td><td>6</td><td>6 hours</td><td>30 minutes</td><td>5%</td><td>a moderate, sustained problem</td></tr>
+<tr><td>Ticket</td><td>1</td><td>3 days</td><td>6 hours</td><td>10%</td><td>a slow leak that would use the whole budget</td></tr>
+</tbody>
+</table>
+</div>
+<p>Each alert fires only when the burn rate is above the threshold in <strong>both</strong> windows. That one rule does two jobs. The <strong>long window</strong> makes the alert precise: a one-minute blip cannot raise an hour's average above the threshold, so it does not page. The <strong>short window</strong> makes it reset quickly: once the problem is fixed, the five-minute ratio falls within minutes, and the alert stops, even though the hour's average is still high. The rules in the lab, in the Prometheus rule format, are:</p>
+<pre><code>- alert: CheckoutBudgetBurnFast
+  expr: slo:checkout_error_ratio:rate1h &gt; (14.4 * 0.002) and slo:checkout_error_ratio:rate5m &gt; (14.4 * 0.002)
+  labels: {severity: page, service: checkout}</code></pre>
+<p>with the error ratios computed once, as recording rules, for each window. The detection time follows from the arithmetic: at a constant burn rate <em>b</em>, the average over the long window reaches the threshold <em>t</em> after about <em>t</em>/<em>b</em> of that window. A total outage (<em>b</em> = 500) reaches 14.4 in 14.4/500 of an hour: under two minutes. A 5 per cent error rate (<em>b</em> = 25) takes 14.4/25 of an hour, about 35 minutes; and a 2.9 per cent rate takes the full hour. <strong>Severity buys speed</strong>: the worse it is, the sooner you hear.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>Alert on <em>how much budget a problem is consuming</em>, with two windows: a long one so that it is certain, a short one so that it is current. Page for fast burns, ticket for slow ones. The result is that the alerts that wake someone are exactly those that would, if ignored, cost real budget.</p>
+</div>
+
+<h2 class="sec" id="s16-5"><span class="n">16.5</span>Segments: the Friday lesson</h2>
+<p>Chapter 1's problem was a small group with a terrible experience. Run the burn-rate arithmetic over everyone and it disappears; run it over the right segment and it is unmissable. The lab's part 2 computes the latency burn rate (budget 0.01 for a 99 per cent objective, threshold 14.4) on Friday's data, five-minute window, at three moments:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 16.4 · Latency burn rate on Friday 17 November, by segment (lab output)</caption>
+<thead><tr><th>Segment</th><th>10:05</th><th>10:15</th><th>10:25</th><th>Pages?</th></tr></thead>
+<tbody>
+<tr><td>Everyone</td><td>1.7</td><td>1.7</td><td>1.7</td><td>no</td></tr>
+<tr><td>By app version (worst: Android 5.3.0)</td><td>9.7</td><td>9.1</td><td>9.9</td><td>no</td></tr>
+<tr><td>By region (worst: Madrid)</td><td>15.9</td><td>14.4</td><td>15.5</td><td>borderline</td></tr>
+<tr><td><strong>By region and app version (worst: Madrid and Android 5.3.0)</strong></td><td>84.3</td><td>81.0</td><td>85.3</td><td><strong>yes</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p>Cutting by app version alone, or by region alone, still dilutes the group: only the combination, which is exactly the slice that suffered, crosses the threshold by a wide margin. If the segment's traffic were steady, a burn rate of about 84 would take the one-hour average to 14.4 in 14.4/84 of an hour, about ten minutes. On Friday the segment had almost no traffic before the sale opened, so both windows were dominated by the bad period from the start, and the replay in <a href="#ch18">Chapter 18</a> shows the alert crossing its threshold in the first minute, once a traffic floor of 20 requests was met. Either way it is minutes, not three days. This is what segment-level alerting buys.</p>
+<p>It has a cost, which you should plan for. The number of series to evaluate is the product of the segments: five regions times five app versions is twenty-five per service per rule, which is fine; adding venue or device model makes it thousands. And small segments are noisy: a segment with ten requests an hour will page on one failure. Two remedies are standard: <strong>require a minimum request rate</strong> (<code>and sum by (...) (rate(...)) &gt; 0.05</code>), and alert on the few segments that matter (region and app version) rather than on every attribute you can think of.</p>
+
+<h2 class="sec" id="s16-6"><span class="n">16.6</span>An error-budget policy</h2>
+<p>Alerts say that the budget is burning. A <span class="term">budget policy</span> says what the organisation does about it, and it is what turns the budget into a tool for decisions. It must be agreed in advance, by the people who will be bound by it, because the middle of an incident is the wrong time to negotiate. Stagedoor's, drafted on 19 February and signed by Sasha, Rafaela and Joana:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 16.5 · Checkout's error-budget policy (30-day window)</caption>
+<thead><tr><th>Budget remaining</th><th>What the team does</th></tr></thead>
+<tbody>
+<tr><td>More than 50%</td><td>ship as normal; use the budget for experiments and risky changes</td></tr>
+<tr><td>25% to 50%</td><td>extra review for changes that touch checkout's hot path; canary releases only (the pipelines book covers how); no experiments in the week before an on-sale</td></tr>
+<tr><td>Less than 25%</td><td>stop non-urgent changes to checkout; reliability work comes first; a review of what spent the budget</td></tr>
+<tr><td>Exhausted</td><td>freeze everything except fixes for the problem and security patches until the budget recovers above 25%; an exception needs Sasha and Joana together, in writing</td></tr>
+</tbody>
+</table>
+</div>
+<p>Two principles make it work. <strong>The policy applies to the team that owns the service</strong> and is decided by that team with its stakeholders; it is not a rule imposed by operations. And <strong>it is symmetrical</strong>: if the budget is full for months, that is also a finding, because it may mean the SLO is too loose or the team too cautious, and it can spend more of it on speed.</p>
+
+<h2 class="sec" id="s16-7"><span class="n">16.7</span>Testing alert rules</h2>
+<p class="lead">An alert you have never seen fire is a hypothesis. Rules are code, and code is tested.</p>
+<p><code>promtool test rules</code> runs the real rule evaluator over time series you invent. You give it input series (<code>values: '0+5994x70'</code> means a counter that starts at 0 and rises by 5,994 each step for 70 steps), a time at which to look, and the alerts you expect to be firing or not. The lab has five tests. Each tells a story:</p>
+<ol>
+<li><strong>A total outage</strong> from minute 70: no page at 70 or 71 minutes; paged at 73. (The first alert evaluation after the burn rate crosses 14.4 averaged over an hour comes after about two minutes of outage.)</li>
+<li><strong>A one-minute blip</strong>: the fast burn alert does not fire; the naive five-minute threshold does. This is the long window doing its job.</li>
+<li><strong>A steady 5 per cent error rate</strong>: no page after 20 minutes; paged after 40. This is the "severity buys speed" arithmetic.</li>
+<li><strong>A slow leak</strong>: three quiet days, then 0.5 per cent errors (a burn rate of 2.5). No ticket after twelve hours, a ticket after a day, and never a page.</li>
+<li><strong>After the outage ends</strong>: the page is firing at minute 99 and is gone by minute 106. This is the short window doing its job.</li>
+</ol>
+<p>Then break the rules on purpose, to show that the tests would have caught it. <strong>Mutation A</strong> removes the short window from the fast alert: test 5 fails, because the alert is still firing at 106 minutes, an hour after the problem started to clear. <strong>Mutation B</strong> removes the long window: test 2 fails (the one-minute blip now pages) and so does test 3. A test that cannot fail is not a test; a mutation like this is the quickest way to find out.</p>
+<p>Run the tests in the same pipeline that deploys the rules (<a href="#ch23">Chapter 23</a>), so that an edit that breaks an alert cannot merge.</p>
+
+<h2 class="sec" id="s16-8"><span class="n">16.8</span>Lab: burn-rate rules, tested</h2>
+<div class="box box-lab">
+<p class="label">{{labicon}}Lab 16 · Unit-test multi-window alerts, break them on purpose, and find the Friday slice</p>
+<p><strong>You'll</strong> check and test a set of burn-rate alert rules with <code>promtool</code>, apply two deliberate mutations to see the tests fail, and compute the per-segment latency burn rate for Friday's data on a real Prometheus. <strong>You need</strong> <code>promtool</code> (Prometheus 3 release or build; see <a href="#appC">Appendix C</a>), and for part 2 Prometheus instance A from <a href="#ch10">Lab 10</a> and Python 3.9 or newer. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> delete the mutated copies.</p>
+<p><strong>Run for real</strong> with <code>promtool</code> and Prometheus built from the v0.316.0 Go module. The input series in the tests are invented (a steady 100 requests a second with a chosen error rate); part 2 uses the lab's Friday data.</p>
+</div>
+<ol class="steps">
+  <li><strong>The rules.</strong> Save as <code>ch16_alerts.yml</code> and check them with <code>promtool check rules ch16_alerts.yml</code>:
+<pre><code>{{src:ch16_alerts.yml}}</code></pre>
+  Output: <code>SUCCESS: 9 rules found</code> (five recording rules and four alerts).</li>
+  <li><strong>The tests.</strong> Save as <code>ch16_test.yml</code> and run <code>promtool test rules ch16_test.yml</code>:
+<pre><code>{{src:ch16_test.yml}}</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>{{out:ch16_test.txt}}</code></pre>
+  All five pass. (Four days of input at one sample every five minutes in test 4 evaluate in a second or two.) One of the author's own first guesses failed on the way here, which is a useful experience: test 4 originally started the errors at time zero, and the three-day rule fired within minutes, because a window of three days over only two days of data is just two days of data. Always give a long-window rule a full window of history in the test.</li>
+  <li><strong>Break the fast alert, twice.</strong> Make two copies of the rules and the tests, and in the first remove <code>and slo:checkout_error_ratio:rate5m &gt; (14.4 * 0.002)</code>, in the second remove <code>slo:checkout_error_ratio:rate1h &gt; (14.4 * 0.002) and </code>. Point a copy of the test file at each and run it:
+<p class="code-title"><span>Output</span><span>mutation A (no short window), from a real run</span></p>
+<pre><code>{{out:ch16_mutA.txt}}</code></pre>
+<p class="code-title"><span>Output</span><span>mutation B (no long window), from a real run</span></p>
+<pre><code>{{out:ch16_mutB.txt}}</code></pre>
+  Mutation A fails test 5: the page is still on at 1 hour 46 minutes. Mutation B fails test 2 (the blip pages) and test 3.</li>
+  <li><strong>Find the Friday slice.</strong> With instance A running, save as <code>ch16_segments.py</code> and run <code>python3 ch16_segments.py</code>:
+<pre><code>{{src:ch16_segments.py}}</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>{{out:ch16_segments.txt}}</code></pre>
+  This is Table 16.4. The burn rate over everyone is 1.7, far from the 14.4 threshold; over region and app version together, 84 and above for the whole half hour.</li>
+  <li><strong>Test your own rule.</strong> Add a test that a total outage <em>of 4 minutes</em> pages and that it clears at least 6 minutes after it ends. Predict the minute of each before you run it.</li>
+  <li><strong>Add the latency alert.</strong> Copy the fast alert for the latency SLI (budget 0.01, using the <code>le="3.0"</code> buckets) and write one test for it using histogram input series.</li>
+</ol>
+
+<h2 class="sec" id="s16-9"><span class="n">16.9</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">Burn-rate alerts in managed products</p>
+<p>The idea is not tied to Prometheus. <strong>Google Cloud Monitoring</strong> lets you define an SLO and an alerting policy on its burn rate; <strong>Amazon CloudWatch Application Signals</strong> shows SLO attainment, an error budget and burn rates, and CloudWatch alarms can be built on metric maths for the same two-window rule; Datadog, New Relic, Grafana SLOs and Sloth-generated rules offer it too. When you use a managed version, check three things: whether it supports two windows per alert (a single-window "burn rate" alarm has the problems of Section 16.2), whether it can alert per segment, and whether the SLO definition can be exported. None of these was used in the lab, and features change; check the current documentation.</p>
+</div>
+
+<h2 class="sec" id="s16-10"><span class="n">16.10</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 16.6 · Error-budget and burn-rate mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>A single static threshold on error ratio</td><td>noise, or misses slow leaks</td><td>multi-window, multi-burn-rate</td></tr>
+<tr><td>Only a long window</td><td>the alert lingers for an hour after the fix</td><td>pair it with a short window</td></tr>
+<tr><td>Only a short window</td><td>pages on every blip</td><td>pair it with a long window</td></tr>
+<tr><td>Alerts never tested</td><td>the first real outage is the first test</td><td><code>promtool test rules</code>, in CI, with mutations</td></tr>
+<tr><td>Long-window rule tested without enough history</td><td>a test that passes or fails for the wrong reason</td><td>feed a full window of input</td></tr>
+<tr><td>Burn rate computed only over everyone</td><td>a small group's disaster is invisible</td><td>also by region and app version, with a minimum traffic rule</td></tr>
+<tr><td>Alerting on tiny segments without a traffic floor</td><td>one failed request pages someone</td><td>minimum request rate in the alert expression</td></tr>
+<tr><td>A budget with no policy</td><td>nothing changes when it is spent</td><td>a signed policy with actions at each level</td></tr>
+<tr><td>A policy imposed from outside the team</td><td>ignored under pressure</td><td>agreed by the owning team and its stakeholders</td></tr>
+<tr><td>Never spending the budget</td><td>an SLO that is too loose or a team too cautious</td><td>treat a full budget as information; adjust</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum16">
+  <h2 class="sec" id="sum16"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>The <strong>error budget</strong> is one minus the objective: the failure you are allowed. It can be counted in events or minutes and is spent by incidents and risky changes. Friday's half hour spent about 2% of the availability budget and 5% of the latency budget (with an assumed volume).</li>
+    <li><strong>Burn rate</strong> is the error ratio divided by the budget; 1 is sustainable, 14.4 spends 2% of a 30-day budget in an hour.</li>
+    <li>The standard alerts are <strong>multi-window, multi-burn-rate</strong>: page at 14.4 (1 h and 5 min) and 6 (6 h and 30 min); ticket at 1 (3 d and 6 h). The long window gives precision; the short one gives fast reset. Detection time shrinks as severity grows: a total outage pages in about two minutes, a 5% error rate in about 35.</li>
+    <li>Evaluate burn rates <strong>by segment</strong>. On Friday's data the burn was 1.7 for everyone, 9.7 by app version, and 84 by region and app version together, which would have paged within minutes.</li>
+    <li>An <strong>error-budget policy</strong> says what to do at each level of remaining budget, agreed in advance by the owning team and its stakeholders.</li>
+    <li><strong>Test alert rules</strong> with <code>promtool test rules</code> and with deliberate mutations: removing the short window failed one test; removing the long window failed two.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Error budget</dt><dd>The amount of unreliability the objective allows: one minus the SLO.</dd>
+    <dt>Burn rate</dt><dd>How fast the error budget is being spent, as a multiple of the even rate that would use it up exactly over the window.</dd>
+    <dt>Multi-window alert</dt><dd>An alert that requires a condition to hold in both a long and a short time window.</dd>
+    <dt>Multi-burn-rate alerts</dt><dd>A set of alerts at different burn rates and windows, for fast, moderate and slow consumption.</dd>
+    <dt>Detection time</dt><dd>How long after a problem starts an alert fires.</dd>
+    <dt>Reset time</dt><dd>How long after a problem ends an alert stops firing.</dd>
+    <dt>Budget policy</dt><dd>An agreed set of actions to take at each level of remaining error budget.</dd>
+    <dt>Mutation testing</dt><dd>Deliberately breaking code to check that the tests fail.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>An SLO is 99.9% over 30 days. What is the budget, and what is the burn rate of a 1% error ratio? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>The budget is 0.1% (0.001). A 1% error ratio is 0.01 / 0.001 = a burn rate of 10, so the 30-day budget would last three days.</p></details>
+    </li>
+    <li>
+      <p>Why does the 14.4 alert use both a one-hour and a five-minute window? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The one-hour window means a brief blip cannot push the average over the threshold, so the page is precise. The five-minute window means the alert stops soon after the problem is fixed, because the short average falls first. Either alone gives false alarms or a long reset.</p></details>
+    </li>
+    <li>
+      <p>Roughly how long does the fast alert take to fire for a 25% error rate (burn rate 125 at 99.8%)? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>About 14.4 / 125 of an hour, roughly 7 minutes, since the one-hour average must reach a burn rate of 14.4.</p></details>
+    </li>
+    <li>
+      <p>Mutation A (no short window) made test 5 fail. What does that say about the rule, and how would users notice? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>Without the short window the alert stays firing up to an hour after the problem is fixed, because the long average decays slowly. On-call would see pages for a problem that is over, and would learn to distrust them.</p></details>
+    </li>
+    <li>
+      <p>Why does the overall burn rate on Friday (1.7) hide the problem, and what would you change? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>The affected group, Madrid on Android 5.3.0, was about 2% of requests, so averaged with everyone its burn rate falls to under 2. Evaluate burn rates per segment (region and app version) with a minimum traffic floor, where the same group's burn rate was above 80.</p></details>
+    </li>
+    <li>
+      <p>When the budget is below 25%, what should the policy say, and who agrees it? <span class="lvl">recall</span></p>
+      <details><summary>Show answer</summary><p>Stop non-urgent changes to the service, prioritise reliability work, and review what spent the budget. The owning team and its stakeholders (for Stagedoor, Checkout and the CEO) agree it in advance, not during an incident.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li><em>The Site Reliability Workbook</em>, chapter 5, "Alerting on SLOs"; Prometheus documentation on <a href="https://prometheus.io/docs/prometheus/latest/configuration/unit_testing_rules/">unit testing rules</a>.</li>
+    <li>Chapter 17 decides who is woken, how alerts are grouped, and how the noise is kept down.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch15">15 · SLIs and SLOs</a></div>
+  <div><span>Next</span><a href="#ch17">17 · Alerts that page rarely</a></div>
+</nav>

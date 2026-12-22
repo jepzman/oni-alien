@@ -1,0 +1,224 @@
+<!-- Handbook 8 · Observability from Scratch · Chapter 17. Body only. -->
+<header class="opener">
+  <p class="eyebrow">Part IV · Service-level objectives and alerts</p>
+  <p class="chno">17</p>
+  <h1>Alerts that page rarely</h1>
+  <p class="promise">A pager that rings every night teaches its owner to stop answering. The goal is the opposite: a pager that rings rarely, and every time for something that needs a person now. This chapter sets the test for a page, shows why symptoms beat causes, lists what every alert must carry, and then covers the machinery that keeps the noise down: grouping, routing, inhibition and silences. The lab drives a real Alertmanager and shows three alerts becoming one notification, a ticket staying quiet under a page, and a silence working.</p>
+</header>
+
+<section class="chapter-card" aria-label="About this chapter">
+  <div>
+    <h2>By the end you can</h2>
+    <ul><li>Apply a three-question test to decide whether an alert should page, open a ticket, or not exist.</li><li>Write alerts on symptoms, with severity, owner, runbook and dashboard links.</li><li>Configure Alertmanager routing, grouping, inhibition and silences.</li><li>Run a regular review of alert noise, with the numbers to track.</li><li>Make sure the alerting pipeline itself is alive.</li></ul>
+  </div>
+  <div>
+    <h2>Before you start</h2>
+    <ul><li><a href="#ch16">Chapter 16</a> (burn-rate alerts) and <a href="#ch14">Chapter 14</a> (infrastructure alerts).</li><li>For the lab: Alertmanager and <code>amtool</code> (<a href="#appC">Appendix C</a>), Python 3.9 or newer, <code>curl</code>.</li></ul>
+  </div>
+  <div>
+    <h2>This chapter</h2>
+    <dl class="meta">
+      <dt>Reading</dt><dd>about 35 minutes</dd>
+      <dt>Lab</dt><dd>15 minutes (about 100 seconds of waiting), run for real on Alertmanager</dd>
+      <dt>Provider</dt><dd>paging and incident services; CloudWatch alarms and SNS</dd>
+    </dl>
+  </div>
+</section>
+
+<aside class="box box-story" aria-label="Stagedoor">
+<p class="label">At Stagedoor</p>
+<p>Monday 26 February 2029. Before writing more alerts, Rafaela asks Tiago to count the ones they already have. He exports every page from the three months to the end of January: <strong>94 pages</strong>. He sorts them by hand with Rafaela, one column at a time: did a person have to do something? Sixty pages resolved themselves or were duplicates of another; twenty-one were real problems that could have waited until morning; thirteen were real, urgent incidents. "So fourteen per cent of the pages we send are pages," Rafaela says. She does not say it unkindly.</p>
+<p>She tells Tiago about last year: on the PostgreSQL side, one replication-lag alert caused 183 of 211 pages in a winter, and the one night it was true, the on-call engineer assumed it was the usual false alarm (Handbook 7, chapter 22). The rule they write on the wiki that evening is the test of this chapter: <em>a page must be urgent, actionable now, and about a fan.</em> Anything else is a ticket, a dashboard, or nothing. By Friday, the rules behind most of those pages have been rewritten, downgraded or deleted.</p>
+</aside>
+
+<h2 class="sec" id="s17-1"><span class="n">17.1</span>What a page is for</h2>
+<p class="lead">A page interrupts a person, perhaps at night. That is expensive: for them, and for the next page, which will be answered a little more slowly because of this one. So a page has to earn it.</p>
+<p>Three questions decide. Ask them of every alert, in this order:</p>
+<ol>
+<li><strong>Is it urgent?</strong> If nothing is lost by waiting until the morning, it is not a page.</li>
+<li><strong>Is it actionable now?</strong> Is there something a person can do about it, right now, that the system cannot do by itself? If the answer is "wait and see", it is not a page.</li>
+<li><strong>Does it affect fans, or will it soon?</strong> A page should be about harm to users or an imminent threat to them, not about a machine's feelings.</li>
+</ol>
+<p>Everything that fails a question goes somewhere cheaper:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 17.1 · Where an alert should go</caption>
+<thead><tr><th>Passes</th><th>Goes to</th><th>Example</th></tr></thead>
+<tbody>
+<tr><td>All three</td><td><strong>page</strong>: a person, now</td><td>checkout budget burning at 14.4× in the short and long windows</td></tr>
+<tr><td>Important, can wait</td><td><strong>ticket</strong>: a work queue, handled in hours</td><td>a slow budget leak; a pod crash-looping without user impact; a disk that will fill in two days</td></tr>
+<tr><td>Interesting</td><td><strong>dashboard</strong> or weekly report</td><td>CPU at 85%; a deploy that doubled a pod's memory</td></tr>
+<tr><td>Nobody would act on it</td><td><strong>deleted</strong></td><td>"a node reboot happened"</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 class="sec" id="s17-2"><span class="n">17.2</span>Symptoms over causes</h2>
+<p>An alert on a <em>symptom</em> says something the fan feels: checkout is failing, slow, or late. An alert on a <em>cause</em> says something about a machine: CPU is high, a pod restarted, a queue is deep. Symptom alerts are what <a href="#ch16">Chapter 16</a> built. The argument for them is practical:</p>
+<ul>
+<li>A symptom alert fires only when users are affected, so its precision is high. A cause alert fires when a cause <em>might</em> become a problem, and most of the time it does not.</li>
+<li>There are few symptoms and many causes. A handful of SLO alerts cover failures whose causes you have not imagined; a list of cause alerts covers only the ones you have.</li>
+<li>When a symptom alert fires, the dashboards and traces of the earlier chapters help you find the cause. When a cause alert fires, you do not know yet whether it matters.</li>
+</ul>
+<p>Cause alerts are not banned. Some causes are <strong>leading indicators</strong> of a symptom with enough warning to act: a disk that <em>will</em> fill in four hours, a certificate that expires in a week, a database connection pool near its cap during rising traffic. Those are good tickets, and sometimes good pages. The distinction is whether a person acting on the cause alert prevents a symptom.</p>
+
+<h2 class="sec" id="s17-3"><span class="n">17.3</span>What every alert must carry</h2>
+<p>An alert at 3 a.m. is read by someone who may not own the service, has not seen the dashboard for a month, and is not at their best. Every alert should answer, without a search: <strong>what is wrong, how bad, and where do I look first?</strong> In the rule file, that is labels and annotations:</p>
+<pre><code>- alert: CheckoutBudgetBurnFast
+  expr: ...
+  labels:
+    severity: page          # routes it: page, ticket
+    service: checkout       # groups it, and finds the owner
+    team: checkout          # who is responsible
+  annotations:
+    summary: "Checkout is spending its error budget 14x too fast"
+    impact: "About 3% of checkout requests are failing"
+    dashboard: "https://grafana.example/d/checkout-fan-experience"
+    runbook: "https://wiki.example/runbooks/checkout-slow"</code></pre>
+<p>The <strong>runbook</strong> is the most important of these. It is a short page: what this alert means, how to confirm it, the first three things to check, how to mitigate (roll back, scale, fail over), and who to call. Writing it forces the question "can anyone act on this alert?" and when the honest answer is "not really", the alert is not a page. Alerts without a runbook link fail review.</p>
+<p>The rule's <code>for</code> clause (the condition must hold for a duration before firing) is a blunt tool compared to the two windows of burn-rate alerts. Use it for cause alerts (<code>for: 10m</code> on "pod not ready") and rarely on SLO alerts, where the windows already do the work.</p>
+
+<h2 class="sec" id="s17-4"><span class="n">17.4</span>Alertmanager: grouping, routing, inhibition, silences</h2>
+<p>Prometheus evaluates rules and, when one fires, sends it to <strong>Alertmanager</strong>, which decides who hears about it. Four ideas do most of the work in reducing noise; the lab's configuration uses all four.</p>
+<h3>Grouping</h3>
+<p>When a node fails, twenty pods on it may each raise "not ready". Without grouping, that is twenty notifications. With <code>group_by: [service]</code>, alerts with the same grouping labels are collected into <strong>one notification</strong> that lists them. <code>group_wait</code> sets how long to wait for more alerts of the same group before the first notification (long enough to batch, short enough to be timely: 30 seconds is typical); <code>group_interval</code> is the delay before updating the group when new alerts join; <code>repeat_interval</code> controls re-sending an alert that keeps firing. In the lab, three pods of one service crash-looping became <strong>one ticket notification listing all three</strong>, and the two checkout page alerts became <strong>one page</strong>.</p>
+<h3>Routing</h3>
+<p>The <strong>route tree</strong> matches labels to receivers: <code>severity="page"</code> goes to the pager; everything else falls to the default, a ticket queue. Teams add routes by <code>team</code> label so each team receives its own alerts, and by time (for example, tickets during business hours, with only critical pages out of hours) with time intervals. Keep the tree shallow: a tree nobody can read is a route that sends alerts nowhere.</p>
+<h3>Inhibition</h3>
+<p>An <span class="term">inhibition rule</span> mutes some alerts while others fire. The lab's rule says: while a <em>page</em> alert is firing for a service, mute the <em>ticket</em> alerts for the same service. The sense of it: if checkout's budget is burning, the pod crash-loops are very likely part of the same story, and a ticket for each adds noise. In the lab, once the budget alerts fired, <code>amtool</code> showed the three crash-loop alerts as <strong>suppressed</strong>, and no further ticket notification was sent. Inhibition is powerful and easy to overuse: an inhibition that hides a real second problem is worse than noise. Keep rules narrow (same service, higher severity over lower), and review them.</p>
+<h3>Silences</h3>
+<p>A <span class="term">silence</span> mutes alerts matching labels for a set time, created by a person with a comment, for planned work such as a node drain or a known problem being fixed. The lab silences <code>NodeDraining</code> for ten minutes and sends one; nothing reaches the ticket queue. Silences must <strong>expire</strong>: a silence with no end becomes a permanent blind spot. Require a comment and an author, and review the list of active silences in the weekly noise review.</p>
+<div class="box box-key">
+<p class="label">Key idea</p>
+<p>Alertmanager does not decide what is worth alerting on (that is your rules), but it decides how many times people are told. Grouping merges alerts that belong together, routing sends each to the right place, inhibition silences the consequence while the cause is announced, and silences handle the planned.</p>
+</div>
+
+<h2 class="sec" id="s17-5"><span class="n">17.5</span>Reviewing the noise</h2>
+<p>Alerts decay. Services change, thresholds go stale, a once-useful alert becomes a nightly nuisance. A regular, short <strong>alert review</strong> keeps the pager honest. Once a week for the first quarter, then monthly, Stagedoor's platform group looks at four numbers and the top offenders:</p>
+<div class="table-wrap">
+<table>
+<caption>Table 17.2 · What to track in an alert review</caption>
+<thead><tr><th>Measure</th><th>Why it matters</th><th>Stagedoor's target</th></tr></thead>
+<tbody>
+<tr><td>Pages per on-call week</td><td>the load on the person</td><td>about five or fewer, almost none at night</td></tr>
+<tr><td>Share of pages that needed action</td><td>precision; the 14% of February</td><td>above 80%</td></tr>
+<tr><td>Pages that fired outside working hours</td><td>the cost to sleep</td><td>only for burn-rate alerts</td></tr>
+<tr><td>Time to acknowledge</td><td>whether people still believe the pager</td><td>under five minutes in hours</td></tr>
+<tr><td>Top five alerts by firing count</td><td>where to cut first</td><td>each either fixed, downgraded or deleted</td></tr>
+</tbody>
+</table>
+</div>
+<p>For each alert in the top five, ask the three questions of Section 17.1 again, and take one of four actions: <strong>fix</strong> the threshold or logic, <strong>downgrade</strong> to a ticket, <strong>automate</strong> the response so no person is needed, or <strong>delete</strong>. After every incident, ask the opposite question in the review (<a href="#ch18">Chapter 18</a>): was there an alert that should have fired earlier, and was it a page?</p>
+
+<h2 class="sec" id="s17-6"><span class="n">17.6</span>Who watches the watchman</h2>
+<p>The nightmare is an alerting pipeline that has silently stopped. The standard defence is a <strong>dead man's switch</strong> (called <code>Watchdog</code> in kube-prometheus-stack): a rule that is <em>always</em> firing, routed to an external service that expects a regular heartbeat and pages if it <em>stops</em>. If Prometheus, Alertmanager or the network path to the pager breaks, the heartbeat stops and someone is told. Pair it with: <code>up == 0</code> alerts for Prometheus and Alertmanager themselves; a probe from outside (<a href="#ch9">Chapter 9</a>); and, once a quarter, a <strong>fire drill</strong>, a test alert sent end to end to the real pager. (The lab's receivers are local scripts; the dead man's switch was not run.)</p>
+<p>The probe-agreement rule of Chapter 9 can live in the rule, not in the router: <code>count(probe_success{job="checkout-probe"} == 0) &gt;= 2</code> fires only when at least two locations fail at the same time, so a single flaky network never pages.</p>
+
+<h2 class="sec" id="s17-7"><span class="n">17.7</span>Lab: Alertmanager routing, grouping, inhibition and a silence</h2>
+<div class="box box-lab">
+<p class="label">{{labicon}}Lab 17 · Send alerts to a real Alertmanager and see what reaches the pager and the queue</p>
+<p><strong>You'll</strong> start Alertmanager with a small configuration and two local receivers that print every notification (a "pager" and a "ticket queue"), send it three crash-loop alerts, two budget-burn page alerts and a silenced alert through its HTTP API, and watch what each receiver gets. <strong>You need</strong> Alertmanager and <code>amtool</code> binaries, Python 3.9 or newer, <code>curl</code>. <strong>Cost:</strong> nothing. <strong>Clean-up:</strong> the script stops everything; delete <code>amdata</code>.</p>
+<p><strong>Run for real</strong> with Alertmanager (v0.35.1 of the Go module) and <code>amtool</code>, built without the web UI. Clustering is switched off with <code>--cluster.listen-address=</code> because the container has no private network address. Timings are shortened (grouping waits of 5 and 10 seconds) so that the lab takes under two minutes; use longer values in production. The alerts are sent by hand with <code>curl</code>; there is no Prometheus in this lab.</p>
+</div>
+<ol class="steps">
+  <li><strong>The files.</strong> Save <code>ch17_alertmanager.yml</code> and <code>ch17_receiver.py</code>:
+<pre><code>{{src:ch17_alertmanager.yml}}</code></pre>
+<pre><code>{{src:ch17_receiver.py}}</code></pre></li>
+  <li><strong>Run it.</strong> Save as <code>ch17_run.sh</code> and run <code>bash ch17_run.sh /path/to/alertmanager /path/to/amtool</code>:
+<pre><code>{{src:ch17_run.sh}}</code></pre>
+<p class="code-title"><span>Output</span><span>from a real run</span></p>
+<pre><code>{{out:ch17_run.txt}}</code></pre></li>
+  <li><strong>Read it.</strong> The configuration check finds one inhibition rule and two receivers. <strong>Grouping:</strong> the three <code>PodCrashLooping</code> alerts arrived as <em>one</em> ticket notification, 8 seconds after the first (the 5-second group wait plus the time it took to send them). <strong>Routing:</strong> the two budget-burn alerts, labelled <code>severity: page</code>, went to the pager as <em>one</em> notification grouped by service. <strong>Inhibition:</strong> after the pages fired, <code>amtool</code> lists the crash-loop alerts as <em>suppressed</em>, and the ticket receiver gets no second notification for them even though they were re-sent. <strong>Silence:</strong> the <code>NodeDraining</code> alert, sent while its silence was active, never reached either receiver. <strong>Resolution:</strong> when the alerts stop being sent, Alertmanager marks them resolved after the one-minute <code>resolve_timeout</code> and sends <em>resolved</em> notifications, to the pager at 76 seconds and the ticket queue at 78.</li>
+  <li><strong>Remove the inhibition.</strong> Delete the <code>inhibit_rules</code> block and run again. In step 2 the ticket receiver now gets a second notification listing the crash-loops, and <code>amtool</code> shows them as active. (Not run for this book; the inhibited and active states above are the evidence of the effect.)</li>
+  <li><strong>Change the grouping.</strong> Set the page route's <code>group_by</code> to <code>[service, alertname]</code>: the pager now gets two notifications, one for each alert name, instead of one for the service. Choose by whether the person paged needs one story or two.</li>
+  <li><strong>Add a route by team.</strong> Add a <code>team</code> label to the alerts and a child route that sends <code>team="platform"</code> alerts to a third receiver. Check that the tree still sends unmatched alerts to the default.</li>
+</ol>
+
+<h2 class="sec" id="s17-8"><span class="n">17.8</span>Across providers</h2>
+<div class="box box-provider">
+<p class="label">Paging services and cloud alarms</p>
+<p>Alertmanager decides <em>whom</em> to tell; a paging service delivers the message reliably, with phone calls, on-call schedules and escalation. Common choices include PagerDuty and Grafana OnCall; the cloud providers have their own (Amazon CloudWatch alarms publish to SNS topics that can notify people or call a paging service's integration; Azure Monitor action groups; Google Cloud notification channels). CloudWatch alarms are good for the AWS-emitted signals that Stagedoor keeps there (<a href="#ch13">Chapter 13</a>), but they group and inhibit less richly than Alertmanager, so many teams route them into the same paging service rather than adding a second pager. Whatever you use, test the whole path with a fire drill, and ask how it behaves when your own network is the thing that is down. None of these services was used in the lab.</p>
+</div>
+
+<h2 class="sec" id="s17-9"><span class="n">17.9</span>Common mistakes</h2>
+<div class="table-wrap">
+<table>
+<caption>Table 17.3 · Alerting mistakes</caption>
+<thead><tr><th>Mistake</th><th>What happens</th><th>Instead</th></tr></thead>
+<tbody>
+<tr><td>Paging on causes (CPU, memory, restarts)</td><td>noise; people stop answering</td><td>page on symptoms (SLO burn); tickets for causes</td></tr>
+<tr><td>No runbook link</td><td>the person on call starts from nothing</td><td>every page links a runbook and a dashboard</td></tr>
+<tr><td>Everything severity "critical"</td><td>no way to tell what matters</td><td>two levels: page and ticket</td></tr>
+<tr><td>No grouping</td><td>twenty notifications for one failure</td><td><code>group_by</code> service (and alertname where it helps)</td></tr>
+<tr><td>Over-broad inhibition</td><td>a real second problem is hidden</td><td>narrow rules: same service, higher over lower severity</td></tr>
+<tr><td>Silences without an end or a comment</td><td>a permanent blind spot</td><td>enforce expiry, author and comment; review them weekly</td></tr>
+<tr><td>Never reviewing alerts</td><td>noise accumulates; the pager loses authority</td><td>a weekly review of top offenders and a precision target</td></tr>
+<tr><td>No dead man's switch</td><td>a broken pipeline looks like a quiet night</td><td>an always-firing heartbeat to an external service</td></tr>
+<tr><td>Alerts tested only in production</td><td>the first real incident finds the gaps</td><td>unit tests (Chapter 16) and a quarterly fire drill</td></tr>
+</tbody>
+</table>
+</div>
+
+<section class="summary" aria-labelledby="sum17">
+  <h2 class="sec" id="sum17"><span class="n">✓</span>Chapter summary</h2>
+  <ul>
+    <li>A page must be <strong>urgent, actionable now, and about a fan</strong>. Everything else is a ticket, a dashboard or nothing. Stagedoor's audit found only 13 of 94 pages were urgent real incidents.</li>
+    <li>Alert on <strong>symptoms</strong> (SLO burn). Use causes as diagnostics, and as pages only when they give warning of a symptom with time to act.</li>
+    <li>Every alert carries <strong>severity, service, team, summary, impact, a dashboard link and a runbook link</strong>. An alert nobody can act on is not a page.</li>
+    <li>Alertmanager reduces noise by <strong>grouping</strong> (three alerts became one notification in the lab), <strong>routing</strong> by label, <strong>inhibition</strong> (tickets muted under a page) and <strong>silences</strong> (planned work, with an expiry).</li>
+    <li>Hold a regular <strong>alert review</strong>: pages per week, share that needed action, out-of-hours pages, time to acknowledge, and the top offenders; fix, downgrade, automate or delete.</li>
+    <li>Make sure the pipeline is alive with a <strong>dead man's switch</strong>, <code>up</code> alerts for the alerting components, and a quarterly fire drill.</li>
+  </ul>
+
+  <h3>Key terms</h3>
+  <dl class="terms">
+    <dt>Page</dt><dd>A notification that interrupts a person to act now.</dd>
+    <dt>Symptom alert</dt><dd>An alert on what users experience: failures, slowness, lateness.</dd>
+    <dt>Cause alert</dt><dd>An alert on an internal condition that may or may not lead to user harm.</dd>
+    <dt>Runbook</dt><dd>A short guide for responding to a specific alert.</dd>
+    <dt>Grouping</dt><dd>Combining related alerts into one notification.</dd>
+    <dt>Inhibition</dt><dd>Muting some alerts while a related, more important alert is firing.</dd>
+    <dt>Silence</dt><dd>A time-limited mute of alerts matching given labels.</dd>
+    <dt>Dead man's switch</dt><dd>An always-firing alert whose absence at the receiver signals that the alerting pipeline is broken.</dd>
+    <dt>Fire drill</dt><dd>A deliberate test of the alerting path from rule to person.</dd>
+  </dl>
+
+  <h3>Check your understanding</h3>
+  <ol class="quiz">
+    <li>
+      <p>Apply the three-question test to "node memory above 90% for 10 minutes". What do you do with it? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>It is not urgent by itself, not necessarily actionable now, and not about fans, so it fails the test for a page. Show it on a dashboard, and make it a ticket only if there is evidence it leads to harm. Page instead on the symptom (latency or errors) it might cause.</p></details>
+    </li>
+    <li>
+      <p>Why does a symptom alert beat a cause alert for a page? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>It fires only when users are affected, so it is precise; one symptom alert covers many possible causes, including ones you have not imagined; and it tells you something matters before you know why. Cause alerts fire often without harm.</p></details>
+    </li>
+    <li>
+      <p>What does an inhibition rule with <code>source severity=page</code>, <code>target severity=ticket</code>, <code>equal [service]</code> do, and what is the risk? <span class="lvl">explain</span></p>
+      <details><summary>Show answer</summary><p>While a page alert fires for a service, it mutes ticket alerts for the same service. The risk is hiding a genuinely separate problem on that service; keep inhibitions narrow and review them.</p></details>
+    </li>
+    <li>
+      <p>Twenty pods on a failed node each raise an alert. How do you avoid twenty notifications? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>Group by a label they share, such as <code>service</code> or <code>node</code>, in the Alertmanager route, with a <code>group_wait</code> long enough to batch them. One notification then lists all twenty.</p></details>
+    </li>
+    <li>
+      <p>How would you know the alerting pipeline has silently stopped? <span class="lvl">apply</span></p>
+      <details><summary>Show answer</summary><p>A dead man's switch: a rule that always fires and is routed to an external heartbeat service that pages when it stops arriving. Also alert on <code>up == 0</code> for Prometheus and Alertmanager, run an outside probe, and rehearse with a quarterly fire drill.</p></details>
+    </li>
+    <li>
+      <p>The review shows one alert caused 40% of last month's pages, nearly all self-resolving. What are your options? <span class="lvl">evaluate</span></p>
+      <details><summary>Show answer</summary><p>Fix its threshold or logic (add a duration or a second window); downgrade it to a ticket; automate the response; or delete it. Page again only if it gives warning of user harm with time to act.</p></details>
+    </li>
+  </ol>
+
+  <h3>Going further</h3>
+  <ul>
+    <li>Prometheus <a href="https://prometheus.io/docs/alerting/latest/alertmanager/">Alertmanager documentation</a> and <a href="https://prometheus.io/docs/practices/alerting/">alerting practices</a>; Rob Ewaschuk, "My Philosophy on Alerting".</li>
+    <li>Chapter 18 covers the people side: on-call, incident roles and the review after.</li>
+  </ul>
+</section>
+
+<nav class="next" aria-label="Chapters">
+  <div><span>Previous</span><a href="#ch16">16 · Error budgets and burn-rate alerts</a></div>
+  <div><span>Next</span><a href="#ch18">18 · On-call, incidents and the review afterwards</a></div>
+</nav>
