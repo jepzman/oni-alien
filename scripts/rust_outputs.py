@@ -120,7 +120,7 @@ def system_workspace(snapshot):
         # shutil.copy, not copy2: fresh modification times, as in snapshot_workspace
         shutil.copytree(snapshot / "crates", ws / "crates", copy_function=shutil.copy)
         for shared in ("pos-till/icons", "pos-till/ui/node_modules", "pos-till/ui/dist", "pos-till/gen",
-                       "pos-till-slint/fonts"):  # not in snapshots: too big, or built
+                       "pos-till-slint/fonts", "pos-till-egui/fonts"):  # not in snapshots: too big, or built
             live = RUST / "crates" / shared
             if live.exists() and not (ws / "crates" / shared).exists():
                 (ws / "crates" / shared).symlink_to(live)

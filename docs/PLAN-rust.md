@@ -679,6 +679,11 @@ Accepted by the owner on 2026-12-15 (the proposed defaults):
   `rust/<book>/<ch>/snapshot/.github/…`; Book 4 snapshots copy `.github/workflows` and `.github/actions`). Pages verified
   byte-identical. Outputs from `rust/book4/ch13/run-report.sh`: full run 50972564140 (34 min), docs-only 50976248953
   (23 s). The release jobs have never run (no tag pushed).
+- **Book 4, ch. 14** (2026-12-22, "What you built, and what's next"). Capstone: figure 14.1 (the system), the system in
+  numbers (session `rust/book4/ch14/session/system.sh`: 11 crates, 15,481 lines, 137 tests, 22 migrations, 7 golden
+  files; rust_outputs.py now links `pos-till-egui/fonts` into session workspaces), decisions table, what a real shop
+  still needs (all legal points "to verify", pointing at pos-reference §4), operations, next steps. The next link
+  goes to appendix D: Book 4's appendices A–C (sync protocol, real shop, setup) are outlined but not written.
 
 ### How a Rust Workshop chapter is built
 
