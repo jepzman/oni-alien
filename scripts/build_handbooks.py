@@ -225,7 +225,10 @@ def listing(spec):
     path, _, anchor = spec.partition("#")
     if ref:  # a committed snapshot of the till: rust/book2/chNN/snapshot/ (scripts/rust_snapshot.py)
         book_no, chapter = ref.split("-")
-        if book_no == "book4":  # the whole system, laid out as rust/ is: rust/book4/chNN/snapshot/<path under rust/>
+        if path.startswith(".github/"):  # a workflow as that chapter left it (Book 4, chapter 13 merged them)
+            snap = ROOT / "rust" / book_no / chapter / "snapshot" / path
+            crate = rel = None
+        elif book_no == "book4":  # the whole system, laid out as rust/ is: rust/book4/chNN/snapshot/<path under rust/>
             snap = ROOT / "rust" / book_no / chapter / "snapshot" / Path(path).relative_to("rust")
             crate = rel = None
         else:

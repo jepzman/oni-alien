@@ -1,0 +1,222 @@
+name: Back office
+
+# The Rust Workshop, Book 3. Chapter 6: the back office's tests with a real Postgres, on every change to it.
+# Chapter 24: lint, then the container image, built on every change and published on a push to main; then a
+# deploy, by digest, to the server named in the repository's variables. Without those settings (as in the book's
+# own repository) the image is built but not published, and the deploy is skipped:
+#   variables PUBLISH_IMAGE=true, DEPLOY_HOST, DEPLOY_KNOWN_HOSTS; secret DEPLOY_SSH_KEY; environment production.
+# (The Till workflow also builds and tests the whole workspace on three systems, but without a database: there the
+# database tests are skipped.)
+on:
+  push:
+    branches: [main]
+    paths: ["rust/crates/back-office/**", "rust/crates/pos-core/**", "rust/crates/pos-protocol/**", "rust/crates/pos-till-logic/**", "rust/crates/pos-till/**", "rust/crates/pos-sync/**", "rust/crates/system-tests/**", "rust/Cargo.toml", "rust/Cargo.lock", ".github/workflows/back-office.yml"]
+  pull_request:
+    paths: ["rust/crates/back-office/**", "rust/crates/pos-core/**", "rust/crates/pos-protocol/**", "rust/crates/pos-till-logic/**", "rust/crates/pos-till/**", "rust/crates/pos-sync/**", "rust/crates/system-tests/**", "rust/Cargo.toml", "rust/Cargo.lock", ".github/workflows/back-office.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# ANCHOR: concurrency
+# A newer push replaces a pull request's run in progress; on main, runs wait their turn instead, because
+# cancelling one halfway through a deploy would leave the server between two releases.
+concurrency:
+  group: back-office-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# ANCHOR_END: concurrency
+
+jobs:
+  # ANCHOR: job
+  test:
+    runs-on: ubuntu-24.04
+    # A Postgres for this job only, started before the steps and thrown away after.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: workshop
+          POSTGRES_PASSWORD: workshop
+          POSTGRES_DB: back_office
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U workshop"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://workshop:workshop@localhost:5432/back_office
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: sqlx-cli
+
+      - name: Migrate the database
+        working-directory: rust/crates/back-office
+        run: sqlx migrate run
+
+      - name: The saved query checks (.sqlx) match the code
+        working-directory: rust/crates/back-office
+        run: cargo sqlx prepare --check -- --all-targets
+
+      - name: Every test, including the ones that need Postgres
+        working-directory: rust
+        env:
+          SQLX_OFFLINE: "true" # build from .sqlx; the tests still use DATABASE_URL when they run
+        run: cargo test -p back-office -- --include-ignored
+  # ANCHOR_END: job
+
+  # ANCHOR: lint
+  lint:
+    runs-on: ubuntu-24.04
+    env:
+      SQLX_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Formatted
+        working-directory: rust
+        run: cargo fmt -p back-office --check
+      - name: No clippy warnings, in the server and in the browser's build
+        working-directory: rust
+        run: |
+          cargo clippy -p back-office --all-targets -- -D warnings
+          cargo clippy -p back-office --lib --no-default-features --features hydrate \
+            --target wasm32-unknown-unknown -- -D warnings
+  # ANCHOR_END: lint
+
+  # ANCHOR: image
+  image:
+    needs: [test, lint]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write # to push to ghcr.io with the job's own token: no registry password to store
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}/back-office
+      PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PUBLISH_IMAGE == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Sign in to the registry
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the image (chapter 20), and publish it from main
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: rust
+          file: rust/crates/back-office/Dockerfile
+          build-args: BACK_OFFICE_COMMIT=${{ github.sha }}
+          tags: ${{ env.IMAGE }}:${{ github.sha }},${{ env.IMAGE }}:main
+          push: ${{ env.PUBLISH == 'true' }}
+          # Docker's layer cache, kept in GitHub's cache between runs: the dependency layers are rebuilt only
+          # when Cargo.lock changes.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+  # ANCHOR_END: image
+
+  # ANCHOR: deploy
+  deploy:
+    needs: image
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && vars.PUBLISH_IMAGE == 'true' && vars.DEPLOY_HOST != ''
+    runs-on: ubuntu-24.04
+    # An environment can require a reviewer's approval, and keeps its secrets from other jobs and branches.
+    environment:
+      name: production
+      url: https://${{ vars.DEPLOY_HOST }}
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - name: Deploy the image, by digest
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ vars.DEPLOY_HOST }}
+          IMAGE: ghcr.io/${{ github.repository }}/back-office@${{ needs.image.outputs.digest }}
+        # The key can do one thing: on the server, authorized_keys runs deploy.sh for it, whatever it asks
+        # (deploy/authorized_keys.example), with the image as its argument.
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy "deploy@$HOST" "$IMAGE"
+  # ANCHOR_END: deploy
+
+  # Book 4, chapter 3: the messages between the tills and the back office. Their golden JSON files and the
+  # TypeScript types generated from them must match the code (cargo test writes the types; a diff means they
+  # weren't committed). The back office's tests above include the contract test against the till's code.
+  protocol:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: The messages' golden files and TypeScript types
+        working-directory: rust
+        run: |
+          cargo test -p pos-protocol
+          git diff --exit-code -- crates/pos-protocol/bindings
+
+  # ANCHOR: system
+  # Book 4, chapter 9: the system's tests, with the real back office on a real Postgres and the real till (whose
+  # build needs the web view's libraries and its page built).
+  system:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: workshop
+          POSTGRES_PASSWORD: workshop
+          POSTGRES_DB: back_office
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U workshop"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://workshop:workshop@localhost:5432/back_office
+      SQLX_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux libraries for the till's web view
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: rust/crates/pos-till/ui/package-lock.json
+      - name: The till's page
+        working-directory: rust/crates/pos-till/ui
+        run: npm ci && npm run build
+      - name: The till and the back office, together
+        working-directory: rust
+        run: cargo test -p system-tests -- --include-ignored
+  # ANCHOR_END: system
